@@ -22,7 +22,9 @@ const FileListHandler = {
             if (AppState.selectedItems.length === 1) ActionController.handleRename(AppState.selectedItems[0]);
         });
         FileListView.ftShareBtn.addEventListener('click', () => {
-            UIModals.showAlert(window.t('menu.share'), window.t('dialog.feature_soon'));
+            if (typeof ShareController !== 'undefined' && typeof ShareController.handleCreateShare === 'function') {
+                ShareController.handleCreateShare();
+            }
         });
         // Details button placeholder
         FileListView.ftDetailsBtn.addEventListener('click', () => {
@@ -34,21 +36,29 @@ const FileListHandler = {
     sortAndRender(AppState) {
         const { key, order } = AppState.currentSort;
         const sorter = (a, b) => {
+            // Special shared root folder is always pinned at the top regardless of sort column/direction.
+            const aSharedRoot = UIManager.isSharedRoot(a);
+            const bSharedRoot = UIManager.isSharedRoot(b);
+            if (aSharedRoot && !bSharedRoot) return -1;
+            if (!aSharedRoot && bSharedRoot) return 1;
+
             // Folders are always sorted before files.
             const aIsFolder = a.type === 'folder';
             const bIsFolder = b.type === 'folder';
             if (aIsFolder && !bIsFolder) return -1;
             if (!aIsFolder && bIsFolder) return 1;
 
+            const nameA = aIsFolder ? UIManager.getFolderDisplayName(a) : a.name;
+            const nameB = bIsFolder ? UIManager.getFolderDisplayName(b) : b.name;
+
             let valA, valB;
             switch (key) {
                 case 'name':
                     // Use localeCompare for natural string sorting.
-                    // 'zh-Hans-CN-u-co-pinyin' is for Chinese pinyin order, but works for English too.
-                    return a.name.localeCompare(b.name, 'zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' }) * (order === 'asc' ? 1 : -1);
+                    return nameA.localeCompare(nameB, 'zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' }) * (order === 'asc' ? 1 : -1);
                 case 'type':
-                    valA = UIManager.getFileTypeDescription(a.name, a.type === 'folder');
-                    valB = UIManager.getFileTypeDescription(b.name, b.type === 'folder');
+                    valA = UIManager.getFileTypeDescription(nameA, aIsFolder);
+                    valB = UIManager.getFileTypeDescription(nameB, bIsFolder);
                     return valA.localeCompare(valB) * (order === 'asc' ? 1 : -1);
                 case 'date':
                     valA = new Date(a.modif_date);
@@ -62,7 +72,7 @@ const FileListHandler = {
             }
             if (valA < valB) return order === 'asc' ? -1 : 1;
             if (valA > valB) return order === 'asc' ? 1 : -1;
-            return a.name.localeCompare(b.name); // Secondary sort by name
+            return nameA.localeCompare(nameB); // Secondary sort by display name
         };
 
         const sortedFolders = [...(AppState.currentFolderContents.folders || [])].sort(sorter);
@@ -123,6 +133,7 @@ const FileListHandler = {
     },
 
     _addSelectionListener(element, item, type, AppState) {
+        if (element.classList.contains('is-shared-root') || (type === 'folder' && UIManager.isSharedRoot(item))) return;
         element.addEventListener('click', (e) => {
             if (e.detail !== 1 || element.classList.contains('is-uploading')) return;
 
@@ -156,7 +167,7 @@ const FileListHandler = {
             getSelectionBox: () => FileListView.selectionBox,
             headerSelector: '.file-list-header',
             itemSelector: '.file-item',
-            selectableSelector: '.file-item:not(.is-uploading)',
+            selectableSelector: '.file-item:not(.is-uploading):not(.is-shared-root)',
             ignoreSelector: 'button, a',
             getScopeRoot: () => document,
             buildItemLookup: () => {

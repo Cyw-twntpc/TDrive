@@ -39,7 +39,7 @@
                         <span class="nav-text" data-i18n="main.nav_transfer"></span>
                         <span id="rail-transfer-badge" class="rail-badge hidden">0</span>
                     </li>
-                    <li class="nav-item disabled" data-page="shared" data-i18n-tooltip="main.coming_soon" data-tooltip-pos="right">
+                    <li class="nav-item" data-page="shared" data-i18n-tooltip="main.nav_shared" data-tooltip-pos="right">
                         <i class="fas fa-share-alt"></i>
                         <span class="nav-text" data-i18n="main.nav_shared"></span>
                     </li>
@@ -92,6 +92,10 @@
                                 </li>
                                 <li id="new-create-folder-btn" class="popover-item">
                                     <i class="fas fa-plus"></i> <span data-i18n="main.new_create_folder"></span>
+                                </li>
+                                <li class="popover-divider"></li>
+                                <li id="new-import-share-btn" class="popover-item popover-item-accent">
+                                    <i class="fas fa-link"></i> <span data-i18n="share.btn_import_link"></span>
                                 </li>
                             </ul>
                         </div>
@@ -187,7 +191,7 @@
                     <button class="toolbar-btn" id="ft-rename-btn" data-i18n-tooltip="menu.rename"><i class="fas fa-pencil-alt"></i></button>
                     <div class="toolbar-separator"></div>
                     <button class="toolbar-btn hidden" id="ft-add-playlist-btn" data-i18n-tooltip="music.add_to_playlist"><i class="fas fa-list-ul"></i></button>
-                    <button class="toolbar-btn" id="ft-share-btn" data-i18n-tooltip="menu.share_soon"><i class="fas fa-share-alt"></i></button>
+                    <button class="toolbar-btn" id="ft-share-btn" data-i18n-tooltip="menu.share"><i class="fas fa-share-alt"></i></button>
                     <button class="toolbar-btn" id="ft-details-btn" data-i18n-tooltip="menu.details"><i class="fas fa-info-circle"></i></button>
                     <div class="toolbar-separator"></div>
                     <button class="toolbar-btn" id="ft-trash-btn" data-i18n-tooltip="menu.move_to_trash"><i class="fas fa-trash"></i></button>
@@ -330,6 +334,57 @@
 
                 </div>
             </div>
+
+            <!-- Share Management Page -->
+            <div id="page-shared" class="page-view hidden">
+                <header class="top-bar">
+                    <div class="top-bar-left">
+                        <div class="trash-header-title">
+                            <i class="fas fa-share-nodes"></i> <span data-i18n="share.page_title"></span>
+                        </div>
+                    </div>
+                    <div class="top-bar-right share-header-actions">
+                        <div class="search-bar share-search-bar">
+                            <i class="fas fa-search"></i>
+                            <input type="text" id="share-search-input" data-i18n-placeholder="share.search_placeholder" spellcheck="false" autocomplete="off">
+                        </div>
+                        <button id="share-page-import-btn" class="btn">
+                            <i class="fas fa-link"></i> <span data-i18n="share.btn_import_link"></span>
+                        </button>
+                    </div>
+                </header>
+                <div class="share-page-body">
+                    <div id="share-stats-bar" class="share-stats-bar">
+                        <div class="share-stat-card">
+                            <div class="share-stat-icon"><i class="fas fa-link"></i></div>
+                            <div class="share-stat-meta">
+                                <span id="share-stat-total" class="share-stat-value tabular">0</span>
+                                <span class="share-stat-label" data-i18n="share.stat_total_links"></span>
+                            </div>
+                        </div>
+                        <div class="share-stat-card">
+                            <div class="share-stat-icon"><i class="fas fa-layer-group"></i></div>
+                            <div class="share-stat-meta">
+                                <span id="share-stat-files" class="share-stat-value tabular">0</span>
+                                <span class="share-stat-label" data-i18n="share.stat_total_files"></span>
+                            </div>
+                        </div>
+                        <div class="share-stat-card">
+                            <div class="share-stat-icon"><i class="fas fa-database"></i></div>
+                            <div class="share-stat-meta">
+                                <span id="share-stat-size" class="share-stat-value tabular">0 B</span>
+                                <span class="share-stat-label" data-i18n="share.stat_total_size"></span>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="share-list-body" class="share-list-body"></div>
+                    <div id="share-empty-state" class="share-empty-state hidden">
+                        <div class="share-empty-illustration"><i class="fas fa-share-nodes"></i></div>
+                        <h3 data-i18n="share.empty_title"></h3>
+                        <p data-i18n="share.empty_desc"></p>
+                    </div>
+                </div>
+            </div>
         </main>
     </div>
 
@@ -401,6 +456,13 @@
                         </div>
                     </div>
                     <div id="default-download-path-display" class="setting-path-display"><span data-i18n="dialog.path_not_set"></span></div>
+                    <div class="setting-item">
+                        <label for="auto-detect-clipboard-share-toggle" data-i18n="dialog.settings_clipboard_share"></label>
+                        <label class="switch">
+                            <input type="checkbox" id="auto-detect-clipboard-share-toggle" checked>
+                            <span class="slider round"></span>
+                        </label>
+                    </div>
                 </div>
             </div>
         </div>
@@ -745,6 +807,146 @@
         </div>
     </div>
 
+    <!-- Create Share Modal -->
+    <div id="share-create-modal" class="modal-overlay hidden unselectable">
+        <div class="modal-content share-modal">
+            <div class="modal-header share-modal-header">
+                <div class="share-modal-title-group">
+                    <span class="share-modal-badge"><i class="fas fa-share-nodes"></i></span>
+                    <h2 data-i18n="share.create_modal_title"></h2>
+                </div>
+                <button id="share-create-close-btn" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body share-modal-body">
+                <!-- Loading Stage -->
+                <div id="share-create-loading" class="share-stage">
+                    <div class="share-orbit-loader">
+                        <div class="share-orbit-ring"></div>
+                        <div class="share-orbit-ring secondary"></div>
+                        <div class="share-orbit-core"><i class="fas fa-shield-halved"></i></div>
+                    </div>
+                    <h3 id="share-create-stage-text" class="share-stage-heading"></h3>
+                    <p id="share-create-stage-sub" class="share-stage-sub"></p>
+                    <div class="share-progress-track">
+                        <div id="share-create-progress-fill" class="share-progress-fill"></div>
+                    </div>
+                    <div id="share-create-dedup-pill" class="share-dedup-pill hidden"></div>
+                </div>
+
+                <!-- Success Stage -->
+                <div id="share-create-success" class="share-stage hidden">
+                    <div class="share-success-check">
+                        <svg viewBox="0 0 52 52" class="share-check-svg">
+                            <circle class="share-check-circle" cx="26" cy="26" r="24" fill="none" />
+                            <path class="share-check-tick" fill="none" d="M15 27 L22.5 34.5 L37.5 18.5" />
+                        </svg>
+                    </div>
+                    <h3 class="share-stage-heading" data-i18n="share.create_success_title"></h3>
+                    <div id="share-create-summary" class="share-summary-chips"></div>
+                    <div class="share-link-box">
+                        <input type="text" id="share-created-link-input" class="share-link-input" readonly spellcheck="false">
+                        <button id="share-copy-link-btn" class="btn share-copy-btn">
+                            <i class="fas fa-copy"></i> <span data-i18n="share.btn_copy_link"></span>
+                        </button>
+                    </div>
+                    <div class="share-security-note">
+                        <i class="fas fa-lock"></i> <span data-i18n="share.security_note"></span>
+                    </div>
+                </div>
+
+                <!-- Error Stage -->
+                <div id="share-create-error" class="share-stage hidden">
+                    <div class="share-error-icon"><i class="fas fa-circle-exclamation"></i></div>
+                    <h3 class="share-stage-heading" data-i18n="share.create_failed_title"></h3>
+                    <p id="share-create-error-msg" class="share-stage-sub"></p>
+                </div>
+            </div>
+            <div class="modal-footer share-modal-footer">
+                <button id="share-goto-manage-btn" class="btn btn-secondary hidden">
+                    <i class="fas fa-list-check"></i> <span data-i18n="share.btn_manage_shares"></span>
+                </button>
+                <button id="share-create-done-btn" class="btn" data-i18n="share.btn_done"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Import Share Link Modal -->
+    <div id="share-import-modal" class="modal-overlay hidden">
+        <div class="modal-content share-modal">
+            <div class="modal-header share-modal-header">
+                <div class="share-modal-title-group">
+                    <span class="share-modal-badge import"><i class="fas fa-cloud-arrow-down"></i></span>
+                    <h2 data-i18n="share.import_modal_title"></h2>
+                </div>
+                <button id="share-import-close-btn" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body share-modal-body">
+                <!-- Input Stage -->
+                <div id="share-import-input-stage" class="share-stage share-stage-left">
+                    <p class="share-import-desc" data-i18n="share.import_modal_desc"></p>
+                    <div class="share-input-row">
+                        <div class="share-input-field-wrap">
+                            <i class="fas fa-link"></i>
+                            <input type="text" id="share-import-input" class="modal-input share-import-input" data-i18n-placeholder="share.import_placeholder" spellcheck="false" autocomplete="off">
+                        </div>
+                        <button id="share-import-paste-btn" class="btn btn-secondary" type="button">
+                            <i class="fas fa-paste"></i> <span data-i18n="share.btn_paste"></span>
+                        </button>
+                    </div>
+                    <p id="share-import-validation-err" class="modal-error hidden"></p>
+                    <div class="share-import-hint">
+                        <i class="fas fa-circle-info"></i> <span data-i18n="share.import_hint"></span>
+                    </div>
+                </div>
+
+                <!-- Progress Stage -->
+                <div id="share-import-loading-stage" class="share-stage hidden">
+                    <div class="share-orbit-loader">
+                        <div class="share-orbit-ring"></div>
+                        <div class="share-orbit-ring secondary"></div>
+                        <div class="share-orbit-core"><i class="fas fa-download"></i></div>
+                    </div>
+                    <h3 id="share-import-stage-text" class="share-stage-heading"></h3>
+                    <p id="share-import-stage-sub" class="share-stage-sub"></p>
+                    <div class="share-progress-track">
+                        <div id="share-import-progress-fill" class="share-progress-fill"></div>
+                    </div>
+                    <div id="share-import-steps" class="share-step-pills"></div>
+                </div>
+
+                <!-- Success Stage -->
+                <div id="share-import-success-stage" class="share-stage hidden">
+                    <div class="share-success-check">
+                        <svg viewBox="0 0 52 52" class="share-check-svg">
+                            <circle class="share-check-circle" cx="26" cy="26" r="24" fill="none" />
+                            <path class="share-check-tick" fill="none" d="M15 27 L22.5 34.5 L37.5 18.5" />
+                        </svg>
+                    </div>
+                    <h3 class="share-stage-heading" data-i18n="share.import_success_title"></h3>
+                    <div id="share-import-sharer-card" class="share-sharer-card"></div>
+                    <div id="share-import-summary" class="share-summary-chips"></div>
+                </div>
+
+                <!-- Error Stage -->
+                <div id="share-import-error-stage" class="share-stage hidden">
+                    <div class="share-error-icon"><i class="fas fa-circle-exclamation"></i></div>
+                    <h3 class="share-stage-heading" data-i18n="share.import_failed_title"></h3>
+                    <p id="share-import-error-msg" class="share-stage-sub"></p>
+                </div>
+            </div>
+            <div class="modal-footer share-modal-footer">
+                <button id="share-import-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+                <button id="share-import-retry-btn" class="btn btn-secondary hidden" data-i18n="preview.btn_retry"></button>
+                <button id="share-import-submit-btn" class="btn">
+                    <i class="fas fa-download"></i> <span data-i18n="share.btn_start_import"></span>
+                </button>
+                <button id="share-import-goto-btn" class="btn hidden">
+                    <i class="fas fa-folder-open"></i> <span data-i18n="share.btn_open_imported"></span>
+                </button>
+            </div>
+        </div>
+    </div>
+
     <script type="text/javascript" src="js/i18n.js?v=8"></script>
     <script type="text/javascript" src="js/components/tooltip_manager.js?v=2"></script>
     <script type="text/javascript" src="js/components/selection_manager.js?v=1"></script>
@@ -771,6 +973,8 @@
     <script type="text/javascript" src="js/modules/audio/audio_queue_store.js?v=1"></script>
     <script type="text/javascript" src="js/modules/audio/audio_studio_view.js?v=1"></script>
     <script type="text/javascript" src="js/modules/audio/audio_playlist_picker.js?v=1"></script>
-    <script type="text/javascript" src="js/main.js?v=8"></script>
+    <script type="text/javascript" src="js/modules/share/share_view.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/share/share_controller.js?v=1"></script>
+    <script type="text/javascript" src="js/main.js?v=9"></script>
 </body>
 </html>

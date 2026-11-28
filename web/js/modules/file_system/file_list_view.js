@@ -38,8 +38,9 @@ const FileListView = {
 
     /** Bind shared drag-source and drop-target behavior for list and grid file items. */
     _bindItemDragEvents(itemEl, item, isFolder, AppState) {
+        const isLockedRoot = isFolder && UIManager.isSharedRoot(item);
         itemEl.addEventListener('mousedown', () => {
-            if (itemEl.classList.contains('is-uploading')) return;
+            if (isLockedRoot || itemEl.classList.contains('is-uploading')) return;
             itemEl.draggable = itemEl.classList.contains('selected');
         });
         itemEl.addEventListener('mouseup', () => {
@@ -47,7 +48,7 @@ const FileListView = {
         });
 
         itemEl.addEventListener('dragstart', (e) => {
-            if (itemEl.classList.contains('is-uploading') || !itemEl.draggable) {
+            if (isLockedRoot || itemEl.classList.contains('is-uploading') || !itemEl.draggable) {
                 e.preventDefault();
                 return;
             }
@@ -57,6 +58,10 @@ const FileListView = {
                 AppState.selectedItems.length = 0;
                 itemEl.classList.add('selected');
                 AppState.selectedItems.push({ ...item, type: isFolder ? 'folder' : 'file' });
+            }
+            if (AppState.selectedItems.some(i => i.type === 'folder' && UIManager.isSharedRoot(i))) {
+                e.preventDefault();
+                return;
             }
             AppState.isDragging = true;
             AppState.draggedItems = [...AppState.selectedItems];
@@ -83,10 +88,11 @@ const FileListView = {
         }
     },
 
-    /** Bind shared double-click navigation or preview dispatch for list and grid items. */
+    /** Bind shared click/double-click navigation or preview dispatch for list and grid items. */
     _bindItemDoubleClick(itemEl, item, isFolder) {
         if (isFolder) {
-            itemEl.addEventListener('dblclick', () => {
+            const eventName = UIManager.isSharedRoot(item) ? 'click' : 'dblclick';
+            itemEl.addEventListener(eventName, () => {
                 itemEl.dispatchEvent(new CustomEvent('folder-dblclick', { detail: { id: item.id }, bubbles: true }));
             });
             return;
@@ -122,16 +128,26 @@ const FileListView = {
                     ? tpl.replace('{count}', String(count))
                     : `${count}`;
             }
-            
-            // Rename is only allowed for single selection
-            FileListView.ftRenameBtn.disabled = (count !== 1);
-            
-            // Details is allowed for multiple selection (aggregate info)
-            FileListView.ftDetailsBtn.disabled = false;
+
+            const hasSharedRoot = AppState.selectedItems.some(
+                item => item.type === 'folder' && UIManager.isSharedRoot(item)
+            );
+            const hasSharedZoneItem = AppState.selectedItems.some(item => {
+                if (item.type === 'folder' && UIManager.isSharedRoot(item)) return true;
+                const parentId = item.parent_id ?? AppState.currentFolderId;
+                return UIManager.isInsideSharedZone(parentId, AppState.folderMap);
+            });
+
+            if (FileListView.ftDownloadBtn) FileListView.ftDownloadBtn.disabled = hasSharedRoot;
+            if (FileListView.ftMoveBtn) FileListView.ftMoveBtn.disabled = hasSharedRoot;
+            if (FileListView.ftRenameBtn) FileListView.ftRenameBtn.disabled = (count !== 1) || hasSharedZoneItem;
+            if (FileListView.ftShareBtn) FileListView.ftShareBtn.disabled = hasSharedZoneItem;
+            if (FileListView.ftTrashBtn) FileListView.ftTrashBtn.disabled = hasSharedRoot;
+            if (FileListView.ftDetailsBtn) FileListView.ftDetailsBtn.disabled = false;
 
             const addPlBtn = FileListView.ftAddPlaylistBtn || document.getElementById('ft-add-playlist-btn');
             if (addPlBtn) {
-                const hasAudio = AppState.selectedItems.some(
+                const hasAudio = !hasSharedZoneItem && AppState.selectedItems.some(
                     item => item.type === 'file' && FileListView.isAudioFile(item.name)
                 );
                 addPlBtn.classList.toggle('hidden', !hasAudio);
@@ -174,13 +190,14 @@ const FileListView = {
 
         path.forEach((folder, index) => {
             const isLast = index === path.length - 1;
+            const displayName = UIManager.getFolderDisplayName(folder);
             if (isLast) {
                 // The current folder is just text, not a link.
                 FileListView.breadcrumbEl.appendChild(Object.assign(document.createElement('span'), {
-                    className: 'breadcrumb-current', textContent: folder.name
+                    className: 'breadcrumb-current', textContent: displayName
                 }));
             } else {
-                const link = Object.assign(document.createElement('a'), { href: '#', textContent: folder.name });
+                const link = Object.assign(document.createElement('a'), { href: '#', textContent: displayName });
                 link.addEventListener('click', (e) => { e.preventDefault(); navigateTo(folder.id); });
                 
                 // [Added] Make breadcrumb items drop targets
@@ -278,10 +295,13 @@ const FileListView = {
 
     _createGridItemElement(item, isFolder, AppState) {
         const itemEl = document.createElement('div');
+        const displayName = isFolder ? UIManager.getFolderDisplayName(item) : item.name;
         itemEl.className = 'list-item file-item grid-item';
+        if (isFolder && UIManager.isSharedRoot(item)) itemEl.classList.add('is-shared-root');
+        if (isFolder && UIManager.isSharedImport(item)) itemEl.classList.add('is-shared-import');
         itemEl.draggable = false;
         itemEl.dataset.id = item.id;
-        itemEl.dataset.name = item.name;
+        itemEl.dataset.name = displayName;
         itemEl.dataset.type = isFolder ? 'folder' : 'file';
         
         if (item.isUploading) itemEl.classList.add('is-uploading');
@@ -293,27 +313,36 @@ const FileListView = {
         const tileClass = typeof UIManager.getFileTileClass === 'function'
             ? UIManager.getFileTileClass(item.name, isFolder)
             : (isFolder ? 'tile-folder' : 'tile-default');
+        const tileHtml = isFolder
+            ? UIManager.getFolderIconTileHtml(item, 'grid')
+            : `<div class="icon-tile ${tileClass}"><i class="${iconClass} grid-thumb-icon"></i></div>`;
 
         itemEl.innerHTML = `
             <div class="grid-thumb-container">
-                <div class="icon-tile ${tileClass}">
-                    <i class="${iconClass} grid-thumb-icon"></i>
-                </div>
+                ${tileHtml}
                 <img class="grid-thumb-img hidden" draggable="false" />
             </div>
-            <div class="grid-name" data-tooltip="${UIManager.escapeHtml(item.name)}" data-tooltip-truncated="true">${UIManager.escapeHtml(item.name)}</div>
+            <div class="grid-name" data-tooltip="${UIManager.escapeHtml(displayName)}" data-tooltip-truncated="true">${UIManager.escapeHtml(displayName)}</div>
         `;
 
-        FileListHandler._addSelectionListener(itemEl, item, isFolder ? 'folder' : 'file', AppState);
+        if (!(isFolder && UIManager.isSharedRoot(item))) {
+            FileListHandler._addSelectionListener(itemEl, item, isFolder ? 'folder' : 'file', AppState);
+        }
         return itemEl;
     },
 
     _createItemElement(item, isFolder, AppState) {
         const itemEl = document.createElement('div');
+        const displayName = isFolder ? UIManager.getFolderDisplayName(item) : item.name;
+        const isSharedRootItem = isFolder && UIManager.isSharedRoot(item);
+        const isInSharedZone = isSharedRootItem || UIManager.isInsideSharedZone(item.parent_id ?? AppState.currentFolderId, AppState.folderMap);
+
         itemEl.className = 'list-item file-item';
+        if (isSharedRootItem) itemEl.classList.add('is-shared-root');
+        if (isFolder && UIManager.isSharedImport(item)) itemEl.classList.add('is-shared-import');
         itemEl.draggable = false; // [Modified] Default to false to allow click-then-drag
         itemEl.dataset.id = item.id;
-        itemEl.dataset.name = item.name;
+        itemEl.dataset.name = displayName;
         itemEl.dataset.type = isFolder ? 'folder' : 'file';
         
         if (item.isUploading) {
@@ -322,21 +351,18 @@ const FileListView = {
 
         FileListView._bindItemDragEvents(itemEl, item, isFolder, AppState);
 
-        // Determine the correct icon based on item type or upload status.
-        const iconClass = isFolder ? 'fas fa-folder folder-icon' : UIManager.getFileTypeIcon(item.name);
-        const tileClass = typeof UIManager.getFileTileClass === 'function'
-            ? UIManager.getFileTileClass(item.name, isFolder)
-            : (isFolder ? 'tile-folder' : 'tile-default');
-        let iconHtml = `<i class="${iconClass} list-thumb-icon"></i>`;
-
-        // Thumbnail Image (Hidden by default)
-        let thumbHtml = `<img class="list-thumb-img hidden" draggable="false" />`;
-
+        let tileHtml = '';
         if (item.isUploading) {
-            iconHtml = `<i class="fas fa-spinner fa-spin list-thumb-icon"></i>`;
-            thumbHtml = ''; // No thumb while uploading
+            tileHtml = `<div class="icon-tile tile-default"><i class="fas fa-spinner fa-spin list-thumb-icon"></i></div>`;
+        } else if (isFolder) {
+            tileHtml = UIManager.getFolderIconTileHtml(item, 'list');
+        } else {
+            const iconClass = UIManager.getFileTypeIcon(item.name);
+            const tileClass = typeof UIManager.getFileTileClass === 'function'
+                ? UIManager.getFileTileClass(item.name, false)
+                : 'tile-default';
+            tileHtml = `<div class="icon-tile ${tileClass}"><i class="${iconClass} list-thumb-icon"></i><img class="list-thumb-img hidden" draggable="false" /></div>`;
         }
-        const tileHtml = `<div class="icon-tile ${tileClass}">${iconHtml}${thumbHtml}</div>`;
 
         // If in search mode, generate and display the item's relative path.
         let pathHtml = '';
@@ -346,7 +372,7 @@ const FileListView = {
             while (currentId) {
                 const folder = AppState.folderMap.get(currentId);
                 if (folder) {
-                    parentPath.unshift(folder.name);
+                    parentPath.unshift(UIManager.getFolderDisplayName(folder));
                     currentId = folder.parent_id;
                 } else {
                     break;
@@ -360,7 +386,7 @@ const FileListView = {
         // [Feature] Smart Filename Truncation (Keep Extension)
         let nameHtml = '';
         if (isFolder) {
-            nameHtml = `<span>${UIManager.escapeHtml(item.name)}</span>`;
+            nameHtml = `<span>${UIManager.escapeHtml(displayName)}</span>`;
         } else {
             const lastDotIndex = item.name.lastIndexOf('.');
             if (lastDotIndex > 0 && lastDotIndex < item.name.length - 1) {
@@ -372,9 +398,21 @@ const FileListView = {
             }
         }
 
-        const addPlaylistBtnHtml = (!isFolder && FileListView.isAudioFile(item.name))
+        const addPlaylistBtnHtml = (!isFolder && !isInSharedZone && FileListView.isAudioFile(item.name))
             ? `<button class="item-action-btn add-playlist-btn" data-tooltip="${window.t('music.add_to_playlist')}"><i class="fas fa-plus-circle"></i></button>`
             : '';
+        const renameBtnHtml = (!isInSharedZone)
+            ? `<button class="item-action-btn rename-btn" data-tooltip="${window.t('menu.rename')}"><i class="fas fa-pencil-alt"></i></button>`
+            : '';
+        const downloadBtnHtml = (!isSharedRootItem)
+            ? `<button class="item-action-btn download-btn" data-tooltip="${window.t('menu.download')}"><i class="fas fa-download"></i></button>`
+            : '';
+        const deleteBtnHtml = (!isSharedRootItem)
+            ? `<button class="item-action-btn delete-btn" data-tooltip="${window.t('menu.move_to_trash')}"><i class="fas fa-trash"></i></button>`
+            : '';
+        const dateCellText = isSharedRootItem ? '' : item.modif_date;
+        const typeCellText = isSharedRootItem ? '' : UIManager.getFileTypeDescription(displayName, isFolder);
+        const sizeCellText = isSharedRootItem ? '' : item.size;
 
         itemEl.innerHTML = `
             <div class="col file-item-col name">
@@ -387,19 +425,21 @@ const FileListView = {
                 </div>
                 <div class="name-col-actions">
                     ${addPlaylistBtnHtml}
-                    <button class="item-action-btn rename-btn" data-tooltip="${window.t('menu.rename')}"><i class="fas fa-pencil-alt"></i></button>
-                    <button class="item-action-btn download-btn" data-tooltip="${window.t('menu.download')}"><i class="fas fa-download"></i></button>
-                    <button class="item-action-btn delete-btn" data-tooltip="${window.t('menu.move_to_trash')}"><i class="fas fa-trash"></i></button>
+                    ${renameBtnHtml}
+                    ${downloadBtnHtml}
+                    ${deleteBtnHtml}
                 </div>
             </div>
-            <div class="col file-item-col date">${item.modif_date}</div>
-            <div class="col file-item-col type">${UIManager.getFileTypeDescription(item.name, isFolder)}</div>
-            <div class="col file-item-col size">${item.size}</div>
+            <div class="col file-item-col date">${dateCellText}</div>
+            <div class="col file-item-col type">${typeCellText}</div>
+            <div class="col file-item-col size">${sizeCellText}</div>
         `;
         
         FileListView._bindItemDoubleClick(itemEl, item, isFolder);
 
-        FileListHandler._addSelectionListener(itemEl, item, isFolder ? 'folder' : 'file', AppState);
+        if (!isSharedRootItem) {
+            FileListHandler._addSelectionListener(itemEl, item, isFolder ? 'folder' : 'file', AppState);
+        }
         
         // Dispatch custom events for actions to be handled by a central listener in main.js.
         const itemDetail = { ...item, type: isFolder ? 'folder' : 'file' };
@@ -413,9 +453,9 @@ const FileListView = {
                 }));
             });
         }
-        itemEl.querySelector('.rename-btn').addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-rename', { detail: itemDetail, bubbles: true })); });
-        itemEl.querySelector('.download-btn').addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-download', { detail: itemDetail, bubbles: true })); });
-        itemEl.querySelector('.delete-btn').addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-delete', { detail: itemDetail, bubbles: true })); });
+        itemEl.querySelector('.rename-btn')?.addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-rename', { detail: itemDetail, bubbles: true })); });
+        itemEl.querySelector('.download-btn')?.addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-download', { detail: itemDetail, bubbles: true })); });
+        itemEl.querySelector('.delete-btn')?.addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-delete', { detail: itemDetail, bubbles: true })); });
 
         return itemEl;
     },

@@ -36,7 +36,15 @@ const ActionView = {
                 contentEl.className = 'tree-content';
                 contentEl.dataset.id = folder.id;
 
-                const children = appState.folderTreeData.filter(f => f.parent_id === folder.id);
+                const children = appState.folderTreeData
+                    .filter(f => f.parent_id === folder.id)
+                    .sort((a, b) => {
+                        const aSR = UIManager.isSharedRoot(a);
+                        const bSR = UIManager.isSharedRoot(b);
+                        if (aSR && !bSR) return -1;
+                        if (!aSR && bSR) return 1;
+                        return UIManager.getFolderDisplayName(a).localeCompare(UIManager.getFolderDisplayName(b), 'zh-Hans-CN-u-co-pinyin');
+                    });
                 const hasChildren = children.length > 0;
 
                 let toggleIcon = '';
@@ -47,16 +55,22 @@ const ActionView = {
                     toggleIcon = `<span class="tree-toggle-placeholder"></span>`;
                 }
 
-                contentEl.innerHTML = `${toggleIcon} <i class="fas fa-folder"></i> <span class="folder-name">${UIManager.escapeHtml(folder.name)}</span>`;
+                const displayName = UIManager.getFolderDisplayName(folder);
+                const isLockedTarget = UIManager.isInsideSharedZone(folder.id, appState.folderMap);
+                const folderIconClass = UIManager.isSharedRoot(folder) ? 'fa-inbox' : 'fa-folder';
+                const lockBadge = isLockedTarget ? `<i class="fas fa-lock move-lock-icon"></i>` : '';
 
-                if (folder.id === appState.currentFolderId) {
+                contentEl.innerHTML = `${toggleIcon} <i class="fas ${folderIconClass}"></i> <span class="folder-name">${UIManager.escapeHtml(displayName)}</span>${lockBadge}`;
+
+                if (isLockedTarget) {
+                    contentEl.classList.add('move-target-locked');
+                    contentEl.setAttribute('data-tooltip', window.t('share.move_into_blocked'));
+                } else if (folder.id === appState.currentFolderId) {
                     contentEl.classList.add('current-location');
                     contentEl.setAttribute('data-tooltip', window.t('dialog.current_location'));
                 }
 
                 contentEl.addEventListener('click', (e) => {
-                    if (folder.id === appState.currentFolderId) return;
-
                     if (e.target.classList.contains('tree-toggle')) {
                         e.stopPropagation();
                         if (expandedIds.has(folder.id)) expandedIds.delete(folder.id);
@@ -64,6 +78,7 @@ const ActionView = {
                         renderMoveTree(); 
                         return;
                     }
+                    if (isLockedTarget || folder.id === appState.currentFolderId) return;
                     document.querySelectorAll('#move-tree-container .tree-content.selected').forEach(el => el.classList.remove('selected'));
                     contentEl.classList.add('selected');
                     selectedTargetId = folder.id;
@@ -123,6 +138,7 @@ const ActionView = {
         let contentHTML = '';
         if (items.length === 1) {
             const item = items[0];
+            const displayName = item.type === 'folder' ? UIManager.getFolderDisplayName(item) : item.name;
             const sizeStr = item.type === 'file' ? (item.size || '--') : '--';
             const dateStr = item.modif_date || item.created_at || item.uploaded_at || '--';
             const iconClass = item.type === 'folder' ? 'fas fa-folder folder-icon' : UIManager.getFileTypeIcon(item.name);
@@ -133,7 +149,7 @@ const ActionView = {
             while (currentId) {
                 const folder = appState.folderMap.get(currentId);
                 if (folder) {
-                    pathArr.unshift(folder.name);
+                    pathArr.unshift(UIManager.getFolderDisplayName(folder));
                     currentId = folder.parent_id;
                 } else break;
             }
@@ -161,7 +177,9 @@ const ActionView = {
             const tileClass = typeof UIManager.getFileTileClass === 'function'
                 ? UIManager.getFileTileClass(item.name, item.type === 'folder')
                 : (item.type === 'folder' ? 'tile-folder' : 'tile-default');
-            let visualHtml = `<div class="icon-tile ${tileClass} details-hero-tile"><i class="${iconClass}"></i></div>`;
+            let visualHtml = item.type === 'folder'
+                ? UIManager.getFolderIconTileHtml(item, 'grid').replace('icon-tile', 'icon-tile details-hero-tile')
+                : `<div class="icon-tile ${tileClass} details-hero-tile"><i class="${iconClass}"></i></div>`;
             if (item.type === 'file' && appState.currentThumbnails && appState.currentThumbnails[item.id]) {
                 visualHtml = `<img src="data:image/jpeg;base64,${appState.currentThumbnails[item.id]}" class="details-hero-thumb">`;
             }
@@ -169,10 +187,10 @@ const ActionView = {
             contentHTML = `
                 <div class="details-hero">
                     ${visualHtml}
-                    <h3 class="details-hero-title">${UIManager.escapeHtml(item.name)}</h3>
+                    <h3 class="details-hero-title">${UIManager.escapeHtml(displayName)}</h3>
                 </div>
                 <table class="details-table">
-                    <tr><td>${window.t('dialog.detail_name')}</td><td>${UIManager.escapeHtml(item.name)}</td></tr>
+                    <tr><td>${window.t('dialog.detail_name')}</td><td>${UIManager.escapeHtml(displayName)}</td></tr>
                     <tr><td>${window.t('dialog.detail_type')}</td><td>${typeStr}</td></tr>
                     <tr><td>${window.t('dialog.detail_size')}</td><td class="tabular">${sizeStr}</td></tr>
                     <tr><td>${window.t('dialog.detail_date')}</td><td class="tabular">${dateStr}</td></tr>

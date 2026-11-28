@@ -8,6 +8,7 @@ const FileTreeView = {
         
         const itemDiv = document.createElement('div');
         itemDiv.className = 'tree-item';
+        if (UIManager.isSharedRoot(folder)) itemDiv.classList.add('is-shared-root');
         itemDiv.dataset.id = folder.id;
         
         // Define hasSubFolders early for use in event listeners
@@ -66,21 +67,29 @@ const FileTreeView = {
             });
         }
 
-        // Drag & Drop Logic
-        wrapperDiv.draggable = true;
+        // Drag & Drop Logic (special shared root cannot be dragged or moved)
+        const isSharedRoot = UIManager.isSharedRoot(folder);
+        wrapperDiv.draggable = !isSharedRoot;
         wrapperDiv.addEventListener('dragstart', (e) => {
+            if (isSharedRoot) {
+                e.preventDefault();
+                return;
+            }
+            const displayName = UIManager.getFolderDisplayName(folder);
             AppState.isDragging = true;
             AppState.draggedItems = [{
                 id: folder.id,
                 type: 'folder',
-                name: folder.name
+                name: folder.name,
+                parent_id: folder.parent_id,
+                folder_type: folder.folder_type,
             }];
             e.dataTransfer.effectAllowed = 'move';
             e.dataTransfer.setData('text/plain', JSON.stringify(AppState.draggedItems));
             
             const ghost = document.createElement('div');
             ghost.id = 'drag-ghost';
-            ghost.innerHTML = `<i class="fas fa-folder"></i> <span>${UIManager.escapeHtml(folder.name)}</span>`;
+            ghost.innerHTML = `<i class="fas fa-folder"></i> <span>${UIManager.escapeHtml(displayName)}</span>`;
             document.body.appendChild(ghost);
             e.dataTransfer.setDragImage(ghost, 0, 0);
             setTimeout(() => { document.body.removeChild(ghost); }, 0);
@@ -139,13 +148,25 @@ const FileTreeView = {
         // Content
         const contentDiv = document.createElement('div');
         contentDiv.className = 'folder-content';
-        const icon = isRoot ? 'fa-hdd' : 'fa-folder'; 
-        contentDiv.innerHTML = `<i class="fas ${icon} folder-icon"></i><span class="folder-name">${UIManager.escapeHtml(folder.name)}</span>`;
+        const displayName = UIManager.getFolderDisplayName(folder);
+        let iconHtml = '';
+        if (isRoot) {
+            iconHtml = '<i class="fas fa-hdd folder-icon"></i>';
+        } else if (UIManager.isSharedRoot(folder)) {
+            iconHtml = '<i class="fas fa-inbox folder-icon shared-root-icon"></i>';
+        } else if (UIManager.isSharedImport(folder)) {
+            iconHtml = folder.icon_data
+                ? `<img class="tree-avatar-icon" src="data:image/jpeg;base64,${folder.icon_data}" alt="" draggable="false" />`
+                : '<i class="fas fa-user-circle folder-icon shared-import-icon"></i>';
+        } else {
+            iconHtml = '<i class="fas fa-folder folder-icon"></i>';
+        }
+        contentDiv.innerHTML = `${iconHtml}<span class="folder-name">${UIManager.escapeHtml(displayName)}</span>`;
         
         contentDiv.addEventListener('mouseenter', (e) => {
             const nameSpan = contentDiv.querySelector('.folder-name');
             if (nameSpan.scrollWidth > nameSpan.clientWidth) {
-                FileTreeView._showTooltip(contentDiv, folder.name, isRoot, folder.id === AppState.currentFolderId);
+                FileTreeView._showTooltip(contentDiv, displayName, isRoot, folder.id === AppState.currentFolderId, folder);
             }
         });
         
@@ -183,8 +204,14 @@ const FileTreeView = {
             }
 
             const sortedChildrenIds = childrenOf.get(folder.id).sort((a, b) => {
-                const nameA = AppState.folderMap.get(a).name;
-                const nameB = AppState.folderMap.get(b).name;
+                const folderA = AppState.folderMap.get(a);
+                const folderB = AppState.folderMap.get(b);
+                const aSharedRoot = UIManager.isSharedRoot(folderA);
+                const bSharedRoot = UIManager.isSharedRoot(folderB);
+                if (aSharedRoot && !bSharedRoot) return -1;
+                if (!aSharedRoot && bSharedRoot) return 1;
+                const nameA = UIManager.getFolderDisplayName(folderA);
+                const nameB = UIManager.getFolderDisplayName(folderB);
                 return nameA.localeCompare(nameB, 'zh-Hans-CN-u-co-pinyin');
             });
     
@@ -208,10 +235,12 @@ const FileTreeView = {
         if (newActive) newActive.classList.add('active');
     },
 
-    _showTooltip(targetEl, text, isRoot, isActive) {
+    _showTooltip(targetEl, text, isRoot, isActive, folder = null) {
         const tooltip = document.getElementById('tree-tooltip');
         if (!tooltip) return;
-        const icon = isRoot ? 'fa-hdd' : 'fa-folder';
+        let icon = 'fa-folder';
+        if (isRoot) icon = 'fa-hdd';
+        else if (folder && UIManager.isSharedRoot(folder)) icon = 'fa-inbox';
         tooltip.innerHTML = `<i class="fas ${icon}"></i><span>${UIManager.escapeHtml(text)}</span>`;
         isActive ? tooltip.classList.add('active-folder') : tooltip.classList.remove('active-folder');
         const rect = targetEl.getBoundingClientRect();

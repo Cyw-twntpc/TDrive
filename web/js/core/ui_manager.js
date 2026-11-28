@@ -20,6 +20,67 @@ const UIManager = {
     setInteractionLock(isLocked) {
         document.getElementById('interaction-lock-overlay')?.classList.toggle('visible', isLocked);
     },
+
+    isSharedRoot(folder) {
+        return Boolean(folder && folder.folder_type === 'shared_root');
+    },
+
+    isSharedImport(folder) {
+        return Boolean(folder && folder.folder_type === 'shared_import');
+    },
+
+    isInsideSharedZone(folderId, folderMap) {
+        if (!folderId || !folderMap) return false;
+        let currentId = Number(folderId);
+        let depth = 0;
+        while (currentId && depth < 100) {
+            const folder = folderMap.get(currentId);
+            if (!folder) break;
+            if (UIManager.isSharedRoot(folder)) return true;
+            currentId = folder.parent_id;
+            depth++;
+        }
+        return false;
+    },
+
+    getFolderDisplayName(folder) {
+        if (!folder) return '';
+        if (UIManager.isSharedRoot(folder)) {
+            const translated = typeof window.t === 'function' ? window.t('share.imported_folder_name') : '';
+            return (translated && translated !== 'share.imported_folder_name') ? translated : 'Imported Shares';
+        }
+        return folder.name || '';
+    },
+
+    getFolderIconTileHtml(folder, variant = 'list') {
+        const iconSizeClass = variant === 'grid' ? 'grid-thumb-icon' : 'list-thumb-icon';
+        if (UIManager.isSharedRoot(folder)) {
+            return `<div class="icon-tile tile-shared-root"><i class="fas fa-inbox ${iconSizeClass}"></i></div>`;
+        }
+        if (UIManager.isSharedImport(folder)) {
+            if (folder && folder.icon_data) {
+                return `<div class="icon-tile tile-shared-import shared-avatar-tile"><img class="shared-avatar-img" src="data:image/jpeg;base64,${folder.icon_data}" alt="Sharer" draggable="false" /><span class="shared-avatar-badge"><i class="fas fa-share-alt"></i></span></div>`;
+            }
+            return `<div class="icon-tile tile-shared-import"><i class="fas fa-user-circle ${iconSizeClass}"></i></div>`;
+        }
+        return `<div class="icon-tile tile-folder"><i class="fas fa-folder folder-icon ${iconSizeClass}"></i></div>`;
+    },
+
+    updateSidebarWriteState(appState) {
+        const inShared = UIManager.isInsideSharedZone(appState?.currentFolderId, appState?.folderMap);
+        const writeBtnIds = ['new-upload-file-btn', 'new-upload-folder-btn', 'new-create-folder-btn'];
+        const blockedTip = typeof window.t === 'function' ? window.t('share.write_blocked_in_shared') : '';
+        writeBtnIds.forEach(id => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.classList.toggle('disabled', inShared);
+            if (inShared && blockedTip) {
+                el.setAttribute('data-tooltip', blockedTip);
+            } else {
+                el.removeAttribute('data-tooltip');
+            }
+        });
+    },
     
     getFileTileClass(fileName, isFolder = false) {
         if (isFolder) return 'tile-folder';

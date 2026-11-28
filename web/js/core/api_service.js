@@ -226,4 +226,97 @@ const ApiService = {
     removeFromPlaylist: (playlistId, mapId) => ApiService._callBridge('remove_from_playlist', playlistId, Number(mapId)),
     reorderPlaylistItems: (playlistId, orderedMapIds) =>
         ApiService._callBridge('reorder_playlist_items', playlistId, JSON.stringify(orderedMapIds || [])),
+
+    // --- Share Feature API ---
+    _callShareOperation(functionName, onProgress, ...args) {
+        return new Promise((resolve, reject) => {
+            const bridge = window.tdrive_bridge;
+            if (!bridge || typeof bridge[functionName] !== 'function' || !bridge.share_operation_finished) {
+                reject(new Error(`Share bridge method '${functionName}' is not available.`));
+                return;
+            }
+            const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            let settled = false;
+
+            const cleanup = () => {
+                try { bridge.share_operation_finished.disconnect(onFinished); } catch (e) { /* ignore */ }
+                if (bridge.share_progress_updated && onProgressHandler) {
+                    try { bridge.share_progress_updated.disconnect(onProgressHandler); } catch (e) { /* ignore */ }
+                }
+            };
+
+            const onProgressHandler = (payload) => {
+                if (!settled && payload && payload.request_id === requestId && typeof onProgress === 'function') {
+                    onProgress(payload);
+                }
+            };
+
+            const onFinished = (payload) => {
+                if (settled || !payload || payload.request_id !== requestId) return;
+                settled = true;
+                cleanup();
+                resolve(payload.data || { success: false, error_code: 'INTERNAL_ERROR' });
+            };
+
+            if (bridge.share_progress_updated) {
+                bridge.share_progress_updated.connect(onProgressHandler);
+            }
+            bridge.share_operation_finished.connect(onFinished);
+            bridge[functionName](...args, requestId);
+        });
+    },
+    createShare: (items, onProgress) =>
+        ApiService._callShareOperation('create_share_async', onProgress, JSON.stringify(items || [])),
+    importShare: (shareLink, onProgress) =>
+        ApiService._callShareOperation('import_share_async', onProgress, String(shareLink || '')),
+    getShares: () => ApiService._callBridgeSignal('get_shares_async', 'queryResultReady'),
+    deleteShare: (shareId) =>
+        ApiService._callShareOperation('delete_share_async', null, Number(shareId)),
+    copyToClipboard: async (text) => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.copy_to_clipboard === 'function') {
+            try {
+                const ok = await ApiService._callBridge('copy_to_clipboard', String(text || ''));
+                if (ok) return true;
+            } catch (e) { /* fallback below */ }
+        }
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+                await navigator.clipboard.writeText(String(text || ''));
+                return true;
+            } catch (e) { /* fallback below */ }
+        }
+        const ta = document.createElement('textarea');
+        ta.value = String(text || '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch (e) { copied = false; }
+        document.body.removeChild(ta);
+        return copied;
+    },
+    readFromClipboard: async () => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.read_from_clipboard === 'function') {
+            try {
+                const txt = await ApiService._callBridge('read_from_clipboard');
+                if (typeof txt === 'string') return txt;
+            } catch (e) { /* fallback below */ }
+        }
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+            try {
+                return await navigator.clipboard.readText();
+            } catch (e) { /* ignore */ }
+        }
+        return '';
+    },
+    consumePendingShareLink: async () => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.consume_pending_share_link === 'function') {
+            try {
+                const link = await ApiService._callBridge('consume_pending_share_link');
+                return typeof link === 'string' ? link.trim() : '';
+            } catch (e) { /* ignore */ }
+        }
+        return '';
+    },
 };

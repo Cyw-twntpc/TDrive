@@ -19,13 +19,16 @@ const ActionController = {
         if (ActionController._appState.selectedItems.length === 0) {
             return await ActionController._uiModals.showAlert(window.t('dialog.alert_title'), window.t('dialog.select_move_item'), 'btn-primary');
         }
+        if (ActionController._appState.selectedItems.some(item => item.type === 'folder' && UIManager.isSharedRoot(item))) {
+            return await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.special_folder_locked'), 'btn-primary');
+        }
 
         return ActionView.showMoveModal(
             ActionController._appState,
             ActionController._uiManager,
             ActionController._uiModals,
             async (selectedTargetId) => {
-                const itemsToMove = ActionController._appState.selectedItems.map(item => ({ id: item.id, type: item.type }));
+                const itemsToMove = ActionController._appState.selectedItems.map(item => ({ id: item.id, type: item.type, folder_type: item.folder_type }));
                 await ActionController.executeMove(itemsToMove, selectedTargetId);
             }
         );
@@ -35,6 +38,10 @@ const ActionController = {
         if (!items || items.length === 0) return false;
 
         const targetId = Number(targetFolderId);
+        // Block moving the special root folder itself, and block moving ANY item into the special folder or its sub-paths.
+        if (items.some(item => item.type === 'folder' && UIManager.isSharedRoot(item))) return false;
+        if (UIManager.isInsideSharedZone(targetId, ActionController._appState?.folderMap)) return false;
+
         const isSelf = items.some(item => item.type === 'folder' && item.id === targetId);
         if (isSelf) return false;
 
@@ -58,6 +65,12 @@ const ActionController = {
     async executeMove(items, targetFolderId) {
         if (!items || items.length === 0) return;
         if (targetFolderId === ActionController._appState.currentFolderId) return;
+
+        if (UIManager.isInsideSharedZone(targetFolderId, ActionController._appState?.folderMap) ||
+            items.some(item => item.type === 'folder' && UIManager.isSharedRoot(item))) {
+            ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.move_into_blocked'), 'btn-danger');
+            return;
+        }
 
         const isCircular = items.some(item => {
             if (item.type !== 'folder') return false;
@@ -99,6 +112,11 @@ const ActionController = {
 
     async handleRename(item) {
         const { id, name, type } = item;
+        const parentId = item.parent_id ?? ActionController._appState.currentFolderId;
+        if ((type === 'folder' && UIManager.isSharedRoot(item)) ||
+            UIManager.isInsideSharedZone(parentId, ActionController._appState.folderMap)) {
+            return await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.rename_blocked_in_shared'), 'btn-primary');
+        }
 
         await ActionController._uiModals.showPrompt(
             window.t('menu.rename'),
@@ -128,6 +146,9 @@ const ActionController = {
         if (ActionController._appState.selectedItems.length === 0) {
             return await ActionController._uiModals.showAlert(window.t('dialog.alert_title'), window.t('dialog.select_del_item'), 'btn-primary');
         }
+        if (ActionController._appState.selectedItems.some(item => item.type === 'folder' && UIManager.isSharedRoot(item))) {
+            return await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.special_folder_locked'), 'btn-primary');
+        }
         
         ActionController._uiManager.startProgress();
         ActionController._uiManager.setInteractionLock(true);
@@ -149,6 +170,9 @@ const ActionController = {
     },
 
     async handleNewFolder() {
+        if (UIManager.isInsideSharedZone(ActionController._appState.currentFolderId, ActionController._appState.folderMap)) {
+            return await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.write_blocked_in_shared'), 'btn-primary');
+        }
         await ActionController._uiModals.showPrompt(
             window.t('dialog.new_folder'),
             window.t('dialog.new_folder_prompt'),
@@ -238,6 +262,10 @@ const ActionController = {
 
     async handleExternalPathsDrop(rawPaths) {
         if (!Array.isArray(rawPaths) || rawPaths.length === 0) return;
+        if (UIManager.isInsideSharedZone(ActionController._appState.currentFolderId, ActionController._appState.folderMap)) {
+            await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.write_blocked_in_shared'), 'btn-primary');
+            return;
+        }
         const paths = rawPaths.filter(p => typeof p === 'string' && p.length > 0);
         if (paths.length === 0) return;
 
@@ -268,6 +296,9 @@ const ActionController = {
     },
 
     async handleFileUpload(preselectedPaths = null) {
+        if (UIManager.isInsideSharedZone(ActionController._appState.currentFolderId, ActionController._appState.folderMap)) {
+            return await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.write_blocked_in_shared'), 'btn-primary');
+        }
         const hasPathArray = Array.isArray(preselectedPaths) && preselectedPaths.length > 0
             && preselectedPaths.every(p => typeof p === 'string');
         if (!hasPathArray) {
@@ -312,6 +343,9 @@ const ActionController = {
     },
 
     async handleFolderUpload() {
+        if (UIManager.isInsideSharedZone(ActionController._appState.currentFolderId, ActionController._appState.folderMap)) {
+            return await ActionController._uiModals.showAlert(window.t('dialog.err_invalid_op'), window.t('share.write_blocked_in_shared'), 'btn-primary');
+        }
         UIManager.toggleModal('blocking-overlay', true);
         try {
             const folderPath = await ActionController._apiService.selectDirectory(window.t('dialog.select_ul_folder'));
