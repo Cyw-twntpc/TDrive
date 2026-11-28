@@ -1,0 +1,240 @@
+"""Packaging, tree traversal, and image formatting helpers for TDrive sharing."""
+
+import base64
+import io
+import logging
+import re
+import time
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from PIL import Image
+
+from core_app.infrastructure.database.main_db.database import DatabaseConnection, FOLDER_TYPE_SHARED_ROOT
+
+logger = logging.getLogger(__name__)
+
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+def sanitize_folder_segment(name: str, fallback: str = "User") -> str:
+    """Sanitize a display name so it is valid as part of a TDrive/Windows folder name."""
+    if not isinstance(name, str):
+        return fallback
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", name).strip().strip(".")
+    return cleaned[:64] if cleaned else fallback
+
+
+def build_import_folder_name(sharer_name: str, timestamp: Optional[float] = None) -> str:
+    """Build the receiver subfolder name formatted as 'YYYY-MM-DD HH-MM-SS-<sharer>'."""
+    ts = timestamp if timestamp is not None else time.time()
+    dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H-%M-%S")
+    safe_sharer = sanitize_folder_segment(sharer_name)
+    return f"{dt_str}-{safe_sharer}"
+
+
+def build_auto_share_title(root_items: List[Dict[str, Any]]) -> str:
+    """Generate a concise display title from the shared root items."""
+    if not root_items:
+        return "Share"
+    first_name = str(root_items[0].get("name") or "Share")
+    if len(root_items) == 1:
+        return first_name
+    return f"{first_name} (+{len(root_items) - 1})"
+
+
+def compress_avatar_bytes(raw_bytes: bytes, size: int = 64) -> Optional[str]:
+    """Center-crop and resize a Telegram profile photo into a compact JPEG base64 string."""
+    if not raw_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = img.convert("RGB")
+            width, height = img.size
+            min_side = min(width, height)
+            left = (width - min_side) // 2
+            top = (height - min_side) // 2
+            cropped = img.crop((left, top, left + min_side, top + min_side))
+            resized = cropped.resize((size, size), Image.Resampling.LANCZOS)
+            out_buf = io.BytesIO()
+            resized.save(out_buf, format="JPEG", quality=75, optimize=True)
+            return base64.b64encode(out_buf.getvalue()).decode("ascii")
+    except Exception as exc:
+        logger.warning(f"Failed to compress sharer avatar: {exc}")
+        return None
+
+
+def _collect_folder_children(
+    cursor,
+    folder_id: int,
+    visited_folders: Set[int],
+    unique_files: Dict[str, Dict[str, Any]],
+    counters: Dict[str, int],
+) -> List[Dict[str, Any]]:
+    """Recursively collect child folders and files for a folder_id."""
+    if folder_id in visited_folders:
+        return []
+    visited_folders.add(folder_id)
+
+    children: List[Dict[str, Any]] = []
+    cursor.execute(
+        "SELECT id, name, COALESCE(folder_type, 'normal') as folder_type "
+        "FROM folders WHERE parent_id = ? ORDER BY name COLLATE NOCASE",
+        (folder_id,),
+    )
+    subfolders = cursor.fetchall()
+    for sub in subfolders:
+        if sub["folder_type"] == FOLDER_TYPE_SHARED_ROOT:
+            continue
+        counters["folder_count"] += 1
+        sub_children = _collect_folder_children(cursor, sub["id"], visited_folders, unique_files, counters)
+        children.append({
+            "type": "folder",
+            "name": sub["name"],
+            "children": sub_children,
+        })
+
+    cursor.execute(
+        """
+        SELECT m.id as map_id, m.folder_id, m.name, m.modif_date,
+               f.id as file_id, f.hash, f.size, f.map_msg_id,
+               f.preview_msg_id, f.preview_hash, f.has_thumb, f.thumb_src_folder_id
+        FROM file_folder_map m
+        JOIN files f ON m.file_id = f.id
+        WHERE m.folder_id = ?
+        ORDER BY m.name COLLATE NOCASE
+        """,
+        (folder_id,),
+    )
+    for row in cursor.fetchall():
+        file_node = _register_file_row(row, unique_files, counters)
+        if file_node is not None:
+            children.append(file_node)
+
+    return children
+
+
+def _register_file_row(
+    row,
+    unique_files: Dict[str, Dict[str, Any]],
+    counters: Dict[str, int],
+) -> Optional[Dict[str, Any]]:
+    """Record file metadata into unique_files and return its package tree node."""
+    if not row["map_msg_id"] or not row["hash"]:
+        logger.warning(f"Skipping incomplete file without map_msg_id or hash: {row['name']}")
+        return None
+
+    fhash = str(row["hash"])
+    fsize = float(row["size"] or 0)
+    counters["file_count"] += 1
+    counters["total_size"] += fsize
+
+    if fhash not in unique_files:
+        unique_files[fhash] = {
+            "file_id": row["file_id"],
+            "size": fsize,
+            "map_msg_id": row["map_msg_id"],
+            "preview_msg_id": row["preview_msg_id"],
+            "preview_hash": row["preview_hash"],
+            "has_thumb": bool(row["has_thumb"]),
+            "thumb_src_folder_id": row["thumb_src_folder_id"],
+            "folder_id": row["folder_id"],
+        }
+
+    return {
+        "type": "file",
+        "name": row["name"],
+        "hash": fhash,
+        "size": fsize,
+        "modif_date": row["modif_date"] or time.time(),
+    }
+
+
+def collect_selection_tree(
+    main_db: DatabaseConnection,
+    items: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Collect nested tree, deduplicated file map, and aggregate stats for selected items."""
+    root_items: List[Dict[str, Any]] = []
+    unique_files: Dict[str, Dict[str, Any]] = {}
+    counters: Dict[str, Any] = {"item_count": 0, "folder_count": 0, "file_count": 0, "total_size": 0.0}
+    visited_folders: Set[int] = set()
+    seen_roots: Set[Tuple[str, int]] = set()
+
+    with main_db.locked_connection() as conn:
+        cursor = conn.cursor()
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            try:
+                item_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+
+            if item_type not in ("folder", "file") or (item_type, item_id) in seen_roots:
+                continue
+            seen_roots.add((item_type, item_id))
+
+            if item_type == "folder":
+                cursor.execute(
+                    "SELECT id, name, COALESCE(folder_type, 'normal') as folder_type FROM folders WHERE id = ?",
+                    (item_id,),
+                )
+                frow = cursor.fetchone()
+                if not frow or frow["folder_type"] == FOLDER_TYPE_SHARED_ROOT or frow["name"] == "Recycle Bin":
+                    continue
+                counters["folder_count"] += 1
+                children = _collect_folder_children(cursor, frow["id"], visited_folders, unique_files, counters)
+                root_items.append({
+                    "type": "folder",
+                    "name": frow["name"],
+                    "children": children,
+                })
+            else:
+                cursor.execute(
+                    """
+                    SELECT m.id as map_id, m.folder_id, m.name, m.modif_date,
+                           f.id as file_id, f.hash, f.size, f.map_msg_id,
+                           f.preview_msg_id, f.preview_hash, f.has_thumb, f.thumb_src_folder_id
+                    FROM file_folder_map m
+                    JOIN files f ON m.file_id = f.id
+                    WHERE m.id = ?
+                    """,
+                    (item_id,),
+                )
+                row = cursor.fetchone()
+                if row:
+                    node = _register_file_row(row, unique_files, counters)
+                    if node is not None:
+                        root_items.append(node)
+
+    counters["item_count"] = len(root_items)
+    return root_items, unique_files, counters
+
+
+def build_structure_preview(root_items: List[Dict[str, Any]], max_nodes: int = 200) -> List[Dict[str, Any]]:
+    """Build a bounded structural preview list suitable for storing in share_db."""
+    budget = [max_nodes]
+
+    def _walk(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for node in nodes:
+            if budget[0] <= 0:
+                break
+            budget[0] -= 1
+            if node.get("type") == "folder":
+                out.append({
+                    "type": "folder",
+                    "name": node.get("name", ""),
+                    "children": _walk(node.get("children") or []),
+                })
+            else:
+                out.append({
+                    "type": "file",
+                    "name": node.get("name", ""),
+                    "size": node.get("size", 0),
+                })
+        return out
+
+    return _walk(root_items)

@@ -3,7 +3,9 @@ import inspect
 import logging
 import asyncio
 import json
+from typing import Optional
 from PySide6.QtCore import QObject, Slot, Signal, QEventLoop as QtEventLoop
+from PySide6.QtWidgets import QApplication
 from core_app.presentation.web_bridge.app_service import TDriveService
 from core_app.presentation.native_ui.gui_utils import core_select_files, core_select_directory, reveal_in_explorer
 from core_app.core.utils import check_path_exists
@@ -33,6 +35,11 @@ class Bridge(QObject):
     login_and_initialization_complete = Signal()
     logout_completed = Signal()
     external_paths_dropped = Signal(str)
+    share_progress_updated = Signal(dict)
+    share_operation_finished = Signal(dict)
+    share_link_received = Signal(str)
+    clipboard_copied_by_app = Signal(str)
+    clipboard_monitor_toggled = Signal(bool)
 
     def emit_external_paths_dropped(self, paths: list[str]) -> None:
         """Forward OS dropped filesystem paths to the Web UI via QWebChannel."""
@@ -53,11 +60,14 @@ class Bridge(QObject):
         self._service = tdrive_service
         self._loop = loop
         self._is_busy = False # A simple mutex to prevent re-entrant critical async operations.
+        self._pending_share_link: Optional[str] = None
         
         # Connect Watcher Signal
         self._service._transfer_service.set_file_status_callback(self.file_status_changed.emit)
         # Connect Folder Refresh Signal
         self._service._transfer_service.set_refresh_callback(self.folder_content_refresh_required.emit)
+        if getattr(self._service, "_share_service", None) is not None:
+            self._service._share_service.set_refresh_callback(self.folder_content_refresh_required.emit)
         # Connect Audio Player State Signal
         if getattr(self._service, "audio_player", None) is not None:
             self._service.audio_player.set_state_callback(
@@ -586,13 +596,96 @@ class Bridge(QObject):
             self.theme_changed.emit(val)
             return
 
+        if key == "autoDetectClipboardShare":
+            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
+            self._settings_manager.set(key, enabled)
+            self.clipboard_monitor_toggled.emit(enabled)
+            return
+
         self._settings_manager.set(key, val)
 
     @Slot()
     def restore_default_settings(self):
         self._settings_manager.restore_defaults()
         self.theme_changed.emit(self._settings_manager.get("theme", "light"))
+        self.clipboard_monitor_toggled.emit(bool(self._settings_manager.get("autoDetectClipboardShare", True)))
         transfer_service = getattr(self._service, "_transfer_service", None)
         if transfer_service is not None:
             default_limit = self._settings_manager.get("maxConcurrentTransfers", 3)
             transfer_service.set_concurrency_limit(default_limit)
+
+    def set_pending_share_link(self, share_link: str) -> None:
+        """Queue a captured share link until the web UI finishes initializing."""
+        self._pending_share_link = str(share_link or "").strip() or None
+
+    def deliver_share_link(self, share_link: str) -> None:
+        """Deliver a captured share link immediately to the web UI while keeping a fallback copy."""
+        clean = str(share_link or "").strip()
+        if not clean:
+            return
+        self._pending_share_link = clean
+        self.share_link_received.emit(clean)
+
+    @Slot(result=str)
+    def consume_pending_share_link(self) -> str:
+        """Pop and return any pending external share link queued before Web UI readiness."""
+        link = self._pending_share_link or ""
+        self._pending_share_link = None
+        return link
+
+    # --- Share Service Slots ---
+    @Slot(str, str)
+    def create_share_async(self, items_json: str, request_id: str):
+        """Create an encrypted share package in background and emit progress/result signals."""
+        items = self._parse_json_list(items_json)
+
+        def _on_progress(progress_data: dict):
+            self.share_progress_updated.emit({"request_id": request_id, **progress_data})
+
+        coro = self._service.create_share(items, progress_callback=_on_progress)
+        self._run_background_task(coro, self.share_operation_finished, request_id)
+
+    @Slot(str, str)
+    def import_share_async(self, share_link: str, request_id: str):
+        """Import a share link in background and emit progress/result signals."""
+        def _on_progress(progress_data: dict):
+            self.share_progress_updated.emit({"request_id": request_id, **progress_data})
+
+        coro = self._service.import_share(share_link, progress_callback=_on_progress)
+        self._run_background_task(coro, self.share_operation_finished, request_id)
+
+    @Slot(str)
+    def get_shares_async(self, request_id: str):
+        """List all created shares asynchronously via queryResultReady."""
+        self._run_background_task(self._service.get_shares(), self.queryResultReady, request_id)
+
+    @Slot(int, str)
+    def delete_share_async(self, share_id: int, request_id: str):
+        """Delete a share package and orphan relay chunks asynchronously."""
+        self._run_background_task(self._service.delete_share(share_id), self.share_operation_finished, request_id)
+
+    @Slot(str, result=bool)
+    def copy_to_clipboard(self, text: str) -> bool:
+        """Copy text reliably to the system clipboard via Qt QApplication."""
+        try:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clean_text = str(text or "")
+                # Notify clipboard monitor before setText synchronously emits dataChanged
+                self.clipboard_copied_by_app.emit(clean_text)
+                clipboard.setText(clean_text)
+                return True
+        except Exception as exc:
+            logger.warning(f"Failed to copy text to system clipboard: {exc}")
+        return False
+
+    @Slot(result=str)
+    def read_from_clipboard(self) -> str:
+        """Read text reliably from the system clipboard via Qt QApplication."""
+        try:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                return clipboard.text() or ""
+        except Exception as exc:
+            logger.warning(f"Failed to read text from system clipboard: {exc}")
+        return ""

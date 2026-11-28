@@ -1,0 +1,302 @@
+"""Cloud snapshot sync manager for the independent share database."""
+
+import asyncio
+import gzip
+import io
+import logging
+import os
+import sqlite3
+import time
+from typing import Any, Optional, TYPE_CHECKING
+
+from core_app.core import crypto_handler as cr
+from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
+from core_app.infrastructure.telegram import telegram_comms
+
+if TYPE_CHECKING:
+    from core_app.core.shared_state import SharedState
+
+logger = logging.getLogger(__name__)
+
+SHARE_SNAPSHOT_TAG = "#tdrive_share_db_snapshot"
+
+
+class ShareMetadataManager:
+    """Manages encrypted cloud snapshots of ShareDatabaseConnection inside the user's storage group."""
+
+    def __init__(self, db_handler: ShareDatabaseConnection, shared_state: "SharedState"):
+        self.db = db_handler
+        self.shared_state = shared_state
+        self._lock = asyncio.Lock()
+        self._sync_pending = False
+        self._last_snapshot_msg_id: Optional[int] = None
+        self._last_snapshot_group_id: Optional[int] = None
+
+        if hasattr(self.db, "sync_manager"):
+            self.db.sync_manager.set_callback(self._trigger_background_sync, self.shared_state.loop)
+
+    def reset_state(self) -> None:
+        """Clear cached snapshot pointers on logout."""
+        self._last_snapshot_msg_id = None
+        self._last_snapshot_group_id = None
+        self._sync_pending = False
+
+    async def _trigger_background_sync(self) -> bool:
+        """Callback for ShareDatabaseConnection.sync_manager to upload snapshots."""
+        if not self.shared_state.is_logged_in or not self.shared_state.client:
+            logger.debug("Skipping share DB background sync: not logged in.")
+            return True
+
+        if self._lock.locked():
+            self._sync_pending = True
+            logger.debug("Coalescing share DB background sync: previous sync in progress.")
+            return True
+
+        try:
+            while True:
+                self._sync_pending = False
+                ok = await self.sync_db_to_cloud(
+                    self.shared_state.client,
+                    self.shared_state.group_id,
+                    self.shared_state.api_id,
+                )
+                if ok is False:
+                    return False
+                if not self._sync_pending:
+                    break
+            return True
+        except Exception as exc:
+            logger.error(f"Share DB background sync failed: {exc}")
+            return False
+
+    async def initialize_db(
+        self, client, group_id: int | list[int] | None = None, api_id: int | None = None
+    ) -> bool:
+        """Restore the latest share DB snapshot across the user's storage groups, then replay pending WAL."""
+        try:
+            if api_id is None and self.shared_state:
+                api_id = getattr(self.shared_state, "api_id", None)
+
+            group_ids = self._collect_group_ids(group_id)
+            snapshot_msg, selected_gid = await self._find_latest_snapshot_message(client, group_ids)
+            conn = self.db._get_conn()
+
+            if snapshot_msg:
+                restored = await self._restore_db_from_snapshot(snapshot_msg, selected_gid, api_id, conn)
+                if not restored:
+                    return False
+            else:
+                logger.info("No remote share DB snapshot found. Starting with fresh in-memory share DB.")
+
+            self._replay_pending_transactions(conn)
+            return True
+        except Exception as exc:
+            logger.error(f"Error initializing share DB: {exc}", exc_info=True)
+            return False
+
+    def _collect_group_ids(self, group_id: int | list[int] | None) -> list[int]:
+        candidates: list[int] = []
+        if isinstance(group_id, (list, tuple, set)):
+            candidates.extend(int(g) for g in group_id if isinstance(g, int))
+        elif isinstance(group_id, int):
+            candidates.append(group_id)
+
+        existing_map = getattr(self.shared_state, "group_id_map", None) if self.shared_state else None
+        if existing_map:
+            candidates.extend(existing_map.values())
+        if self.shared_state and getattr(self.shared_state, "group_id", None):
+            candidates.append(self.shared_state.group_id)
+
+        unique: list[int] = []
+        for gid in candidates:
+            if gid not in unique:
+                unique.append(gid)
+        return unique
+
+    async def _find_latest_snapshot_message(self, client, group_ids: list[int]):
+        def _extract_msg_date(msg) -> float:
+            d = getattr(msg, "date", None)
+            if d is None:
+                return 0.0
+            if hasattr(d, "timestamp"):
+                return d.timestamp()
+            try:
+                return float(d)
+            except (ValueError, TypeError):
+                return 0.0
+
+        candidates = []
+        for gid in group_ids:
+            msg = await self._find_snapshot_in_group(client, gid)
+            if msg:
+                candidates.append((msg, gid))
+
+        if not candidates:
+            return None, None
+        return max(candidates, key=lambda pair: _extract_msg_date(pair[0]))
+
+    async def _find_snapshot_in_group(self, client, gid: int):
+        try:
+            iter_res = client.iter_messages(gid, limit=50)
+            if asyncio.iscoroutine(iter_res):
+                iter_res.close()
+            elif hasattr(iter_res, "__aiter__"):
+                async for message in iter_res:
+                    if message and getattr(message, "text", None) and SHARE_SNAPSHOT_TAG in str(message.text):
+                        return message
+            elif isinstance(iter_res, (list, tuple)):
+                for message in iter_res:
+                    if message and getattr(message, "text", None) and SHARE_SNAPSHOT_TAG in str(message.text):
+                        return message
+        except Exception as exc:
+            logger.debug(f"Share DB iter_messages failed for group {gid}: {exc}")
+
+        try:
+            get_res = client.get_messages(gid, limit=1, search=SHARE_SNAPSHOT_TAG)
+            messages = await get_res if (asyncio.iscoroutine(get_res) or hasattr(get_res, "__await__")) else get_res
+            if isinstance(messages, (list, tuple)) and len(messages) > 0 and messages[0]:
+                return messages[0]
+        except Exception as exc:
+            logger.debug(f"Share DB get_messages search failed for group {gid}: {exc}")
+        return None
+
+    async def _restore_db_from_snapshot(self, snapshot_msg, selected_group_id: int, api_id: Optional[int], conn) -> bool:
+        self._last_snapshot_msg_id = snapshot_msg.id
+        self._last_snapshot_group_id = selected_group_id
+        logger.info(f"Found share DB snapshot (ID: {snapshot_msg.id}). Downloading...")
+
+        dl_res = snapshot_msg.download_media(file=bytes) if hasattr(snapshot_msg, "download_media") else None
+        encrypted_bytes = await dl_res if (asyncio.iscoroutine(dl_res) or hasattr(dl_res, "__await__")) else dl_res
+        if not encrypted_bytes:
+            logger.error("Share DB snapshot download returned empty bytes.")
+            return False
+
+        key = cr.generate_key_from_api_id(str(api_id))
+
+        def _decrypt_and_restore():
+            decrypted_gzip = cr.decrypt(encrypted_bytes, key)
+            sql_dump = gzip.decompress(decrypted_gzip).decode("utf-8")
+            self._apply_snapshot_sql(conn, sql_dump)
+
+        try:
+            await asyncio.to_thread(_decrypt_and_restore)
+        except Exception as exc:
+            logger.error(f"Failed to decrypt/restore share DB snapshot: {exc}")
+            with self.db._db_lock:
+                self.db._init_db()
+        return True
+
+    def _apply_snapshot_sql(self, conn, sql_dump: str) -> None:
+        allowed_tables = {"shares", "relay_files", "share_file_refs"}
+        with self.db._db_lock:
+            try:
+                conn.execute("PRAGMA foreign_keys = OFF")
+                cursor = conn.cursor()
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                for table in cursor.fetchall():
+                    cursor.execute(f"DROP TABLE IF EXISTS {table[0]}")
+
+                self.db._create_tables()
+
+                statements = []
+                current_stmt = []
+                for line in sql_dump.replace("\r\n", "\n").split("\n"):
+                    if not line.strip() and not current_stmt:
+                        continue
+                    current_stmt.append(line)
+                    stmt_str = "\n".join(current_stmt)
+                    if sqlite3.complete_statement(stmt_str):
+                        statements.append(stmt_str)
+                        current_stmt = []
+
+                for statement in statements:
+                    stmt = statement.strip()
+                    if stmt.upper().startswith("INSERT INTO"):
+                        try:
+                            parts = stmt.split()
+                            if len(parts) > 2:
+                                table_name = parts[2].split("(")[0].strip('"').strip("'").lower()
+                                if table_name in allowed_tables:
+                                    conn.execute(stmt)
+                        except Exception as exc:
+                            logger.warning(f"Skipping problematic share DB INSERT: {exc}")
+
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = ON")
+                logger.info("Share database successfully restored from snapshot.")
+            except Exception as exc:
+                logger.error(f"Share DB SQL execution failed during restoration: {exc}", exc_info=True)
+                self.db._init_db()
+                conn.execute("PRAGMA foreign_keys = ON")
+
+    def _replay_pending_transactions(self, conn) -> None:
+        if not hasattr(self.db, "transaction_logger"):
+            return
+        try:
+            self.db.transaction_logger.replay(conn)
+        except Exception as exc:
+            logger.error(f"Share DB transaction log replay failed: {exc}")
+            if "malformed" in str(exc) or "corrupt" in str(exc):
+                self.db.transaction_logger.clear()
+                try:
+                    if os.path.exists(self.db.transaction_logger.log_path):
+                        os.remove(self.db.transaction_logger.log_path)
+                except OSError:
+                    logger.warning("Failed to remove corrupt share transaction log file.", exc_info=True)
+
+    async def sync_db_to_cloud(self, client, group_id: int, api_id: int) -> bool:
+        """Dump, compress, encrypt, and upload share DB snapshot to the user's storage group."""
+        if not client or not group_id or not api_id:
+            return False
+
+        async with self._lock:
+            try:
+                if hasattr(self.db, "run_integrity_check") and not self.db.run_integrity_check():
+                    logger.error("Share DB integrity check failed. Aborting cloud sync.")
+                    return False
+
+                sync_mgr = getattr(self.db, "sync_manager", None)
+                sync_seq = getattr(sync_mgr, "_change_seq", None) if sync_mgr is not None else None
+
+                def _dump_and_encrypt():
+                    with self.db._db_lock:
+                        if hasattr(self.db, "transaction_logger"):
+                            self.db.transaction_logger.rotate()
+                        conn = self.db._get_conn()
+                        dump_io = io.StringIO()
+                        for line in conn.iterdump():
+                            dump_io.write(f"{line}\n")
+                        sql_data = dump_io.getvalue().encode("utf-8")
+                    compressed = gzip.compress(sql_data)
+                    key = cr.generate_key_from_api_id(str(api_id))
+                    return cr.encrypt(compressed, key)
+
+                encrypted_data = await asyncio.to_thread(_dump_and_encrypt)
+
+                file_obj = io.BytesIO(encrypted_data)
+                file_obj.name = f"tdrive_share_snapshot_{int(time.time())}.bin"
+                msg = await client.send_file(group_id, file=file_obj, caption=SHARE_SNAPSHOT_TAG)
+                logger.info(f"Share DB snapshot uploaded (Msg ID: {msg.id}).")
+
+                if hasattr(self.db, "transaction_logger"):
+                    self.db.transaction_logger.clear()
+                if sync_mgr is not None and hasattr(sync_mgr, "mark_synced"):
+                    sync_mgr.mark_synced(sync_seq)
+
+                try:
+                    prev_gid = self._last_snapshot_group_id or group_id
+                    if self._last_snapshot_msg_id and (prev_gid != group_id or self._last_snapshot_msg_id != msg.id):
+                        await client.delete_messages(prev_gid, [self._last_snapshot_msg_id])
+                    self._last_snapshot_msg_id = msg.id
+                    self._last_snapshot_group_id = group_id
+
+                    old_msgs = await client.get_messages(group_id, limit=10, search=SHARE_SNAPSHOT_TAG)
+                    ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
+                    if ids_to_del:
+                        await client.delete_messages(group_id, ids_to_del)
+                except Exception:
+                    logger.warning("Failed to clean up old share DB snapshots.", exc_info=True)
+                return True
+            except Exception as exc:
+                logger.error(f"Failed to sync share DB to cloud: {exc}", exc_info=True)
+                return False

@@ -302,7 +302,7 @@ class AuthService:
 
         try:
             logger.info("Initializing TDrive...")
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(45):
                 async def _await_if_coro(val):
                     if asyncio.iscoroutine(val) or hasattr(val, '__await__'):
                         return await val
@@ -387,6 +387,31 @@ class AuthService:
                             )
                     conn.commit()
 
+                # 7. Auto-create or locate TDrive_Share relay channel and export permanent invite
+                try:
+                    relay_res = telegram_comms.get_or_create_relay_channel(self.shared_state)
+                    relay_id = await _await_if_coro(relay_res)
+                    if isinstance(relay_id, int) and not isinstance(relay_id, bool):
+                        self.shared_state.relay_channel_id = relay_id
+                        invite_res = telegram_comms.get_or_export_channel_invite(client, relay_id)
+                        invite_pair = await _await_if_coro(invite_res)
+                        if isinstance(invite_pair, (list, tuple)) and len(invite_pair) == 2:
+                            self.shared_state.relay_invite_link, self.shared_state.relay_invite_hash = invite_pair
+                except Exception as relay_err:
+                    logger.warning(f"Relay channel setup during init encountered a non-fatal error: {relay_err}")
+
+                # 8. Restore independent Share DB snapshot across storage groups
+                from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
+                from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
+                share_db = ShareDatabaseConnection()
+                if not getattr(self.shared_state, 'share_metadata_manager', None):
+                    self.shared_state.share_metadata_manager = ShareMetadataManager(share_db, self.shared_state)
+                await self.shared_state.share_metadata_manager.initialize_db(
+                    client,
+                    group_id=group_ids_list,
+                    api_id=self.shared_state.api_id,
+                )
+
             logger.info("TDrive initialization successful.")
             return {"success": True}
         except asyncio.TimeoutError:
@@ -470,5 +495,8 @@ class AuthService:
         self.shared_state.group_id_map = {}
         self.shared_state.active_group_index = 1
         self.shared_state.current_group_msg_count = 0
+        self.shared_state.relay_channel_id = None
+        self.shared_state.relay_invite_link = None
+        self.shared_state.relay_invite_hash = None
         logger.info("In-memory session state has been cleared.")
         return {"success": True}

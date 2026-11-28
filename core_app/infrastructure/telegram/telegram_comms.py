@@ -1,17 +1,32 @@
-from telethon.tl.functions.channels import CreateChannelRequest
-from telethon.tl.functions.messages import SetHistoryTTLRequest
+from telethon.tl.functions.channels import CreateChannelRequest, LeaveChannelRequest
+from telethon.tl.functions.messages import (
+    CheckChatInviteRequest,
+    ExportChatInviteRequest,
+    GetExportedChatInvitesRequest,
+    ImportChatInviteRequest,
+    SetHistoryTTLRequest,
+)
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
-from telethon.tl.types import InputNotifyPeer, InputPeerNotifySettings
-from telethon.errors import FloodWaitError, ServerError, RpcCallFailError, TimedOutError
+from telethon.tl.types import ChatInviteAlready, InputNotifyPeer, InputPeerNotifySettings, InputUserSelf
+from telethon.errors import (
+    FloodWaitError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    RpcCallFailError,
+    ServerError,
+    TimedOutError,
+    UserAlreadyParticipantError,
+)
 import asyncio
 import logging
 import random
 import io
 import re
 import time
-from typing import Callable, List, TypeVar, Awaitable, Optional
+from typing import Any, Callable, List, TypeVar, Awaitable, Optional
 
 from core_app.core import crypto_handler as cr
+from core_app.core import share_crypto
 from core_app.infrastructure.local_fs import file_processor as fp
 
 logger = logging.getLogger(__name__)
@@ -421,3 +436,170 @@ async def download_encrypted_chunk(client, group_id: int, raw_msg_id: int) -> Op
     except Exception as e:
         logger.error(f"download_encrypted_chunk failed for msg_id={raw_msg_id}: {e}", exc_info=True)
         return None
+
+
+RELAY_CHANNEL_NAME = "TDrive_Share"
+
+
+def _normalize_channel_id(raw_id: Any, fallback: int = 0) -> int:
+    """Normalize a Telegram channel ID into Telethon's -100... peer ID format."""
+    try:
+        val = int(raw_id)
+        if str(val).startswith("-100"):
+            return val
+        return int(f"-100{abs(val)}")
+    except (ValueError, TypeError):
+        return fallback
+
+
+async def get_or_create_relay_channel(shared_state, channel_name: str = RELAY_CHANNEL_NAME) -> Optional[int]:
+    """Find or create the private broadcast relay channel used for TDrive sharing."""
+    client = shared_state.client
+    if not client:
+        return None
+    try:
+        dialogs = await client.get_dialogs(limit=None)
+        for dialog in dialogs:
+            name = getattr(dialog, "name", "") or ""
+            if name != channel_name:
+                continue
+            is_group = bool(getattr(dialog, "is_group", False))
+            if is_group:
+                continue
+            channel_id = getattr(dialog, "id", None)
+            if channel_id is not None:
+                await _ensure_no_ttl(shared_state, channel_id)
+                await _ensure_permanently_muted(shared_state, channel_id)
+                return channel_id
+
+        logger.info(f"Relay channel '{channel_name}' not found, creating a new private broadcast channel...")
+        result = await client(CreateChannelRequest(
+            title=channel_name,
+            about="TDrive Share Relay Channel. Do not delete.",
+            broadcast=True,
+            megagroup=False,
+        ))
+        chats = getattr(result, "chats", []) or []
+        channel = chats[0] if chats else None
+        raw_id = getattr(channel, "id", None)
+        if raw_id is None:
+            logger.error("CreateChannelRequest returned no channel object for relay channel.")
+            return None
+        channel_id = _normalize_channel_id(raw_id)
+        await _ensure_no_ttl(shared_state, channel_id)
+        await _ensure_permanently_muted(shared_state, channel_id)
+        return channel_id
+    except Exception as e:
+        logger.error(f"Failed to find or create relay channel '{channel_name}': {e}", exc_info=True)
+        return None
+
+
+async def get_or_export_channel_invite(client, channel_id: int) -> tuple[str, str]:
+    """Reuse an existing permanent invite link or export a new one for the relay channel."""
+    peer = await client.get_input_entity(channel_id)
+    try:
+        exported = await _retry_with_backoff(
+            lambda: client(GetExportedChatInvitesRequest(peer=peer, admin_id=InputUserSelf(), limit=20))
+        )
+        invites = getattr(exported, "invites", None) or []
+        for inv in invites:
+            link = getattr(inv, "link", None)
+            if not link:
+                continue
+            if getattr(inv, "revoked", False):
+                continue
+            if getattr(inv, "expire_date", None) is not None:
+                continue
+            if getattr(inv, "usage_limit", None) is not None:
+                continue
+            return link, share_crypto.extract_invite_hash(link)
+    except Exception as exc:
+        logger.debug(f"Could not inspect existing invites for channel {channel_id}; exporting new invite: {exc}")
+
+    exported_new = await _retry_with_backoff(lambda: client(ExportChatInviteRequest(peer=peer)))
+    link = getattr(exported_new, "link", None)
+    if not link:
+        raise ValueError("Telegram did not return an invite link for the relay channel.")
+    return link, share_crypto.extract_invite_hash(link)
+
+
+async def forward_messages_batched(
+    client,
+    from_peer: Any,
+    to_peer: Any,
+    raw_msg_ids: List[int],
+    batch_size: int = 100,
+) -> List[int]:
+    """Forward raw message IDs without author attribution in batches, preserving exact order."""
+    if not raw_msg_ids:
+        return []
+
+    forwarded_ids: List[int] = []
+    for i in range(0, len(raw_msg_ids), batch_size):
+        batch = raw_msg_ids[i:i + batch_size]
+        res = await _retry_with_backoff(
+            lambda b=batch: client.forward_messages(
+                to_peer,
+                b,
+                from_peer=from_peer,
+                drop_author=True,
+                silent=True,
+            )
+        )
+        items = res if isinstance(res, (list, tuple)) else [res]
+        if len(items) != len(batch) or any(m is None or getattr(m, "id", None) is None for m in items):
+            raise ValueError(f"Failed to forward all messages in batch (expected {len(batch)}, got {len(items)}).")
+        forwarded_ids.extend(int(m.id) for m in items)
+    return forwarded_ids
+
+
+async def join_relay_channel(client, invite_hash: str) -> tuple[Any, bool]:
+    """Join a relay channel by invite hash; returns (channel_entity, joined_by_us)."""
+    clean_hash = share_crypto.extract_invite_hash(invite_hash)
+    try:
+        check_res = await _retry_with_backoff(lambda: client(CheckChatInviteRequest(hash=clean_hash)))
+        if isinstance(check_res, ChatInviteAlready) or (
+            hasattr(check_res, "chat") and type(check_res).__name__ == "ChatInviteAlready"
+        ):
+            return check_res.chat, False
+    except (InviteHashExpiredError, InviteHashInvalidError):
+        raise
+    except Exception as exc:
+        logger.debug(f"CheckChatInviteRequest non-fatal error for hash {clean_hash}: {exc}")
+
+    try:
+        updates = await _retry_with_backoff(lambda: client(ImportChatInviteRequest(hash=clean_hash)))
+        chats = getattr(updates, "chats", []) or []
+        if not chats:
+            raise ValueError("ImportChatInviteRequest returned no channel entity.")
+        return chats[0], True
+    except UserAlreadyParticipantError:
+        check_res = await _retry_with_backoff(lambda: client(CheckChatInviteRequest(hash=clean_hash)))
+        chat = getattr(check_res, "chat", None)
+        if chat is None:
+            raise
+        return chat, False
+
+
+async def leave_relay_channel(client, channel: Any) -> None:
+    """Leave a temporary relay channel safely after import finishes or fails."""
+    if not client or channel is None:
+        return
+    try:
+        await _retry_with_backoff(lambda: client(LeaveChannelRequest(channel=channel)))
+    except Exception as exc:
+        logger.warning(f"Failed to leave relay channel cleanly: {exc}")
+
+
+async def delete_messages_batched(client, peer: Any, raw_msg_ids: List[int], batch_size: int = 100) -> int:
+    """Delete Telegram messages from peer in batches of 100, returning total requested."""
+    unique_ids = list(dict.fromkeys(int(mid) for mid in (raw_msg_ids or []) if isinstance(mid, int) and mid > 0))
+    if not unique_ids:
+        return 0
+
+    deleted = 0
+    for i in range(0, len(unique_ids), batch_size):
+        batch = unique_ids[i:i + batch_size]
+        await _retry_with_backoff(lambda b=batch: client.delete_messages(peer, b))
+        deleted += len(batch)
+    return deleted

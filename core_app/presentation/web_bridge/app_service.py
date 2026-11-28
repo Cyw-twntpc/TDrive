@@ -9,10 +9,13 @@ from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
+from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
+from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
 
 from core_app.application.auth.auth_service import AuthService
 from core_app.application.file_system.file_service import FileService
+from core_app.application.share.share_service import ShareService
 from core_app.application.transfer.transfer_service import TransferService
 from core_app.application.file_system.thumbnail.manager import ThumbnailManager
 from core_app.application.preview.buffer import StreamBuffer
@@ -47,6 +50,9 @@ class TDriveService:
         self.trash_repo = TrashRepository(self.db_handler)
         self.metadata_manager = MetadataManager(self.db_handler, self._shared_state)
         self._shared_state.metadata_manager = self.metadata_manager
+        self.share_db_handler = ShareDatabaseConnection()
+        self.share_metadata_manager = ShareMetadataManager(self.share_db_handler, self._shared_state)
+        self._shared_state.share_metadata_manager = self.share_metadata_manager
         
         # Initialize Thumbnail Manager (Shared Instance)
         self.thumb_manager = ThumbnailManager()
@@ -72,6 +78,13 @@ class TDriveService:
         
         # Inject MetadataManager into TransferService
         self._transfer_service = TransferService(self._shared_state, self.thumb_manager, self.metadata_manager)
+        self._share_service = ShareService(
+            self._shared_state,
+            self.db_handler,
+            self.share_db_handler,
+            self.share_metadata_manager,
+            self.thumb_manager,
+        )
 
     # --- Helper: Progress Adapter ---
     
@@ -289,6 +302,8 @@ class TDriveService:
 
         if hasattr(self, "db_handler") and getattr(self.db_handler, "sync_manager", None):
             self.db_handler.sync_manager.stop()
+        if hasattr(self, "share_db_handler") and getattr(self.share_db_handler, "sync_manager", None):
+            self.share_db_handler.sync_manager.stop()
 
         transfer_service = getattr(self, "_transfer_service", None)
         if transfer_service is not None:
@@ -338,9 +353,21 @@ class TDriveService:
             return has_sync_dirty or has_wal_ops
         return True
 
+    def _has_unsynced_share_db_changes(self) -> bool:
+        """Return True if ShareDatabaseConnection SyncManager or WAL holds un-synced mutations."""
+        share_db = getattr(self, "share_db_handler", None)
+        if share_db is None:
+            return False
+        sync_mgr = getattr(share_db, "sync_manager", None)
+        txn_logger = getattr(share_db, "transaction_logger", None)
+        has_sync_dirty = bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
+        has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        return has_sync_dirty or has_wal_ops
+
     async def close(self):
         """Gracefully stop background workers, timers, clients, and local storage."""
         needs_db_sync = self._has_unsynced_db_changes()
+        needs_share_db_sync = self._has_unsynced_share_db_changes()
         await self._cancel_and_drain_tasks()
 
         if getattr(self, "audio_player", None):
@@ -377,6 +404,13 @@ class TDriveService:
                     )
                 else:
                     logger.info("No pending DB changes; skipping shutdown cloud sync.")
+                if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
+                    logger.info("Syncing share database to cloud before shutdown...")
+                    await self.share_metadata_manager.sync_db_to_cloud(
+                        self._shared_state.client,
+                        self._shared_state.group_id,
+                        self._shared_state.api_id,
+                    )
             except Exception as e:
                 logger.error(f"Failed to sync DB on exit: {e}")
 
@@ -581,6 +615,10 @@ class TDriveService:
         metadata_mgr = getattr(self, "metadata_manager", None)
         if sync_mgr is not None and metadata_mgr is not None and getattr(sync_mgr, "_sync_callback", None) is None:
             sync_mgr.set_callback(metadata_mgr._trigger_background_sync, self._shared_state.loop)
+        share_sync_mgr = getattr(getattr(self, "share_db_handler", None), "sync_manager", None)
+        share_meta_mgr = getattr(self, "share_metadata_manager", None)
+        if share_sync_mgr is not None and share_meta_mgr is not None and getattr(share_sync_mgr, "_sync_callback", None) is None:
+            share_sync_mgr.set_callback(share_meta_mgr._trigger_background_sync, self._shared_state.loop)
 
         # initialize_drive() already calls initialize_db() internally
         result = await self._auth_service.initialize_drive()
@@ -623,6 +661,12 @@ class TDriveService:
 
         if getattr(self, "db_handler", None) and hasattr(self.db_handler, "reset_in_memory_db"):
             self.db_handler.reset_in_memory_db()
+
+        if getattr(self, "share_metadata_manager", None) and hasattr(self.share_metadata_manager, "reset_state"):
+            self.share_metadata_manager.reset_state()
+
+        if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
+            self.share_db_handler.reset_in_memory_db()
 
         return await self._auth_service.perform_logout()
 
@@ -725,3 +769,20 @@ class TDriveService:
     def reorder_queued_tasks(self, ordered_task_ids: list[str]) -> Dict[str, Any]:
         """Reorder queued transfer tasks according to frontend drag priority."""
         return self._transfer_service.reorder_queued_tasks(ordered_task_ids)
+
+    # --- Share Service ---
+    async def create_share(self, items: List[Dict[str, Any]], progress_callback: Optional[Callable] = None) -> Dict[str, Any]:
+        """Create an encrypted TDrive share package for the selected items."""
+        return await self._share_service.create_share(items, progress_cb=progress_callback)
+
+    async def import_share(self, share_link: str, progress_callback: Optional[Callable] = None) -> Dict[str, Any]:
+        """Import a TDrive share link into the receiver's drive."""
+        return await self._share_service.import_share(share_link, progress_cb=progress_callback)
+
+    async def get_shares(self) -> Dict[str, Any]:
+        """Return all created shares from the independent share database."""
+        return await self._share_service.get_shares()
+
+    async def delete_share(self, share_id: int) -> Dict[str, Any]:
+        """Delete a share record and purge unreferenced messages from the relay channel."""
+        return await self._share_service.delete_share(share_id)
