@@ -8,6 +8,11 @@ from core_app.infrastructure.database.main_db.transaction_logger import Transact
 
 logger = logging.getLogger(__name__)
 
+SHARED_ROOT_INTERNAL_NAME = "__TDRIVE_SHARED_ROOT__"
+FOLDER_TYPE_NORMAL = "normal"
+FOLDER_TYPE_SHARED_ROOT = "shared_root"
+FOLDER_TYPE_SHARED_IMPORT = "shared_import"
+
 class DatabaseConnection:
     _instance = None
     _lock = threading.Lock()
@@ -119,6 +124,8 @@ class DatabaseConnection:
             modif_date REAL,
             thumbs_db_msg_id INTEGER,
             thumbs_db_hash TEXT,
+            folder_type TEXT DEFAULT 'normal',
+            icon_data TEXT DEFAULT NULL,
             FOREIGN KEY (parent_id) REFERENCES folders (id) ON DELETE CASCADE,
             UNIQUE (parent_id, name)
         )
@@ -208,9 +215,24 @@ class DatabaseConnection:
         
         # Init Root
         cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'")
-        if cursor.fetchone() is None:
+        root_row = cursor.fetchone()
+        if root_row is None:
             cursor.execute("INSERT INTO folders (parent_id, name, modif_date) VALUES (?, ?, ?)", 
                            (None, 'TDrive', time.time()))
+            tdrive_root_id = cursor.lastrowid
+        else:
+            tdrive_root_id = root_row[0]
+
+        # Init Special Imported Shares Root Folder
+        cursor.execute(
+            "SELECT id FROM folders WHERE parent_id = ? AND folder_type = ?",
+            (tdrive_root_id, FOLDER_TYPE_SHARED_ROOT)
+        )
+        if cursor.fetchone() is None:
+            cursor.execute(
+                "INSERT INTO folders (parent_id, name, modif_date, total_size, folder_type, icon_data) VALUES (?, ?, ?, ?, ?, ?)",
+                (tdrive_root_id, SHARED_ROOT_INTERNAL_NAME, time.time(), 0, FOLDER_TYPE_SHARED_ROOT, None)
+            )
 
         # Init Recycle Bin
         cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'Recycle Bin'")

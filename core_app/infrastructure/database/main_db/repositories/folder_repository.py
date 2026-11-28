@@ -2,6 +2,11 @@ import logging
 import time
 from typing import Optional
 from core_app.core import errors
+from core_app.infrastructure.database.main_db.database import (
+    FOLDER_TYPE_NORMAL,
+    FOLDER_TYPE_SHARED_ROOT,
+    SHARED_ROOT_INTERNAL_NAME,
+)
 from .base_repository import BaseRepository
 
 
@@ -13,7 +18,10 @@ class FolderRepository(BaseRepository):
             conn = self._get_conn()
             cursor = conn.cursor()
 
-            cursor.execute("SELECT id, name, parent_id FROM folders WHERE id = ?", (folder_id,))
+            cursor.execute(
+                "SELECT id, name, parent_id, COALESCE(folder_type, 'normal') as folder_type, icon_data FROM folders WHERE id = ?",
+                (folder_id,),
+            )
             current_folder_row = cursor.fetchone()
             if not current_folder_row:
                 raise errors.PathNotFoundError(f"Folder {folder_id} not found.")
@@ -21,10 +29,18 @@ class FolderRepository(BaseRepository):
             path_info = []
             curr_id = folder_id
             while curr_id:
-                cursor.execute("SELECT id, name, parent_id FROM folders WHERE id = ?", (curr_id,))
+                cursor.execute(
+                    "SELECT id, name, parent_id, COALESCE(folder_type, 'normal') as folder_type, icon_data FROM folders WHERE id = ?",
+                    (curr_id,),
+                )
                 r = cursor.fetchone()
                 if r:
-                    path_info.insert(0, {"id": r['id'], "name": r['name']})
+                    path_info.insert(0, {
+                        "id": r['id'],
+                        "name": r['name'],
+                        "folder_type": r['folder_type'],
+                        "icon_data": r['icon_data'],
+                    })
                     curr_id = r['parent_id']
                 else:
                     break
@@ -33,19 +49,26 @@ class FolderRepository(BaseRepository):
                 "id": current_folder_row['id'],
                 "name": current_folder_row['name'],
                 "parent_id": current_folder_row['parent_id'],
+                "folder_type": current_folder_row['folder_type'],
+                "icon_data": current_folder_row['icon_data'],
                 "path": path_info
             }
 
             folders = []
             files = []
 
-            cursor.execute("SELECT id, name, total_size, modif_date, thumbs_db_msg_id FROM folders WHERE parent_id = ?", (folder_id,))
+            cursor.execute(
+                "SELECT id, name, total_size, modif_date, thumbs_db_msg_id, COALESCE(folder_type, 'normal') as folder_type, icon_data FROM folders WHERE parent_id = ?",
+                (folder_id,),
+            )
             for row in cursor.fetchall():
                 folders.append({
                     "id": row['id'], "name": row['name'], "raw_size": row['total_size'],
                     "size": self._format_size(row['total_size']),
                     "modif_date": self._format_timestamp(row['modif_date']),
-                    "thumbs_db_msg_id": row['thumbs_db_msg_id']
+                    "thumbs_db_msg_id": row['thumbs_db_msg_id'],
+                    "folder_type": row['folder_type'],
+                    "icon_data": row['icon_data'],
                 })
 
             cursor.execute("""
@@ -71,13 +94,29 @@ class FolderRepository(BaseRepository):
             }
 
     def get_folder_tree(self) -> list:
+        """Return active folders in the tree, excluding Recycle Bin and any trashed subtrees."""
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
-            cursor.execute("SELECT id, parent_id, name FROM folders WHERE name != 'Recycle Bin' ORDER BY name COLLATE NOCASE")
+            cursor.execute(
+                """
+                WITH RECURSIVE active_folders(id, parent_id, name, folder_type, icon_data) AS (
+                    SELECT id, parent_id, name, COALESCE(folder_type, 'normal') as folder_type, icon_data
+                    FROM folders
+                    WHERE parent_id IS NULL AND name != 'Recycle Bin'
+                    UNION ALL
+                    SELECT f.id, f.parent_id, f.name, COALESCE(f.folder_type, 'normal') as folder_type, f.icon_data
+                    FROM folders f
+                    JOIN active_folders af ON f.parent_id = af.id
+                )
+                SELECT id, parent_id, name, folder_type, icon_data
+                FROM active_folders
+                ORDER BY name COLLATE NOCASE
+                """
+            )
             return [dict(row) for row in cursor.fetchall()]
 
-    def add_folder(self, parent_id, name):
+    def add_folder(self, parent_id, name, folder_type: str = FOLDER_TYPE_NORMAL, icon_data: Optional[str] = None):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(f"資料夾名稱 '{name}' 包含無效字元。")
         
@@ -92,11 +131,51 @@ class FolderRepository(BaseRepository):
 
                 self._check_name_collision(cursor, parent_id, name, 'folder')
 
-                self._execute_write(cursor,
-                    "INSERT INTO folders (parent_id, name, modif_date, total_size) VALUES (?, ?, ?, ?)",
-                    (parent_id, name, time.time(), 0), score=2
+                self._execute_write(
+                    cursor,
+                    "INSERT INTO folders (parent_id, name, modif_date, total_size, folder_type, icon_data) VALUES (?, ?, ?, ?, ?, ?)",
+                    (parent_id, name, time.time(), 0, folder_type or FOLDER_TYPE_NORMAL, icon_data),
+                    score=2,
                 )
                 return cursor.lastrowid
+
+    def get_shared_root_id(self) -> int:
+        """Return the ID of the dedicated imported-shares root folder, creating it under TDrive if missing."""
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM folders WHERE folder_type = ? LIMIT 1", (FOLDER_TYPE_SHARED_ROOT,))
+            row = cursor.fetchone()
+            if row:
+                return row['id']
+
+            cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive' LIMIT 1")
+            root_row = cursor.fetchone()
+            if not root_row:
+                raise errors.PathNotFoundError("TDrive root folder not found.")
+            tdrive_root_id = root_row['id']
+            with conn:
+                self._execute_write(
+                    cursor,
+                    "INSERT INTO folders (parent_id, name, modif_date, total_size, folder_type, icon_data) VALUES (?, ?, ?, ?, ?, ?)",
+                    (tdrive_root_id, SHARED_ROOT_INTERNAL_NAME, time.time(), 0, FOLDER_TYPE_SHARED_ROOT, None),
+                    score=1,
+                )
+                return cursor.lastrowid
+
+    def ensure_unique_folder_name(self, parent_id: int, desired_name: str) -> str:
+        """Return a collision-free folder name under parent_id by appending (N) if necessary."""
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            candidate = desired_name
+            counter = 1
+            while True:
+                cursor.execute("SELECT 1 FROM folders WHERE parent_id = ? AND name = ? LIMIT 1", (parent_id, candidate))
+                if cursor.fetchone() is None:
+                    return candidate
+                counter += 1
+                candidate = f"{desired_name} ({counter})"
 
     def rename_folder(self, folder_id: int, new_name: str):
         if not self._is_valid_item_name(new_name): raise errors.InvalidNameError(f"Invalid name '{new_name}'")

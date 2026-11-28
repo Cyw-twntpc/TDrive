@@ -53,6 +53,12 @@ class SharedState:
 
         # --- Core Managers ---
         self.metadata_manager: Optional[Any] = None
+        self.share_metadata_manager: Optional[Any] = None
+
+        # --- Share Relay Channel ---
+        self.relay_channel_id: Optional[int] = None
+        self.relay_invite_link: Optional[str] = None
+        self.relay_invite_hash: Optional[str] = None
 
     def get_telegram_group_id(self, group_index: int) -> int:
         """

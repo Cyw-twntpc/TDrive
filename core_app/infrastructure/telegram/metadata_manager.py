@@ -7,6 +7,7 @@ import asyncio
 import io
 import itertools
 import os
+import re
 import time
 import sqlite3
 from typing import Dict, List, OrderedDict, Any
@@ -240,6 +241,31 @@ class MetadataManager:
                 self.db._init_db()
         return True
 
+    @staticmethod
+    def _execute_snapshot_insert(conn: sqlite3.Connection, table_name: str, stmt: str) -> None:
+        """Execute a snapshot INSERT statement, mapping positional values when schema adds trailing columns."""
+        try:
+            conn.execute(stmt)
+        except sqlite3.OperationalError as exc:
+            mismatch = re.search(r"has (\d+) columns but (\d+) values were supplied", str(exc))
+            positional = re.match(
+                r"^(INSERT\s+INTO\s+(?:\"[^\"]+\"|'[^']+'|\w+))\s+(VALUES\b.*)$",
+                stmt,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if not mismatch or not positional:
+                raise
+            expected_cols = int(mismatch.group(1))
+            supplied_vals = int(mismatch.group(2))
+            if supplied_vals <= 0 or supplied_vals >= expected_cols:
+                raise
+            table_cols = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+            if len(table_cols) < supplied_vals:
+                raise
+            col_list = ", ".join(f'"{row[1]}"' for row in table_cols[:supplied_vals])
+            rewritten = f"{positional.group(1)} ({col_list}) {positional.group(2)}"
+            conn.execute(rewritten)
+
     def _apply_snapshot_sql(self, conn, sql_dump: str) -> None:
         """Reset schema and replay INSERT statements into allowed core tables from decrypted dump."""
         allowed_tables = {'folders', 'files', 'file_folder_map', 'trash_metadata', 'worker_bots', 'storage_groups'}
@@ -276,10 +302,11 @@ class MetadataManager:
                             if len(parts) > 2:
                                 table_name = parts[2].split('(')[0].strip('"').strip("'").lower()
                                 if table_name in allowed_tables:
-                                    conn.execute(stmt)
+                                    self._execute_snapshot_insert(conn, table_name, stmt)
                         except Exception as e:
                             logger.warning(f"Skipping problematic INSERT: {e}")
 
+                self.db._seed_default_data()
                 self.db._create_triggers()
                 self.db.rebuild_search_index()
                 conn.execute("PRAGMA foreign_keys = ON")

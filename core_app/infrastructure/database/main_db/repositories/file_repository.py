@@ -11,6 +11,28 @@ AUDIO_EXTENSIONS = ('.mp3', '.wav', '.flac', '.ogg', '.opus', '.m4a', '.wma', '.
 
 
 class FileRepository(BaseRepository):
+    def insert_file_content(
+        self,
+        file_hash: str,
+        size: float,
+        preview_msg_id: int | None = None,
+        preview_hash: str | None = None,
+        map_msg_id: int | None = None,
+        has_thumb: bool = False,
+    ) -> int:
+        """Create a standalone content record in files table and return its file_id."""
+        with self._db_lock:
+            conn = self._get_conn()
+            with conn:
+                cursor = conn.cursor()
+                self._execute_write(
+                    cursor,
+                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb) VALUES (?, ?, ?, ?, ?, ?)",
+                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0),
+                    score=1,
+                )
+                return cursor.lastrowid
+
     def find_file_by_hash(self, file_hash: str) -> int | None:
         with self._db_lock:
             conn = self._get_conn()
@@ -214,15 +236,17 @@ class FileRepository(BaseRepository):
         full_sql = f"""
         {with_clause}
         SELECT 
-            'folder' as type, f.id, f.parent_id, f.name, f.total_size as size, f.modif_date
+            'folder' as type, f.id, f.parent_id, f.name, f.total_size as size, f.modif_date,
+            COALESCE(f.folder_type, 'normal') as folder_type, f.icon_data as icon_data
         FROM search_index s
         JOIN folders f ON s.item_id = f.id
-        WHERE s.item_type = 'folder' AND search_index MATCH ? {ancestry_filter_folder}
+        WHERE s.item_type = 'folder' AND COALESCE(f.folder_type, 'normal') != 'shared_root' AND search_index MATCH ? {ancestry_filter_folder}
         
         UNION ALL
         
         SELECT 
-            'file' as type, m.id, m.folder_id as parent_id, m.name, fl.size, m.modif_date
+            'file' as type, m.id, m.folder_id as parent_id, m.name, fl.size, m.modif_date,
+            NULL as folder_type, NULL as icon_data
         FROM search_index s
         JOIN file_folder_map m ON s.item_id = m.id
         JOIN files fl ON m.file_id = fl.id
@@ -245,7 +269,8 @@ class FileRepository(BaseRepository):
                     folders_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
                         "raw_size": row['size'], "size": self._format_size(row['size']),
-                        "modif_date": self._format_timestamp(row['modif_date'])
+                        "modif_date": self._format_timestamp(row['modif_date']),
+                        "folder_type": row['folder_type'], "icon_data": row['icon_data'],
                     })
                 else:
                     files_batch.append({
