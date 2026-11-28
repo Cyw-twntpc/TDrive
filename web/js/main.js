@@ -61,6 +61,8 @@ document.addEventListener('DOMContentLoaded', () => {
              TransferView.updateAllUI();
         } else if (pageId === 'trash') {
              TrashHandler.loadTrashItems();
+        } else if (pageId === 'shared') {
+             if (typeof ShareController !== 'undefined') ShareController.loadShares();
         }
         if (typeof AudioPlayerHandler !== 'undefined' && typeof AudioPlayerHandler.updateVisibilityForPage === 'function') {
             AudioPlayerHandler.updateVisibilityForPage(pageId);
@@ -112,6 +114,7 @@ document.addEventListener('DOMContentLoaded', () => {
         FileTreeHandler.compareAndSwitch(targetPathIds, AppState);
         FileTreeView.updateSelection(AppState);
         FileListView.updateBreadcrumb(AppState, navigateTo);
+        UIManager.updateSidebarWriteState(AppState);
 
         ApiService.getFolderContents(folderId).then(response => {
             if (!response || !response.success) {
@@ -121,7 +124,41 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (AppState.currentFolderId !== response.current_folder.id) return;
-            
+
+            // Reconcile AppState.folderMap and breadcrumb against authoritative backend path if cached tree was stale
+            const cf = response.current_folder;
+            const pathNodes = Array.isArray(cf.path) ? cf.path : [];
+            const cachedCurrent = AppState.folderMap.get(cf.id);
+            let treeStale = !cachedCurrent || cachedCurrent.name !== cf.name || cachedCurrent.parent_id !== cf.parent_id;
+            if (!treeStale) {
+                for (let i = 0; i < pathNodes.length; i++) {
+                    const node = pathNodes[i];
+                    const expectedParentId = i === 0 ? null : pathNodes[i - 1].id;
+                    const cachedNode = AppState.folderMap.get(node.id);
+                    if (!cachedNode || cachedNode.name !== node.name || cachedNode.parent_id !== expectedParentId) {
+                        treeStale = true;
+                        break;
+                    }
+                }
+            }
+            if (treeStale && pathNodes.length > 0) {
+                for (let i = 0; i < pathNodes.length; i++) {
+                    const node = pathNodes[i];
+                    const expectedParentId = i === 0 ? null : pathNodes[i - 1].id;
+                    const existing = AppState.folderMap.get(node.id) || {};
+                    AppState.folderMap.set(node.id, {
+                        ...existing,
+                        id: node.id,
+                        name: node.name,
+                        parent_id: expectedParentId,
+                        folder_type: node.folder_type ?? existing.folder_type ?? 'normal',
+                        icon_data: node.icon_data !== undefined ? node.icon_data : existing.icon_data,
+                    });
+                }
+                FileListView.updateBreadcrumb(AppState, navigateTo);
+                UIManager.updateSidebarWriteState(AppState);
+            }
+
             AppState.currentFolderContents = response;
             FileListHandler.sortAndRender(AppState);
             UIManager.stopProgress();
@@ -133,11 +170,6 @@ document.addEventListener('DOMContentLoaded', () => {
     window.navigateTo = navigateTo;
 
     async function refreshAll() {
-        if (AppState.isSearching) {
-            ActionController.handleSearch(AppState.searchTerm);
-            return;
-        }
-
         UIManager.startProgress();
         
         const rawFolderTree = await ApiService.getFolderTreeData();
@@ -163,6 +195,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         FileTreeHandler.render(AppState, navigateTo);
+        if (AppState.isSearching) {
+            ActionController.handleSearch(AppState.searchTerm);
+            return;
+        }
         navigateTo(AppState.currentFolderId);
     }
     
@@ -405,14 +441,22 @@ document.addEventListener('DOMContentLoaded', () => {
             transferManager: TransferManager, refreshAllCallback: refreshAll,
             navigateToCallback: navigateTo, uiManager: UIManager
         });
+        if (typeof ShareController !== 'undefined') {
+            ShareController.init({
+                appState: AppState, apiService: ApiService, uiModals: UIModals,
+                uiManager: UIManager, refreshAllCallback: refreshAll,
+                navigateToCallback: navigateTo
+            });
+        }
         FileListHandler.init(renderListAndSyncManager, () => {});
-        TrashHandler.init();
+        TrashHandler.init({ refreshFilesCallback: refreshAll });
         if (typeof AudioPlayerHandler !== 'undefined') {
             AudioPlayerHandler.init();
         }
         if (window.tdrive_bridge.logout_completed && typeof window.tdrive_bridge.logout_completed.connect === 'function') {
             window.tdrive_bridge.logout_completed.connect(() => {
                 if (typeof AudioPlayerHandler !== 'undefined') AudioPlayerHandler.reset();
+                if (typeof ShareController !== 'undefined') ShareController.reset();
             });
         }
         UIManager.setupPopovers();
@@ -424,6 +468,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
         await refreshAll();
         SettingsHandler.loadAndApply();
+        if (typeof ShareController !== 'undefined' && typeof ApiService.consumePendingShareLink === 'function') {
+            const pendingLink = await ApiService.consumePendingShareLink();
+            if (pendingLink) {
+                ShareController.handleIncomingShareLink(pendingLink);
+            }
+        }
         loadUserDisplayInfo();
         
         setupEventListeners();
@@ -484,6 +534,12 @@ function setupGlobalDragAndDrop() {
 // Auto-refresh dynamic views on language change
 document.addEventListener('i18nChanged', () => {
     if (typeof ActionController !== 'undefined' && ActionController._appState) {
+        if (typeof FileTreeHandler !== 'undefined' && typeof window.navigateTo === 'function') {
+            FileTreeHandler.render(ActionController._appState, window.navigateTo);
+            FileTreeView.updateSelection(ActionController._appState);
+            FileListView.updateBreadcrumb(ActionController._appState, window.navigateTo);
+            UIManager.updateSidebarWriteState(ActionController._appState);
+        }
         // Re-render file list using cached data
         if (typeof FileListHandler !== 'undefined' && ActionController._appState.currentFolderContents) {
             FileListHandler.sortAndRender(ActionController._appState);
@@ -494,6 +550,9 @@ document.addEventListener('i18nChanged', () => {
                 item.displayPath = TrashView._getOriginalPath(item.original_parent_id);
             });
             TrashHandler.sortAndRender();
+        }
+        if (typeof ShareController !== 'undefined' && typeof ShareController.refreshOnLanguageChange === 'function') {
+            ShareController.refreshOnLanguageChange();
         }
     }
 });

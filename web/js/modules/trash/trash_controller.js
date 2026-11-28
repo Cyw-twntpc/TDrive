@@ -1,20 +1,34 @@
 const TrashHandler = {
+    _refreshFilesCallback: null,
 
-    init() {
+    /** Initialize trash view bindings and store optional callback to sync the main file tree. */
+    init(options = {}) {
+        TrashHandler._refreshFilesCallback =
+            (options && typeof options.refreshFilesCallback === 'function')
+                ? options.refreshFilesCallback
+                : null;
         TrashHandler.setupSortHeaders();
         TrashHandler.setupEmptyButton();
         TrashHandler.setupSelection();
         TrashHandler.setupBulkActions();
     },
 
-    /** Restore a single trashed item and reload the trash list. */
+    /** Refresh the main folder tree/view before reloading trash items so folderMap stays consistent. */
+    async _syncFilesAndReloadTrash() {
+        if (typeof TrashHandler._refreshFilesCallback === 'function') {
+            await TrashHandler._refreshFilesCallback();
+        }
+        await TrashHandler.loadTrashItems();
+    },
+
+    /** Restore a single trashed item and reload both the folder tree and trash list. */
     async restoreItem(item) {
         UIManager.startProgress();
         UIManager.setInteractionLock(true);
         try {
             const result = await ApiService.restoreItems([{ id: item.id, type: item.type }]);
             if (result.success) {
-                TrashHandler.loadTrashItems();
+                await TrashHandler._syncFilesAndReloadTrash();
             } else {
                 UIManager.handleBackendError(result);
             }
@@ -42,7 +56,7 @@ const TrashHandler = {
         try {
             const result = await ApiService.deleteItemsPermanently([{ id: item.id, type: item.type }]);
             if (result.success) {
-                TrashHandler.loadTrashItems();
+                await TrashHandler._syncFilesAndReloadTrash();
             } else {
                 UIManager.handleBackendError(result);
             }
@@ -67,7 +81,7 @@ const TrashHandler = {
                 const itemsToRestore = [...AppState.selectedItems];
                 const result = await ApiService.restoreItems(itemsToRestore.map(i => ({ id: i.id, type: i.type })));
                 if (result.success) {
-                    TrashHandler.loadTrashItems();
+                    await TrashHandler._syncFilesAndReloadTrash();
                 } else {
                     UIManager.handleBackendError(result);
                 }
@@ -98,7 +112,7 @@ const TrashHandler = {
                 const itemsToDelete = [...AppState.selectedItems];
                 const result = await ApiService.deleteItemsPermanently(itemsToDelete.map(i => ({ id: i.id, type: i.type })));
                 if (result.success) {
-                    TrashHandler.loadTrashItems();
+                    await TrashHandler._syncFilesAndReloadTrash();
                 } else {
                     UIManager.handleBackendError(result);
                 }
@@ -277,7 +291,7 @@ const TrashHandler = {
                 try {
                     const result = await ApiService.emptyTrash();
                     if (result.success) {
-                        TrashHandler.loadTrashItems(); // Reload
+                        await TrashHandler._syncFilesAndReloadTrash(); // Reload
                     } else {
                         UIManager.handleBackendError(result);
                     }

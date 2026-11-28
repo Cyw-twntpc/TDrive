@@ -171,7 +171,7 @@ const TrashView = {
         if (!current) return window.t('transfer.path_not_exists');
 
         while (current) {
-            path.unshift(current.name);
+            path.unshift(UIManager.getFolderDisplayName(current));
             
             // Reached Root
             if (current.parent_id === null) {
