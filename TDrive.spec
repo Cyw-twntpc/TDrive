@@ -26,6 +26,7 @@ hiddenimports = sorted(set(
         'PySide6.QtWebEngineWidgets',
         'PySide6.QtWebEngineCore',
         'PySide6.QtWebChannel',
+        'PySide6.QtNetwork',
         'qasync',
         'aiohttp',
         'telethon',

@@ -20,7 +20,14 @@ from PySide6.QtWidgets import QApplication, QWidget
 from qasync import QEventLoop
 
 from core_app.core import logger_config
+from core_app.core.settings_manager import SettingsManager
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
+from core_app.presentation.native_ui.link_handler import (
+    ClipboardLinkMonitor,
+    SingleInstanceBridge,
+    extract_share_link_from_argv,
+    register_windows_url_protocol,
+)
 from core_app.presentation.web_bridge.app_service import TDriveService
 from core_app.presentation.native_ui.windows.login_window import LoginWindow
 from core_app.presentation.native_ui.windows.main_window import MainWindow
@@ -29,14 +36,55 @@ from core_app.presentation.native_ui.windows.splash_screen import SplashScreen
 logger = logging.getLogger(__name__)
 
 class AppController(QObject):
-    def __init__(self, app: QApplication, loop: asyncio.AbstractEventLoop, splash: QWidget = None):
+    def __init__(
+        self,
+        app: QApplication,
+        loop: asyncio.AbstractEventLoop,
+        splash: QWidget = None,
+        single_instance: SingleInstanceBridge = None,
+        clipboard_monitor: ClipboardLinkMonitor = None,
+        initial_share_link: str = None,
+    ):
         super().__init__()
         self.app = app
         self.loop = loop
         self.splash = splash
         self.login_window = None
         self.main_window = None
+        self._single_instance = single_instance
+        self._clipboard_monitor = clipboard_monitor
+        self._pending_share_link = initial_share_link
         self.tdrive_service = TDriveService(loop=self.loop)
+
+        if self._single_instance is not None:
+            self._single_instance.activation_received.connect(self.handle_external_activation)
+        if self._clipboard_monitor is not None:
+            self._clipboard_monitor.share_link_detected.connect(self.handle_clipboard_share_link)
+
+    def handle_external_activation(self, share_link: str = "") -> None:
+        """Bring active TDrive window to front and forward any external share link."""
+        if self.main_window is not None:
+            self.main_window.bring_to_front()
+            if share_link:
+                if self.main_window.bridge is not None:
+                    self.main_window.bridge.deliver_share_link(share_link)
+                else:
+                    self._pending_share_link = share_link
+            return
+
+        if self.login_window is not None:
+            self.login_window.show()
+            self.login_window.raise_()
+            self.login_window.activateWindow()
+        if share_link:
+            self._pending_share_link = share_link
+
+    def handle_clipboard_share_link(self, share_link: str) -> None:
+        """Raise logged-in main window and pre-fill Import modal when a valid link is copied."""
+        if not share_link or self.main_window is None or self.main_window.bridge is None:
+            return
+        self.main_window.bring_to_front()
+        self.main_window.bridge.deliver_share_link(share_link)
 
     def start(self):
         login_status = self.loop.run_until_complete(self.tdrive_service.check_startup_login())
@@ -72,6 +120,14 @@ class AppController(QObject):
         # to ensure UI updates for connection status are handled correctly.
         if self.main_window.bridge and self.main_window.bridge.connection_status_changed:
             service_instance._shared_state.connection_emitter = self.main_window.bridge.connection_status_changed.emit
+
+        if self._clipboard_monitor is not None and self.main_window.bridge is not None:
+            self.main_window.bridge.clipboard_copied_by_app.connect(self._clipboard_monitor.ignore_link)
+            self.main_window.bridge.clipboard_monitor_toggled.connect(self._clipboard_monitor.set_enabled)
+
+        if self._pending_share_link and self.main_window.bridge is not None:
+            self.main_window.bridge.set_pending_share_link(self._pending_share_link)
+            self._pending_share_link = None
         
         self.main_window.showMaximized()
 
@@ -120,7 +176,25 @@ async def _shutdown_remaining_resources(controller: AppController, loop: asyncio
             logger.warning("Timed out waiting for pending asyncio tasks to finish during exit.")
 
 
+def _resolve_app_root() -> str:
+    """Return the writable application root directory (EXE folder when frozen, else repo root)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def main():
+    # Browser/shell URL protocol launches often inherit a read-only CWD such as System32 or Program Files.
+    os.chdir(_resolve_app_root())
+
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+
+    app = QApplication(sys.argv)
+
+    initial_share_link = extract_share_link_from_argv(sys.argv)
+    if SingleInstanceBridge.try_forward_to_existing(initial_share_link or ""):
+        return
+
     logger_config.setup_logging()
 
     # Set AppUserModelID for Windows taskbar icon
@@ -130,9 +204,14 @@ def main():
     except Exception as e:
         logger.warning(f"Could not set AppUserModelID: {e}")
 
-    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    register_windows_url_protocol()
 
-    app = QApplication(sys.argv)
+    single_instance = SingleInstanceBridge()
+    single_instance.start_server()
+    clipboard_monitor = ClipboardLinkMonitor(
+        app,
+        enabled=bool(SettingsManager().get("autoDetectClipboardShare", True)),
+    )
     
     # Show the custom animated splash screen
     splash = SplashScreen()
@@ -141,13 +220,21 @@ def main():
     loop = QEventLoop(app)
     asyncio.set_event_loop(loop)
     
-    controller = AppController(app, loop, splash)
+    controller = AppController(
+        app,
+        loop,
+        splash,
+        single_instance=single_instance,
+        clipboard_monitor=clipboard_monitor,
+        initial_share_link=initial_share_link,
+    )
 
     with loop:
         try:
             controller.start()
             loop.run_forever()
         finally:
+            single_instance.close()
             service = getattr(controller, "tdrive_service", None)
             has_pending = any(not task.done() for task in asyncio.all_tasks(loop))
             if (service is not None and _has_live_clients(service)) or has_pending:

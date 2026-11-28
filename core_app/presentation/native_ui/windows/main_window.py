@@ -43,6 +43,9 @@ _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOZORDER = 0x0004
 _SWP_FRAMECHANGED = 0x0020
+_SWP_SHOWWINDOW = 0x0040
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
 
 _WM_ERASEBKGND = 0x0014
 _WM_NCCALCSIZE = 0x0083
@@ -111,6 +114,8 @@ if sys.platform == "win32":
         wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT
     ]
     _user32.SetWindowPos.restype = wt.BOOL
+    _user32.SetForegroundWindow.argtypes = [wt.HWND]
+    _user32.SetForegroundWindow.restype = wt.BOOL
     _user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
     _user32.GetWindowRect.restype = wt.BOOL
     _user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
@@ -715,6 +720,24 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._setup_win32_frameless()
+
+    def bring_to_front(self) -> None:
+        """Restore if minimized and pulse foreground activation so TDrive surfaces cleanly."""
+        if self.isMinimized():
+            self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+        if sys.platform == "win32" and _user32 is not None and QApplication.platformName() == "windows":
+            try:
+                hwnd = int(self.winId())
+                flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_SHOWWINDOW
+                _user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, flags)
+                _user32.SetWindowPos(hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+                _user32.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                logger.debug("Win32 bring_to_front fallback skipped: %s", exc)
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.Type.WindowStateChange:

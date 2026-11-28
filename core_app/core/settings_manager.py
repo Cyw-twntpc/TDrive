@@ -16,7 +16,8 @@ class SettingsManager:
         "theme": "light",
         "defaultDownloadPath": "",
         "useDefaultDownloadPath": False,
-        "maxConcurrentTransfers": 3
+        "maxConcurrentTransfers": 3,
+        "autoDetectClipboardShare": True
     }
 
     def __init__(self, settings_dir="file/user_data", settings_filename="settings.json"):

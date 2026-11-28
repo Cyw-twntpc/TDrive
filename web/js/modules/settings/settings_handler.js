@@ -57,6 +57,7 @@ const SettingsHandler = {
             const langSelect = document.getElementById('language-select');
             const themeSelect = document.getElementById('theme-select');
             const concurrencySelect = document.getElementById('concurrency-select');
+            const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
 
             // Apply language state
             if (langSelect && window.i18n) {
@@ -70,6 +71,11 @@ const SettingsHandler = {
             if (concurrencySelect) {
                 const limit = Math.max(1, Math.min(10, parseInt(settings.maxConcurrentTransfers, 10) || 3));
                 concurrencySelect.value = String(limit);
+            }
+
+            if (clipboardShareToggle) {
+                const autoDetect = settings.autoDetectClipboardShare !== false && settings.autoDetectClipboardShare !== 'false';
+                clipboardShareToggle.checked = autoDetect;
             }
 
             // Apply default download path state
@@ -103,6 +109,7 @@ const SettingsHandler = {
         const useDefaultToggle = document.getElementById('use-default-download-path-toggle');
         const themeSelect = document.getElementById('theme-select');
         const concurrencySelect = document.getElementById('concurrency-select');
+        const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
         const selectedTheme = themeSelect && themeSelect.value === 'dark' ? 'dark' : 'light';
         const concurrencyLimit = concurrencySelect
             ? Math.max(1, Math.min(10, parseInt(concurrencySelect.value, 10) || 3))
@@ -116,6 +123,9 @@ const SettingsHandler = {
             }
             if (concurrencySelect) {
                 window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(concurrencyLimit));
+            }
+            if (clipboardShareToggle) {
+                window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(clipboardShareToggle.checked)));
             }
         }
 
@@ -190,6 +200,15 @@ const SettingsHandler = {
                 e.target.value = String(limit);
                 if (window.tdrive_bridge) {
                     window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(limit));
+                }
+            });
+        }
+
+        const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
+        if (clipboardShareToggle) {
+            clipboardShareToggle.addEventListener('change', (e) => {
+                if (window.tdrive_bridge) {
+                    window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(e.target.checked)));
                 }
             });
         }
