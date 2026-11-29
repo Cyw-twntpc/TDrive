@@ -6,6 +6,7 @@ import io
 import logging
 import time
 from collections import defaultdict
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from core_app.application.share.share_packager import (
@@ -14,6 +15,7 @@ from core_app.application.share.share_packager import (
     build_structure_preview,
     collect_selection_tree,
     compress_avatar_bytes,
+    summarize_package_tree,
 )
 from core_app.core import share_crypto, utils
 from core_app.core.errors import ErrorCode
@@ -50,6 +52,52 @@ class ShareService:
         self.thumb_manager = thumb_manager
         self.share_repo = ShareRepository(self.share_db)
         self._refresh_callback: Optional[Callable[[List[int]], None]] = None
+        # Short-lived cache of decrypted package_dict keyed by canonical share link so preview -> confirm avoids double download
+        self._preview_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._active_op_count: int = 0
+
+    def has_active_operations(self) -> bool:
+        """Return True while any share create, preview, or import operation is running."""
+        return self._active_op_count > 0
+
+    _PREVIEW_CACHE_TTL_SEC = 300.0
+    _PREVIEW_CACHE_MAX_ITEMS = 5
+
+    @staticmethod
+    def _format_preview_size(size_bytes: float) -> str:
+        """Format raw byte size into human-readable string matching repository conventions."""
+        val = float(size_bytes or 0)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if val < 1024.0 or unit == "TB":
+                return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+            val /= 1024.0
+        return "0 B"
+
+    @staticmethod
+    def _format_timestamp(ts: Optional[float]) -> str:
+        """Format Unix timestamp into local display string."""
+        try:
+            return datetime.fromtimestamp(float(ts)).strftime("%Y/%m/%d %H:%M") if ts else ""
+        except (TypeError, ValueError, OSError):
+            return ""
+
+    def _get_cached_preview(self, share_link: str) -> Optional[Dict[str, Any]]:
+        """Return cached decrypted package_dict if fresh, evicting expired entry."""
+        entry = self._preview_cache.get(share_link)
+        if not entry:
+            return None
+        cached_at, pkg = entry
+        if (time.time() - cached_at) > self._PREVIEW_CACHE_TTL_SEC:
+            self._preview_cache.pop(share_link, None)
+            return None
+        return pkg
+
+    def _store_cached_preview(self, share_link: str, package_dict: Dict[str, Any]) -> None:
+        """Store decrypted package_dict in bounded preview cache."""
+        while len(self._preview_cache) >= self._PREVIEW_CACHE_MAX_ITEMS:
+            oldest_key = min(self._preview_cache, key=lambda k: self._preview_cache[k][0])
+            self._preview_cache.pop(oldest_key, None)
+        self._preview_cache[share_link] = (time.time(), package_dict)
 
     def set_refresh_callback(self, callback: Callable[[List[int]], None]) -> None:
         """Register callback invoked with affected folder IDs after share import."""
@@ -164,7 +212,8 @@ class ShareService:
         for fid_str, b64_val in thumbs.items():
             try:
                 fid = int(fid_str)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                logger.debug("Skipping non-numeric thumbnail key %r: %s", fid_str, exc)
                 continue
             if fid in id_to_hash and b64_val:
                 result[id_to_hash[fid]] = b64_val
@@ -217,6 +266,107 @@ class ShareService:
             "preview_hash": preview_hash,
         }
 
+    async def _filter_alive_relay_records(
+        self, client, relay_channel_id: int, existing_relay: Dict[str, Dict[str, Any]]
+    ) -> Dict[str, Dict[str, Any]]:
+        """Verify cached relay message IDs still exist in Telegram and purge stale relay_files entries."""
+        if not existing_relay:
+            return {}
+        all_msg_ids: List[int] = []
+        for rec in existing_relay.values():
+            for chunk in rec.get("relay_chunks") or []:
+                if isinstance(chunk, (list, tuple)) and len(chunk) >= 2 and isinstance(chunk[1], int):
+                    all_msg_ids.append(chunk[1])
+            if rec.get("relay_preview_msg_id"):
+                all_msg_ids.append(int(rec["relay_preview_msg_id"]))
+        unique_ids = list(dict.fromkeys(mid for mid in all_msg_ids if mid > 0))
+        if not unique_ids:
+            return dict(existing_relay)
+
+        alive_ids: set[int] = set()
+        for idx in range(0, len(unique_ids), 100):
+            batch = unique_ids[idx:idx + 100]
+            msgs = await telegram_comms._retry_with_backoff(
+                lambda b=batch: client.get_messages(relay_channel_id, ids=b)
+            )
+            if not isinstance(msgs, (list, tuple)):
+                msgs = [msgs] if msgs is not None else []
+            for msg in msgs:
+                if msg is not None and getattr(msg, "id", None) and type(msg).__name__ != "MessageEmpty":
+                    alive_ids.add(int(msg.id))
+
+        valid_records: Dict[str, Dict[str, Any]] = {}
+        for fhash, rec in existing_relay.items():
+            chunk_ids = [
+                chunk[1] for chunk in (rec.get("relay_chunks") or [])
+                if isinstance(chunk, (list, tuple)) and len(chunk) >= 2 and isinstance(chunk[1], int)
+            ]
+            preview_id = rec.get("relay_preview_msg_id")
+            chunks_alive = bool(chunk_ids) and all(mid in alive_ids for mid in chunk_ids)
+            preview_alive = (not preview_id) or (int(preview_id) in alive_ids)
+            if chunks_alive and preview_alive:
+                valid_records[fhash] = rec
+            else:
+                logger.warning("Stale relay record detected for %s (deleted from relay); purging.", fhash)
+                await asyncio.to_thread(self.share_repo.delete_relay_file, fhash)
+        return valid_records
+
+    async def _prepare_share_files_for_relay(
+        self,
+        client,
+        relay_channel_id: int,
+        unique_files: Dict[str, Dict[str, Any]],
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> Tuple[Dict[str, Dict[str, Any]], int]:
+        """Deduplicate against live relay messages, forward missing chunks, and attach thumbnails."""
+        all_hashes = list(unique_files.keys())
+        raw_existing = await asyncio.to_thread(self.share_repo.get_relay_files_by_hashes, all_hashes)
+        existing_relay = await self._filter_alive_relay_records(client, relay_channel_id, raw_existing)
+
+        total_unique = len(all_hashes)
+        dedup_count = 0
+        package_files: Dict[str, Dict[str, Any]] = {}
+        api_id = self.shared_state.api_id
+
+        self._emit_progress(progress_cb, "forwarding", 0, total_unique, 0)
+        for idx, (fhash, finfo) in enumerate(unique_files.items(), start=1):
+            map_data = await self.shared_state.metadata_manager.fetch_map_file(client, api_id, finfo["map_msg_id"])
+            file_entry = map_data.get(str(finfo["file_id"])) if isinstance(map_data, dict) else None
+            chunks = file_entry.get("c", []) if isinstance(file_entry, dict) else []
+            meta = file_entry.get("m", {}) if isinstance(file_entry, dict) else {}
+            if not chunks:
+                raise ValueError(f"Missing chunk map for shared file hash {fhash}")
+
+            if fhash in existing_relay:
+                dedup_count += 1
+                relay_record = existing_relay[fhash]
+            else:
+                relay_record = await self._forward_sender_file_to_relay(
+                    client, relay_channel_id, fhash, finfo, chunks
+                )
+
+            preview_entry = None
+            if relay_record.get("relay_preview_msg_id"):
+                preview_entry = {
+                    "msg_id": relay_record["relay_preview_msg_id"],
+                    "hash": relay_record.get("preview_hash"),
+                }
+            package_files[fhash] = {
+                "size": finfo["size"],
+                "chunks": relay_record["relay_chunks"],
+                "meta": meta or {},
+                "preview": preview_entry,
+                "thumb_b64": None,
+            }
+            self._emit_progress(progress_cb, "forwarding", idx, total_unique, dedup_count)
+
+        self._emit_progress(progress_cb, "packaging", total_unique, total_unique, dedup_count)
+        thumbs_by_hash = await self._resolve_file_thumbnails(client, unique_files)
+        for fhash, thumb_b64 in thumbs_by_hash.items():
+            if fhash in package_files:
+                package_files[fhash]["thumb_b64"] = thumb_b64
+        return package_files, dedup_count
+
     async def create_share(
         self,
         items: List[Dict[str, Any]],
@@ -236,60 +386,17 @@ class ShareService:
         if not root_items:
             return {"success": False, "error_code": ErrorCode.SHARE_EMPTY_SELECTION}
 
+        self._active_op_count += 1
         self.share_db.sync_manager.set_busy(True)
         try:
-            all_hashes = list(unique_files.keys())
-            existing_relay = await asyncio.to_thread(self.share_repo.get_relay_files_by_hashes, all_hashes)
-
-            total_unique = len(all_hashes)
-            dedup_count = 0
-            package_files: Dict[str, Dict[str, Any]] = {}
-            api_id = self.shared_state.api_id
-
-            self._emit_progress(progress_cb, "forwarding", 0, total_unique, 0)
-            for idx, (fhash, finfo) in enumerate(unique_files.items(), start=1):
-                map_data = await self.shared_state.metadata_manager.fetch_map_file(client, api_id, finfo["map_msg_id"])
-                file_entry = map_data.get(str(finfo["file_id"])) if isinstance(map_data, dict) else None
-                chunks = file_entry.get("c", []) if isinstance(file_entry, dict) else []
-                meta = file_entry.get("m", {}) if isinstance(file_entry, dict) else {}
-                if not chunks:
-                    raise ValueError(f"Missing chunk map for shared file hash {fhash}")
-
-                if fhash in existing_relay:
-                    dedup_count += 1
-                    relay_record = existing_relay[fhash]
-                else:
-                    relay_record = await self._forward_sender_file_to_relay(
-                        client, relay_channel_id, fhash, finfo, chunks
-                    )
-
-                preview_entry = None
-                if relay_record.get("relay_preview_msg_id"):
-                    preview_entry = {
-                        "msg_id": relay_record["relay_preview_msg_id"],
-                        "hash": relay_record.get("preview_hash"),
-                    }
-
-                package_files[fhash] = {
-                    "size": finfo["size"],
-                    "chunks": relay_record["relay_chunks"],
-                    "meta": meta or {},
-                    "preview": preview_entry,
-                    "thumb_b64": None,
-                }
-                self._emit_progress(progress_cb, "forwarding", idx, total_unique, dedup_count)
-
-            self._emit_progress(progress_cb, "packaging", total_unique, total_unique, dedup_count)
-            thumbs_by_hash = await self._resolve_file_thumbnails(client, unique_files)
-            for fhash, thumb_b64 in thumbs_by_hash.items():
-                if fhash in package_files:
-                    package_files[fhash]["thumb_b64"] = thumb_b64
-
+            total_unique = len(unique_files)
+            package_files, dedup_count = await self._prepare_share_files_for_relay(
+                client, relay_channel_id, unique_files, progress_cb
+            )
             sharer_profile = await self._fetch_sharer_profile(client)
-            created_ts = time.time()
             package_dict = {
                 "v": 1,
-                "created_at": created_ts,
+                "created_at": time.time(),
                 "sharer": sharer_profile,
                 "root_items": root_items,
                 "files": package_files,
@@ -306,22 +413,19 @@ class ShareService:
             pkg_msg_id = int(pkg_msg.id)
             share_token = share_crypto.encode_share_link(invite_hash, pkg_msg_id, pkg_key_b64)
 
-            title = build_auto_share_title(root_items)
-            preview_tree = build_structure_preview(root_items)
             share_record = await asyncio.to_thread(
                 self.share_repo.create_share_record,
                 share_token,
-                title,
+                build_auto_share_title(root_items),
                 pkg_msg_id,
                 relay_channel_id,
                 stats["item_count"],
                 stats["folder_count"],
                 stats["file_count"],
                 stats["total_size"],
-                preview_tree,
-                all_hashes,
+                build_structure_preview(root_items),
+                list(unique_files.keys()),
             )
-
             self._emit_progress(progress_cb, "done", total_unique, total_unique, dedup_count)
             return {"success": True, "share": share_record, "dedup_count": dedup_count}
         except Exception as exc:
@@ -329,6 +433,7 @@ class ShareService:
             return {"success": False, "error_code": ErrorCode.TASK_FAILED}
         finally:
             self.share_db.sync_manager.set_busy(False)
+            self._active_op_count = max(0, self._active_op_count - 1)
 
     async def _forward_relay_file_to_storage(
         self,
@@ -477,15 +582,58 @@ class ShareService:
                     candidate = f"{desired_name} ({counter})"
                 counter += 1
 
-    async def import_share(
+    async def _resolve_relay_peer(self, client, invite_hash: str) -> Tuple[Any, bool]:
+        """Resolve the relay channel peer for invite_hash, returning (peer, joined_by_us)."""
+        own_relay_id = getattr(self.shared_state, "relay_channel_id", None)
+        own_invite_hash = getattr(self.shared_state, "relay_invite_hash", None)
+        if own_relay_id and own_invite_hash and invite_hash == own_invite_hash:
+            return own_relay_id, False
+        return await telegram_comms.join_relay_channel(client, invite_hash)
+
+    async def _download_and_decrypt_package(
+        self, client, relay_peer: Any, pkg_msg_id: int, pkg_key: bytes
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Fetch the encrypted package message from relay_peer and decrypt it."""
+        msgs = await telegram_comms._retry_with_backoff(
+            lambda: client.get_messages(relay_peer, ids=[pkg_msg_id])
+        )
+        pkg_msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+        if not pkg_msg:
+            return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
+
+        encrypted_pkg = await telegram_comms._retry_with_backoff(lambda: pkg_msg.download_media(file=bytes))
+        if not encrypted_pkg:
+            return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
+
+        try:
+            package_dict = await asyncio.to_thread(share_crypto.decrypt_share_package, encrypted_pkg, pkg_key)
+        except Exception as exc:
+            logger.warning(f"Failed to decrypt share package msg {pkg_msg_id}: {exc}")
+            return None, ErrorCode.SHARE_DECRYPT_FAILED
+        return package_dict, None
+
+    def _compute_existing_file_map(self, files_map: Dict[str, Any]) -> Tuple[Dict[str, int], int]:
+        """Return (hash -> existing file_id mapping, dedup_count) against receiver's main_db."""
+        file_repo = FileRepository(self.main_db)
+        hash_to_file_id: Dict[str, int] = {}
+        dedup_count = 0
+        for fhash in files_map.keys():
+            existing_id = file_repo.find_file_by_hash(fhash)
+            if existing_id is not None:
+                hash_to_file_id[fhash] = existing_id
+                dedup_count += 1
+        return hash_to_file_id, dedup_count
+
+    async def preview_share(
         self,
         share_link: str,
         progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
-        """Join sender relay channel, decrypt package, deduplicate & forward chunks, then leave."""
+        """Inspect and summarize a share package without importing chunks, then leave relay."""
         self._emit_progress(progress_cb, "parsing")
+        clean_link = str(share_link or "").strip()
         try:
-            parsed = share_crypto.decode_share_link(share_link)
+            parsed = share_crypto.decode_share_link(clean_link)
         except ValueError as exc:
             logger.warning(f"Invalid share link rejected: {exc}")
             return {"success": False, "error_code": ErrorCode.SHARE_LINK_INVALID}
@@ -497,95 +645,181 @@ class ShareService:
         invite_hash = parsed["invite_hash"]
         pkg_msg_id = parsed["pkg_msg_id"]
         pkg_key = parsed["pkg_key"]
-
-        self._emit_progress(progress_cb, "joining")
-        own_relay_id = getattr(self.shared_state, "relay_channel_id", None)
         own_invite_hash = getattr(self.shared_state, "relay_invite_hash", None)
+        is_self_share = bool(own_invite_hash and invite_hash == own_invite_hash)
 
+        package_dict = self._get_cached_preview(clean_link)
         relay_peer = None
         joined_by_us = False
+        self._active_op_count += 1
         try:
-            if own_relay_id and own_invite_hash and invite_hash == own_invite_hash:
-                relay_peer = own_relay_id
-                joined_by_us = False
-            else:
+            if package_dict is None:
+                self._emit_progress(progress_cb, "joining")
                 try:
-                    relay_peer, joined_by_us = await telegram_comms.join_relay_channel(client, invite_hash)
+                    relay_peer, joined_by_us = await self._resolve_relay_peer(client, invite_hash)
                 except Exception as exc:
                     logger.warning(f"Failed to join relay channel via invite hash: {exc}")
                     return {"success": False, "error_code": ErrorCode.SHARE_JOIN_FAILED}
 
-            self._emit_progress(progress_cb, "downloading")
-            msgs = await telegram_comms._retry_with_backoff(
-                lambda: client.get_messages(relay_peer, ids=[pkg_msg_id])
-            )
-            pkg_msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
-            if not pkg_msg:
-                return {"success": False, "error_code": ErrorCode.SHARE_PACKAGE_NOT_FOUND}
-
-            encrypted_pkg = await telegram_comms._retry_with_backoff(lambda: pkg_msg.download_media(file=bytes))
-            if not encrypted_pkg:
-                return {"success": False, "error_code": ErrorCode.SHARE_PACKAGE_NOT_FOUND}
-
-            try:
-                package_dict = await asyncio.to_thread(share_crypto.decrypt_share_package, encrypted_pkg, pkg_key)
-            except Exception as exc:
-                logger.warning(f"Failed to decrypt share package msg {pkg_msg_id}: {exc}")
-                return {"success": False, "error_code": ErrorCode.SHARE_DECRYPT_FAILED}
+                self._emit_progress(progress_cb, "downloading")
+                package_dict, pkg_err = await self._download_and_decrypt_package(
+                    client, relay_peer, pkg_msg_id, pkg_key
+                )
+                if pkg_err or package_dict is None:
+                    return {"success": False, "error_code": pkg_err or ErrorCode.SHARE_PACKAGE_NOT_FOUND}
 
             files_map = package_dict.get("files") or {}
             root_items = package_dict.get("root_items") or []
             sharer = package_dict.get("sharer") or {}
             sharer_name = sharer.get("name") or "TDrive User"
             sharer_avatar_b64 = sharer.get("avatar_b64")
+            created_at = package_dict.get("created_at")
 
-            file_repo = FileRepository(self.main_db)
-            hash_to_file_id: Dict[str, int] = {}
-            new_thumbs_by_file_id: Dict[int, bytes] = {}
-            dedup_count = 0
+            summary = summarize_package_tree(root_items, max_nodes=500)
+            _existing_map, dedup_count = await asyncio.to_thread(self._compute_existing_file_map, files_map)
+            self._store_cached_preview(clean_link, package_dict)
+
+            self._emit_progress(progress_cb, "done")
+            return {
+                "success": True,
+                "share_link": clean_link,
+                "title": build_auto_share_title(root_items),
+                "sharer_name": sharer_name,
+                "sharer_avatar": sharer_avatar_b64,
+                "created_at": created_at,
+                "created_at_display": self._format_timestamp(created_at),
+                "folder_count": summary["folder_count"],
+                "file_count": summary["file_count"],
+                "unique_file_count": len(files_map),
+                "dedup_count": dedup_count,
+                "raw_size": summary["total_size"],
+                "size": self._format_preview_size(summary["total_size"]),
+                "is_self_share": is_self_share,
+                "structure_preview": summary["structure_preview"],
+                "truncated": summary["truncated"],
+            }
+        except Exception as exc:
+            logger.error(f"Share preview failed unexpectedly: {exc}", exc_info=True)
+            return {"success": False, "error_code": ErrorCode.TASK_FAILED}
+        finally:
+            if joined_by_us and relay_peer is not None:
+                self._emit_progress(progress_cb, "leaving")
+                await telegram_comms.leave_relay_channel(client, relay_peer)
+            self._active_op_count = max(0, self._active_op_count - 1)
+
+    async def _load_import_package_and_peer(
+        self, client, clean_link: str, parsed: Dict[str, Any], progress_cb
+    ) -> Tuple[Optional[Dict[str, Any]], Any, bool, Optional[str]]:
+        """Load package from cache or relay channel, joining relay only when forwarding/download is needed."""
+        invite_hash = parsed["invite_hash"]
+        pkg_msg_id = parsed["pkg_msg_id"]
+        pkg_key = parsed["pkg_key"]
+        cached_package = self._get_cached_preview(clean_link)
+        relay_peer = None
+        joined_by_us = False
+
+        if cached_package is not None:
+            files_map = cached_package.get("files") or {}
+            pre_existing_map, _ = await asyncio.to_thread(self._compute_existing_file_map, files_map)
+            needs_forwarding = any(fhash not in pre_existing_map for fhash in files_map.keys())
+            if needs_forwarding:
+                self._emit_progress(progress_cb, "joining")
+                try:
+                    relay_peer, joined_by_us = await self._resolve_relay_peer(client, invite_hash)
+                except Exception as exc:
+                    logger.warning(f"Failed to join relay channel via invite hash: {exc}")
+                    return None, None, False, ErrorCode.SHARE_JOIN_FAILED
+            return cached_package, relay_peer, joined_by_us, None
+
+        self._emit_progress(progress_cb, "joining")
+        try:
+            relay_peer, joined_by_us = await self._resolve_relay_peer(client, invite_hash)
+        except Exception as exc:
+            logger.warning(f"Failed to join relay channel via invite hash: {exc}")
+            return None, None, False, ErrorCode.SHARE_JOIN_FAILED
+
+        self._emit_progress(progress_cb, "downloading")
+        package_dict, pkg_err = await self._download_and_decrypt_package(client, relay_peer, pkg_msg_id, pkg_key)
+        if pkg_err or package_dict is None:
+            return None, relay_peer, joined_by_us, pkg_err or ErrorCode.SHARE_PACKAGE_NOT_FOUND
+        return package_dict, relay_peer, joined_by_us, None
+
+    async def _forward_import_files(
+        self, client, relay_peer: Any, files_map: Dict[str, Any], file_repo: FileRepository, progress_cb
+    ) -> Tuple[Dict[str, int], Dict[int, bytes], int]:
+        """Deduplicate and forward missing unique files from relay_peer to receiver's storage."""
+        hash_to_file_id: Dict[str, int] = {}
+        new_thumbs_by_file_id: Dict[int, bytes] = {}
+        dedup_count = 0
+        total_unique = len(files_map)
+
+        self._emit_progress(progress_cb, "forwarding", 0, total_unique, 0)
+        for idx, (fhash, fdata) in enumerate(files_map.items(), start=1):
+            existing_id = await asyncio.to_thread(file_repo.find_file_by_hash, fhash)
+            if existing_id is not None:
+                hash_to_file_id[fhash] = existing_id
+                dedup_count += 1
+            else:
+                new_fid, thumb_bytes = await self._forward_relay_file_to_storage(
+                    client, relay_peer, fhash, fdata, file_repo
+                )
+                hash_to_file_id[fhash] = new_fid
+                if thumb_bytes:
+                    new_thumbs_by_file_id[new_fid] = thumb_bytes
+            self._emit_progress(progress_cb, "forwarding", idx, total_unique, dedup_count)
+        return hash_to_file_id, new_thumbs_by_file_id, dedup_count
+
+    async def import_share(
+        self,
+        share_link: str,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Join sender relay channel, decrypt package, deduplicate & forward chunks, then leave."""
+        self._emit_progress(progress_cb, "parsing")
+        clean_link = str(share_link or "").strip()
+        try:
+            parsed = share_crypto.decode_share_link(clean_link)
+        except ValueError as exc:
+            logger.warning(f"Invalid share link rejected: {exc}")
+            return {"success": False, "error_code": ErrorCode.SHARE_LINK_INVALID}
+
+        client = await utils.ensure_client_connected(self.shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+
+        self._active_op_count += 1
+        relay_peer = None
+        joined_by_us = False
+        try:
+            package_dict, relay_peer, joined_by_us, load_err = await self._load_import_package_and_peer(
+                client, clean_link, parsed, progress_cb
+            )
+            if load_err or package_dict is None:
+                return {"success": False, "error_code": load_err or ErrorCode.SHARE_PACKAGE_NOT_FOUND}
+
+            files_map = package_dict.get("files") or {}
+            root_items = package_dict.get("root_items") or []
+            sharer = package_dict.get("sharer") or {}
+            sharer_name = sharer.get("name") or "TDrive User"
+            sharer_avatar_b64 = sharer.get("avatar_b64")
             total_unique = len(files_map)
 
             self.main_db.sync_manager.set_busy(True)
             try:
-                self._emit_progress(progress_cb, "forwarding", 0, total_unique, 0)
-                for idx, (fhash, fdata) in enumerate(files_map.items(), start=1):
-                    existing_id = await asyncio.to_thread(file_repo.find_file_by_hash, fhash)
-                    if existing_id is not None:
-                        hash_to_file_id[fhash] = existing_id
-                        dedup_count += 1
-                    else:
-                        new_fid, thumb_bytes = await self._forward_relay_file_to_storage(
-                            client, relay_peer, fhash, fdata, file_repo
-                        )
-                        hash_to_file_id[fhash] = new_fid
-                        if thumb_bytes:
-                            new_thumbs_by_file_id[new_fid] = thumb_bytes
-                    self._emit_progress(progress_cb, "forwarding", idx, total_unique, dedup_count)
-
+                hash_to_file_id, new_thumbs_by_file_id, dedup_count = await self._forward_import_files(
+                    client, relay_peer, files_map, FileRepository(self.main_db), progress_cb
+                )
                 self._emit_progress(progress_cb, "creating_structure", total_unique, total_unique, dedup_count)
                 (
-                    shared_root_id,
-                    import_folder_id,
-                    import_folder_name,
-                    folder_thumbs_map,
-                    imported_folders,
-                    imported_files,
+                    shared_root_id, import_folder_id, import_folder_name,
+                    folder_thumbs_map, imported_folders, imported_files,
                 ) = await asyncio.to_thread(
                     self._materialize_imported_tree,
-                    root_items,
-                    sharer_name,
-                    sharer_avatar_b64,
-                    hash_to_file_id,
-                    new_thumbs_by_file_id,
+                    root_items, sharer_name, sharer_avatar_b64, hash_to_file_id, new_thumbs_by_file_id,
                 )
-
                 for fid, thumbs_dict in folder_thumbs_map.items():
                     await self.shared_state.metadata_manager.update_folder_thumbnails(
-                        client,
-                        self.shared_state.group_id,
-                        fid,
-                        thumbs_dict,
-                        self.thumb_manager,
+                        client, self.shared_state.group_id, fid, thumbs_dict, self.thumb_manager,
                     )
             finally:
                 self.main_db.sync_manager.set_busy(False)
@@ -596,6 +830,7 @@ class ShareService:
                 except Exception as exc:
                     logger.debug(f"Refresh callback error after share import: {exc}")
 
+            self._preview_cache.pop(clean_link, None)
             self._emit_progress(progress_cb, "done", total_unique, total_unique, dedup_count)
             return {
                 "success": True,
@@ -615,6 +850,7 @@ class ShareService:
             if joined_by_us and relay_peer is not None:
                 self._emit_progress(progress_cb, "leaving")
                 await telegram_comms.leave_relay_channel(client, relay_peer)
+            self._active_op_count = max(0, self._active_op_count - 1)
 
     async def get_shares(self) -> Dict[str, Any]:
         """Return all created shares from the independent share database."""
@@ -635,6 +871,7 @@ class ShareService:
         if not cleanup_info:
             return {"success": False, "error_code": ErrorCode.SHARE_NOT_FOUND}
 
+        self._preview_cache.clear()
         msg_ids = cleanup_info.get("all_msg_ids_to_delete") or []
         relay_channel_id = cleanup_info.get("relay_channel_id")
         if msg_ids and relay_channel_id:

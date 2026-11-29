@@ -169,7 +169,8 @@ def collect_selection_tree(
             item_type = item.get("type")
             try:
                 item_id = int(item.get("id"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                logger.debug("Skipping share item with invalid id %r: %s", item.get("id"), exc)
                 continue
 
             if item_type not in ("folder", "file") or (item_type, item_id) in seen_roots:
@@ -238,3 +239,63 @@ def build_structure_preview(root_items: List[Dict[str, Any]], max_nodes: int = 2
         return out
 
     return _walk(root_items)
+
+
+def summarize_package_tree(root_items: List[Dict[str, Any]], max_nodes: int = 500) -> Dict[str, Any]:
+    """Compute aggregate counts, total size, and a bounded preview tree from decrypted package items."""
+    counts = {"folder_count": 0, "file_count": 0, "total_size": 0.0, "total_nodes": 0}
+    budget = [max_nodes]
+
+    def _walk(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            counts["total_nodes"] += 1
+            ntype = node.get("type")
+            if ntype == "folder":
+                counts["folder_count"] += 1
+                sub_children = node.get("children") or []
+                if budget[0] > 0:
+                    budget[0] -= 1
+                    built_children = _walk(sub_children)
+                    out.append({
+                        "type": "folder",
+                        "name": str(node.get("name") or ""),
+                        "children": built_children,
+                    })
+                else:
+                    _count_only(sub_children)
+            elif ntype == "file":
+                fsize = float(node.get("size") or 0)
+                counts["file_count"] += 1
+                counts["total_size"] += fsize
+                if budget[0] > 0:
+                    budget[0] -= 1
+                    out.append({
+                        "type": "file",
+                        "name": str(node.get("name") or ""),
+                        "size": fsize,
+                    })
+        return out
+
+    def _count_only(nodes: List[Dict[str, Any]]) -> None:
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            counts["total_nodes"] += 1
+            if node.get("type") == "folder":
+                counts["folder_count"] += 1
+                _count_only(node.get("children") or [])
+            elif node.get("type") == "file":
+                counts["file_count"] += 1
+                counts["total_size"] += float(node.get("size") or 0)
+
+    preview = _walk(root_items)
+    return {
+        "folder_count": counts["folder_count"],
+        "file_count": counts["file_count"],
+        "total_size": counts["total_size"],
+        "structure_preview": preview,
+        "truncated": counts["total_nodes"] > max_nodes,
+    }

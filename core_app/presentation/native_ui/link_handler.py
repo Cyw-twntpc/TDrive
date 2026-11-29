@@ -40,7 +40,8 @@ def extract_valid_share_link(text: Optional[str]) -> Optional[str]:
             try:
                 share_crypto.decode_share_link(candidate)
                 return candidate
-            except ValueError:
+            except ValueError as exc:
+                logger.debug("Skipping invalid share link candidate: %s", exc)
                 continue
     return None
 
@@ -267,7 +268,10 @@ class ClipboardLinkMonitor(QObject):
         """Enable or disable clipboard monitoring; snapshots existing text when re-enabled."""
         next_state = bool(enabled)
         if next_state and not self._enabled:
-            self._last_seen_link = self._snapshot_current_link()
+            current = self._snapshot_current_link()
+            self._last_seen_link = current
+            if current != self._ignored_link:
+                self._ignored_link = None
         self._enabled = next_state
 
     def ignore_link(self, text: str) -> None:
@@ -283,8 +287,12 @@ class ClipboardLinkMonitor(QObject):
         link = self._snapshot_current_link()
         if not link:
             self._last_seen_link = None
+            self._ignored_link = None
             return
-        if link == self._ignored_link or link == self._last_seen_link:
+        if link == self._ignored_link:
+            return
+        self._ignored_link = None
+        if link == self._last_seen_link:
             return
         self._last_seen_link = link
         self.share_link_detected.emit(link)

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import zlib
@@ -12,6 +13,8 @@ from typing import Any, Dict, Tuple
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from core_app.core import crypto_handler
+
+logger = logging.getLogger(__name__)
 
 SHARE_LINK_PREFIX = "tdrive://s/"
 _SHARE_LINK_FIXED_KEY_STRING = "TDrive-Share-Link-Fixed-Secret-Key-v1-2026"
@@ -90,8 +93,8 @@ def _pack_invite_hash(clean_hash: str) -> Tuple[int, bytes]:
         raw = _urlsafe_b64decode(clean_hash)
         if raw and _urlsafe_b64encode(raw) == clean_hash and len(raw) <= _INVITE_LEN_MASK:
             return _FLAG_INVITE_B64, raw
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Invite hash is not canonical base64url; falling back to ASCII: %s", exc)
     ascii_bytes = clean_hash.encode("ascii")
     if not (1 <= len(ascii_bytes) <= _INVITE_LEN_MASK):
         raise ValueError("Telegram invite hash length is out of supported compact range (1-63 bytes).")

@@ -131,6 +131,20 @@ class ShareRepository:
                     score=1,
                 )
 
+    def delete_relay_file(self, file_hash: str) -> None:
+        """Remove a stale relay_files deduplication entry so it can be re-forwarded."""
+        if not file_hash:
+            return
+        with self._db_lock:
+            conn = self._get_conn()
+            with conn:
+                self._execute_write(
+                    conn.cursor(),
+                    "DELETE FROM relay_files WHERE file_hash = ?",
+                    (file_hash,),
+                    score=1,
+                )
+
     def create_share_record(
         self,
         share_token: str,
