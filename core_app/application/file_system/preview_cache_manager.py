@@ -571,6 +571,28 @@ class PreviewCacheManager:
             finally:
                 conn.close()
 
+    def clear_all(self) -> dict[str, int]:
+        """Remove all cached preview entries and encrypted blobs from disk and database."""
+        with self._lock:
+            if self._closed:
+                return {"cleared_entries": 0, "freed_bytes": 0}
+            conn = self._get_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT cache_key, rel_path, stored_size FROM preview_cache"
+                ).fetchall()
+                cleared_entries = len(rows)
+                freed_bytes = sum(int(row["stored_size"] or 0) for row in rows)
+                for row in rows:
+                    self._delete_row_and_blob(conn, row)
+                self._cleanup_orphan_blobs(conn)
+                if cleared_entries > 0:
+                    conn.execute("PRAGMA incremental_vacuum(64)")
+                conn.commit()
+                return {"cleared_entries": cleared_entries, "freed_bytes": freed_bytes}
+            finally:
+                conn.close()
+
     def get_read_stats(self, cache_key: str) -> Optional[dict]:
         """Return read tracking metadata for a cache key."""
         with self._lock:

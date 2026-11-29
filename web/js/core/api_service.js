@@ -79,9 +79,9 @@ const ApiService = {
         });
     },
 
-    getUserInfo: () => ApiService._callBridge('get_user_info'),
-    getUserAvatar: () => ApiService._callBridge('get_user_avatar'),
-    logout: () => ApiService._callBridge('logout'),
+    getUserInfo: () => ApiService._callBridgePreferSignal('get_user_info_async', 'get_user_info'),
+    getUserAvatar: () => ApiService._callBridgePreferSignal('get_user_avatar_async', 'get_user_avatar'),
+    logout: () => ApiService._callBridgePreferSignal('logout_async', 'logout'),
     getSettings: async () => {
         const raw = await ApiService._callBridge('get_settings');
         if (typeof raw === 'string') {
@@ -90,7 +90,7 @@ const ApiService = {
         return raw || {};
     },
 
-    getFolderTreeData: () => ApiService._callBridge('get_folder_tree_data'),
+    getFolderTreeData: () => ApiService._callBridgePreferSignal('get_folder_tree_data_async', 'get_folder_tree_data'),
     getFolderContents: (folderId) => ApiService._callBridgeSignal('get_folder_contents', 'queryResultReady', folderId),
     searchDbItems: (baseFolderId, term, onBatch, timeoutMs = 30000) => {
         return new Promise((resolve, reject) => {
@@ -228,14 +228,23 @@ const ApiService = {
         ApiService._callBridge('reorder_playlist_items', playlistId, JSON.stringify(orderedMapIds || [])),
 
     // --- Share Feature API ---
-    _callShareOperation(functionName, onProgress, ...args) {
+    _callShareOperation(functionName, callbacksOrProgress, ...args) {
         return new Promise((resolve, reject) => {
             const bridge = window.tdrive_bridge;
             if (!bridge || typeof bridge[functionName] !== 'function' || !bridge.share_operation_finished) {
                 reject(new Error(`Share bridge method '${functionName}' is not available.`));
                 return;
             }
+            const onProgress = typeof callbacksOrProgress === 'function'
+                ? callbacksOrProgress
+                : callbacksOrProgress?.onProgress;
+            const onRequestId = typeof callbacksOrProgress === 'object' && callbacksOrProgress
+                ? callbacksOrProgress.onRequestId
+                : null;
             const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            if (typeof onRequestId === 'function') {
+                onRequestId(requestId);
+            }
             let settled = false;
 
             const cleanup = () => {
@@ -265,10 +274,14 @@ const ApiService = {
             bridge[functionName](...args, requestId);
         });
     },
-    createShare: (items, onProgress) =>
-        ApiService._callShareOperation('create_share_async', onProgress, JSON.stringify(items || [])),
-    importShare: (shareLink, onProgress) =>
-        ApiService._callShareOperation('import_share_async', onProgress, String(shareLink || '')),
+    createShare: (items, callbacksOrProgress) =>
+        ApiService._callShareOperation('create_share_async', callbacksOrProgress, JSON.stringify(items || [])),
+    previewShare: (shareLink, callbacksOrProgress) =>
+        ApiService._callShareOperation('preview_share_async', callbacksOrProgress, String(shareLink || '')),
+    importShare: (shareLink, callbacksOrProgress) =>
+        ApiService._callShareOperation('import_share_async', callbacksOrProgress, String(shareLink || '')),
+    cancelShareOperation: (requestId) =>
+        ApiService._callBridge('cancel_share_operation', String(requestId || '')),
     getShares: () => ApiService._callBridgeSignal('get_shares_async', 'queryResultReady'),
     deleteShare: (shareId) =>
         ApiService._callShareOperation('delete_share_async', null, Number(shareId)),
@@ -319,4 +332,8 @@ const ApiService = {
         }
         return '';
     },
+    getSystemDiagnostics: () => ApiService._callBridgeSignal('get_system_diagnostics_async', 'queryResultReady'),
+    forceCloudSync: () => ApiService._callBridgeSignal('force_cloud_sync_async', 'queryResultReady'),
+    clearPreviewCache: () => ApiService._callBridgeSignal('clear_preview_cache_async', 'queryResultReady'),
+    openLogsFolder: () => ApiService._callBridge('open_logs_folder'),
 };

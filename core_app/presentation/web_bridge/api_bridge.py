@@ -1,4 +1,5 @@
 import os
+import sys
 import inspect
 import logging
 import asyncio
@@ -8,6 +9,7 @@ from PySide6.QtCore import QObject, Slot, Signal, QEventLoop as QtEventLoop
 from PySide6.QtWidgets import QApplication
 from core_app.presentation.web_bridge.app_service import TDriveService
 from core_app.presentation.native_ui.gui_utils import core_select_files, core_select_directory, reveal_in_explorer
+from core_app.core.logger_config import LOG_DIR
 from core_app.core.utils import check_path_exists
 from core_app.core.errors import ErrorCode
 
@@ -35,6 +37,7 @@ class Bridge(QObject):
     login_and_initialization_complete = Signal()
     logout_completed = Signal()
     external_paths_dropped = Signal(str)
+    external_drag_state_changed = Signal(bool)
     share_progress_updated = Signal(dict)
     share_operation_finished = Signal(dict)
     share_link_received = Signal(str)
@@ -45,6 +48,10 @@ class Bridge(QObject):
         """Forward OS dropped filesystem paths to the Web UI via QWebChannel."""
         if paths:
             self.external_paths_dropped.emit(json.dumps(paths))
+
+    def emit_external_drag_state(self, active: bool) -> None:
+        """Notify the Web UI whether an external OS file drag is hovering over the window."""
+        self.external_drag_state_changed.emit(bool(active))
 
     # --- Window Dragging Signals ---
     drag_window = Signal(int, int)
@@ -78,6 +85,7 @@ class Bridge(QObject):
         self._settings_manager = SettingsManager()
         
         self._active_sync_tasks = set()
+        self._active_share_tasks: dict[str, asyncio.Task] = {}
         logger.debug("Bridge initialized.")
 
     def _fire_and_forget(self, coro):
@@ -92,7 +100,7 @@ class Bridge(QObject):
                     payload = {'data': result, 'request_id': request_id}
                     result_signal.emit(payload)
             except asyncio.CancelledError:
-                logger.error("Background task was cancelled.")
+                logger.info("Background task was cancelled (request_id: %s).", request_id)
                 if result_signal:
                     payload = {
                         'data': {"success": False, "error_code": ErrorCode.CANCELLED},
@@ -116,6 +124,7 @@ class Bridge(QObject):
         if task is not None:
             task._inner_coro = coro
             task.add_done_callback(lambda _t: _close_unstarted_coro(coro))
+        return task
 
     def _wait_for_async(self, coro):
         """Synchronously waits for an async coroutine using a local event loop."""
@@ -634,6 +643,13 @@ class Bridge(QObject):
         return link
 
     # --- Share Service Slots ---
+    def _track_share_task(self, request_id: str, task: Optional[asyncio.Task]) -> None:
+        """Register an active share task by request_id so callers can cancel mid-flight."""
+        if task is None:
+            return
+        self._active_share_tasks[request_id] = task
+        task.add_done_callback(lambda _t, rid=request_id: self._active_share_tasks.pop(rid, None))
+
     @Slot(str, str)
     def create_share_async(self, items_json: str, request_id: str):
         """Create an encrypted share package in background and emit progress/result signals."""
@@ -643,7 +659,18 @@ class Bridge(QObject):
             self.share_progress_updated.emit({"request_id": request_id, **progress_data})
 
         coro = self._service.create_share(items, progress_callback=_on_progress)
-        self._run_background_task(coro, self.share_operation_finished, request_id)
+        task = self._run_background_task(coro, self.share_operation_finished, request_id)
+        self._track_share_task(request_id, task)
+
+    @Slot(str, str)
+    def preview_share_async(self, share_link: str, request_id: str):
+        """Inspect and decrypt a share package header/structure in background before importing."""
+        def _on_progress(progress_data: dict):
+            self.share_progress_updated.emit({"request_id": request_id, **progress_data})
+
+        coro = self._service.preview_share(share_link, progress_callback=_on_progress)
+        task = self._run_background_task(coro, self.share_operation_finished, request_id)
+        self._track_share_task(request_id, task)
 
     @Slot(str, str)
     def import_share_async(self, share_link: str, request_id: str):
@@ -652,7 +679,20 @@ class Bridge(QObject):
             self.share_progress_updated.emit({"request_id": request_id, **progress_data})
 
         coro = self._service.import_share(share_link, progress_callback=_on_progress)
-        self._run_background_task(coro, self.share_operation_finished, request_id)
+        task = self._run_background_task(coro, self.share_operation_finished, request_id)
+        self._track_share_task(request_id, task)
+
+    @Slot(str, result=bool)
+    def cancel_share_operation(self, request_id: str) -> bool:
+        """Cancel an active share create, preview, or import operation by request_id."""
+        task = self._active_share_tasks.get(request_id)
+        if task is not None and not task.done():
+            if self._loop and self._loop.is_running():
+                self._loop.call_soon_threadsafe(task.cancel)
+            else:
+                task.cancel()
+            return True
+        return False
 
     @Slot(str)
     def get_shares_async(self, request_id: str):
@@ -663,6 +703,34 @@ class Bridge(QObject):
     def delete_share_async(self, share_id: int, request_id: str):
         """Delete a share package and orphan relay chunks asynchronously."""
         self._run_background_task(self._service.delete_share(share_id), self.share_operation_finished, request_id)
+
+    # --- Non-Blocking Auth & Directory Slots (queryResultReady) ---
+    @Slot(str)
+    def get_user_info_async(self, request_id: str):
+        """Fetch logged-in Telegram user profile without blocking the Qt event loop."""
+        self._run_background_task(self._service.get_user_info(), self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_user_avatar_async(self, request_id: str):
+        """Fetch user avatar bytes without blocking the Qt event loop."""
+        self._run_background_task(self._service.get_user_avatar(), self.queryResultReady, request_id)
+
+    @Slot(str)
+    def logout_async(self, request_id: str):
+        """Log out asynchronously and emit completion via queryResultReady."""
+        self._run_background_task(self._service.logout(), self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_folder_tree_data_async(self, request_id: str):
+        """Load the folder tree off the main thread without acquiring _is_busy."""
+        coro = asyncio.to_thread(self._service.get_folder_tree_data)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(int, str)
+    def get_folder_contents_recursive_async(self, folder_id: int, request_id: str):
+        """Load recursive folder contents asynchronously via queryResultReady."""
+        coro = self._service.get_folder_contents_recursive(folder_id)
+        self._run_background_task(coro, self.queryResultReady, request_id)
 
     @Slot(str, result=bool)
     def copy_to_clipboard(self, text: str) -> bool:
@@ -689,3 +757,35 @@ class Bridge(QObject):
         except Exception as exc:
             logger.warning(f"Failed to read text from system clipboard: {exc}")
         return ""
+
+    # --- Diagnostics & Maintenance Slots ---
+    @Slot(str)
+    def get_system_diagnostics_async(self, request_id: str):
+        """Fetch sanitized runtime diagnostics asynchronously without blocking UI."""
+        coro = asyncio.to_thread(self._service.get_system_diagnostics)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def force_cloud_sync_async(self, request_id: str):
+        """Flush database metadata snapshots to Telegram immediately."""
+        self._run_background_task(self._service.force_cloud_sync(), self.queryResultReady, request_id)
+
+    @Slot(str)
+    def clear_preview_cache_async(self, request_id: str):
+        """Clear local preview cache storage asynchronously."""
+        coro = asyncio.to_thread(self._service.clear_preview_cache)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(result=bool)
+    def open_logs_folder(self) -> bool:
+        """Open the application log directory in the OS file explorer."""
+        try:
+            abs_log_dir = os.path.abspath(LOG_DIR)
+            os.makedirs(abs_log_dir, exist_ok=True)
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                os.startfile(abs_log_dir)
+                return True
+            return bool(reveal_in_explorer(abs_log_dir))
+        except Exception as exc:
+            logger.warning(f"Failed to open logs folder: {exc}")
+            return False

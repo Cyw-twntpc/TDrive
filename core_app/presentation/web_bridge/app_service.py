@@ -1,5 +1,7 @@
 import logging
 import asyncio
+import os
+import platform
 import time
 from typing import Dict, Any, List, Callable, Optional
 
@@ -771,9 +773,17 @@ class TDriveService:
         return self._transfer_service.reorder_queued_tasks(ordered_task_ids)
 
     # --- Share Service ---
+    def has_active_share_operations(self) -> bool:
+        """Return True if any share create, preview, or import task is currently in flight."""
+        return bool(self._share_service and self._share_service.has_active_operations())
+
     async def create_share(self, items: List[Dict[str, Any]], progress_callback: Optional[Callable] = None) -> Dict[str, Any]:
         """Create an encrypted TDrive share package for the selected items."""
         return await self._share_service.create_share(items, progress_cb=progress_callback)
+
+    async def preview_share(self, share_link: str, progress_callback: Optional[Callable] = None) -> Dict[str, Any]:
+        """Inspect and summarize an encrypted TDrive share package before importing."""
+        return await self._share_service.preview_share(share_link, progress_cb=progress_callback)
 
     async def import_share(self, share_link: str, progress_callback: Optional[Callable] = None) -> Dict[str, Any]:
         """Import a TDrive share link into the receiver's drive."""
@@ -786,3 +796,79 @@ class TDriveService:
     async def delete_share(self, share_id: int) -> Dict[str, Any]:
         """Delete a share record and purge unreferenced messages from the relay channel."""
         return await self._share_service.delete_share(share_id)
+
+    # --- Diagnostics & Maintenance ---
+    def get_system_diagnostics(self) -> Dict[str, Any]:
+        """Collect sanitized runtime health, storage group, bot pool, and cache metrics."""
+        state = self._shared_state
+        client = getattr(state, "client", None)
+        is_connected = bool(client and hasattr(client, "is_connected") and client.is_connected())
+        pool = list(getattr(state, "clients_pool", None) or [])
+        bots_connected = sum(
+            1 for bot in pool
+            if bot and hasattr(bot, "is_connected") and bot.is_connected()
+        )
+        group_map = getattr(state, "group_id_map", None) or {}
+
+        preview_bytes = 0
+        if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "get_total_size"):
+            try:
+                preview_bytes = int(self._preview_cache.get_total_size() or 0)
+            except Exception as exc:
+                logger.warning(f"Failed to query preview cache size: {exc}")
+
+        thumb_bytes = 0
+        thumb_path = getattr(getattr(self, "thumb_manager", None), "db_path", None)
+        if thumb_path and os.path.exists(thumb_path):
+            try:
+                thumb_bytes = int(os.path.getsize(thumb_path))
+            except OSError as exc:
+                logger.warning(f"Failed to stat thumbnail cache db: {exc}")
+
+        return {
+            "success": True,
+            "connected": is_connected,
+            "relay_ready": bool(getattr(state, "relay_channel_id", None) and getattr(state, "relay_invite_hash", None)),
+            "storage_groups_count": len(group_map),
+            "active_group_index": int(getattr(state, "active_group_index", 1) or 1),
+            "group_msg_count": int(getattr(state, "current_group_msg_count", 0) or 0),
+            "max_group_messages": int(getattr(state, "max_group_messages", 995000) or 995000),
+            "worker_bots_total": len(pool),
+            "worker_bots_connected": bots_connected,
+            "has_pending_db_sync": bool(self._has_unsynced_db_changes() or self._has_unsynced_share_db_changes()),
+            "preview_cache_bytes": preview_bytes,
+            "thumb_cache_bytes": thumb_bytes,
+            "platform": f"{platform.system()} {platform.release()}".strip(),
+            "python_version": platform.python_version(),
+        }
+
+    async def force_cloud_sync(self) -> Dict[str, Any]:
+        """Immediately flush both main_db and share_db metadata snapshots to Telegram."""
+        state = self._shared_state
+        client = getattr(state, "client", None)
+        if not state or not client or not state.is_logged_in or not client.is_connected():
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+
+        synced_main = False
+        synced_share = False
+        try:
+            await self.metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+            synced_main = True
+            if getattr(self, "share_metadata_manager", None) and getattr(state, "relay_channel_id", None):
+                await self.share_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+                synced_share = True
+            return {"success": True, "synced_main": synced_main, "synced_share": synced_share}
+        except Exception as exc:
+            logger.error(f"Manual cloud sync failed: {exc}", exc_info=True)
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+    def clear_preview_cache(self) -> Dict[str, Any]:
+        """Purge decrypted/encrypted local preview caches on disk and in memory."""
+        cleared = {"cleared_entries": 0, "freed_bytes": 0}
+        if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "clear_all"):
+            cleared = self._preview_cache.clear_all()
+        if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
+            self.buffer.clear()
+        if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
+            self._file_service.clear_memory_caches()
+        return {"success": True, **cleared}

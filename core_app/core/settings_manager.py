@@ -17,7 +17,11 @@ class SettingsManager:
         "defaultDownloadPath": "",
         "useDefaultDownloadPath": False,
         "maxConcurrentTransfers": 3,
-        "autoDetectClipboardShare": True
+        "autoDetectClipboardShare": True,
+        "viewMode": "list",
+        "sortKey": "name",
+        "sortOrder": "asc",
+        "sidebarCollapsed": False
     }
 
     def __init__(self, settings_dir="file/user_data", settings_filename="settings.json"):

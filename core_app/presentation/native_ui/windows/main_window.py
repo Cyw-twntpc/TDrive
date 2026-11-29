@@ -7,7 +7,7 @@ from pathlib import Path
 if sys.platform == "win32":
     import ctypes.wintypes as wt
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWidgets import (
     QApplication,
@@ -356,14 +356,36 @@ class TDriveWebEngineView(QWebEngineView):
     """WebEngine view that intercepts OS local file drops with real host paths."""
 
     local_paths_dropped = Signal(list)
-    _DROP_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
+    local_drag_state_changed = Signal(bool)
+    _DROP_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.DragLeave, QEvent.Type.Drop)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._external_drag_active = False
+        self._drag_leave_timer = QTimer(self)
+        self._drag_leave_timer.setSingleShot(True)
+        self._drag_leave_timer.setInterval(60)
+        self._drag_leave_timer.timeout.connect(lambda: self._commit_external_drag_state(False))
         self.setAcceptDrops(True)
         self.installEventFilter(self)
         for child in self.children():
             child.installEventFilter(self)
+
+    def _commit_external_drag_state(self, active: bool) -> None:
+        if self._external_drag_active != active:
+            self._external_drag_active = active
+            self.local_drag_state_changed.emit(active)
+
+    def _set_external_drag_active(self, active: bool, immediate: bool = False) -> None:
+        """Update external OS drag state with leave-debounce across WebEngine child widgets."""
+        if active:
+            self._drag_leave_timer.stop()
+            self._commit_external_drag_state(True)
+        elif immediate:
+            self._drag_leave_timer.stop()
+            self._commit_external_drag_state(False)
+        elif self._external_drag_active:
+            self._drag_leave_timer.start()
 
     @staticmethod
     def extract_local_paths(mime_data) -> list[str]:
@@ -386,30 +408,44 @@ class TDriveWebEngineView(QWebEngineView):
             return False
         if watched is self or event_type not in self._DROP_EVENTS:
             return False
+        if event_type == QEvent.Type.DragLeave:
+            if self._external_drag_active:
+                self._set_external_drag_active(False)
+            return False
         mime_data = event.mimeData() if hasattr(event, "mimeData") else None
         paths = self.extract_local_paths(mime_data)
         if paths:
             event.acceptProposedAction()
             if event_type == QEvent.Type.Drop:
+                self._set_external_drag_active(False, immediate=True)
                 self.local_paths_dropped.emit(paths)
+            else:
+                self._set_external_drag_active(True)
             return True
         return super().eventFilter(watched, event)
 
     def dragEnterEvent(self, event) -> None:
         if self.extract_local_paths(event.mimeData()):
+            self._set_external_drag_active(True)
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:
         if self.extract_local_paths(event.mimeData()):
+            self._set_external_drag_active(True)
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
+    def dragLeaveEvent(self, event) -> None:
+        self._set_external_drag_active(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event) -> None:
         paths = self.extract_local_paths(event.mimeData())
         if paths:
+            self._set_external_drag_active(False, immediate=True)
             event.acceptProposedAction()
             self.local_paths_dropped.emit(paths)
             return
@@ -469,6 +505,7 @@ class MainWindow(QMainWindow):
         self.web_view = TDriveWebEngineView()
         self.web_view.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.web_view.local_paths_dropped.connect(self.bridge.emit_external_paths_dropped)
+        self.web_view.local_drag_state_changed.connect(self.bridge.emit_external_drag_state)
         self.web_view.page().profile().clearHttpCache()
         self.web_view.page().setWebChannel(self.channel)
         self.web_view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
@@ -805,7 +842,14 @@ class MainWindow(QMainWindow):
             return
 
         transfer_service = getattr(self.tdrive_service, "_transfer_service", None)
-        if transfer_service and hasattr(transfer_service, "has_active_transfers") and transfer_service.has_active_transfers():
+        has_active_transfers = bool(
+            transfer_service and hasattr(transfer_service, "has_active_transfers") and transfer_service.has_active_transfers()
+        )
+        has_active_shares = bool(
+            hasattr(self.tdrive_service, "has_active_share_operations")
+            and self.tdrive_service.has_active_share_operations()
+        )
+        if has_active_transfers or has_active_shares:
             reply = QMessageBox.question(
                 self,
                 get_localized_text("native.exit_confirm_title", "確認離開 TDrive"),
