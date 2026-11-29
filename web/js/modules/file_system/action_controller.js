@@ -15,6 +15,13 @@ const ActionController = {
         ActionController._uiManager = dependencies.uiManager;
     },
 
+    _notify(type, message, options = {}) {
+        if (typeof ToastManager !== 'undefined' && typeof ToastManager.show === 'function') {
+            return ToastManager.show(message, { ...options, type });
+        }
+        return null;
+    },
+
     async handleMove() {
         if (ActionController._appState.selectedItems.length === 0) {
             return await ActionController._uiModals.showAlert(window.t('dialog.alert_title'), window.t('dialog.select_move_item'), 'btn-primary');
@@ -94,6 +101,7 @@ const ActionController = {
             const result = await ActionController._apiService.moveItems(items, targetFolderId);
             if (result.success) {
                 await ActionController._refreshAllCallback();
+                ActionController._notify('success', window.t('ux.toast_moved').replace('{count}', String(items.length)));
             } else {
                 ActionController._uiManager.handleBackendError(result);
             }
@@ -129,6 +137,7 @@ const ActionController = {
                     const result = await ActionController._apiService.renameItem(id, newName, type);
                     if (result.success) {
                         await ActionController._refreshAllCallback();
+                        ActionController._notify('success', window.t('ux.toast_renamed'));
                         return { success: true };
                     } else {
                         return { success: false, error_code: result.error_code };
@@ -157,6 +166,29 @@ const ActionController = {
             const result = await ActionController._apiService.deleteItems(itemsToDelete);
             if (result.success) {
                 await ActionController._refreshAllCallback();
+                const undoItems = itemsToDelete.map(entry => ({ ...entry }));
+                ActionController._notify(
+                    'success',
+                    window.t('ux.toast_moved_to_trash').replace('{count}', String(undoItems.length)),
+                    {
+                        duration: 5500,
+                        actionLabel: window.t('ux.btn_undo'),
+                        onAction: async () => {
+                            try {
+                                const restoreRes = await ActionController._apiService.restoreItems(undoItems);
+                                if (restoreRes && restoreRes.success) {
+                                    await ActionController._refreshAllCallback();
+                                    ActionController._notify('info', window.t('ux.toast_restored'));
+                                } else {
+                                    ActionController._uiManager.handleBackendError(restoreRes);
+                                }
+                            } catch (err) {
+                                console.error('Undo delete failed:', err);
+                                ActionController._uiManager.handleBackendError({ message: window.t('dialog.restore_failed') });
+                            }
+                        },
+                    }
+                );
             } else {
                 ActionController._uiManager.handleBackendError(result);
             }
@@ -182,6 +214,7 @@ const ActionController = {
                     const result = await ActionController._apiService.createFolder(ActionController._appState.currentFolderId, newFolderName);
                     if (result.success) {
                         await ActionController._refreshAllCallback();
+                        ActionController._notify('success', window.t('ux.toast_folder_created').replace('{name}', newFolderName));
                         return { success: true };
                     } else {
                         return { success: false, error_code: result.error_code };
@@ -251,12 +284,16 @@ const ActionController = {
         }
 
         if (duplicateCount > 0) {
-            ActionController._uiModals.showAlert(window.t('dialog.alert_title'), window.t('dialog.dl_duplicate_skip').replace('{count}', duplicateCount), 'btn-secondary');
+            const dupMsg = window.t('dialog.dl_duplicate_skip').replace('{count}', duplicateCount);
+            if (!ActionController._notify('warning', dupMsg, { duration: 2400 })) {
+                ActionController._uiModals.showAlert(window.t('dialog.alert_title'), dupMsg, 'btn-secondary');
+            }
         }
 
         if (itemsToDownload.length > 0) {
             itemsToDownload.forEach(item => TransferModel.addDownload(item));
             ActionController._apiService.downloadItems(itemsToDownload, destinationDir);
+            ActionController._notify('info', window.t('ux.toast_download_queued').replace('{count}', String(itemsToDownload.length)));
         }
     },
 
@@ -312,6 +349,7 @@ const ActionController = {
 
             const parentId = ActionController._appState.currentFolderId;
             const filesToUpload = [];
+            const duplicateNames = [];
 
             localPaths.forEach(path => {
                 const fileName = path.split(/[\\/]/).pop();
@@ -319,7 +357,7 @@ const ActionController = {
                     ActionController._appState.currentFolderContents.folders.some(f => f.name === fileName);
 
                 if (isDuplicate) {
-                    ActionController._uiModals.showAlert(window.t('dialog.ul_failed'), window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(fileName)));
+                    duplicateNames.push(fileName);
                     return;
                 }
 
@@ -334,8 +372,23 @@ const ActionController = {
                 filesToUpload.push(fileToUploadData);
             });
 
+            if (duplicateNames.length > 0) {
+                const previewNames = duplicateNames.slice(0, 3).join(', ');
+                const suffix = duplicateNames.length > 3 ? ` (+${duplicateNames.length - 3})` : '';
+                const dupToastMsg = window.t('ux.toast_upload_duplicates_skipped')
+                    .replace('{count}', String(duplicateNames.length))
+                    .replace('{names}', `${previewNames}${suffix}`);
+                if (!ActionController._notify('warning', dupToastMsg, { duration: 2400 })) {
+                    ActionController._uiModals.showAlert(
+                        window.t('dialog.ul_failed'),
+                        window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(duplicateNames[0]))
+                    );
+                }
+            }
+
             if (filesToUpload.length > 0) {
                 ActionController._apiService.uploadFiles(parentId, filesToUpload.map(f => ({ local_path: f.localPath, task_id: f.task_id })));
+                ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', String(filesToUpload.length)));
             }
         } finally {
             UIManager.toggleModal('blocking-overlay', false);
@@ -358,7 +411,10 @@ const ActionController = {
                 ActionController._appState.currentFolderContents.folders.some(f => f.name === folderName);
 
             if (isDuplicate) {
-                ActionController._uiModals.showAlert(window.t('dialog.ul_failed'), window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(folderName)));
+                const dupMsg = window.t('dialog.file_exists').replace('{name}', folderName);
+                if (!ActionController._notify('warning', dupMsg)) {
+                    ActionController._uiModals.showAlert(window.t('dialog.ul_failed'), window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(folderName)));
+                }
                 return;
             }
 
@@ -373,6 +429,7 @@ const ActionController = {
             });
 
             ActionController._apiService.uploadFolder(parentId, folderPath, taskId);
+            ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', '1'));
 
         } finally {
             UIManager.toggleModal('blocking-overlay', false);
@@ -380,6 +437,7 @@ const ActionController = {
     },
 
     handleSearch(term) {
+        document.getElementById('search-clear-btn')?.classList.toggle('hidden', !term || term.trim() === '');
         if (!term || term.trim() === '') {
             ActionController.exitSearchMode();
             ActionController._navigateToCallback(ActionController._appState.currentFolderId);
@@ -419,7 +477,9 @@ const ActionController = {
     exitSearchMode() {
         ActionController._appState.isSearching = false;
         ActionController._appState.searchTerm = '';
-        document.querySelector('.search-bar input').value = '';
+        const input = document.querySelector('.search-bar input');
+        if (input) input.value = '';
+        document.getElementById('search-clear-btn')?.classList.add('hidden');
     },
 
     async handleLogout() {

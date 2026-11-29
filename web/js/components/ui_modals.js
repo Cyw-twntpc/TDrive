@@ -16,35 +16,56 @@ const UIModals = {
             modal.querySelector('#confirm-title').textContent = title;
             modal.querySelector('#confirm-message').innerHTML = message;
             const okBtn = modal.querySelector('#confirm-ok-btn');
+            const cancelBtn = modal.querySelector('#confirm-cancel-btn');
+            const closeBtn = modal.querySelector('#confirm-close-btn');
             okBtn.className = `btn ${okClass}`;
 
             const onOk = () => { cleanup(); resolve(true); };
             const onClose = () => { cleanup(); resolve(false); };
+            const onKeyDown = (e) => {
+                if (e.repeat) return;
+                if (modal.classList.contains('hidden')) {
+                    cleanup();
+                    return;
+                }
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onClose();
+                } else if (e.key === 'Enter' && document.activeElement !== cancelBtn && document.activeElement !== closeBtn) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOk();
+                }
+            };
             
             // Removes event listeners to prevent memory leaks.
             const cleanup = () => {
                 UIManager.toggleModal(modalId, false);
                 okBtn.removeEventListener('click', onOk);
-                modal.querySelector('#confirm-cancel-btn').removeEventListener('click', onClose);
-                modal.querySelector('#confirm-close-btn').removeEventListener('click', onClose);
+                cancelBtn.removeEventListener('click', onClose);
+                closeBtn.removeEventListener('click', onClose);
+                document.removeEventListener('keydown', onKeyDown, true);
             };
 
             okBtn.addEventListener('click', onOk);
-            modal.querySelector('#confirm-cancel-btn').addEventListener('click', onClose);
-            modal.querySelector('#confirm-close-btn').addEventListener('click', onClose);
+            cancelBtn.addEventListener('click', onClose);
+            closeBtn.addEventListener('click', onClose);
+            document.addEventListener('keydown', onKeyDown, true);
             
             UIManager.toggleModal(modalId, true);
         });
     },
     
     /**
-     * Shows an alert dialog with a single OK button.
+     * Shows an alert dialog with a single OK button and optional extra action button.
      * @param {string} title - The title of the modal.
      * @param {string} message - The message content (can be HTML).
      * @param {string} [okClass='btn-primary'] - The CSS class for the OK button.
+     * @param {Object|null} [extraAction=null] - Optional extra footer button ({ label, icon, className, onClick }).
      * @returns {Promise<boolean>} A promise that resolves to true when the dialog is closed.
      */
-    showAlert(title, message, okClass = 'btn-primary') {
+    showAlert(title, message, okClass = 'btn-primary', extraAction = null) {
         return new Promise(resolve => {
             const modalId = 'alert-modal';
             const modal = document.getElementById(modalId);
@@ -53,18 +74,59 @@ const UIModals = {
             titleEl.textContent = title;
             modal.querySelector('#alert-message').innerHTML = message;
             const okBtn = modal.querySelector('#alert-ok-btn');
+            const closeBtn = modal.querySelector('#alert-close-btn');
+            const footerEl = modal.querySelector('.modal-footer');
             okBtn.className = `btn ${okClass}`;
 
+            const oldExtraBtn = footerEl?.querySelector('#alert-extra-btn');
+            if (oldExtraBtn) oldExtraBtn.remove();
+
+            let extraBtn = null;
+            if (extraAction && typeof extraAction.onClick === 'function' && footerEl) {
+                extraBtn = document.createElement('button');
+                extraBtn.id = 'alert-extra-btn';
+                extraBtn.type = 'button';
+                extraBtn.className = `btn ${extraAction.className || 'btn-secondary'}`;
+                const iconHtml = extraAction.icon ? `<i class="fas ${extraAction.icon}"></i> ` : '';
+                extraBtn.innerHTML = `${iconHtml}<span>${UIManager.escapeHtml(extraAction.label || '')}</span>`;
+                footerEl.insertBefore(extraBtn, okBtn);
+            }
+
             const onOk = () => { cleanup(); resolve(true); };
+            const onExtra = () => {
+                cleanup();
+                try {
+                    extraAction.onClick();
+                } catch (err) {
+                    console.error('Alert extra action failed:', err);
+                }
+                resolve(true);
+            };
+            const onKeyDown = (e) => {
+                if (e.repeat) return;
+                if (modal.classList.contains('hidden')) {
+                    cleanup();
+                    return;
+                }
+                if (e.key === 'Escape' || e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOk();
+                }
+            };
             
             const cleanup = () => {
                 UIManager.toggleModal(modalId, false);
                 okBtn.removeEventListener('click', onOk);
-                modal.querySelector('#alert-close-btn').removeEventListener('click', onOk);
+                closeBtn.removeEventListener('click', onOk);
+                if (extraBtn) extraBtn.remove();
+                document.removeEventListener('keydown', onKeyDown, true);
             };
 
             okBtn.addEventListener('click', onOk);
-            modal.querySelector('#alert-close-btn').addEventListener('click', onOk);
+            closeBtn.addEventListener('click', onOk);
+            if (extraBtn) extraBtn.addEventListener('click', onExtra);
+            document.addEventListener('keydown', onKeyDown, true);
             
             UIManager.toggleModal(modalId, true);
         });
@@ -151,9 +213,21 @@ const UIModals = {
             const onClose = () => { cleanup(); resolve(null); };
             const onKeyPress = (e) => { 
                 if (e.key === 'Enter') onOk(); 
+                else if (e.key === 'Escape') { e.preventDefault(); onClose(); }
                 // Clear error on any typing
                 errorEl.classList.add('hidden');
                 input.classList.remove('input-error');
+            };
+            const onDocKeyDown = (e) => {
+                if (modal.classList.contains('hidden')) {
+                    cleanup();
+                    return;
+                }
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onClose();
+                }
             };
 
             const cleanup = () => {
@@ -162,12 +236,14 @@ const UIModals = {
                 okBtn.removeEventListener('click', onOk);
                 modal.querySelector('#prompt-cancel-btn').removeEventListener('click', onClose);
                 modal.querySelector('#prompt-close-btn').removeEventListener('click', onClose);
+                document.removeEventListener('keydown', onDocKeyDown, true);
             };
 
             input.addEventListener('keydown', onKeyPress);
             okBtn.addEventListener('click', onOk);
             modal.querySelector('#prompt-cancel-btn').addEventListener('click', onClose);
             modal.querySelector('#prompt-close-btn').addEventListener('click', onClose);
+            document.addEventListener('keydown', onDocKeyDown, true);
 
             UIManager.toggleModal(modalId, true);
             input.focus();

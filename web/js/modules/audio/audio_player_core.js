@@ -145,6 +145,7 @@ const AudioPlayerHandler = {
 
     _bindStageAndIdleEvents() {
         document.getElementById('audio-mini-expand-bar-btn')?.addEventListener('click', () => AudioPlayerHandler.setMode('bar'));
+        document.getElementById('audio-floating-resume')?.addEventListener('click', () => AudioPlayerHandler.setMode('bar'));
         document.getElementById('audio-mini-expand-window-btn')?.addEventListener('click', () => AudioPlayerHandler.setMode('window'));
         document.getElementById('audio-bar-open-window-btn')?.addEventListener('click', () => AudioPlayerHandler.setMode('window'));
         document.getElementById('audio-window-to-bar-btn')?.addEventListener('click', () => AudioPlayerHandler.setMode('bar'));
@@ -167,7 +168,7 @@ const AudioPlayerHandler = {
             if (AudioPlayerHandler._mode !== 'bar') return;
             const target = e.target;
             if (target && typeof target.closest === 'function') {
-                if (target.closest('#audio-studio') || target.closest('.modal-overlay:not(.hidden)')) {
+                if (target.closest('#audio-studio') || target.closest('#audio-mini-pill') || target.closest('.modal-overlay:not(.hidden)')) {
                     return;
                 }
             }
@@ -351,7 +352,7 @@ const AudioPlayerHandler = {
         }, AudioPlayerHandler.BAR_IDLE_TIMEOUT_MS);
     },
 
-    /** Hide mini indicator on non-Files views whenever no active track or queue exists. */
+    /** Hide floating stage container on non-Files views or when sidebar card handles mini mode. */
     updateVisibilityForPage(pageId = null) {
         const studioEl = document.getElementById('audio-studio');
         if (!studioEl) return;
@@ -359,6 +360,13 @@ const AudioPlayerHandler = {
         const hasQueue = AudioPlayerHandler._queue.length > 0 || Boolean(AudioPlayerHandler._currentTrack);
         const shouldHideMini = AudioPlayerHandler._mode === 'mini' && !hasQueue && currentPage !== 'files';
         studioEl.classList.toggle('page-hidden', shouldHideMini);
+
+        const sidebarCollapsed = document.getElementById('context-sidebar')?.classList.contains('collapsed')
+            || document.getElementById('context-sidebar')?.classList.contains('hidden');
+        const showFloatingResume = AudioPlayerHandler._mode === 'mini'
+            && hasQueue
+            && (currentPage !== 'files' || Boolean(sidebarCollapsed));
+        studioEl.classList.toggle('has-floating-resume', showFloatingResume);
     },
 
     /** Switch the single #audio-studio container between 'mini', 'bar', and 'window'. */
@@ -367,8 +375,10 @@ const AudioPlayerHandler = {
         AudioPlayerHandler._mode = validMode;
 
         const studioEl = document.getElementById('audio-studio');
+        const miniPillEl = document.getElementById('audio-mini-pill');
         const backdropEl = document.getElementById('audio-studio-backdrop');
         if (studioEl) studioEl.setAttribute('data-mode', validMode);
+        if (miniPillEl) miniPillEl.classList.toggle('is-active-stage', validMode !== 'mini');
         if (document.body) document.body.dataset.audioMode = validMode;
         if (backdropEl) backdropEl.classList.toggle('hidden', validMode !== 'window');
 
@@ -602,18 +612,52 @@ const AudioPlayerHandler = {
         }
     },
 
+    _renderMiniSubtitle() {
+        const miniSub = document.getElementById('audio-mini-subtitle');
+        if (!miniSub) return;
+        const track = AudioPlayerHandler._currentTrack;
+        if (!track) {
+            miniSub.textContent = AudioPlayerHandler._t('music.sidebar_subtitle_idle', 'Cloud tracks & playlists');
+            return;
+        }
+        const isPlaying = AudioPlayerHandler._playbackState === 'playing';
+        const isBuffering = AudioPlayerHandler._playbackState === 'buffering';
+        const isError = AudioPlayerHandler._playbackState === 'error';
+        let statusLabel = isPlaying
+            ? AudioPlayerHandler._t('music.sidebar_subtitle_playing', 'Playing')
+            : AudioPlayerHandler._t('music.sidebar_subtitle_paused', 'Paused');
+        if (isError) statusLabel = AudioPlayerHandler._t('music.status_error', 'Playback failed');
+        else if (isBuffering) statusLabel = AudioPlayerHandler._t('music.status_buffering', 'Buffering…');
+
+        if (AudioPlayerHandler._durationMs > 0) {
+            const cur = AudioPlayerHandler.formatTime(AudioPlayerHandler._currentMs);
+            const tot = AudioPlayerHandler.formatTime(AudioPlayerHandler._durationMs);
+            miniSub.textContent = `${cur} / ${tot}`;
+        } else {
+            miniSub.textContent = statusLabel;
+        }
+    },
+
     _renderProgressOnly() {
         const curEl = document.getElementById('audio-time-current');
         const totEl = document.getElementById('audio-time-total');
         const seekSlider = document.getElementById('audio-seek-slider');
+        const miniFill = document.getElementById('audio-mini-progress-fill');
         if (curEl) curEl.textContent = AudioPlayerHandler.formatTime(AudioPlayerHandler._currentMs);
         if (totEl) totEl.textContent = AudioPlayerHandler.formatTime(AudioPlayerHandler._durationMs);
+        const progressRatio = AudioPlayerHandler._durationMs > 0
+            ? Math.max(0, Math.min(1, AudioPlayerHandler._currentMs / AudioPlayerHandler._durationMs))
+            : 0;
+        if (miniFill) {
+            miniFill.style.transform = `scaleX(${AudioPlayerHandler._currentTrack ? progressRatio : 0})`;
+        }
         if (seekSlider && !AudioPlayerHandler._isSeeking) {
-            const ratio = AudioPlayerHandler._durationMs > 0
-                ? Math.min(1000, Math.round((AudioPlayerHandler._currentMs / AudioPlayerHandler._durationMs) * 1000))
-                : 0;
+            const ratio = Math.min(1000, Math.round(progressRatio * 1000));
             seekSlider.value = String(ratio);
             seekSlider.style.setProperty('--fill-pct', `${(ratio / 10).toFixed(1)}%`);
+        }
+        if (AudioPlayerHandler._currentTrack) {
+            AudioPlayerHandler._renderMiniSubtitle();
         }
     },
 
@@ -667,27 +711,33 @@ const AudioPlayerHandler = {
 
     _renderTransportUI() {
         const studioEl = document.getElementById('audio-studio');
+        const miniPillEl = document.getElementById('audio-mini-pill');
         const isPlaying = AudioPlayerHandler._playbackState === 'playing';
         const isBuffering = AudioPlayerHandler._playbackState === 'buffering';
         const isError = AudioPlayerHandler._playbackState === 'error';
-        if (studioEl) {
-            studioEl.classList.toggle('is-playing', isPlaying);
-            studioEl.classList.toggle('is-buffering', isBuffering);
-            studioEl.classList.toggle('is-error', isError);
-            studioEl.classList.toggle('has-track', Boolean(AudioPlayerHandler._currentTrack));
-        }
+        const hasTrack = Boolean(AudioPlayerHandler._currentTrack);
+        [studioEl, miniPillEl].forEach((el) => {
+            if (!el) return;
+            el.classList.toggle('is-playing', isPlaying);
+            el.classList.toggle('is-buffering', isBuffering);
+            el.classList.toggle('is-error', isError);
+            el.classList.toggle('has-track', hasTrack);
+        });
 
         const track = AudioPlayerHandler._currentTrack;
         const miniTitle = document.getElementById('audio-mini-title');
         const barTitle = document.getElementById('audio-bar-title');
+        const resumeTitle = document.getElementById('audio-floating-resume-title');
         const barSub = document.getElementById('audio-bar-subtitle');
         if (track) {
-            [miniTitle, barTitle].forEach((el) => {
+            [miniTitle, barTitle, resumeTitle].forEach((el) => {
                 if (!el) return;
                 el.textContent = track.name;
-                el.setAttribute('data-tooltip', track.name);
-                el.setAttribute('data-tooltip-truncated', 'true');
-                el.removeAttribute('title');
+                if (el !== resumeTitle) {
+                    el.setAttribute('data-tooltip', track.name);
+                    el.setAttribute('data-tooltip-truncated', 'true');
+                    el.removeAttribute('title');
+                }
             });
             if (barSub) {
                 const ext = track.name.includes('.') ? track.name.split('.').pop().toUpperCase() : 'AUDIO';
@@ -703,6 +753,9 @@ const AudioPlayerHandler = {
                 miniTitle.removeAttribute('data-tooltip');
                 miniTitle.removeAttribute('title');
             }
+            if (resumeTitle) {
+                resumeTitle.textContent = AudioPlayerHandler._t('music.library_title', 'Music Library');
+            }
             if (barTitle) {
                 barTitle.textContent = AudioPlayerHandler._t('music.no_track_playing', 'No track selected');
                 barTitle.removeAttribute('data-tooltip');
@@ -713,10 +766,17 @@ const AudioPlayerHandler = {
 
         const playIconClass = isBuffering ? 'fas fa-spinner fa-spin' : (isPlaying ? 'fas fa-pause' : 'fas fa-play');
         const miniPlayIcon = document.querySelector('#audio-mini-play-btn i');
+        const miniPlayLabel = document.getElementById('audio-mini-play-label');
         const barPlayIcon = document.querySelector('#audio-play-pause-btn i');
         if (miniPlayIcon) miniPlayIcon.className = isPlaying ? 'fas fa-pause' : 'fas fa-play';
+        if (miniPlayLabel) {
+            miniPlayLabel.textContent = isPlaying
+                ? AudioPlayerHandler._t('music.btn_pause_short', 'Pause')
+                : AudioPlayerHandler._t('music.btn_play_short', 'Play');
+        }
         if (barPlayIcon) barPlayIcon.className = playIconClass;
 
+        AudioPlayerHandler._renderMiniSubtitle();
         AudioPlayerHandler._renderLoopButton();
         AudioPlayerHandler._renderProgressOnly();
         AudioPlayerHandler._renderVolumeUI();

@@ -10,6 +10,7 @@ const FileListHandler = {
         };
         FileListHandler.setupSelection(document.getElementById('file-list-container'), wrappedOnUpdateSelection);
         FileListHandler.setupFloatingToolbar();
+        FileListHandler.setupContextMenu();
     },
 
     setupFloatingToolbar() {
@@ -96,6 +97,10 @@ const FileListHandler = {
                     AppState.currentSort.key = sortKey;
                     AppState.currentSort.order = 'asc';
                 }
+                if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.savePreference === 'function') {
+                    SettingsHandler.savePreference('sortKey', AppState.currentSort.key);
+                    SettingsHandler.savePreference('sortOrder', AppState.currentSort.order);
+                }
                 onSort();
             });
         });
@@ -132,16 +137,79 @@ const FileListHandler = {
         });
     },
 
+    _getSelectableEntries(appState = AppState) {
+        const rendered = Array.isArray(FileListView?._renderState?.list) && FileListView._renderState.list.length > 0
+            ? FileListView._renderState.list
+            : [
+                ...(appState.currentFolderContents?.folders || []).map(item => ({ item, isFolder: true })),
+                ...(appState.currentFolderContents?.files || []).map(item => ({ item, isFolder: false })),
+            ];
+        return rendered
+            .filter(({ item, isFolder }) => item && !item.isUploading && !(isFolder && UIManager.isSharedRoot(item)))
+            .map(({ item, isFolder }) => ({ ...item, type: isFolder ? 'folder' : 'file' }));
+    },
+
+    _syncSelectionDom(appState = AppState) {
+        const selectedKeys = new Set(appState.selectedItems.map(i => `${i.type}:${i.id}`));
+        document.querySelectorAll('.file-item').forEach(el => {
+            const key = `${el.dataset.type}:${el.dataset.id}`;
+            el.classList.toggle('selected', selectedKeys.has(key));
+        });
+        FileListView.updateToolbarState(appState);
+    },
+
+    selectAll(appState = AppState) {
+        const allSelectable = FileListHandler._getSelectableEntries(appState);
+        appState.selectedItems.length = 0;
+        appState.selectedItems.push(...allSelectable);
+        if (allSelectable.length > 0) {
+            const first = allSelectable[0];
+            appState.lastSelectedAnchorKey = `${first.type}:${first.id}`;
+        }
+        FileListHandler._syncSelectionDom(appState);
+    },
+
+    clearSelection(appState = AppState) {
+        appState.selectedItems.length = 0;
+        appState.lastSelectedAnchorKey = null;
+        FileListHandler._syncSelectionDom(appState);
+    },
+
     _addSelectionListener(element, item, type, AppState) {
         if (element.classList.contains('is-shared-root') || (type === 'folder' && UIManager.isSharedRoot(item))) return;
         element.addEventListener('click', (e) => {
             if (e.detail !== 1 || element.classList.contains('is-uploading')) return;
 
             const itemWithType = { ...item, type: type };
+            const clickedKey = `${type}:${itemWithType.id}`;
             const findIndex = () => AppState.selectedItems.findIndex(i => i.id === itemWithType.id && i.type === itemWithType.type);
             let itemIndex = findIndex();
 
-            if (e.ctrlKey) { // Ctrl+click to toggle selection
+            if (e.shiftKey && AppState.lastSelectedAnchorKey) {
+                const ordered = FileListHandler._getSelectableEntries(AppState);
+                const anchorIdx = ordered.findIndex(entry => `${entry.type}:${entry.id}` === AppState.lastSelectedAnchorKey);
+                const targetIdx = ordered.findIndex(entry => `${entry.type}:${entry.id}` === clickedKey);
+                if (anchorIdx !== -1 && targetIdx !== -1) {
+                    const start = Math.min(anchorIdx, targetIdx);
+                    const end = Math.max(anchorIdx, targetIdx);
+                    const slice = ordered.slice(start, end + 1);
+                    if (e.ctrlKey || e.metaKey) {
+                        const existingKeys = new Set(AppState.selectedItems.map(i => `${i.type}:${i.id}`));
+                        slice.forEach(entry => {
+                            if (!existingKeys.has(`${entry.type}:${entry.id}`)) {
+                                AppState.selectedItems.push(entry);
+                            }
+                        });
+                    } else {
+                        AppState.selectedItems.length = 0;
+                        AppState.selectedItems.push(...slice);
+                    }
+                    FileListHandler._syncSelectionDom(AppState);
+                    return;
+                }
+            }
+
+            if (e.ctrlKey || e.metaKey) { // Ctrl/Cmd+click to toggle selection
                 if (itemIndex > -1) {
                     element.classList.remove('selected');
                     AppState.selectedItems.splice(itemIndex, 1);
@@ -149,16 +217,145 @@ const FileListHandler = {
                     element.classList.add('selected');
                     AppState.selectedItems.push(itemWithType);
                 }
+                AppState.lastSelectedAnchorKey = clickedKey;
             } else { // Single click to select one item
-                if (AppState.selectedItems.length === 1 && itemIndex === 0) return;
+                if (AppState.selectedItems.length === 1 && itemIndex === 0) {
+                    AppState.lastSelectedAnchorKey = clickedKey;
+                    return;
+                }
 
                 document.querySelectorAll('.file-item.selected').forEach(el => el.classList.remove('selected'));
                 AppState.selectedItems.length = 0; 
                 element.classList.add('selected');
                 AppState.selectedItems.push(itemWithType);
+                AppState.lastSelectedAnchorKey = clickedKey;
             }
             FileListView.updateToolbarState(AppState);
         });
+    },
+
+    setupContextMenu() {
+        const container = document.getElementById('file-list-container');
+        if (!container || container.dataset.contextMenuBound === '1') return;
+        container.dataset.contextMenuBound = '1';
+
+        container.addEventListener('contextmenu', (e) => {
+            if (typeof ContextMenuManager === 'undefined') return;
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (e.target.closest('.file-list-header')) {
+                ContextMenuManager.hide();
+                return;
+            }
+
+            const itemEl = e.target.closest('.file-item');
+            const isSharedZone = UIManager.isInsideSharedZone(AppState.currentFolderId, AppState.folderMap);
+
+            if (itemEl) {
+                if (itemEl.classList.contains('is-uploading')) return;
+                const itemId = Number(itemEl.dataset.id);
+                const itemType = itemEl.dataset.type;
+                const sourceList = itemType === 'folder'
+                    ? (AppState.currentFolderContents?.folders || [])
+                    : (AppState.currentFolderContents?.files || []);
+                const itemData = sourceList.find(i => Number(i.id) === itemId);
+                if (!itemData) return;
+
+                if (itemType === 'folder' && UIManager.isSharedRoot(itemData)) {
+                    ContextMenuManager.show(e.clientX, e.clientY, [
+                        { id: 'open', label: window.t('ux.ctx_open'), icon: 'fas fa-folder-open', onClick: () => window.navigateTo?.(itemData.id) },
+                        { id: 'details', label: window.t('menu.details'), icon: 'fas fa-info-circle', onClick: () => {
+                            AppState.selectedItems = [{ ...itemData, type: 'folder' }];
+                            ActionController.handleDetails();
+                        } },
+                    ]);
+                    return;
+                }
+
+                const alreadySelected = AppState.selectedItems.some(i => Number(i.id) === itemId && i.type === itemType);
+                if (!alreadySelected) {
+                    AppState.selectedItems.length = 0;
+                    AppState.selectedItems.push({ ...itemData, type: itemType });
+                    AppState.lastSelectedAnchorKey = `${itemType}:${itemId}`;
+                    FileListHandler._syncSelectionDom(AppState);
+                }
+
+                ContextMenuManager.show(e.clientX, e.clientY, FileListHandler._buildItemContextMenu(itemData, itemType, isSharedZone));
+                return;
+            }
+
+            ContextMenuManager.show(e.clientX, e.clientY, FileListHandler._buildCanvasContextMenu(isSharedZone));
+        });
+    },
+
+    _buildItemContextMenu(itemData, itemType, isSharedZone) {
+        const selected = AppState.selectedItems;
+        const single = selected.length === 1;
+        const hasAudio = !isSharedZone && selected.some(i => i.type === 'file' && FileListView.isAudioFile(i.name));
+        const parentShared = isSharedZone || UIManager.isInsideSharedZone(itemData.parent_id ?? AppState.currentFolderId, AppState.folderMap);
+        const menu = [];
+
+        if (single) {
+            const isFolder = itemType === 'folder';
+            const openLabel = isFolder ? window.t('ux.ctx_open') : window.t('ux.ctx_preview');
+            menu.push({
+                id: 'open',
+                label: openLabel,
+                icon: isFolder ? 'fas fa-folder-open' : 'fas fa-eye',
+                shortcut: 'Enter',
+                onClick: () => {
+                    const el = document.querySelector(`.file-item[data-id="${itemData.id}"][data-type="${itemType}"]`);
+                    if (isFolder) window.navigateTo?.(itemData.id);
+                    else el?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+                },
+            });
+        }
+
+        menu.push({ id: 'download', label: window.t('menu.download'), icon: 'fas fa-download', onClick: () => ActionController.handleDownload() });
+        if (!parentShared) {
+            menu.push({
+                id: 'share',
+                label: window.t('menu.share'),
+                icon: 'fas fa-share-alt',
+                onClick: () => ShareController?.handleCreateShare?.(),
+            });
+        }
+        if (hasAudio) {
+            menu.push({
+                id: 'add-playlist',
+                label: window.t('music.add_to_playlist'),
+                icon: 'fas fa-list-ul',
+                onClick: () => {
+                    const audioItems = selected.filter(i => i.type === 'file' && FileListView.isAudioFile(i.name));
+                    if (audioItems.length > 0) {
+                        AudioPlayerHandler?.openPlaylistPicker?.(audioItems.map(i => i.id), audioItems.map(i => i.name));
+                    }
+                },
+            });
+        }
+
+        menu.push({ type: 'divider' });
+        menu.push({ id: 'move', label: window.t('menu.move'), icon: 'fas fa-arrow-right-to-bracket', onClick: () => ActionController.handleMove() });
+        if (single && !parentShared) {
+            menu.push({ id: 'rename', label: window.t('menu.rename'), icon: 'fas fa-pencil-alt', shortcut: 'F2', onClick: () => ActionController.handleRename(selected[0]) });
+        }
+        menu.push({ id: 'details', label: window.t('menu.details'), icon: 'fas fa-info-circle', onClick: () => ActionController.handleDetails() });
+        menu.push({ type: 'divider' });
+        menu.push({ id: 'trash', label: window.t('menu.move_to_trash'), icon: 'fas fa-trash', danger: true, shortcut: 'Del', onClick: () => ActionController.handleDelete() });
+        return menu;
+    },
+
+    _buildCanvasContextMenu(isSharedZone) {
+        return [
+            { id: 'new-folder', label: window.t('ux.ctx_new_folder'), icon: 'fas fa-folder-plus', disabled: isSharedZone, onClick: () => ActionController.handleNewFolder() },
+            { id: 'upload-file', label: window.t('ux.ctx_upload_file'), icon: 'fas fa-file-upload', disabled: isSharedZone, onClick: () => ActionController.handleFileUpload() },
+            { id: 'upload-folder', label: window.t('ux.ctx_upload_folder'), icon: 'fas fa-folder-open', disabled: isSharedZone, onClick: () => ActionController.handleFolderUpload() },
+            { id: 'import-share', label: window.t('ux.ctx_import_share'), icon: 'fas fa-link', onClick: () => ShareController?.openImportModal?.() },
+            { type: 'divider' },
+            { id: 'toggle-view', label: window.t('ux.ctx_toggle_view'), icon: 'fas fa-th-large', onClick: () => document.getElementById('view-toggle-btn')?.click() },
+            { id: 'refresh', label: window.t('ux.ctx_refresh'), icon: 'fas fa-sync-alt', onClick: () => ActionController._refreshAllCallback?.() },
+        ];
     },
 
     setupSelection(containerEl, onUpdate) {

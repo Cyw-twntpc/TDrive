@@ -3,6 +3,22 @@
  * saving, and application of user preferences to and from the backend bridge.
  */
 const SettingsHandler = {
+    _autosaveToastTimer: null,
+
+    savePreference(key, value) {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.save_setting === 'function') {
+            window.tdrive_bridge.save_setting(key, JSON.stringify(value));
+        }
+    },
+
+    _notifyAutosaved() {
+        if (typeof ToastManager === 'undefined' || typeof ToastManager.success !== 'function') return;
+        clearTimeout(SettingsHandler._autosaveToastTimer);
+        SettingsHandler._autosaveToastTimer = setTimeout(() => {
+            ToastManager.success(window.t('ux.toast_settings_autosaved'), { duration: 1500 });
+        }, 250);
+    },
+
     /**
      * Applies the selected visual theme to the document root.
      */
@@ -97,6 +113,49 @@ const SettingsHandler = {
             // Enable or disable the "Set Path" button based on the toggle.
             setPathBtn.disabled = !useDefault;
             pathDisplay.style.opacity = useDefault ? '1' : '0.5';
+
+            // Apply persisted workspace preferences (viewMode, sorting, sidebar state)
+            if (typeof AppState !== 'undefined') {
+                const viewMode = settings.viewMode === 'grid' ? 'grid' : 'list';
+                const validSortKeys = ['name', 'date', 'type', 'size'];
+                const sortKey = validSortKeys.includes(settings.sortKey) ? settings.sortKey : 'name';
+                const sortOrder = settings.sortOrder === 'desc' ? 'desc' : 'asc';
+                const sidebarCollapsed = settings.sidebarCollapsed === true || settings.sidebarCollapsed === 'true';
+
+                AppState.viewMode = viewMode;
+                AppState.currentSort = { key: sortKey, order: sortOrder };
+                AppState.sidebarCollapsed = sidebarCollapsed;
+
+                const viewToggleBtn = document.getElementById('view-toggle-btn');
+                const viewIcon = viewToggleBtn?.querySelector('i');
+                if (viewToggleBtn && viewIcon) {
+                    if (viewMode === 'grid') {
+                        viewIcon.className = 'fas fa-list';
+                        viewToggleBtn.setAttribute('data-i18n-tooltip', 'main.view_list');
+                        viewToggleBtn.setAttribute('data-tooltip', window.t('main.view_list'));
+                    } else {
+                        viewIcon.className = 'fas fa-th-large';
+                        viewToggleBtn.setAttribute('data-i18n-tooltip', 'main.view_grid');
+                        viewToggleBtn.setAttribute('data-tooltip', window.t('main.view_grid'));
+                    }
+                    viewToggleBtn.removeAttribute('title');
+                }
+
+                const contextSidebar = document.getElementById('context-sidebar');
+                const sidebarExpandBtn = document.getElementById('sidebar-expand-btn');
+                if (contextSidebar) {
+                    contextSidebar.classList.toggle('collapsed', sidebarCollapsed);
+                    sidebarExpandBtn?.classList.toggle('hidden', !sidebarCollapsed);
+                }
+
+                const hasContents = Boolean(
+                    AppState.currentFolderContents &&
+                    ((AppState.currentFolderContents.folders?.length || 0) > 0 || (AppState.currentFolderContents.files?.length || 0) > 0)
+                );
+                if (hasContents && typeof FileListHandler !== 'undefined' && typeof FileListHandler.sortAndRender === 'function') {
+                    FileListHandler.sortAndRender(AppState);
+                }
+            }
         } catch (e) {
             console.error('Failed to load settings', e);
         }
@@ -130,16 +189,19 @@ const SettingsHandler = {
         }
 
         SettingsHandler.applyTheme(selectedTheme);
-        
-        UIModals.showAlert(window.t('dialog.settings_saved'), window.t('dialog.settings_saved_msg'), 'btn-primary');
-        document.getElementById('settings-popover').classList.add('hidden');
+        if (typeof ToastManager !== 'undefined' && typeof ToastManager.success === 'function') {
+            ToastManager.success(window.t('ux.toast_settings_autosaved'), { duration: 1500 });
+        } else {
+            UIModals.showAlert(window.t('dialog.settings_saved'), window.t('dialog.settings_saved_msg'), 'btn-primary');
+        }
+        document.getElementById('settings-popover')?.classList.add('hidden');
     },
 
     /**
      * Sets up event listeners for all interactive elements within the settings popover.
      */
     setupEventListeners() {
-        document.getElementById('save-settings-btn').addEventListener('click', () => this.save());
+        document.getElementById('save-settings-btn')?.addEventListener('click', () => this.save());
 
         document.getElementById('set-default-download-path-btn').addEventListener('click', async () => {
             UIManager.toggleModal('blocking-overlay', true);
@@ -147,7 +209,8 @@ const SettingsHandler = {
                 const path = await ApiService.selectDirectory(window.t('dialog.select_default_dl'));
                 if (path && window.tdrive_bridge) {
                     window.tdrive_bridge.save_setting('defaultDownloadPath', JSON.stringify(path));
-                    this.loadAndApply(); // Reload and display the new path
+                    await this.loadAndApply(); // Reload and display the new path
+                    SettingsHandler._notifyAutosaved();
                 }
             } finally {
                 UIManager.toggleModal('blocking-overlay', false);
@@ -158,6 +221,10 @@ const SettingsHandler = {
             const isUsingDefault = e.target.checked;
             document.getElementById('set-default-download-path-btn').disabled = !isUsingDefault;
             document.getElementById('default-download-path-display').style.opacity = isUsingDefault ? '1' : '0.5';
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('useDefaultDownloadPath', isUsingDefault.toString());
+            }
+            SettingsHandler._notifyAutosaved();
         });
 
         const langSelect = document.getElementById('language-select');
@@ -165,6 +232,7 @@ const SettingsHandler = {
             langSelect.addEventListener('change', async (e) => {
                 if (window.i18n) {
                     await window.i18n.changeLanguage(e.target.value);
+                    SettingsHandler._notifyAutosaved();
                 }
             });
         }
@@ -177,6 +245,7 @@ const SettingsHandler = {
                     window.tdrive_bridge.save_setting('theme', JSON.stringify(selectedTheme));
                 }
                 SettingsHandler.applyTheme(selectedTheme);
+                SettingsHandler._notifyAutosaved();
             });
         }
 
@@ -201,6 +270,7 @@ const SettingsHandler = {
                 if (window.tdrive_bridge) {
                     window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(limit));
                 }
+                SettingsHandler._notifyAutosaved();
             });
         }
 
@@ -210,6 +280,7 @@ const SettingsHandler = {
                 if (window.tdrive_bridge) {
                     window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(e.target.checked)));
                 }
+                SettingsHandler._notifyAutosaved();
             });
         }
         
@@ -226,8 +297,12 @@ const SettingsHandler = {
                             if (langSelect) langSelect.value = window.i18n.locale;
                         });
                     }
-                    UIModals.showAlert(window.t('dialog.settings_restored'), window.t('dialog.settings_restored_msg'), 'btn-primary');
-                    document.getElementById('settings-popover').classList.add('hidden');
+                    if (typeof ToastManager !== 'undefined' && typeof ToastManager.info === 'function') {
+                        ToastManager.info(window.t('dialog.settings_restored_msg'));
+                    } else {
+                        UIModals.showAlert(window.t('dialog.settings_restored'), window.t('dialog.settings_restored_msg'), 'btn-primary');
+                    }
+                    document.getElementById('settings-popover')?.classList.add('hidden');
                 }
             });
         }

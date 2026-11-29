@@ -125,9 +125,35 @@ const ActionView = {
                 cleanup();
                 resolve();
             };
-            confirmBtn.addEventListener('click', onConfirm);
-            cancelBtn.addEventListener('click', onCancel);
-            closeBtn.addEventListener('click', onCancel);
+            const onKeyDown = (e) => {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onCancel();
+                }
+            };
+            const origCleanup = cleanup;
+            const cleanupWithKey = () => {
+                origCleanup();
+                document.removeEventListener('keydown', onKeyDown, true);
+            };
+            confirmBtn.removeEventListener('click', onConfirm);
+            cancelBtn.removeEventListener('click', onCancel);
+            closeBtn.removeEventListener('click', onCancel);
+            const onConfirmWrapped = async () => {
+                if (selectedTargetId === null) return;
+                cleanupWithKey();
+                await onConfirmCb(selectedTargetId);
+                resolve();
+            };
+            const onCancelWrapped = () => {
+                cleanupWithKey();
+                resolve();
+            };
+            confirmBtn.addEventListener('click', onConfirmWrapped);
+            cancelBtn.addEventListener('click', onCancelWrapped);
+            closeBtn.addEventListener('click', onCancelWrapped);
+            document.addEventListener('keydown', onKeyDown, true);
         });
     },
 
@@ -205,7 +231,19 @@ const ActionView = {
                 </div>
             `;
 
-            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary');
+            const multiDownloadAction = !items.some(i => i.type === 'folder' && UIManager.isSharedRoot(i))
+                ? {
+                    label: window.t('menu.download'),
+                    icon: 'fa-download',
+                    className: 'btn-secondary',
+                    onClick: () => {
+                        if (typeof ActionController !== 'undefined' && typeof ActionController.handleDownload === 'function') {
+                            ActionController.handleDownload();
+                        }
+                    },
+                }
+                : null;
+            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary', multiDownloadAction);
             
             const titleEl = document.getElementById('alert-title');
             if (titleEl) {
@@ -274,7 +312,19 @@ const ActionView = {
                 </table>
             `;
             
-            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary');
+            const multiDownloadAction = !items.some(i => i.type === 'folder' && UIManager.isSharedRoot(i))
+                ? {
+                    label: window.t('menu.download'),
+                    icon: 'fa-download',
+                    className: 'btn-secondary',
+                    onClick: () => {
+                        if (typeof ActionController !== 'undefined' && typeof ActionController.handleDownload === 'function') {
+                            ActionController.handleDownload();
+                        }
+                    },
+                }
+                : null;
+            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary', multiDownloadAction);
         }
     }
 };

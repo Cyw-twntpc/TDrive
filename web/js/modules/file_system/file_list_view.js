@@ -107,12 +107,134 @@ const FileListView = {
             [FileListView.PREVIEW_EXTENSIONS.text, 'preview-text', { id: item.id, name: item.name }],
         ].find(([exts]) => exts.includes(ext));
 
-        if (!eventSpec) return;
-
         itemEl.addEventListener('dblclick', () => {
             if (item.isUploading || itemEl.classList.contains('is-uploading')) return;
-            itemEl.dispatchEvent(new CustomEvent(eventSpec[1], { detail: eventSpec[2], bubbles: true }));
+            if (eventSpec) {
+                itemEl.dispatchEvent(new CustomEvent(eventSpec[1], { detail: eventSpec[2], bubbles: true }));
+            } else {
+                itemEl.dispatchEvent(new CustomEvent('open-item-details', { detail: { ...item, type: 'file' }, bubbles: true }));
+            }
         });
+    },
+
+    updateStatusBar(AppState) {
+        const summaryEl = document.getElementById('file-status-summary');
+        const selectionEl = document.getElementById('file-status-selection');
+        if (!summaryEl && !selectionEl) return;
+
+        const folders = AppState?.currentFolderContents?.folders || [];
+        const files = AppState?.currentFolderContents?.files || [];
+        const totalBytes = files.reduce((acc, f) => acc + Number(f.raw_size || 0), 0);
+
+        if (summaryEl) {
+            if (folders.length === 0 && files.length === 0) {
+                summaryEl.textContent = window.t('ux.status_empty');
+            } else {
+                summaryEl.textContent = window.t('ux.status_summary')
+                    .replace('{folders}', String(folders.length))
+                    .replace('{files}', String(files.length))
+                    .replace('{size}', UIManager.formatBytes(totalBytes));
+            }
+        }
+
+        if (selectionEl) {
+            const selected = AppState?.selectedItems || [];
+            if (selected.length === 0) {
+                selectionEl.textContent = '';
+            } else {
+                const selBytes = selected.reduce((acc, item) => acc + (item.type === 'file' ? Number(item.raw_size || 0) : 0), 0);
+                selectionEl.textContent = window.t('ux.status_selected')
+                    .replace('{count}', String(selected.length))
+                    .replace('{size}', UIManager.formatBytes(selBytes));
+            }
+        }
+    },
+
+    renderLoadingSkeleton(isGrid = false) {
+        if (!FileListView.fileListBodyEl) return;
+        FileListView.fileListBodyEl.innerHTML = '';
+        FileListView.fileListBodyEl.classList.remove('is-loading');
+        FileListView.fileListBodyEl.classList.toggle('grid-view', Boolean(isGrid));
+        const frag = document.createDocumentFragment();
+        const count = isGrid ? 8 : 6;
+        for (let i = 0; i < count; i++) {
+            const sk = document.createElement('div');
+            sk.className = 'file-list-skeleton-row';
+            if (isGrid) sk.style.height = '132px';
+            frag.appendChild(sk);
+        }
+        FileListView.fileListBodyEl.appendChild(frag);
+    },
+
+    _renderEmptyState(AppState) {
+        const container = document.createElement('div');
+        container.className = 'file-list-empty-state';
+
+        const iconWrap = document.createElement('div');
+        iconWrap.className = 'file-list-empty-icon';
+        const titleEl = document.createElement('h3');
+        const subEl = document.createElement('p');
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'file-list-empty-actions';
+
+        if (AppState?.isSearching) {
+            iconWrap.innerHTML = '<i class="fas fa-search"></i>';
+            titleEl.textContent = window.t('ux.empty_search_title').replace('{query}', AppState.searchTerm || '');
+            subEl.textContent = window.t('ux.empty_search_sub');
+
+            if (AppState.searchScope !== 'all') {
+                const scopeBtn = document.createElement('button');
+                scopeBtn.type = 'button';
+                scopeBtn.className = 'btn';
+                scopeBtn.innerHTML = `<i class="fas fa-globe"></i> <span>${UIManager.escapeHtml(window.t('ux.search_all_drive'))}</span>`;
+                scopeBtn.addEventListener('click', () => {
+                    AppState.searchScope = 'all';
+                    const scopeToggle = document.getElementById('search-scope-toggle');
+                    if (scopeToggle) scopeToggle.textContent = window.t('main.search_scope_all');
+                    ActionController.handleSearch(AppState.searchTerm);
+                });
+                actionsEl.appendChild(scopeBtn);
+            }
+
+            const clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.className = 'btn btn-secondary';
+            clearBtn.innerHTML = `<i class="fas fa-times"></i> <span>${UIManager.escapeHtml(window.t('ux.exit_search'))}</span>`;
+            clearBtn.addEventListener('click', () => {
+                ActionController.exitSearchMode();
+                ActionController._navigateToCallback?.(AppState.currentFolderId);
+            });
+            actionsEl.appendChild(clearBtn);
+        } else if (UIManager.isInsideSharedZone(AppState?.currentFolderId, AppState?.folderMap)) {
+            iconWrap.innerHTML = '<i class="fas fa-share-alt"></i>';
+            titleEl.textContent = window.t('ux.empty_shared_title');
+            subEl.textContent = window.t('ux.empty_shared_sub');
+        } else {
+            iconWrap.innerHTML = '<i class="fas fa-cloud-upload-alt"></i>';
+            titleEl.textContent = window.t('ux.empty_folder_title');
+            subEl.textContent = window.t('ux.empty_folder_sub');
+
+            const uploadBtn = document.createElement('button');
+            uploadBtn.type = 'button';
+            uploadBtn.className = 'btn';
+            uploadBtn.innerHTML = `<i class="fas fa-file-upload"></i> <span>${UIManager.escapeHtml(window.t('main.new_upload_file'))}</span>`;
+            uploadBtn.addEventListener('click', () => ActionController.handleFileUpload());
+
+            const folderBtn = document.createElement('button');
+            folderBtn.type = 'button';
+            folderBtn.className = 'btn btn-secondary';
+            folderBtn.innerHTML = `<i class="fas fa-folder-plus"></i> <span>${UIManager.escapeHtml(window.t('main.new_create_folder'))}</span>`;
+            folderBtn.addEventListener('click', () => ActionController.handleNewFolder());
+
+            actionsEl.appendChild(uploadBtn);
+            actionsEl.appendChild(folderBtn);
+        }
+
+        container.appendChild(iconWrap);
+        container.appendChild(titleEl);
+        container.appendChild(subEl);
+        if (actionsEl.childElementCount > 0) container.appendChild(actionsEl);
+        FileListView.fileListBodyEl.appendChild(container);
     },
 
     updateToolbarState(AppState) {
@@ -159,6 +281,7 @@ const FileListView = {
                 addPlBtn.classList.add('hidden');
             }
         }
+        FileListView.updateStatusBar(AppState);
     },
 
     updateBreadcrumb(AppState, navigateTo) {
@@ -171,6 +294,17 @@ const FileListView = {
             termSpan.className = 'breadcrumb-search-term';
             termSpan.textContent = AppState.searchTerm;
             FileListView.breadcrumbEl.appendChild(termSpan);
+
+            const exitBtn = document.createElement('button');
+            exitBtn.id = 'breadcrumb-exit-search-btn';
+            exitBtn.type = 'button';
+            exitBtn.className = 'breadcrumb-exit-search-btn';
+            exitBtn.innerHTML = `<i class="fas fa-arrow-left"></i> <span>${UIManager.escapeHtml(window.t('ux.exit_search'))}</span>`;
+            exitBtn.addEventListener('click', () => {
+                if (typeof ActionController !== 'undefined') ActionController.exitSearchMode();
+                if (typeof navigateTo === 'function') navigateTo(AppState.currentFolderId);
+            });
+            FileListView.breadcrumbEl.appendChild(exitBtn);
             return;
         }
 
@@ -210,8 +344,10 @@ const FileListView = {
     },
 
     _updateFileListDOM(contents, AppState) {
+        FileListView.fileListBodyEl.classList.remove('is-loading');
         FileListView.fileListBodyEl.innerHTML = '';
         AppState.selectedItems.length = 0;
+        AppState.lastSelectedAnchorKey = null;
         FileListView.updateToolbarState(AppState); 
         
         const isGrid = AppState.viewMode === 'grid';
@@ -237,7 +373,12 @@ const FileListView = {
         FileListView._renderState.appState = AppState;
         FileListView._renderState.isGrid = isGrid;
 
-        FileListView._renderNextChunk();
+        if (renderList.length === 0) {
+            FileListView._renderEmptyState(AppState);
+        } else {
+            FileListView._renderNextChunk();
+        }
+        FileListView.updateStatusBar(AppState);
 
         if (contents.files.length > 0) {
             FileListHandler.loadThumbnails(AppState.currentFolderId);
