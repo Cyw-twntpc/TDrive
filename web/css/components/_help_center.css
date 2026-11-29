@@ -1,0 +1,507 @@
+/* ==========================================================================
+   Interactive Help & System Diagnostics Center (#help-popover)
+   ========================================================================== */
+
+#help-popover.help-modal-popover {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    right: auto;
+    bottom: auto;
+    transform: translate(-50%, -50%);
+    width: min(680px, 92vw);
+    max-height: 85vh;
+    padding: 0;
+    gap: 0;
+    border-radius: var(--radius-lg);
+    background-color: var(--surface-canvas);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-elevated);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    animation: help-modal-pop 0.2s var(--ease-spring);
+}
+
+#help-popover.help-modal-popover.hidden {
+    display: none !important;
+}
+
+@keyframes help-modal-pop {
+    from {
+        opacity: 0;
+        transform: translate(-50%, -48%) scale(0.96);
+    }
+    to {
+        opacity: 1;
+        transform: translate(-50%, -50%) scale(1);
+    }
+}
+
+.help-modal-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+}
+
+.help-modal-title-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.help-header-badge {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.help-modal-header h3 {
+    margin: 0;
+    padding: 0;
+    border: none;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.help-modal-sub {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--text-tertiary);
+}
+
+.help-controls-bar {
+    padding: 12px 18px 10px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex-shrink: 0;
+}
+
+.help-search-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    padding: 0 10px 0 12px;
+    border-radius: var(--radius-pill);
+    background: var(--surface-canvas);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-tertiary);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.help-search-box:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.help-search-box input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+}
+
+.help-search-box input::placeholder {
+    color: var(--text-muted);
+}
+
+.help-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.help-tab-btn {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.help-tab-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+}
+
+.help-tab-btn.active {
+    background: var(--surface-canvas);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+.help-modal-body {
+    padding: 16px 18px 18px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.help-tab-panel.hidden {
+    display: none;
+}
+
+/* Feature Guide Cards */
+.help-guides-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.help-guide-card {
+    padding: 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.help-guide-card:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-canvas);
+}
+
+.help-guide-card.hidden {
+    display: none;
+}
+
+.help-guide-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+}
+
+.help-guide-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.help-guide-card h4 {
+    margin: 0 0 4px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.help-guide-card p {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+}
+
+.help-guide-cta {
+    align-self: flex-start;
+    height: 28px;
+    padding: 0 11px;
+    font-size: 12px;
+    border-radius: 7px;
+}
+
+/* Keyboard Shortcuts Grid */
+.help-shortcuts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.help-shortcut-group {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.help-shortcut-group.hidden {
+    display: none;
+}
+
+.help-shortcut-group h4 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-tertiary);
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.help-shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+}
+
+.help-shortcut-row.hidden {
+    display: none;
+}
+
+.help-kbd-combo {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.help-kbd-combo kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: var(--surface-canvas);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 1px 0 var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+/* FAQ Accordion */
+.help-faq-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.help-faq-item {
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+    transition: border-color 0.14s ease;
+}
+
+.help-faq-item.hidden {
+    display: none;
+}
+
+.help-faq-item[open] {
+    border-color: var(--accent-border);
+    background: var(--surface-canvas);
+}
+
+.help-faq-item summary {
+    padding: 11px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.help-faq-item summary::-webkit-details-marker {
+    display: none;
+}
+
+.help-faq-chevron {
+    color: var(--text-tertiary);
+    font-size: 11px;
+    transition: transform 0.18s var(--ease-out);
+}
+
+.help-faq-item[open] .help-faq-chevron {
+    transform: rotate(180deg);
+    color: var(--accent);
+}
+
+.help-faq-answer {
+    padding: 0 14px 12px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.help-faq-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+/* Search Empty State */
+.help-search-empty {
+    padding: 36px 20px;
+    text-align: center;
+    color: var(--text-tertiary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+}
+
+.help-search-empty.hidden {
+    display: none;
+}
+
+.help-search-empty i {
+    font-size: 28px;
+    color: var(--text-muted);
+}
+
+/* System Diagnostics & Maintenance */
+.help-diag-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.help-diag-header span {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-tertiary);
+}
+
+.help-diag-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.help-diag-card {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.help-diag-label {
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.help-diag-value {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+}
+
+.help-diag-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+}
+
+.help-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.help-status-pill.is-ok {
+    background: var(--success-soft);
+    color: var(--success);
+}
+
+.help-status-pill.is-warn {
+    background: var(--warning-soft);
+    color: var(--warning);
+}
+
+.help-status-pill.is-bad {
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
+.help-diag-actions {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.help-diag-actions .btn {
+    justify-content: center;
+    gap: 7px;
+    font-size: 12.5px;
+}
+
+@media (max-width: 620px) {
+    .help-guides-grid,
+    .help-shortcuts-grid,
+    .help-diag-grid,
+    .help-diag-actions {
+        grid-template-columns: 1fr;
+    }
+    .help-tabs {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}

@@ -70,24 +70,81 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     window.switchPage = switchPage;
 
-    async function navigateTo(folderId) {
+    function updateHistoryButtons() {
+        const backBtn = document.getElementById('nav-back-btn');
+        const forwardBtn = document.getElementById('nav-forward-btn');
+        const history = Array.isArray(AppState.navHistory) ? AppState.navHistory : [];
+        const idx = typeof AppState.navHistoryIndex === 'number' ? AppState.navHistoryIndex : -1;
+        if (backBtn) backBtn.disabled = idx <= 0;
+        if (forwardBtn) forwardBtn.disabled = idx < 0 || idx >= history.length - 1;
+    }
+
+    function pushNavHistory(folderId) {
+        if (!Array.isArray(AppState.navHistory)) AppState.navHistory = [];
+        const current = AppState.navHistory[AppState.navHistoryIndex];
+        if (current === folderId) {
+            updateHistoryButtons();
+            return;
+        }
+        AppState.navHistory = AppState.navHistory.slice(0, AppState.navHistoryIndex + 1);
+        AppState.navHistory.push(folderId);
+        if (AppState.navHistory.length > 50) {
+            AppState.navHistory.shift();
+        }
+        AppState.navHistoryIndex = AppState.navHistory.length - 1;
+        updateHistoryButtons();
+    }
+
+    function goBack() {
+        if (AppState.currentPage !== 'files') return;
+        if (!Array.isArray(AppState.navHistory) || AppState.navHistoryIndex <= 0) return;
+        AppState.navHistoryIndex -= 1;
+        updateHistoryButtons();
+        navigateTo(AppState.navHistory[AppState.navHistoryIndex], { fromHistory: true });
+    }
+
+    function goForward() {
+        if (AppState.currentPage !== 'files') return;
+        if (!Array.isArray(AppState.navHistory) || AppState.navHistoryIndex >= AppState.navHistory.length - 1) return;
+        AppState.navHistoryIndex += 1;
+        updateHistoryButtons();
+        navigateTo(AppState.navHistory[AppState.navHistoryIndex], { fromHistory: true });
+    }
+
+    let _navSkeletonTimer = null;
+
+    async function navigateTo(folderId, options = {}) {
         if (AppState.isSearching) ActionController.exitSearchMode();
 
         if (!AppState.folderMap.has(folderId)) {
             await UIModals.showAlert(window.t('dialog.err_title'), window.t('dialog.target_not_found'), 'btn-primary');
             const rootFolder = AppState.folderTreeData.find(f => f.parent_id === null);
-            if (rootFolder) await navigateTo(rootFolder.id);
+            if (rootFolder) await navigateTo(rootFolder.id, options);
             return;
+        }
+
+        if (!options.fromHistory) {
+            pushNavHistory(folderId);
         }
 
         const requestId = Date.now().toString();
         AppState.currentViewRequestId = requestId;
         AppState.currentFolderId = folderId;
         AppState.currentThumbnails = {}; // Clear thumbnail cache
+        AppState.selectedItems.length = 0;
+        AppState.lastSelectedAnchorKey = null;
+        FileListView.updateToolbarState(AppState);
 
         UIManager.startProgress();
-        AppState.currentFolderContents = { folders: [], files: [] };
-        renderListAndSyncManager(); 
+        clearTimeout(_navSkeletonTimer);
+        if (FileListView.fileListBodyEl) {
+            FileListView.fileListBodyEl.classList.add('is-loading');
+        }
+        _navSkeletonTimer = setTimeout(() => {
+            if (AppState.currentViewRequestId === requestId && FileListView.fileListBodyEl) {
+                FileListView.renderLoadingSkeleton(AppState.viewMode === 'grid');
+            }
+        }, 120);
         
         const targetPathIds = [];
         let tempId = folderId;
@@ -117,6 +174,10 @@ document.addEventListener('DOMContentLoaded', () => {
         UIManager.updateSidebarWriteState(AppState);
 
         ApiService.getFolderContents(folderId).then(response => {
+            if (AppState.currentViewRequestId === requestId) {
+                clearTimeout(_navSkeletonTimer);
+                FileListView.fileListBodyEl?.classList.remove('is-loading');
+            }
             if (!response || !response.success) {
                 UIManager.stopProgress();
                 UIModals.showAlert(window.t('dialog.load_failed'), response?.error_code ? window.t('errors.' + response.error_code) : window.t('file_list.empty_text'), 'btn-primary');
@@ -163,11 +224,15 @@ document.addEventListener('DOMContentLoaded', () => {
             FileListHandler.sortAndRender(AppState);
             UIManager.stopProgress();
         }).catch(err => {
+            clearTimeout(_navSkeletonTimer);
+            FileListView.fileListBodyEl?.classList.remove('is-loading');
             console.error('Failed to load folder contents:', err);
             UIManager.stopProgress();
         });
     }
     window.navigateTo = navigateTo;
+    window.goBackFolder = goBack;
+    window.goForwardFolder = goForward;
 
     async function refreshAll() {
         UIManager.startProgress();
@@ -254,6 +319,9 @@ document.addEventListener('DOMContentLoaded', () => {
             sidebarCollapseBtn.addEventListener('click', () => {
                 contextSidebar.classList.add('collapsed');
                 sidebarExpandBtn?.classList.remove('hidden');
+                AppState.sidebarCollapsed = true;
+                SettingsHandler?.savePreference?.('sidebarCollapsed', true);
+                AudioPlayerHandler?.updateVisibilityForPage?.();
                 if (typeof requestAnimationFrame === 'function') {
                     requestAnimationFrame(syncMainContentMetrics);
                 } else {
@@ -265,6 +333,9 @@ document.addEventListener('DOMContentLoaded', () => {
             sidebarExpandBtn.addEventListener('click', () => {
                 contextSidebar.classList.remove('collapsed');
                 sidebarExpandBtn.classList.add('hidden');
+                AppState.sidebarCollapsed = false;
+                SettingsHandler?.savePreference?.('sidebarCollapsed', false);
+                AudioPlayerHandler?.updateVisibilityForPage?.();
                 if (typeof requestAnimationFrame === 'function') {
                     requestAnimationFrame(syncMainContentMetrics);
                 } else {
@@ -272,6 +343,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             });
         }
+        document.getElementById('nav-back-btn')?.addEventListener('click', () => goBack());
+        document.getElementById('nav-forward-btn')?.addEventListener('click', () => goForward());
+        window.addEventListener('mouseup', (e) => {
+            if (e.button === 3) {
+                e.preventDefault();
+                goBack();
+            } else if (e.button === 4) {
+                e.preventDefault();
+                goForward();
+            }
+        });
         if (contextSidebar) {
             contextSidebar.addEventListener('transitionend', () => syncMainContentMetrics());
         }
@@ -313,13 +395,21 @@ document.addEventListener('DOMContentLoaded', () => {
                 btn.setAttribute('data-tooltip', window.t('main.view_grid'));
                 btn.removeAttribute('title');
             }
+            SettingsHandler?.savePreference?.('viewMode', AppState.viewMode);
             FileListHandler.sortAndRender(AppState);
         });
 
         let searchTimeout;
+        const searchClearBtn = document.getElementById('search-clear-btn');
         searchInput.addEventListener('input', (e) => {
+            searchClearBtn?.classList.toggle('hidden', !e.target.value.trim());
             clearTimeout(searchTimeout);
             searchTimeout = setTimeout(() => ActionController.handleSearch(e.target.value), 300);
+        });
+        searchClearBtn?.addEventListener('click', () => {
+            clearTimeout(searchTimeout);
+            ActionController.exitSearchMode();
+            navigateTo(AppState.currentFolderId);
         });    
 
         fileListBodyEl.addEventListener('item-rename', e => ActionController.handleRename(e.detail));
@@ -380,6 +470,127 @@ document.addEventListener('DOMContentLoaded', () => {
 
         document.addEventListener('preview-document', (e) => {
             if (DocumentHandler) DocumentHandler.openDocument(e.detail.id);
+        });
+
+        document.addEventListener('open-item-details', (e) => {
+            if (!e.detail) return;
+            AppState.selectedItems.length = 0;
+            AppState.selectedItems.push(e.detail);
+            AppState.lastSelectedAnchorKey = `${e.detail.type}:${e.detail.id}`;
+            FileListHandler._syncSelectionDom(AppState);
+            ActionController.handleDetails();
+        });
+
+        setupKeyboardShortcuts();
+    }
+
+    function _hasOpenModal() {
+        return Boolean(
+            document.querySelector('.modal-overlay:not(.hidden), .gallery-overlay:not(.hidden), #help-popover:not(.hidden), #settings-popover:not(.hidden)')
+            || document.getElementById('audio-studio')?.dataset.mode === 'window'
+        );
+    }
+
+    function setupKeyboardShortcuts() {
+        document.addEventListener('keydown', (e) => {
+            const activeTag = document.activeElement?.tagName;
+            const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || document.activeElement?.isContentEditable;
+
+            if (e.key === 'F1') {
+                e.preventDefault();
+                if (typeof HelpCenter !== 'undefined') HelpCenter.toggle();
+                return;
+            }
+
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+                if (AppState.currentPage === 'files' && !_hasOpenModal()) {
+                    e.preventDefault();
+                    searchInput?.focus();
+                    searchInput?.select();
+                }
+                return;
+            }
+
+            if (e.key === 'Escape') {
+                if (typeof ContextMenuManager !== 'undefined' && ContextMenuManager.isOpen()) {
+                    ContextMenuManager.hide();
+                    return;
+                }
+                const openPopovers = document.querySelectorAll('.popover:not(.hidden)');
+                if (openPopovers.length > 0) {
+                    openPopovers.forEach(p => p.classList.add('hidden'));
+                    return;
+                }
+                if (_hasOpenModal()) return;
+                if (isTyping && document.activeElement === searchInput && AppState.isSearching) {
+                    ActionController.exitSearchMode();
+                    navigateTo(AppState.currentFolderId);
+                    searchInput.blur();
+                    return;
+                }
+                if (!isTyping && AppState.currentPage === 'files') {
+                    if (AppState.selectedItems.length > 0) {
+                        FileListHandler.clearSelection(AppState);
+                    } else if (AppState.isSearching) {
+                        ActionController.exitSearchMode();
+                        navigateTo(AppState.currentFolderId);
+                    }
+                }
+                return;
+            }
+
+            if (!isTyping && e.key === '?' && !_hasOpenModal()) {
+                e.preventDefault();
+                if (typeof HelpCenter !== 'undefined') HelpCenter.toggle();
+                return;
+            }
+
+            if (isTyping || _hasOpenModal() || AppState.currentPage !== 'files') return;
+            if (typeof ContextMenuManager !== 'undefined' && ContextMenuManager.isOpen()) return;
+
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+                e.preventDefault();
+                FileListHandler.selectAll(AppState);
+                return;
+            }
+            if (e.altKey && e.key === 'ArrowLeft') {
+                e.preventDefault();
+                goBack();
+                return;
+            }
+            if (e.altKey && e.key === 'ArrowRight') {
+                e.preventDefault();
+                goForward();
+                return;
+            }
+            if (e.key === 'Backspace') {
+                const currFolder = AppState.folderMap.get(AppState.currentFolderId);
+                if (currFolder && currFolder.parent_id !== null) {
+                    e.preventDefault();
+                    navigateTo(currFolder.parent_id);
+                }
+                return;
+            }
+            if (e.key === 'F2' && AppState.selectedItems.length === 1) {
+                e.preventDefault();
+                ActionController.handleRename(AppState.selectedItems[0]);
+                return;
+            }
+            if (e.key === 'Delete' && AppState.selectedItems.length > 0) {
+                e.preventDefault();
+                ActionController.handleDelete();
+                return;
+            }
+            if (e.key === 'Enter' && AppState.selectedItems.length === 1) {
+                const sel = AppState.selectedItems[0];
+                e.preventDefault();
+                if (sel.type === 'folder') {
+                    navigateTo(sel.id);
+                } else {
+                    const el = document.querySelector(`.file-item[data-id="${sel.id}"][data-type="file"]`);
+                    el?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+                }
+            }
         });
     }
 
@@ -460,6 +671,9 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         UIManager.setupPopovers();
+        if (typeof HelpCenter !== 'undefined') {
+            HelpCenter.init();
+        }
         SettingsHandler.setupEventListeners();
         
         TransferManager.initialize(AppState, ApiService, UIManager, async () => {
@@ -485,20 +699,74 @@ document.addEventListener('DOMContentLoaded', () => {
     initialize();
 });
 
+function updateExternalDropOverlay(active) {
+    const overlay = document.getElementById('external-drop-overlay');
+    if (!overlay) return;
+    if (!active || (typeof AppState !== 'undefined' && AppState.isDragging)) {
+        overlay.classList.add('hidden');
+        overlay.classList.remove('is-blocked');
+        return;
+    }
+
+    const inSharedZone = typeof AppState !== 'undefined'
+        && UIManager.isInsideSharedZone(AppState.currentFolderId, AppState.folderMap);
+    const titleEl = document.getElementById('external-drop-title');
+    const subEl = document.getElementById('external-drop-sub');
+    const iconEl = document.getElementById('external-drop-icon-i');
+
+    overlay.classList.toggle('is-blocked', Boolean(inSharedZone));
+    if (inSharedZone) {
+        if (iconEl) iconEl.className = 'fas fa-ban';
+        if (titleEl) titleEl.textContent = window.t('ux.drop_blocked_title');
+        if (subEl) subEl.textContent = window.t('ux.drop_blocked_sub');
+    } else {
+        const currFolder = typeof AppState !== 'undefined' ? AppState.folderMap.get(AppState.currentFolderId) : null;
+        const folderName = currFolder ? UIManager.getFolderDisplayName(currFolder) : 'TDrive';
+        if (iconEl) iconEl.className = 'fas fa-cloud-upload-alt';
+        if (titleEl) titleEl.textContent = window.t('ux.drop_upload_title').replace('{folder}', folderName);
+        if (subEl) subEl.textContent = window.t('ux.drop_upload_sub');
+    }
+    overlay.classList.remove('hidden');
+}
+window.updateExternalDropOverlay = updateExternalDropOverlay;
+
 function setupGlobalDragAndDrop() {
     const dropZone = document.body;
+    let domDragDepth = 0;
+
+    const hasExternalFiles = (e) => {
+        if (typeof AppState !== 'undefined' && AppState.isDragging) return false;
+        const types = e?.dataTransfer?.types;
+        return Boolean(types && Array.from(types).includes('Files'));
+    };
+
+    dropZone.addEventListener('dragenter', (e) => {
+        if (!hasExternalFiles(e)) return;
+        e.preventDefault();
+        domDragDepth += 1;
+        updateExternalDropOverlay(true);
+    });
 
     dropZone.addEventListener('dragover', (e) => {
+        if (hasExternalFiles(e)) {
+            updateExternalDropOverlay(true);
+        }
         e.preventDefault();
         e.stopPropagation();
     });
 
     dropZone.addEventListener('dragleave', (e) => {
+        if (hasExternalFiles(e)) {
+            domDragDepth = Math.max(0, domDragDepth - 1);
+            if (domDragDepth === 0) updateExternalDropOverlay(false);
+        }
         e.preventDefault();
         e.stopPropagation();
     });
 
     dropZone.addEventListener('drop', (e) => {
+        domDragDepth = 0;
+        updateExternalDropOverlay(false);
         if (typeof AppState !== 'undefined' && AppState.isDragging) return;
         e.preventDefault();
         e.stopPropagation();
@@ -519,6 +787,8 @@ function setupGlobalDragAndDrop() {
         if (bridge && bridge.external_paths_dropped && typeof bridge.external_paths_dropped.connect === 'function') {
             window._tdriveExternalDropBound = true;
             bridge.external_paths_dropped.connect((pathsJson) => {
+                domDragDepth = 0;
+                updateExternalDropOverlay(false);
                 try {
                     const parsed = typeof pathsJson === 'string' ? JSON.parse(pathsJson) : pathsJson;
                     ActionController.handleExternalPathsDrop(parsed);
@@ -526,6 +796,11 @@ function setupGlobalDragAndDrop() {
                     console.error('Failed to handle external dropped paths:', err);
                 }
             });
+            if (bridge.external_drag_state_changed && typeof bridge.external_drag_state_changed.connect === 'function') {
+                bridge.external_drag_state_changed.connect((active) => {
+                    updateExternalDropOverlay(Boolean(active));
+                });
+            }
         }
     };
     bindExternalDropSignal();

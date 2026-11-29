@@ -106,6 +106,34 @@
                         <ul id="file-tree"></ul>
                     </nav>
 
+                    <div class="audio-mini-pill sidebar-music-card" id="audio-mini-pill">
+                        <div class="audio-mini-trigger" id="audio-mini-expand-bar-btn">
+                            <div class="audio-mini-art">
+                                <div class="audio-eq-bars" id="audio-mini-eq">
+                                    <span></span><span></span><span></span>
+                                </div>
+                                <i class="fas fa-headphones-alt audio-idle-icon"></i>
+                            </div>
+                            <div class="audio-mini-meta">
+                                <span id="audio-mini-title" class="audio-mini-title" data-i18n="music.library_title" data-tooltip-truncated="true"></span>
+                                <span id="audio-mini-subtitle" class="audio-mini-subtitle" data-i18n="music.sidebar_subtitle_idle"></span>
+                            </div>
+                        </div>
+                        <div class="audio-mini-actions">
+                            <button id="audio-mini-play-btn" class="sidebar-music-btn is-primary" type="button">
+                                <i class="fas fa-play"></i>
+                                <span id="audio-mini-play-label" data-i18n="music.btn_play_short"></span>
+                            </button>
+                            <button id="audio-mini-expand-window-btn" class="sidebar-music-btn is-secondary" type="button" data-i18n-tooltip="music.open_studio">
+                                <i class="fas fa-list-ul"></i>
+                                <span data-i18n="music.btn_library_short"></span>
+                            </button>
+                        </div>
+                        <div class="audio-mini-progress-track">
+                            <div id="audio-mini-progress-fill" class="audio-mini-progress-fill"></div>
+                        </div>
+                    </div>
+
                     <div id="sidebar-transfer-status" class="sidebar-transfer-status">
                         <div class="sidebar-transfer-left">
                             <div class="transfer-icon-wrapper">
@@ -137,6 +165,14 @@
                         <button id="sidebar-expand-btn" class="icon-ghost-btn hidden" data-i18n-tooltip="main.expand_sidebar" data-tooltip-pos="bottom">
                             <i class="fas fa-bars"></i>
                         </button>
+                        <div class="nav-history-group">
+                            <button id="nav-back-btn" class="icon-ghost-btn nav-history-btn" type="button" disabled data-i18n-tooltip="ux.nav_back" data-tooltip-pos="bottom">
+                                <i class="fas fa-chevron-left"></i>
+                            </button>
+                            <button id="nav-forward-btn" class="icon-ghost-btn nav-history-btn" type="button" disabled data-i18n-tooltip="ux.nav_forward" data-tooltip-pos="bottom">
+                                <i class="fas fa-chevron-right"></i>
+                            </button>
+                        </div>
                         <nav id="breadcrumb" class="breadcrumb-nav"></nav>
                     </div>
                     <div class="top-bar-right">
@@ -144,6 +180,9 @@
                             <div class="search-bar">
                                 <i class="fas fa-search"></i>
                                 <input type="text" data-i18n-placeholder="main.search_placeholder" spellcheck="false" autocomplete="off">
+                                <button id="search-clear-btn" class="search-clear-btn hidden" type="button" data-i18n-tooltip="ux.clear_search" data-tooltip-pos="bottom">
+                                    <i class="fas fa-times"></i>
+                                </button>
                             </div>
                             <button id="search-scope-toggle" class="search-scope-btn" data-i18n-tooltip="main.search_scope_title"><span data-i18n="main.search_scope_all"></span></button>
                         </div>
@@ -182,6 +221,11 @@
                     </div>
                     <div id="selection-box" class="selection-box"></div>
                 </section>
+
+                <div id="file-status-bar" class="file-status-bar unselectable">
+                    <span id="file-status-summary" class="file-status-summary tabular"></span>
+                    <span id="file-status-selection" class="file-status-selection tabular"></span>
+                </div>
 
                 <!-- Floating Action Dock -->
                 <div id="file-floating-toolbar" class="floating-toolbar">
@@ -388,16 +432,274 @@
         </main>
     </div>
 
-    <div id="help-popover" class="popover hidden unselectable">
-        <h3 data-i18n="dialog.help_title"></h3>
-        <p data-i18n="dialog.help_intro"></p>
-        <p><b data-i18n="dialog.help_tips"></b></p>
-        <ul>
-            <li data-i18n="dialog.help_tip_1"></li>
-            <li data-i18n="dialog.help_tip_2"></li>
-            <li data-i18n="dialog.help_tip_3"></li>
-            <li data-i18n="dialog.help_tip_4"></li>
-        </ul>
+    <div id="help-popover" class="popover help-modal-popover hidden unselectable">
+        <div class="help-modal-header">
+            <div class="help-modal-title-group">
+                <span class="help-header-badge"><i class="fas fa-compass"></i></span>
+                <div>
+                    <h3 data-i18n="dialog.help_title"></h3>
+                    <p class="help-modal-sub" data-i18n="help.subtitle"></p>
+                </div>
+            </div>
+            <button id="help-close-btn" class="icon-ghost-btn" type="button"><i class="fas fa-times"></i></button>
+        </div>
+
+        <div class="help-controls-bar">
+            <div class="help-search-box">
+                <i class="fas fa-search"></i>
+                <input type="text" id="help-search-input" data-i18n-placeholder="help.search_placeholder" spellcheck="false" autocomplete="off">
+                <button id="help-search-clear-btn" class="search-clear-btn hidden" type="button"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="help-tabs" id="help-tabs" role="tablist">
+                <button class="help-tab-btn active" type="button" role="tab" data-help-tab="guides">
+                    <i class="fas fa-book-open"></i> <span data-i18n="help.tab_guides"></span>
+                </button>
+                <button class="help-tab-btn" type="button" role="tab" data-help-tab="shortcuts">
+                    <i class="fas fa-keyboard"></i> <span data-i18n="help.tab_shortcuts"></span>
+                </button>
+                <button class="help-tab-btn" type="button" role="tab" data-help-tab="faq">
+                    <i class="fas fa-circle-question"></i> <span data-i18n="help.tab_faq"></span>
+                </button>
+                <button class="help-tab-btn" type="button" role="tab" data-help-tab="diagnostics">
+                    <i class="fas fa-stethoscope"></i> <span data-i18n="help.tab_diagnostics"></span>
+                </button>
+            </div>
+        </div>
+
+        <div class="help-modal-body" id="help-modal-body">
+            <!-- Tab 1: Feature Guides & Quick Launch -->
+            <div id="help-panel-guides" class="help-tab-panel" data-help-panel="guides">
+                <div class="help-guides-grid">
+                    <div class="help-guide-card" data-help-searchable>
+                        <div class="help-guide-top">
+                            <div class="help-guide-icon"><i class="fas fa-share-nodes"></i></div>
+                            <div>
+                                <h4 data-i18n="help.guide_share_title"></h4>
+                                <p data-i18n="help.guide_share_desc"></p>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="import-share">
+                            <i class="fas fa-link"></i> <span data-i18n="help.guide_share_cta"></span>
+                        </button>
+                    </div>
+
+                    <div class="help-guide-card" data-help-searchable>
+                        <div class="help-guide-top">
+                            <div class="help-guide-icon"><i class="fas fa-headphones-alt"></i></div>
+                            <div>
+                                <h4 data-i18n="help.guide_music_title"></h4>
+                                <p data-i18n="help.guide_music_desc"></p>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="open-music">
+                            <i class="fas fa-compact-disc"></i> <span data-i18n="help.guide_music_cta"></span>
+                        </button>
+                    </div>
+
+                    <div class="help-guide-card" data-help-searchable>
+                        <div class="help-guide-top">
+                            <div class="help-guide-icon"><i class="fas fa-bolt"></i></div>
+                            <div>
+                                <h4 data-i18n="help.guide_transfer_title"></h4>
+                                <p data-i18n="help.guide_transfer_desc"></p>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="goto-transfer">
+                            <i class="fas fa-exchange-alt"></i> <span data-i18n="help.guide_transfer_cta"></span>
+                        </button>
+                    </div>
+
+                    <div class="help-guide-card" data-help-searchable>
+                        <div class="help-guide-top">
+                            <div class="help-guide-icon"><i class="fas fa-trash-restore"></i></div>
+                            <div>
+                                <h4 data-i18n="help.guide_trash_title"></h4>
+                                <p data-i18n="help.guide_trash_desc"></p>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="goto-trash">
+                            <i class="fas fa-trash-alt"></i> <span data-i18n="help.guide_trash_cta"></span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tab 2: Keyboard Shortcuts -->
+            <div id="help-panel-shortcuts" class="help-tab-panel hidden" data-help-panel="shortcuts">
+                <div class="help-shortcuts-grid">
+                    <div class="help-shortcut-group">
+                        <h4 data-i18n="help.sc_group_selection"></h4>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_select_all"></span>
+                            <span class="help-kbd-combo"><kbd>Ctrl</kbd><kbd>A</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_multi_toggle"></span>
+                            <span class="help-kbd-combo"><kbd>Ctrl</kbd><kbd>Click</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_range_select"></span>
+                            <span class="help-kbd-combo"><kbd>Shift</kbd><kbd>Click</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_clear_selection"></span>
+                            <span class="help-kbd-combo"><kbd>Esc</kbd></span>
+                        </div>
+                    </div>
+
+                    <div class="help-shortcut-group">
+                        <h4 data-i18n="help.sc_group_files"></h4>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_open_preview"></span>
+                            <span class="help-kbd-combo"><kbd>Enter</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_rename"></span>
+                            <span class="help-kbd-combo"><kbd>F2</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_delete"></span>
+                            <span class="help-kbd-combo"><kbd>Del</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_nav_history"></span>
+                            <span class="help-kbd-combo"><kbd>Alt</kbd><kbd>←</kbd><kbd>→</kbd></span>
+                        </div>
+                    </div>
+
+                    <div class="help-shortcut-group">
+                        <h4 data-i18n="help.sc_group_global"></h4>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_focus_search"></span>
+                            <span class="help-kbd-combo"><kbd>Ctrl</kbd><kbd>F</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_parent_folder"></span>
+                            <span class="help-kbd-combo"><kbd>Backspace</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_open_help"></span>
+                            <span class="help-kbd-combo"><kbd>F1</kbd><kbd>?</kbd></span>
+                        </div>
+                    </div>
+
+                    <div class="help-shortcut-group">
+                        <h4 data-i18n="help.sc_group_audio"></h4>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_audio_play_pause"></span>
+                            <span class="help-kbd-combo"><kbd>Space</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_audio_seek"></span>
+                            <span class="help-kbd-combo"><kbd>←</kbd><kbd>→</kbd></span>
+                        </div>
+                        <div class="help-shortcut-row" data-help-searchable>
+                            <span data-i18n="help.sc_audio_collapse"></span>
+                            <span class="help-kbd-combo"><kbd>Esc</kbd></span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tab 3: FAQ Accordion -->
+            <div id="help-panel-faq" class="help-tab-panel hidden" data-help-panel="faq">
+                <div class="help-faq-list">
+                    <details class="help-faq-item" data-help-searchable>
+                        <summary>
+                            <span data-i18n="help.faq_1_q"></span>
+                            <i class="fas fa-chevron-down help-faq-chevron"></i>
+                        </summary>
+                        <div class="help-faq-answer">
+                            <span data-i18n="help.faq_1_a"></span>
+                            <div class="help-faq-actions">
+                                <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="import-share">
+                                    <i class="fas fa-link"></i> <span data-i18n="help.guide_share_cta"></span>
+                                </button>
+                                <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="open-settings">
+                                    <i class="fas fa-cog"></i> <span data-i18n="dialog.settings_title"></span>
+                                </button>
+                            </div>
+                        </div>
+                    </details>
+
+                    <details class="help-faq-item" data-help-searchable>
+                        <summary>
+                            <span data-i18n="help.faq_2_q"></span>
+                            <i class="fas fa-chevron-down help-faq-chevron"></i>
+                        </summary>
+                        <div class="help-faq-answer"><span data-i18n="help.faq_2_a"></span></div>
+                    </details>
+
+                    <details class="help-faq-item" data-help-searchable>
+                        <summary>
+                            <span data-i18n="help.faq_3_q"></span>
+                            <i class="fas fa-chevron-down help-faq-chevron"></i>
+                        </summary>
+                        <div class="help-faq-answer"><span data-i18n="help.faq_3_a"></span></div>
+                    </details>
+
+                    <details class="help-faq-item" data-help-searchable>
+                        <summary>
+                            <span data-i18n="help.faq_4_q"></span>
+                            <i class="fas fa-chevron-down help-faq-chevron"></i>
+                        </summary>
+                        <div class="help-faq-answer">
+                            <span data-i18n="help.faq_4_a"></span>
+                            <div class="help-faq-actions">
+                                <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="open-settings">
+                                    <i class="fas fa-sliders-h"></i> <span data-i18n="dialog.settings_title"></span>
+                                </button>
+                            </div>
+                        </div>
+                    </details>
+
+                    <details class="help-faq-item" data-help-searchable>
+                        <summary>
+                            <span data-i18n="help.faq_5_q"></span>
+                            <i class="fas fa-chevron-down help-faq-chevron"></i>
+                        </summary>
+                        <div class="help-faq-answer">
+                            <span data-i18n="help.faq_5_a"></span>
+                            <div class="help-faq-actions">
+                                <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="switch-diagnostics">
+                                    <i class="fas fa-stethoscope"></i> <span data-i18n="help.tab_diagnostics"></span>
+                                </button>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+            </div>
+
+            <!-- Tab 4: Live System Diagnostics & Maintenance -->
+            <div id="help-panel-diagnostics" class="help-tab-panel hidden" data-help-panel="diagnostics">
+                <div class="help-diag-header">
+                    <span data-i18n="help.diag_overview_label"></span>
+                    <button id="help-diag-refresh-btn" class="btn btn-secondary help-guide-cta" type="button">
+                        <i class="fas fa-sync-alt"></i> <span data-i18n="help.diag_btn_refresh"></span>
+                    </button>
+                </div>
+                <div id="help-diag-grid" class="help-diag-grid"></div>
+                <div class="help-diag-actions">
+                    <button id="help-sync-now-btn" class="btn btn-secondary" type="button">
+                        <i class="fas fa-cloud-upload-alt"></i> <span data-i18n="help.diag_btn_sync"></span>
+                    </button>
+                    <button id="help-clear-cache-btn" class="btn btn-secondary" type="button">
+                        <i class="fas fa-broom"></i> <span data-i18n="help.diag_btn_clear_cache"></span>
+                    </button>
+                    <button id="help-open-logs-btn" class="btn btn-secondary" type="button">
+                        <i class="fas fa-folder-open"></i> <span data-i18n="help.diag_btn_open_logs"></span>
+                    </button>
+                    <button id="help-copy-diag-btn" class="btn btn-secondary" type="button">
+                        <i class="fas fa-copy"></i> <span data-i18n="help.diag_btn_copy_report"></span>
+                    </button>
+                </div>
+            </div>
+
+            <div id="help-search-empty" class="help-search-empty hidden">
+                <i class="fas fa-magnifying-glass"></i>
+                <p data-i18n="help.search_empty"></p>
+            </div>
+        </div>
     </div>
 
     <!-- Centered Structured Settings Modal -->
@@ -468,7 +770,7 @@
         </div>
         <div class="settings-modal-footer">
             <button id="restore-settings-btn" class="btn btn-ghost-danger" data-i18n="dialog.btn_restore_settings">恢復預設值</button>
-            <button id="save-settings-btn" class="btn" data-i18n="dialog.btn_save_settings"></button>
+            <span class="settings-autosave-hint"><i class="fas fa-check-circle"></i> <span data-i18n="ux.settings_autosave_hint"></span></span>
         </div>
     </div>
 
@@ -641,20 +943,11 @@
     <!-- 3-Stage Progressive Audio Studio (Mini -> Bar -> Window) -->
     <div id="audio-studio-backdrop" class="audio-studio-backdrop hidden"></div>
     <section id="audio-studio" class="audio-studio unselectable" data-mode="mini" aria-label="Audio Studio">
-        <!-- Stage 1: Mini Floating Indicator Pill -->
-        <div class="audio-mini-pill" id="audio-mini-pill">
-            <div class="audio-mini-trigger" id="audio-mini-expand-bar-btn">
-                <div class="audio-eq-bars" id="audio-mini-eq">
-                    <span></span><span></span><span></span>
-                </div>
-                <i class="fas fa-music audio-idle-icon"></i>
-                <span id="audio-mini-title" class="audio-mini-title" data-i18n="music.library_title" data-tooltip-truncated="true"></span>
-            </div>
-            <div class="audio-mini-actions">
-                <button id="audio-mini-play-btn" class="audio-icon-btn sm"><i class="fas fa-play"></i></button>
-                <button id="audio-mini-expand-window-btn" class="audio-icon-btn sm" data-i18n-tooltip="music.open_studio"><i class="fas fa-expand-alt"></i></button>
-            </div>
-        </div>
+        <button id="audio-floating-resume" class="audio-floating-resume" type="button">
+            <div class="audio-eq-bars"><span></span><span></span><span></span></div>
+            <i class="fas fa-music audio-idle-icon"></i>
+            <span id="audio-floating-resume-title" class="audio-floating-resume-title" data-i18n="music.library_title"></span>
+        </button>
 
         <!-- Stage 3: Expanded Music & Playlist Management Studio -->
         <div class="audio-studio-window-body" id="audio-studio-window-body">
@@ -862,6 +1155,7 @@
                 </div>
             </div>
             <div class="modal-footer share-modal-footer">
+                <button id="share-create-cancel-btn" class="btn btn-secondary hidden" type="button" data-i18n="dialog.btn_cancel"></button>
                 <button id="share-goto-manage-btn" class="btn btn-secondary hidden">
                     <i class="fas fa-list-check"></i> <span data-i18n="share.btn_manage_shares"></span>
                 </button>
@@ -872,7 +1166,7 @@
 
     <!-- Import Share Link Modal -->
     <div id="share-import-modal" class="modal-overlay hidden">
-        <div class="modal-content share-modal">
+        <div class="modal-content share-modal share-import-modal">
             <div class="modal-header share-modal-header">
                 <div class="share-modal-title-group">
                     <span class="share-modal-badge import"><i class="fas fa-cloud-arrow-down"></i></span>
@@ -897,6 +1191,30 @@
                     <div class="share-import-hint">
                         <i class="fas fa-circle-info"></i> <span data-i18n="share.import_hint"></span>
                     </div>
+                </div>
+
+                <!-- Preview Stage -->
+                <div id="share-import-preview-stage" class="share-stage share-stage-left hidden">
+                    <div id="share-import-preview-hero" class="share-preview-hero"></div>
+                    <div id="share-import-preview-stats" class="share-preview-stats"></div>
+                    <div class="share-preview-tree-panel">
+                        <div class="share-preview-tree-toolbar">
+                            <span class="share-preview-tree-heading">
+                                <i class="fas fa-sitemap"></i>
+                                <span data-i18n="share.preview_tree_title"></span>
+                            </span>
+                            <div class="share-preview-tree-controls">
+                                <div class="share-preview-filter-wrap">
+                                    <i class="fas fa-search"></i>
+                                    <input type="text" id="share-import-tree-filter" class="share-preview-filter-input" data-i18n-placeholder="share.preview_filter_placeholder" spellcheck="false" autocomplete="off">
+                                </div>
+                                <button id="share-import-tree-toggle-btn" class="share-preview-toggle-btn" type="button"></button>
+                            </div>
+                        </div>
+                        <div id="share-import-preview-tree" class="share-preview-tree-body"></div>
+                        <div id="share-import-preview-truncated" class="share-preview-truncated hidden"></div>
+                    </div>
+                    <div id="share-import-preview-dest" class="share-import-hint"></div>
                 </div>
 
                 <!-- Progress Stage -->
@@ -936,9 +1254,15 @@
             </div>
             <div class="modal-footer share-modal-footer">
                 <button id="share-import-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+                <button id="share-import-back-btn" class="btn btn-secondary hidden" type="button">
+                    <i class="fas fa-arrow-left"></i> <span data-i18n="share.btn_change_link"></span>
+                </button>
                 <button id="share-import-retry-btn" class="btn btn-secondary hidden" data-i18n="preview.btn_retry"></button>
-                <button id="share-import-submit-btn" class="btn">
-                    <i class="fas fa-download"></i> <span data-i18n="share.btn_start_import"></span>
+                <button id="share-import-preview-btn" class="btn" type="button">
+                    <i class="fas fa-magnifying-glass"></i> <span data-i18n="share.btn_preview_share"></span>
+                </button>
+                <button id="share-import-submit-btn" class="btn hidden" type="button">
+                    <i class="fas fa-download"></i> <span data-i18n="share.btn_confirm_import"></span>
                 </button>
                 <button id="share-import-goto-btn" class="btn hidden">
                     <i class="fas fa-folder-open"></i> <span data-i18n="share.btn_open_imported"></span>
@@ -947,9 +1271,21 @@
         </div>
     </div>
 
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+    <div id="tdrive-context-menu" class="tdrive-context-menu hidden unselectable" role="menu"></div>
+    <div id="external-drop-overlay" class="external-drop-overlay hidden unselectable">
+        <div class="external-drop-card">
+            <div class="external-drop-icon"><i id="external-drop-icon-i" class="fas fa-cloud-upload-alt"></i></div>
+            <h3 id="external-drop-title"></h3>
+            <p id="external-drop-sub"></p>
+        </div>
+    </div>
+
     <script type="text/javascript" src="js/i18n.js?v=8"></script>
     <script type="text/javascript" src="js/components/tooltip_manager.js?v=2"></script>
     <script type="text/javascript" src="js/components/selection_manager.js?v=1"></script>
+    <script type="text/javascript" src="js/components/toast_manager.js?v=1"></script>
+    <script type="text/javascript" src="js/components/context_menu.js?v=1"></script>
     <script type="text/javascript" src="js/core/state.js?v=7"></script>
     <script type="text/javascript" src="js/core/api_service.js?v=9"></script>
     <script type="text/javascript" src="js/components/ui_modals.js?v=7"></script>
@@ -975,6 +1311,7 @@
     <script type="text/javascript" src="js/modules/audio/audio_playlist_picker.js?v=1"></script>
     <script type="text/javascript" src="js/modules/share/share_view.js?v=1"></script>
     <script type="text/javascript" src="js/modules/share/share_controller.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/help/help_center.js?v=1"></script>
     <script type="text/javascript" src="js/main.js?v=9"></script>
 </body>
 </html>

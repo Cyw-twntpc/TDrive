@@ -21,6 +21,8 @@
 @import url('pages/_floating_toolbar.css');
 @import url('pages/_transfer.css');
 @import url('pages/_share.css');
+@import url('components/_ux_enhancements.css');
+@import url('components/_help_center.css');
 
 /* Drag and Drop Visuals */
 .drop-target {
