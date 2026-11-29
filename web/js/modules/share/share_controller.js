@@ -7,6 +7,9 @@ const ShareController = {
     _navigateToCallback: null,
     _shares: [],
     _lastImportedFolderId: null,
+    _previewedLink: null,
+    _previewData: null,
+    _activeRequestId: null,
     _isOperating: false,
 
     init(dependencies) {
@@ -33,6 +36,7 @@ const ShareController = {
 
         document.getElementById('share-create-close-btn')?.addEventListener('click', () => ShareController._closeCreateModal());
         document.getElementById('share-create-done-btn')?.addEventListener('click', () => ShareController._closeCreateModal());
+        document.getElementById('share-create-cancel-btn')?.addEventListener('click', () => ShareController.cancelCurrentOperation());
         document.getElementById('share-goto-manage-btn')?.addEventListener('click', () => {
             ShareController._closeCreateModal();
             if (typeof window.switchPage === 'function') window.switchPage('shared');
@@ -44,13 +48,32 @@ const ShareController = {
 
         document.getElementById('share-import-close-btn')?.addEventListener('click', () => ShareController._closeImportModal());
         document.getElementById('share-import-cancel-btn')?.addEventListener('click', () => ShareController._closeImportModal());
+        document.getElementById('share-import-back-btn')?.addEventListener('click', () => {
+            ShareView.setImportModalStage('input');
+            const input = document.getElementById('share-import-input');
+            input?.focus();
+            input?.select();
+        });
         document.getElementById('share-import-retry-btn')?.addEventListener('click', () => {
             ShareView.setImportModalStage('input');
             document.getElementById('share-import-input')?.focus();
         });
+        document.getElementById('share-import-preview-btn')?.addEventListener('click', () => ShareController.previewImport());
         document.getElementById('share-import-submit-btn')?.addEventListener('click', () => ShareController.submitImport());
         document.getElementById('share-import-input')?.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') ShareController.submitImport();
+            if (e.key === 'Enter') ShareController.previewImport();
+        });
+        document.getElementById('share-import-tree-filter')?.addEventListener('input', (e) => {
+            ShareView.renderImportPreviewTree(e.target.value);
+        });
+        document.getElementById('share-import-tree-toggle-btn')?.addEventListener('click', () => {
+            ShareView.toggleAllPreviewFolders();
+        });
+        document.getElementById('share-import-preview-tree')?.addEventListener('click', (e) => {
+            const folderRow = e.target.closest('.share-preview-node-row.is-folder');
+            if (folderRow) {
+                folderRow.closest('.share-preview-folder')?.classList.toggle('is-collapsed');
+            }
         });
         document.getElementById('share-import-paste-btn')?.addEventListener('click', async () => {
             const input = document.getElementById('share-import-input');
@@ -58,10 +81,15 @@ const ShareController = {
             try {
                 const txt = await ShareController._apiService.readFromClipboard();
                 if (typeof txt === 'string' && txt.trim()) {
-                    input.value = txt.trim();
+                    const trimmed = txt.trim();
+                    input.value = trimmed;
                     const errEl = document.getElementById('share-import-validation-err');
                     errEl?.classList.add('hidden');
                     input.classList.remove('input-error', 'shake');
+                    if (trimmed.startsWith('tdrive://s/')) {
+                        ShareController.previewImport(trimmed);
+                        return;
+                    }
                 }
             } catch (err) {
                 console.error('Failed to read clipboard:', err);
@@ -84,11 +112,24 @@ const ShareController = {
                 ShareController._apiService.consumePendingShareLink();
             }
         });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || ShareController._isOperating) return;
+            const createModal = document.getElementById('share-create-modal');
+            const importModal = document.getElementById('share-import-modal');
+            if (importModal && !importModal.classList.contains('hidden')) {
+                ShareController._closeImportModal();
+            } else if (createModal && !createModal.classList.contains('hidden')) {
+                ShareController._closeCreateModal();
+            }
+        });
     },
 
     reset() {
         ShareController._shares = [];
         ShareController._lastImportedFolderId = null;
+        ShareController._previewedLink = null;
+        ShareController._previewData = null;
         ShareController._isOperating = false;
         ShareView._expandedShares.clear();
         const searchInput = document.getElementById('share-search-input');
@@ -138,13 +179,15 @@ const ShareController = {
         }
 
         ShareController._isOperating = true;
+        ShareController._activeRequestId = null;
         ShareView.setCreateModalStage('loading', { stage: 'scanning' });
         UIManager.toggleModal('share-create-modal', true);
 
         try {
             const itemsPayload = selected.map(i => ({ id: i.id, type: i.type }));
-            const res = await ShareController._apiService.createShare(itemsPayload, (prog) => {
-                ShareView.updateCreateProgress(prog);
+            const res = await ShareController._apiService.createShare(itemsPayload, {
+                onProgress: (prog) => ShareView.updateCreateProgress(prog),
+                onRequestId: (rid) => { ShareController._activeRequestId = rid; },
             });
             if (res && res.success) {
                 ShareView.setCreateModalStage('success', res);
@@ -160,7 +203,20 @@ const ShareController = {
             console.error('Create share failed:', err);
             ShareView.setCreateModalStage('error', { message: window.t('dialog.err_backend') });
         } finally {
+            ShareController._activeRequestId = null;
             ShareController._isOperating = false;
+        }
+    },
+
+    async cancelCurrentOperation() {
+        if (!ShareController._isOperating || !ShareController._activeRequestId) return;
+        const reqId = ShareController._activeRequestId;
+        if (typeof ShareController._apiService?.cancelShareOperation === 'function') {
+            try {
+                await ShareController._apiService.cancelShareOperation(reqId);
+            } catch (err) {
+                console.error('Failed to cancel share operation:', err);
+            }
         }
     },
 
@@ -176,11 +232,13 @@ const ShareController = {
         }
         if (errEl) errEl.classList.add('hidden');
         ShareController._lastImportedFolderId = null;
+        ShareController._previewedLink = null;
+        ShareController._previewData = null;
         ShareView.setImportModalStage('input');
         UIManager.toggleModal('share-import-modal', true);
         setTimeout(() => {
-            if (cleanPrefill) {
-                document.getElementById('share-import-submit-btn')?.focus();
+            if (cleanPrefill && cleanPrefill.startsWith('tdrive://s/')) {
+                ShareController.previewImport(cleanPrefill);
             } else {
                 input?.focus();
             }
@@ -194,17 +252,69 @@ const ShareController = {
 
         const modal = document.getElementById('share-import-modal');
         const input = document.getElementById('share-import-input');
-        if (modal && !modal.classList.contains('hidden') && input && input.value.trim() === link) {
+        if (
+            modal && !modal.classList.contains('hidden')
+            && ((input && input.value.trim() === link) || ShareController._previewedLink === link)
+        ) {
             return;
         }
         ShareController.openImportModal(link);
+    },
+
+    async previewImport(explicitLink = null) {
+        if (ShareController._isOperating) return;
+        const input = document.getElementById('share-import-input');
+        const errEl = document.getElementById('share-import-validation-err');
+        const link = (typeof explicitLink === 'string' ? explicitLink : (input?.value || '')).trim();
+
+        if (!link || !link.startsWith('tdrive://s/')) {
+            if (errEl) {
+                errEl.textContent = window.t('errors.SHARE_LINK_INVALID');
+                errEl.classList.remove('hidden');
+            }
+            if (input) {
+                input.classList.add('input-error', 'shake');
+                setTimeout(() => input.classList.remove('shake'), 350);
+                input.focus();
+            }
+            return;
+        }
+
+        if (input) input.value = link;
+        ShareController._isOperating = true;
+        ShareController._activeRequestId = null;
+        ShareController._previewedLink = null;
+        ShareController._previewData = null;
+        ShareView.setImportModalStage('loading', { mode: 'preview', stage: 'parsing' });
+
+        try {
+            const res = await ShareController._apiService.previewShare(link, {
+                onProgress: (prog) => ShareView.updateImportProgress({ mode: 'preview', ...(prog || {}) }),
+                onRequestId: (rid) => { ShareController._activeRequestId = rid; },
+            });
+            if (res && res.success) {
+                ShareController._previewedLink = link;
+                ShareController._previewData = res;
+                ShareView.setImportModalStage('preview', res);
+            } else {
+                const errCode = res?.error_code;
+                const msg = errCode ? window.t(`errors.${errCode}`) : window.t('dialog.err_internal');
+                ShareView.setImportModalStage('error', { message: msg });
+            }
+        } catch (err) {
+            console.error('Preview share failed:', err);
+            ShareView.setImportModalStage('error', { message: window.t('dialog.err_backend') });
+        } finally {
+            ShareController._activeRequestId = null;
+            ShareController._isOperating = false;
+        }
     },
 
     async submitImport() {
         if (ShareController._isOperating) return;
         const input = document.getElementById('share-import-input');
         const errEl = document.getElementById('share-import-validation-err');
-        const link = (input?.value || '').trim();
+        const link = (ShareController._previewedLink || input?.value || '').trim();
 
         if (!link || !link.startsWith('tdrive://s/')) {
             if (errEl) {
@@ -220,11 +330,13 @@ const ShareController = {
         }
 
         ShareController._isOperating = true;
-        ShareView.setImportModalStage('loading', { stage: 'parsing' });
+        ShareController._activeRequestId = null;
+        ShareView.setImportModalStage('loading', { mode: 'import', stage: 'parsing' });
 
         try {
-            const res = await ShareController._apiService.importShare(link, (prog) => {
-                ShareView.updateImportProgress(prog);
+            const res = await ShareController._apiService.importShare(link, {
+                onProgress: (prog) => ShareView.updateImportProgress({ mode: 'import', ...(prog || {}) }),
+                onRequestId: (rid) => { ShareController._activeRequestId = rid; },
             });
             if (res && res.success) {
                 ShareController._lastImportedFolderId = res.import_folder_id;
@@ -242,6 +354,7 @@ const ShareController = {
             ShareView.setImportModalStage('error', { message: window.t('dialog.err_backend') });
         } finally {
             ShareController._isOperating = false;
+            ShareController._activeRequestId = null;
         }
     },
 
@@ -287,7 +400,10 @@ const ShareController = {
     },
 
     _closeImportModal() {
-        if (ShareController._isOperating) return;
+        if (ShareController._isOperating) {
+            ShareController.cancelCurrentOperation();
+            return;
+        }
         UIManager.toggleModal('share-import-modal', false);
     },
 };
