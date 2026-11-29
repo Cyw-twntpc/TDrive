@@ -293,124 +293,109 @@ class AuthService:
             logger.error(f"An error occurred while resetting the client: {e}", exc_info=True)
             return {"success": False}
 
+    @staticmethod
+    async def _await_if_coro(val):
+        if asyncio.iscoroutine(val) or hasattr(val, '__await__'):
+            return await val
+        return val
+
+    async def _discover_and_mute_storage_groups(self, client) -> list:
+        """Scan or initialize storage groups, mute them, and configure SharedState group mappings."""
+        groups = await self._await_if_coro(telegram_comms.get_all_tdrive_groups(self.shared_state))
+        if not isinstance(groups, list) or not groups:
+            primary_id = await self._await_if_coro(telegram_comms.get_group_id(self.shared_state))
+            groups = [(1, primary_id, "TDrive")] if isinstance(primary_id, int) and not isinstance(primary_id, bool) else []
+        if not isinstance(groups, list) or not groups:
+            return []
+
+        for _idx, tg_id, _name in groups:
+            await self._await_if_coro(telegram_comms._ensure_permanently_muted(self.shared_state, tg_id))
+
+        active_idx, active_tg_id, _ = max(groups, key=lambda x: x[0])
+        self.shared_state.group_id_map = {idx: tg_id for idx, tg_id, _ in groups}
+        self.shared_state.active_group_index = active_idx
+        self.shared_state.group_id = active_tg_id
+
+        msg_count = await self._await_if_coro(telegram_comms.get_group_message_count(client, active_tg_id))
+        self.shared_state.current_group_msg_count = msg_count if isinstance(msg_count, int) and not isinstance(msg_count, bool) else 0
+        return groups
+
+    def _sync_storage_groups_table(self, db, groups: list) -> None:
+        """Upsert discovered Telegram storage groups into main_db.storage_groups."""
+        active_idx = self.shared_state.active_group_index
+        with db.locked_connection() as conn:
+            cursor = conn.cursor()
+            for idx, tg_id, name in groups:
+                is_act = 1 if idx == active_idx else 0
+                grp_msg_count = self.shared_state.current_group_msg_count if idx == active_idx else 0
+                cursor.execute("SELECT group_index FROM storage_groups WHERE group_index = ? OR telegram_group_id = ?", (idx, tg_id))
+                if cursor.fetchone():
+                    if idx == active_idx:
+                        cursor.execute(
+                            "UPDATE storage_groups SET telegram_group_id = ?, group_name = ?, is_active = ?, msg_count = ? WHERE group_index = ?",
+                            (tg_id, name, is_act, grp_msg_count, idx),
+                        )
+                    else:
+                        cursor.execute(
+                            "UPDATE storage_groups SET telegram_group_id = ?, group_name = ?, is_active = ? WHERE group_index = ?",
+                            (tg_id, name, is_act, idx),
+                        )
+                else:
+                    cursor.execute(
+                        "INSERT INTO storage_groups (group_index, telegram_group_id, group_name, created_at, msg_count, is_active) VALUES (?, ?, ?, datetime('now'), ?, ?)",
+                        (idx, tg_id, name, grp_msg_count, is_act),
+                    )
+            conn.commit()
+
+    async def _initialize_share_subsystem(self, client, group_ids_list: list) -> None:
+        """Initialize the relay channel and restore independent share_db from storage group snapshots."""
+        try:
+            relay_id = await self._await_if_coro(telegram_comms.get_or_create_relay_channel(self.shared_state))
+            if isinstance(relay_id, int) and not isinstance(relay_id, bool):
+                self.shared_state.relay_channel_id = relay_id
+                invite_pair = await self._await_if_coro(telegram_comms.get_or_export_channel_invite(client, relay_id))
+                if isinstance(invite_pair, (list, tuple)) and len(invite_pair) == 2:
+                    self.shared_state.relay_invite_link, self.shared_state.relay_invite_hash = invite_pair
+        except Exception as relay_err:
+            logger.warning(f"Relay channel setup during init encountered a non-fatal error: {relay_err}")
+
+        from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
+        from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
+
+        share_db = ShareDatabaseConnection()
+        if not getattr(self.shared_state, 'share_metadata_manager', None):
+            self.shared_state.share_metadata_manager = ShareMetadataManager(share_db, self.shared_state)
+        await self.shared_state.share_metadata_manager.initialize_db(
+            client, group_id=group_ids_list, api_id=self.shared_state.api_id,
+        )
+
     async def initialize_drive(self) -> Dict[str, Any]:
         client = await utils.ensure_client_connected(self.shared_state)
         if not client or not self.shared_state.api_id:
-            msg = "Cannot initialize drive: Client or App API ID is missing."
-            logger.error(msg)
+            logger.error("Cannot initialize drive: Client or App API ID is missing.")
             return {"success": False, "error_code": ErrorCode.INITIALIZATION_FAILED}
 
         try:
             logger.info("Initializing TDrive...")
             async with asyncio.timeout(45):
-                async def _await_if_coro(val):
-                    if asyncio.iscoroutine(val) or hasattr(val, '__await__'):
-                        return await val
-                    return val
-
-                # 1. Scan all TDrive storage groups via get_all_tdrive_groups
-                groups_res = telegram_comms.get_all_tdrive_groups(self.shared_state)
-                groups = await _await_if_coro(groups_res)
-
-                if not isinstance(groups, list) or not groups:
-                    # Fallback to find or create primary group
-                    primary_res = telegram_comms.get_group_id(self.shared_state)
-                    primary_id = await _await_if_coro(primary_res)
-                    if primary_id and isinstance(primary_id, int):
-                        groups = [(1, primary_id, "TDrive")]
-                    else:
-                        groups = []
-
-                if not isinstance(groups, list) or not groups:
+                groups = await self._discover_and_mute_storage_groups(client)
+                if not groups:
                     logger.error("Failed to find or create any TDrive storage group.")
                     return {"success": False, "error_code": ErrorCode.DRIVE_INITIALIZATION_FAILED}
 
-                # 2. Call _ensure_permanently_muted on every storage group
-                for idx, tg_id, name in groups:
-                    mute_res = telegram_comms._ensure_permanently_muted(self.shared_state, tg_id)
-                    await _await_if_coro(mute_res)
-
-                # 3. Determine active storage group and build shared_state mappings
-                highest_group = max(groups, key=lambda x: x[0])
-                active_idx = highest_group[0]
-                active_tg_id = highest_group[1]
-
-                self.shared_state.group_id_map = {idx: tg_id for idx, tg_id, _ in groups}
-                self.shared_state.active_group_index = active_idx
-                self.shared_state.group_id = active_tg_id
-
-                # 4. Query real message count of active group for accurate rotation threshold tracking
-                msg_count_res = telegram_comms.get_group_message_count(client, active_tg_id)
-                msg_count = await _await_if_coro(msg_count_res)
-                if isinstance(msg_count, int) and not isinstance(msg_count, bool):
-                    self.shared_state.current_group_msg_count = msg_count
-                else:
-                    self.shared_state.current_group_msg_count = 0
-
-                # 5. Restore DB snapshot across all storage groups BEFORE upserting live storage_groups
                 from core_app.infrastructure.database.main_db.database import DatabaseConnection
                 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
+
                 db = DatabaseConnection()
                 if not getattr(self.shared_state, 'metadata_manager', None):
                     self.shared_state.metadata_manager = MetadataManager(db, self.shared_state)
 
                 group_ids_list = list(self.shared_state.group_id_map.values())
                 await self.shared_state.metadata_manager.initialize_db(
-                    client,
-                    group_id=group_ids_list,
-                    api_id=self.shared_state.api_id
+                    client, group_id=group_ids_list, api_id=self.shared_state.api_id
                 )
-
-                # 6. Populate/upsert SQLite storage_groups table with live discovered groups
-                with db.locked_connection() as conn:
-                    cursor = conn.cursor()
-                    for idx, tg_id, name in groups:
-                        is_act = 1 if idx == active_idx else 0
-                        grp_msg_count = self.shared_state.current_group_msg_count if idx == active_idx else 0
-                        cursor.execute("SELECT group_index FROM storage_groups WHERE group_index = ? OR telegram_group_id = ?", (idx, tg_id))
-                        row = cursor.fetchone()
-                        if row:
-                            if idx == active_idx:
-                                cursor.execute(
-                                    "UPDATE storage_groups SET telegram_group_id = ?, group_name = ?, is_active = ?, msg_count = ? WHERE group_index = ?",
-                                    (tg_id, name, is_act, grp_msg_count, idx)
-                                )
-                            else:
-                                cursor.execute(
-                                    "UPDATE storage_groups SET telegram_group_id = ?, group_name = ?, is_active = ? WHERE group_index = ?",
-                                    (tg_id, name, is_act, idx)
-                                )
-                        else:
-                            cursor.execute(
-                                "INSERT INTO storage_groups (group_index, telegram_group_id, group_name, created_at, msg_count, is_active) VALUES (?, ?, ?, datetime('now'), ?, ?)",
-                                (idx, tg_id, name, grp_msg_count, is_act)
-                            )
-                    conn.commit()
-
-                # 7. Auto-create or locate TDrive_Share relay channel and export permanent invite
-                try:
-                    relay_res = telegram_comms.get_or_create_relay_channel(self.shared_state)
-                    relay_id = await _await_if_coro(relay_res)
-                    if isinstance(relay_id, int) and not isinstance(relay_id, bool):
-                        self.shared_state.relay_channel_id = relay_id
-                        invite_res = telegram_comms.get_or_export_channel_invite(client, relay_id)
-                        invite_pair = await _await_if_coro(invite_res)
-                        if isinstance(invite_pair, (list, tuple)) and len(invite_pair) == 2:
-                            self.shared_state.relay_invite_link, self.shared_state.relay_invite_hash = invite_pair
-                except Exception as relay_err:
-                    logger.warning(f"Relay channel setup during init encountered a non-fatal error: {relay_err}")
-
-                # 8. Restore independent Share DB snapshot across storage groups
-                from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
-                from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
-                share_db = ShareDatabaseConnection()
-                if not getattr(self.shared_state, 'share_metadata_manager', None):
-                    self.shared_state.share_metadata_manager = ShareMetadataManager(share_db, self.shared_state)
-                await self.shared_state.share_metadata_manager.initialize_db(
-                    client,
-                    group_id=group_ids_list,
-                    api_id=self.shared_state.api_id,
-                )
+                self._sync_storage_groups_table(db, groups)
+                await self._initialize_share_subsystem(client, group_ids_list)
 
             logger.info("TDrive initialization successful.")
             return {"success": True}

@@ -424,6 +424,96 @@ class UploadStrategy(TransferStrategy):
             return task_data.get('file_details')
         return None
 
+    def _build_upload_callbacks(
+        self,
+        main_task_id: str,
+        sub_task_id: str,
+        initial_uploaded: int,
+        progress_callback: Callable,
+        pending_chunk_writes: List[asyncio.Future],
+    ):
+        """Create per-chunk DB persistence, speed-reporting, and preview byte tracking callbacks."""
+        last_uploaded = initial_uploaded
+        last_update_time = time.time()
+
+        def chunk_cb(part_num, msg_id, part_hash):
+            running_loop = asyncio.get_running_loop()
+            fut = running_loop.run_in_executor(
+                None, self.context.controller.update_progress, main_task_id, sub_task_id, part_num, [msg_id, part_hash]
+            )
+            pending_chunk_writes.append(fut)
+
+        def ui_cb(current, _total):
+            nonlocal last_uploaded, last_update_time
+            if current <= last_uploaded:
+                return
+            delta = current - last_uploaded
+            now = time.time()
+            time_diff = now - last_update_time
+            last_uploaded = current
+            last_update_time = now
+            speed = delta / time_diff if time_diff > 0 else 0
+            task = asyncio.create_task(self.context.controller.update_transferred_bytes(delta))
+            self.context.shared_state.background_tasks.add(task)
+            task.add_done_callback(self.context.shared_state.background_tasks.discard)
+            progress_callback(main_task_id, delta, speed)
+
+        def make_hidden_progress():
+            last_preview_uploaded = 0
+
+            def _hidden_progress(current, _total):
+                nonlocal last_preview_uploaded
+                if current <= last_preview_uploaded:
+                    return
+                delta = current - last_preview_uploaded
+                last_preview_uploaded = current
+                task = asyncio.create_task(self.context.controller.update_transferred_bytes(delta))
+                self.context.shared_state.background_tasks.add(task)
+                task.add_done_callback(self.context.shared_state.background_tasks.discard)
+
+            return _hidden_progress
+
+        return chunk_cb, ui_cb, make_hidden_progress
+
+    async def _finalize_doc_preview(
+        self, client, sub_task_id: str, file_path: str, doc_preview_task, make_hidden_progress: Callable,
+        thumb_bytes, preview_msg_id, preview_hash
+    ):
+        """Await deferred document preview generation and upload its PDF preview if produced."""
+        if not doc_preview_task:
+            return thumb_bytes, preview_msg_id, preview_hash
+        preview_result = None
+        try:
+            preview_result = await doc_preview_task
+        except Exception as exc:
+            logger.warning(f"Document preview failed for {file_path}: {exc}")
+        if preview_result:
+            preview_pdf_bytes, doc_thumb_bytes, _source_hash = preview_result
+            thumb_bytes = doc_thumb_bytes
+            if preview_pdf_bytes:
+                preview_msg_id, preview_hash = await self._upload_preview_payload(
+                    client, sub_task_id, preview_pdf_bytes, make_hidden_progress(), "doc_preview"
+                )
+        return thumb_bytes, preview_msg_id, preview_hash
+
+    def _insert_or_dedup_uploaded_file(
+        self, parent_id: int, file_name: str, file_hash: str, total_size: float,
+        preview_msg_id, preview_hash, has_thumb: bool,
+    ):
+        """Insert file record into main_db, reusing existing file_id on concurrent hash collision."""
+        try:
+            return self.context.file_repo.add_file(
+                parent_id, file_name, time.time(),
+                file_hash=file_hash, size=total_size,
+                preview_msg_id=preview_msg_id, preview_hash=preview_hash,
+                map_msg_id=None, has_thumb=has_thumb,
+            )
+        except (sqlite3.IntegrityError, errors.ItemAlreadyExistsError):
+            existing_id = self.context.file_repo.find_file_by_hash(file_hash)
+            if existing_id:
+                return self.context.file_repo.add_file(parent_id, file_name, time.time(), file_id=existing_id)
+            raise
+
     async def _upload_single_file(self, client, main_task_id: str, sub_task_id: str,
                                   file_path: str, parent_id: int, 
                                   progress_callback: Callable,
@@ -436,42 +526,6 @@ class UploadStrategy(TransferStrategy):
         file_name = os.path.basename(file_path)
         pending_chunk_writes: List[asyncio.Future] = []
         last_uploaded = len(resume_context) * fp.CHUNK_SIZE if resume_context else 0
-        last_update_time = time.time()
-
-        def chunk_cb(part_num, msg_id, part_hash):
-            running_loop = asyncio.get_running_loop()
-            fut = running_loop.run_in_executor(
-                None, self.context.controller.update_progress, main_task_id, sub_task_id, part_num, [msg_id, part_hash]
-            )
-            pending_chunk_writes.append(fut)
-
-        def ui_cb(current, total):
-            nonlocal last_uploaded, last_update_time
-            if current <= last_uploaded:
-                return
-            delta = current - last_uploaded
-            now = time.time()
-            time_diff = now - last_update_time
-            last_uploaded = current
-            last_update_time = now
-            speed = delta / time_diff if time_diff > 0 else 0
-            _t = asyncio.create_task(self.context.controller.update_transferred_bytes(delta))
-            self.context.shared_state.background_tasks.add(_t)
-            _t.add_done_callback(self.context.shared_state.background_tasks.discard)
-            progress_callback(main_task_id, delta, speed)
-
-        def _make_hidden_progress():
-            last_preview_uploaded = 0
-            def _hidden_progress(current, total):
-                nonlocal last_preview_uploaded
-                if current <= last_preview_uploaded:
-                    return
-                delta = current - last_preview_uploaded
-                last_preview_uploaded = current
-                _t = asyncio.create_task(self.context.controller.update_transferred_bytes(delta))
-                self.context.shared_state.background_tasks.add(_t)
-                _t.add_done_callback(self.context.shared_state.background_tasks.discard)
-            return _hidden_progress
 
         curr_task = asyncio.current_task()
         if curr_task is not None:
@@ -485,6 +539,9 @@ class UploadStrategy(TransferStrategy):
 
             last_uploaded = await self._restore_completed_sub_progress(
                 main_task_id, sub_task_id, file_path, is_new_task, resume_context
+            )
+            chunk_cb, ui_cb, make_hidden_progress = self._build_upload_callbacks(
+                main_task_id, sub_task_id, last_uploaded, progress_callback, pending_chunk_writes
             )
 
             try:
@@ -521,7 +578,7 @@ class UploadStrategy(TransferStrategy):
                 preview_msg_id, preview_hash = None, None
                 if preview_bytes:
                     preview_msg_id, preview_hash = await self._upload_preview_payload(
-                        client, sub_task_id, preview_bytes, _make_hidden_progress(), "preview"
+                        client, sub_task_id, preview_bytes, make_hidden_progress(), "preview"
                     )
 
                 from core_app.application.transfer.dispatcher import TransferDispatcher
@@ -537,35 +594,17 @@ class UploadStrategy(TransferStrategy):
                     await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
                     pending_chunk_writes.clear()
 
-                if doc_preview_task:
-                    preview_result = None
-                    try:
-                        preview_result = await doc_preview_task
-                    except Exception as e:
-                        logger.warning(f"Document preview failed for {file_path}: {e}")
-                    if preview_result:
-                        preview_pdf_bytes, doc_thumb_bytes, _source_hash = preview_result
-                        thumb_bytes = doc_thumb_bytes
-                        if preview_pdf_bytes:
-                            preview_msg_id, preview_hash = await self._upload_preview_payload(
-                                client, sub_task_id, preview_pdf_bytes, _make_hidden_progress(), "doc_preview"
-                            )
+                thumb_bytes, preview_msg_id, preview_hash = await self._finalize_doc_preview(
+                    client, sub_task_id, file_path, doc_preview_task, make_hidden_progress,
+                    thumb_bytes, preview_msg_id, preview_hash,
+                )
 
-                def _pre_insert_file():
-                    try:
-                        return self.context.file_repo.add_file(
-                            parent_id, file_name, time.time(),
-                            file_hash=original_file_hash, size=total_size,
-                            preview_msg_id=preview_msg_id, preview_hash=preview_hash,
-                            map_msg_id=None, has_thumb=bool(thumb_bytes)
-                        )
-                    except (sqlite3.IntegrityError, errors.ItemAlreadyExistsError):
-                        existing_id = self.context.file_repo.find_file_by_hash(original_file_hash)
-                        if existing_id:
-                            return self.context.file_repo.add_file(parent_id, file_name, time.time(), file_id=existing_id)
-                        raise
-
-                fid, ui_id = await loop.run_in_executor(None, _pre_insert_file)
+                fid, ui_id = await loop.run_in_executor(
+                    None,
+                    self._insert_or_dedup_uploaded_file,
+                    parent_id, file_name, original_file_hash, total_size,
+                    preview_msg_id, preview_hash, bool(thumb_bytes),
+                )
                 await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
 
                 if thumb_bytes:

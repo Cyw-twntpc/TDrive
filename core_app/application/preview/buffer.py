@@ -138,6 +138,65 @@ class StreamBuffer:
         result = buffer.getvalue()
         return result
 
+    async def _download_chunk_from_candidates(
+        self, file_id: int, chunk_idx: int, file_hash: str, chunk_map: Dict[int, int], category: str
+    ) -> bytes:
+        """Download and decrypt a single chunk across worker-bot/main candidates with Tier-2 disk caching."""
+        msg_id = chunk_map.get(chunk_idx + 1)  # Part nums are 1-based in DB
+        if not msg_id:
+            raise KeyError(f"Chunk {chunk_idx+1} not found in map for file {file_id}")
+
+        candidates = self._select_stream_clients()
+        if not candidates:
+            raise ConnectionError("Telegram client not connected")
+
+        g_idx, raw_id = utils.decode_global_msg_id(msg_id)
+        target_gid = self.shared_state.get_telegram_group_id(g_idx)
+        logger.debug(f"Buffer: chunk {chunk_idx+1} decoded -> group_index={g_idx}, target={target_gid}")
+
+        decrypted_data = None
+        last_exc: Exception | None = None
+        for attempt_idx, client in enumerate(candidates):
+            client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
+            try:
+                if self._preview_cache is not None:
+                    encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
+                    if not encrypted_data:
+                        last_exc = None
+                        raise IOError(f"Empty encrypted chunk from {client_name}")
+                    key = cr.generate_key(file_hash[:32], file_hash[-32:])
+                    decrypted_data = await asyncio.to_thread(cr.decrypt, encrypted_data, key)
+                    # Store raw Telegram ciphertext directly on disk (zero re-encryption)
+                    await asyncio.to_thread(
+                        self._preview_cache.put_chunk,
+                        file_id, chunk_idx, encrypted_data, category, file_hash, len(decrypted_data),
+                    )
+                else:
+                    decrypted_data = await telegram_comms.download_data_as_bytes(
+                        client, target_gid, [raw_id], file_hash
+                    )
+                    if not decrypted_data:
+                        last_exc = None
+                        raise IOError(f"Empty decrypted chunk from {client_name}")
+                last_exc = None
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as dl_err:
+                decrypted_data = None
+                last_exc = dl_err
+                logger.warning(
+                    f"Buffer: chunk {chunk_idx+1} download failed on {client_name} "
+                    f"(attempt {attempt_idx + 1}/{len(candidates)}): {dl_err}"
+                )
+
+        if not decrypted_data:
+            logger.error(f"Buffer: failed to download chunk {chunk_idx+1} for file {file_id}")
+            if last_exc is not None:
+                raise last_exc
+            raise IOError(f"Failed to download chunk {chunk_idx+1} for file {file_id}")
+        return decrypted_data
+
     async def _get_chunk(
         self,
         file_id: int,
@@ -157,16 +216,13 @@ class StreamBuffer:
         # Use a Future to prevent multiple downloads of the same chunk without leaking memory
         lock_key = f"{file_id}_{chunk_idx}"
         if lock_key in self._active_downloads:
-            # Wait for the already-in-progress download to finish
             try:
                 data = await self._active_downloads[lock_key]
                 if data:
                     return data
             except Exception as e:
                 logger.debug(f"In-flight chunk download wait failed for {lock_key}: {e}")
-            # Download failed — fall through to retry ourselves
 
-        # Create a new Future for this download
         loop = asyncio.get_running_loop()
         download_future = loop.create_future()
         self._active_downloads[lock_key] = download_future
@@ -182,67 +238,10 @@ class StreamBuffer:
                     download_future.set_result(disk_data)
                     return disk_data
 
-            # 3. Download and Decrypt from Telegram (prefer rotated Worker Bots, fallback to main client)
-            msg_id = chunk_map.get(chunk_idx + 1) # Part nums are 1-based in DB
-            if not msg_id:
-                raise KeyError(f"Chunk {chunk_idx+1} not found in map for file {file_id}")
-
-            candidates = self._select_stream_clients()
-            if not candidates:
-                raise ConnectionError("Telegram client not connected")
-
-            g_idx, raw_id = utils.decode_global_msg_id(msg_id)
-            target_gid = self.shared_state.get_telegram_group_id(g_idx)
-            logger.debug(f"Buffer: chunk {chunk_idx+1} decoded -> group_index={g_idx}, target={target_gid}")
-
-            decrypted_data = None
-            last_exc: Exception | None = None
-            for attempt_idx, client in enumerate(candidates):
-                client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
-                try:
-                    if self._preview_cache is not None:
-                        encrypted_data = await telegram_comms.download_encrypted_chunk(
-                            client, target_gid, raw_id
-                        )
-                        if not encrypted_data:
-                            last_exc = None
-                            raise IOError(f"Empty encrypted chunk from {client_name}")
-                        key = cr.generate_key(file_hash[:32], file_hash[-32:])
-                        decrypted_data = await asyncio.to_thread(cr.decrypt, encrypted_data, key)
-                        # Store raw Telegram ciphertext directly on disk (zero re-encryption)
-                        await asyncio.to_thread(
-                            self._preview_cache.put_chunk,
-                            file_id,
-                            chunk_idx,
-                            encrypted_data,
-                            category,
-                            file_hash,
-                            len(decrypted_data),
-                        )
-                    else:
-                        decrypted_data = await telegram_comms.download_data_as_bytes(
-                            client, target_gid, [raw_id], file_hash
-                        )
-                        if not decrypted_data:
-                            last_exc = None
-                            raise IOError(f"Empty decrypted chunk from {client_name}")
-                    last_exc = None
-                    break
-                except asyncio.CancelledError:
-                    raise
-                except Exception as dl_err:
-                    decrypted_data = None
-                    last_exc = dl_err
-                    logger.warning(
-                        f"Buffer: chunk {chunk_idx+1} download failed on {client_name} "
-                        f"(attempt {attempt_idx + 1}/{len(candidates)}): {dl_err}"
-                    )
-
-            if not decrypted_data:
-                logger.error(f"Buffer: failed to download chunk {chunk_idx+1} for file {file_id}")
-                if last_exc is not None:
-                    raise last_exc
-                raise IOError(f"Failed to download chunk {chunk_idx+1} for file {file_id}")
+            # 3. Download and Decrypt from Telegram
+            decrypted_data = await self._download_chunk_from_candidates(
+                file_id, chunk_idx, file_hash, chunk_map, category
+            )
 
             # 4. Update Memory Cache
             await self._add_to_cache(cache_key, decrypted_data)

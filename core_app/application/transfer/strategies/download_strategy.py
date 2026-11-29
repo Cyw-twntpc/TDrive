@@ -175,6 +175,41 @@ class DownloadStrategy(TransferStrategy):
                 del self.context.shared_state.active_tasks[main_task_id]
             self.context._active_sub_tasks.pop(main_task_id, None)
 
+    async def _resolve_initial_downloaded_bytes(
+        self, main_task_id: str, sub_task_id: str, file_details: Dict, resume_parts: set = None, is_new_task: bool = False
+    ) -> int:
+        """Determine starting byte offset from resumed part count or completed subtask state."""
+        if resume_parts:
+            return min(len(resume_parts) * fp.CHUNK_SIZE, file_details['size'])
+        if is_new_task:
+            return 0
+        try:
+            task_info = await self.context.controller.get_task_async(main_task_id)
+            sub_status = None
+            if task_info:
+                if task_info.get('is_folder'):
+                    child = task_info.get('child_tasks', {}).get(sub_task_id)
+                    if child:
+                        sub_status = child.get('status')
+                elif main_task_id == sub_task_id:
+                    sub_status = task_info.get('status')
+            if sub_status == 'completed':
+                return file_details['size']
+        except Exception as e:
+            logger.warning(f"Error initializing download progress for {sub_task_id}: {e}")
+        return 0
+
+    @staticmethod
+    def _create_empty_downloaded_file(save_path: str) -> None:
+        """Atomically create a 0-byte file at save_path via temporary .tdrive.part staging."""
+        parent_dir = os.path.dirname(os.path.abspath(save_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        part_path = f"{save_path}.tdrive.part"
+        with open(part_path, "wb"):
+            pass
+        os.replace(part_path, save_path)
+
     async def _download_single_item(self, client, main_task_id: str, sub_task_id: str, 
                                     save_path: str, file_details: Dict,
                                     progress_callback: Callable,
@@ -187,26 +222,10 @@ class DownloadStrategy(TransferStrategy):
             loop = asyncio.get_running_loop()
             fut = loop.run_in_executor(None, self.context.controller.update_progress, main_task_id, sub_task_id, part_num)
             pending_chunk_writes.append(fut)
-        
-        last_downloaded = 0
-        if resume_parts:
-            last_downloaded = min(len(resume_parts) * fp.CHUNK_SIZE, file_details['size'])
-        elif not is_new_task:
-            try:
-                task_info = await self.context.controller.get_task_async(main_task_id)
-                sub_status = None
-                if task_info:
-                    if task_info.get('is_folder'):
-                        child = task_info.get('child_tasks', {}).get(sub_task_id)
-                        if child: sub_status = child.get('status')
-                    elif main_task_id == sub_task_id:
-                        sub_status = task_info.get('status')
 
-                if sub_status == 'completed':
-                    last_downloaded = file_details['size']
-            except Exception as e:
-                logger.warning(f"Error initializing download progress for {sub_task_id}: {e}")
-
+        last_downloaded = await self._resolve_initial_downloaded_bytes(
+            main_task_id, sub_task_id, file_details, resume_parts, is_new_task
+        )
         last_update_time = time.time()
 
         def ui_cb(current, total):
@@ -249,16 +268,7 @@ class DownloadStrategy(TransferStrategy):
 
                 if not file_details.get('chunks'):
                     if int(file_details.get('size', 0) or 0) == 0:
-                        def _create_empty_file_atomically():
-                            parent_dir = os.path.dirname(os.path.abspath(save_path))
-                            if parent_dir:
-                                os.makedirs(parent_dir, exist_ok=True)
-                            part_path = f"{save_path}.tdrive.part"
-                            with open(part_path, "wb"):
-                                pass
-                            os.replace(part_path, save_path)
-
-                        await loop.run_in_executor(None, _create_empty_file_atomically)
+                        await loop.run_in_executor(None, self._create_empty_downloaded_file, save_path)
                         await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
                         if main_task_id == sub_task_id:
                             progress_callback(main_task_id, file_details['name'], 0, 0, 'completed', 0)

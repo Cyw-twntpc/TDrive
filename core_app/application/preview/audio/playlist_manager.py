@@ -276,7 +276,8 @@ class PlaylistManager:
             for raw_id in map_ids or []:
                 try:
                     map_id = int(raw_id)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError) as exc:
+                    logger.debug("Skipping invalid playlist map_id %r: %s", raw_id, exc)
                     continue
                 audio_info = by_map_id.get(map_id)
                 if not audio_info:
@@ -331,7 +332,8 @@ class PlaylistManager:
             for raw_id in ordered_map_ids or []:
                 try:
                     mid = int(raw_id)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError) as exc:
+                    logger.debug("Skipping invalid playlist reorder map_id %r: %s", raw_id, exc)
                     continue
                 if mid in item_by_id and mid not in seen:
                     reordered.append(item_by_id[mid])
