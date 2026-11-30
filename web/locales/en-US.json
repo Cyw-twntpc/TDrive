@@ -82,7 +82,15 @@
         "SHARE_DECRYPT_FAILED": "Unable to decrypt the share package. Key is invalid or data is corrupted.",
         "SHARE_JOIN_FAILED": "Failed to join the share relay channel. The invite link may have expired.",
         "SHARE_EMPTY_SELECTION": "No shareable items were found in the selection.",
-        "SHARE_NOT_FOUND": "Share record not found."
+        "SHARE_NOT_FOUND": "Share record not found.",
+        "FOLDER_EXISTS_NOT_FOUND": "Folder already exists but could not be found.",
+        "FOLDER_ALREADY_EXISTS_NAMED": "A folder named '{name}' already exists in this location.",
+        "FILE_ALREADY_EXISTS_NAMED": "A file named '{name}' already exists in this location.",
+        "INVALID_FILE_NAME": "File name '{name}' contains invalid characters.",
+        "CANNOT_ADD_FILE_IN_TRASH": "Cannot add files inside the Recycle Bin.",
+        "INVALID_FOLDER_NAME": "Folder name '{name}' contains invalid characters.",
+        "CANNOT_CREATE_FOLDER_IN_TRASH": "Cannot create folders inside the Recycle Bin.",
+        "ITEM_ALREADY_IN_TRASH": "Item is already in the Recycle Bin."
     },
     "validation": {
         "api_id_invalid": "Please enter a valid API ID (numbers only)",
@@ -351,7 +359,13 @@
     "native": {
         "initializing": "Initializing...",
         "exit_confirm_title": "Confirm Exit",
-        "exit_confirm_msg": "There are active transfers in progress. Are you sure you want to cancel them and exit?"
+        "exit_confirm_msg": "There are active transfers in progress. Are you sure you want to cancel them and exit?",
+        "time_am": "AM",
+        "time_pm": "PM",
+        "video_back": "Back",
+        "video_volume": "Volume: {value}%",
+        "select_files_title": "Select Files",
+        "select_folder_title": "Select Folder"
     },
     "music": {
         "library_title": "Music & Playlists",

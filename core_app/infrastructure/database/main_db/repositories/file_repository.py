@@ -2,6 +2,7 @@ import sqlite3
 import logging
 import time
 from core_app.core import errors
+from core_app.core.settings_manager import get_localized_text
 from .base_repository import BaseRepository
 
 
@@ -67,7 +68,9 @@ class FileRepository(BaseRepository):
                  preview_msg_id: int | None = None, preview_hash: str | None = None,
                  map_msg_id: int | None = None, has_thumb: bool = False):
         if not self._is_valid_item_name(name):
-            raise errors.InvalidNameError(f"檔案名稱 '{name}' 包含無效字元。")
+            raise errors.InvalidNameError(
+                get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
+            )
 
         with self._db_lock:
             conn = self._get_conn()
@@ -76,7 +79,9 @@ class FileRepository(BaseRepository):
                 cursor.execute("SELECT name FROM folders WHERE id = ?", (folder_id,))
                 target_info = cursor.fetchone()
                 if target_info and target_info['name'] == 'Recycle Bin':
-                        raise errors.InvalidOperationError("無法在回收桶中新增檔案。")
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_ADD_FILE_IN_TRASH", "Cannot add files inside the Recycle Bin.")
+                    )
 
                 self._check_name_collision(cursor, folder_id, name, 'file')
                 

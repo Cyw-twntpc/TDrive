@@ -197,11 +197,11 @@ class Bridge(QObject):
 
     # --- Native Dialog Slots ---
     @Slot(bool, str, result=list)
-    def select_files(self, multiple=False, title="選擇檔案"):
+    def select_files(self, multiple=False, title=""):
         return core_select_files(multiple, title, None)
 
     @Slot(str, result=str)
-    def select_directory(self, title="選擇資料夾"):
+    def select_directory(self, title=""):
         return core_select_directory(title, None)
 
     @Slot(result=str)

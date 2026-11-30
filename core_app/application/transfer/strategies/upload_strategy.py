@@ -13,6 +13,7 @@ from core_app.core import utils
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.core import crypto_handler
 from core_app.core import errors
+from core_app.core.settings_manager import get_localized_text
 from core_app.infrastructure.local_fs import file_processor as fp
 from core_app.application.file_system.thumbnail.image_generator import ImageThumbnailGenerator
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
@@ -112,7 +113,9 @@ class UploadStrategy(TransferStrategy):
             existing = await loop.run_in_executor(None, self.context.folder_repo.get_folder_contents, parent_id)
             found = next((f for f in existing['folders'] if f['name'] == base_folder_name), None)
             if not found:
-                raise Exception("資料夾已存在但無法找到。")
+                raise Exception(
+                    get_localized_text("errors.FOLDER_EXISTS_NOT_FOUND", "Folder already exists but could not be found.")
+                )
             root_remote_id = found['id']
 
         local_folder_normalized = self.context._normalize_path(local_folder_path).lower()

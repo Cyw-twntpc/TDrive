@@ -82,7 +82,15 @@
         "SHARE_DECRYPT_FAILED": "無法解密分享資訊包，連結金鑰無效或內容已毀損。",
         "SHARE_JOIN_FAILED": "無法加入分享中轉頻道，連結可能已失效。",
         "SHARE_EMPTY_SELECTION": "選取的項目中沒有可分享的內容。",
-        "SHARE_NOT_FOUND": "找不到指定的分享紀錄。"
+        "SHARE_NOT_FOUND": "找不到指定的分享紀錄。",
+        "FOLDER_EXISTS_NOT_FOUND": "資料夾已存在但無法找到。",
+        "FOLDER_ALREADY_EXISTS_NAMED": "此位置已存在名為 '{name}' 的資料夾。",
+        "FILE_ALREADY_EXISTS_NAMED": "此位置已存在名為 '{name}' 的檔案。",
+        "INVALID_FILE_NAME": "檔案名稱 '{name}' 包含無效字元。",
+        "CANNOT_ADD_FILE_IN_TRASH": "無法在回收桶中新增檔案。",
+        "INVALID_FOLDER_NAME": "資料夾名稱 '{name}' 包含無效字元。",
+        "CANNOT_CREATE_FOLDER_IN_TRASH": "無法在回收桶中建立資料夾。",
+        "ITEM_ALREADY_IN_TRASH": "項目已在回收桶中。"
     },
     "validation": {
         "api_id_invalid": "請輸入有效的 API ID (僅限數字)",
@@ -351,7 +359,13 @@
     "native": {
         "initializing": "正在初始化...",
         "exit_confirm_title": "確認離開 TDrive",
-        "exit_confirm_msg": "目前尚有進行中的傳輸任務，確定要中斷並離開應用程式嗎？"
+        "exit_confirm_msg": "目前尚有進行中的傳輸任務，確定要中斷並離開應用程式嗎？",
+        "time_am": "上午",
+        "time_pm": "下午",
+        "video_back": "返回",
+        "video_volume": "音量: {value}%",
+        "select_files_title": "選擇檔案",
+        "select_folder_title": "選擇資料夾"
     },
     "music": {
         "library_title": "音樂庫與歌單",

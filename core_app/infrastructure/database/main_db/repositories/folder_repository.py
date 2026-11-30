@@ -2,6 +2,7 @@ import logging
 import time
 from typing import Optional
 from core_app.core import errors
+from core_app.core.settings_manager import get_localized_text
 from core_app.infrastructure.database.main_db.database import (
     FOLDER_TYPE_NORMAL,
     FOLDER_TYPE_SHARED_ROOT,
@@ -118,7 +119,9 @@ class FolderRepository(BaseRepository):
 
     def add_folder(self, parent_id, name, folder_type: str = FOLDER_TYPE_NORMAL, icon_data: Optional[str] = None):
         if not self._is_valid_item_name(name):
-            raise errors.InvalidNameError(f"資料夾名稱 '{name}' 包含無效字元。")
+            raise errors.InvalidNameError(
+                get_localized_text("errors.INVALID_FOLDER_NAME", "Folder name '{name}' contains invalid characters.").format(name=name)
+            )
         
         with self._db_lock:
             conn = self._get_conn()
@@ -127,7 +130,9 @@ class FolderRepository(BaseRepository):
                 cursor.execute("SELECT name FROM folders WHERE id = ?", (parent_id,))
                 p_info = cursor.fetchone()
                 if p_info and p_info['name'] == 'Recycle Bin':
-                        raise errors.InvalidOperationError("無法在回收桶中建立資料夾。")
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_CREATE_FOLDER_IN_TRASH", "Cannot create folders inside the Recycle Bin.")
+                    )
 
                 self._check_name_collision(cursor, parent_id, name, 'folder')
 

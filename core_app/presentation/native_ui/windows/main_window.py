@@ -275,15 +275,15 @@ class CustomTitleBar(QWidget):
         layout.addStretch(1)
 
         self.min_btn = _CaptionButton("minimize", self)
-        self.min_btn.setToolTip(get_localized_text("window.minimize", "最小化"))
+        self.min_btn.setToolTip(get_localized_text("window.minimize", "Minimize"))
         self.min_btn.clicked.connect(self._window.showMinimized)
 
         self.max_btn = _CaptionButton("maximize", self)
-        self.max_btn.setToolTip(get_localized_text("window.maximize", "最大化"))
+        self.max_btn.setToolTip(get_localized_text("window.maximize", "Maximize"))
         self.max_btn.clicked.connect(self._toggle_maximize)
 
         self.close_btn = _CaptionButton("close", self)
-        self.close_btn.setToolTip(get_localized_text("window.close", "關閉"))
+        self.close_btn.setToolTip(get_localized_text("window.close", "Close"))
         self.close_btn.clicked.connect(self._window.close)
 
         layout.addWidget(self.min_btn)
@@ -301,9 +301,9 @@ class CustomTitleBar(QWidget):
     def set_maximized(self, maximized: bool) -> None:
         self.max_btn.set_maximized(maximized)
         if maximized:
-            self.max_btn.setToolTip(get_localized_text("window.restore", "還原"))
+            self.max_btn.setToolTip(get_localized_text("window.restore", "Restore"))
         else:
-            self.max_btn.setToolTip(get_localized_text("window.maximize", "最大化"))
+            self.max_btn.setToolTip(get_localized_text("window.maximize", "Maximize"))
 
     def apply_theme(self, theme: str) -> None:
         is_dark = theme == "dark"
@@ -852,10 +852,10 @@ class MainWindow(QMainWindow):
         if has_active_transfers or has_active_shares:
             reply = QMessageBox.question(
                 self,
-                get_localized_text("native.exit_confirm_title", "確認離開 TDrive"),
+                get_localized_text("native.exit_confirm_title", "Confirm Exit"),
                 get_localized_text(
                     "native.exit_confirm_msg",
-                    "目前尚有進行中的傳輸任務，確定要中斷並離開應用程式嗎？"
+                    "There are active transfers in progress. Are you sure you want to cancel them and exit?"
                 ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No

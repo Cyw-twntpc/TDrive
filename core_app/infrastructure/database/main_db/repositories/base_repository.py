@@ -4,6 +4,7 @@ from datetime import datetime
 import logging
 
 from core_app.core import errors
+from core_app.core.settings_manager import get_localized_text
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,9 @@ class BaseRepository:
         if ts is None: return "-"
         try:
             dt_obj = datetime.fromtimestamp(ts)
-            return dt_obj.strftime("%Y/%m/%d %p %I:%M").replace("AM", "上午").replace("PM", "下午")
+            am_label = get_localized_text("native.time_am", "AM")
+            pm_label = get_localized_text("native.time_pm", "PM")
+            return dt_obj.strftime("%Y/%m/%d %p %I:%M").replace("AM", am_label).replace("PM", pm_label)
         except Exception as e:
             logger.warning("Failed to format timestamp %s: %s", ts, e)
             return "-"
@@ -61,7 +64,17 @@ class BaseRepository:
 
         cursor.execute(query, params)
         if cursor.fetchone():
-             raise errors.ItemAlreadyExistsError(f"此位置已存在名為 '{name}' 的{'資料夾' if item_type == 'folder' else '檔案'}。")
+            if item_type == 'folder':
+                msg = get_localized_text(
+                    "errors.FOLDER_ALREADY_EXISTS_NAMED",
+                    "A folder named '{name}' already exists in this location.",
+                ).format(name=name)
+            else:
+                msg = get_localized_text(
+                    "errors.FILE_ALREADY_EXISTS_NAMED",
+                    "A file named '{name}' already exists in this location.",
+                ).format(name=name)
+            raise errors.ItemAlreadyExistsError(msg)
 
     def _update_folder_size_recursively(self, cursor: sqlite3.Cursor, folder_id: int, size_delta: float):
         current_id = folder_id

@@ -11,6 +11,8 @@ import logging
 import ctypes
 from PySide6.QtWidgets import QFileDialog, QApplication
 
+from core_app.core.settings_manager import get_localized_text
+
 logger = logging.getLogger(__name__)
 
 def reveal_in_explorer(path: str) -> bool:
@@ -66,15 +68,16 @@ def reveal_in_explorer(path: str) -> bool:
         logger.error(f"Exception occurred while revealing in explorer (fallback): {e}", exc_info=True)
         return False
 
-def core_select_files(multiple: bool = False, title: str = "選擇檔案", initial_dir: str = "") -> list[str]:
+def core_select_files(multiple: bool = False, title: str = "", initial_dir: str = "") -> list[str]:
     """Opens a native dialog for selecting one or multiple files."""
     start_dir = initial_dir if initial_dir else ""
+    dialog_title = title or get_localized_text("native.select_files_title", "Select Files")
     parent = QApplication.activeWindow()
     
     if multiple:
         file_paths, _ = QFileDialog.getOpenFileNames(
             parent, 
-            title, 
+            dialog_title, 
             start_dir, 
             "All Files (*)"
         )
@@ -82,20 +85,21 @@ def core_select_files(multiple: bool = False, title: str = "選擇檔案", initi
     else:
         file_path, _ = QFileDialog.getOpenFileName(
             parent, 
-            title, 
+            dialog_title, 
             start_dir, 
             "All Files (*)"
         )
         return [file_path] if file_path else []
 
-def core_select_directory(title: str = "選擇資料夾", initial_dir: str = "") -> str:
+def core_select_directory(title: str = "", initial_dir: str = "") -> str:
     """Opens a native dialog for selecting a single directory."""
     start_dir = initial_dir if initial_dir else ""
+    dialog_title = title or get_localized_text("native.select_folder_title", "Select Folder")
     parent = QApplication.activeWindow()
     
     folder_path = QFileDialog.getExistingDirectory(
         parent, 
-        title, 
+        dialog_title, 
         start_dir
     )
     

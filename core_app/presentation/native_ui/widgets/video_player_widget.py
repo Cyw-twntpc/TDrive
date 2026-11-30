@@ -73,7 +73,7 @@ class LoadingOverlay(QWidget):
         self.spinner.setStyleSheet("background: transparent; border: none;")
         layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self.label = QLabel(get_localized_text("main.loading", "載入中..."))
+        self.label = QLabel(get_localized_text("main.loading", "Loading..."))
         self.label.setStyleSheet("color: #C6CDD8; font-weight: 600; font-size: 13px; background: transparent; border: none;")
         layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -228,7 +228,7 @@ class VideoPlayerWidget(QWidget):
         self.title_label.setStyleSheet("color: #C6CDD8; font-weight: 600; font-size: 14px; background: transparent; border: none;")
 
         self.close_button = QPushButton("✕")
-        self.close_button.setToolTip("返回")
+        self.close_button.setToolTip(get_localized_text("native.video_back", "Back"))
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_button.setFixedSize(32, 32)
         self.close_button.setStyleSheet("""
@@ -440,7 +440,11 @@ class VideoPlayerWidget(QWidget):
         elif value == 0 and not self.is_muted:
             self.is_muted = True
             self.volume_button.setText("🔇")
-        QToolTip.showText(QCursor.pos(), f"音量: {value}%", self.volume_slider)
+        QToolTip.showText(
+            QCursor.pos(),
+            get_localized_text("native.video_volume", "Volume: {value}%").format(value=value),
+            self.volume_slider,
+        )
         self.show_controls()
 
     def handle_time_drag(self, position):

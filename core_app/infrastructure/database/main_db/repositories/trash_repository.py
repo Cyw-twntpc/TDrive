@@ -3,6 +3,7 @@ import logging
 import time
 import datetime
 from core_app.core import errors
+from core_app.core.settings_manager import get_localized_text
 from .base_repository import BaseRepository
 
 
@@ -175,7 +176,9 @@ class TrashRepository(BaseRepository):
                 
                 current_parent_id = info['parent_id']
                 if current_parent_id == recycle_bin_id:
-                    raise errors.InvalidOperationError("項目已在回收桶中。")
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.ITEM_ALREADY_IN_TRASH", "Item is already in the Recycle Bin.")
+                    )
 
                 self._execute_write(cursor, """
                     INSERT OR REPLACE INTO trash_metadata (item_id, item_type, original_parent_id, original_name, trashed_date)

@@ -38,7 +38,7 @@ class LoginWindow(QMainWindow):
         self._is_shutting_down = False
         self._shutdown_task = None
 
-        self.setWindowTitle(get_localized_text("login.window_title", "TDrive - 登入"))
+        self.setWindowTitle(get_localized_text("login.window_title", "TDrive - Login"))
         self.setWindowIcon(QIcon(str(get_resource_path("web/icon.ico"))))
 
         self.setWindowFlags(Qt.FramelessWindowHint)

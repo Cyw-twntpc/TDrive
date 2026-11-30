@@ -42,7 +42,7 @@ class SplashScreen(QWidget):
         else:
             logger.warning("Splash screen logo not found or invalid.")
 
-        self._status_text = get_localized_text("native.initializing", "正在初始化...")
+        self._status_text = get_localized_text("native.initializing", "Initializing...")
         self.fade_in()
 
     def fade_in(self):
