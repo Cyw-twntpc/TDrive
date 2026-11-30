@@ -143,6 +143,10 @@ class SingleInstanceBridge(QObject):
             socket.write(payload)
             socket.flush()
             socket.waitForBytesWritten(timeout_ms)
+            # Wait for the primary instance's ACK so Windows does not tear down
+            # the named pipe handle before the server drains the payload.
+            if socket.waitForReadyRead(timeout_ms):
+                socket.readAll()
             socket.disconnectFromServer()
             if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
                 socket.waitForDisconnected(min(timeout_ms, 200))
@@ -201,6 +205,15 @@ class SingleInstanceBridge(QObject):
                 except json.JSONDecodeError:
                     candidate = raw_text
                 validated_link = extract_valid_share_link(candidate) or ""
+            # Acknowledge receipt before emitting activation_received so the
+            # secondary instance can close its pipe handle without losing payload.
+            try:
+                socket.write(b"OK\n")
+                socket.flush()
+                socket.waitForBytesWritten(200)
+            except Exception as exc:
+                logger.debug("Failed writing single-instance IPC ACK: %s", exc)
+            socket.disconnectFromServer()
             self.activation_received.emit(validated_link)
             socket.deleteLater()
 
@@ -223,6 +236,8 @@ class SingleInstanceBridge(QObject):
         socket.disconnected.connect(lambda: _drain_and_maybe_process(force=True))
         if socket.bytesAvailable() > 0:
             _drain_and_maybe_process(force=False)
+        elif socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+            _drain_and_maybe_process(force=True)
 
     def close(self) -> None:
         """Stop listening on the local IPC server."""
