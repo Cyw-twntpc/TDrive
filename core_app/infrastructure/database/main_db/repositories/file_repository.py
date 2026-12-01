@@ -22,7 +22,7 @@ class FileRepository(BaseRepository):
         has_thumb: bool = False,
     ) -> int:
         """Create a standalone content record in files table and return its file_id."""
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -72,7 +72,7 @@ class FileRepository(BaseRepository):
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
             )
 
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -147,7 +147,7 @@ class FileRepository(BaseRepository):
 
     def rename_file(self, map_id: int, new_name: str):
         if not self._is_valid_item_name(new_name): raise errors.InvalidNameError(f"Invalid name '{new_name}'")
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -158,7 +158,7 @@ class FileRepository(BaseRepository):
                 self._execute_write(cursor, "UPDATE file_folder_map SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), map_id), score=1)
 
     def move_file(self, map_id: int, new_parent_id: int):
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -217,71 +217,71 @@ class FileRepository(BaseRepository):
                 progress_callback({"folders": folders_batch, "files": files_batch})
                 folders_batch, files_batch = [], []
 
-        # Query structure with optional ancestry check
-        ancestry_cte = ""
-        ancestry_filter_folder = ""
-        ancestry_filter_file = ""
-        
+        # Query structure with optional ancestry check and single FTS5 MATCH CTE
         if not is_global_search:
-            ancestry_cte = """
+            cte_prefix = """
+            WITH RECURSIVE
             ancestors(id) AS (
                 SELECT id FROM folders WHERE id = ?
                 UNION ALL
                 SELECT f.id FROM folders f JOIN ancestors a ON f.parent_id = a.id
+            ),
+            matched AS (
+                SELECT item_type, item_id FROM search_index WHERE search_index MATCH ?
             )
             """
             ancestry_filter_folder = "AND f.parent_id IN (SELECT id FROM ancestors)"
             ancestry_filter_file = "AND m.folder_id IN (SELECT id FROM ancestors)"
-            params = (base_folder_id, fts_query, fts_query)
+            sql_params = [base_folder_id, fts_query]
         else:
-            params = (fts_query, fts_query)
+            cte_prefix = """
+            WITH matched AS (
+                SELECT item_type, item_id FROM search_index WHERE search_index MATCH ?
+            )
+            """
+            ancestry_filter_folder = ""
+            ancestry_filter_file = ""
+            sql_params = [fts_query]
 
-        with_clause = f"WITH RECURSIVE {ancestry_cte}" if not is_global_search else ""
-        
         full_sql = f"""
-        {with_clause}
+        {cte_prefix}
         SELECT 
             'folder' as type, f.id, f.parent_id, f.name, f.total_size as size, f.modif_date,
             COALESCE(f.folder_type, 'normal') as folder_type, f.icon_data as icon_data
-        FROM search_index s
+        FROM matched s
         JOIN folders f ON s.item_id = f.id
-        WHERE s.item_type = 'folder' AND COALESCE(f.folder_type, 'normal') != 'shared_root' AND search_index MATCH ? {ancestry_filter_folder}
+        WHERE s.item_type = 'folder' AND COALESCE(f.folder_type, 'normal') != 'shared_root' {ancestry_filter_folder}
         
         UNION ALL
         
         SELECT 
             'file' as type, m.id, m.folder_id as parent_id, m.name, fl.size, m.modif_date,
             NULL as folder_type, NULL as icon_data
-        FROM search_index s
+        FROM matched s
         JOIN file_folder_map m ON s.item_id = m.id
         JOIN files fl ON m.file_id = fl.id
-        WHERE s.item_type = 'file' AND search_index MATCH ? {ancestry_filter_file}
+        WHERE s.item_type = 'file' {ancestry_filter_file}
         """
-
-        # Handle params carefully
-        # If not global: [base_folder_id, term, term]
-        # If global: [term, term]
-        
-        sql_params = list(params)
 
         try:
             with self._db_lock:
                 cursor.execute(full_sql, sql_params)
                 rows = cursor.fetchall()
+            am_pm = self._get_time_period_labels()
             count = 0
             for row in rows:
                 if row['type'] == 'folder':
                     folders_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
                         "raw_size": row['size'], "size": self._format_size(row['size']),
-                        "modif_date": self._format_timestamp(row['modif_date']),
+                        "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
                         "folder_type": row['folder_type'], "icon_data": row['icon_data'],
                     })
                 else:
                     files_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
                         "raw_size": row['size'], "size": self._format_size(row['size']),
-                        "modif_date": self._format_timestamp(row['modif_date'])
+                        "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm)
                     })
                 
                 count += 1
@@ -295,7 +295,7 @@ class FileRepository(BaseRepository):
             logger.error(f"FTS5 Search failed: {e}")
             # Fallback or empty results
 
-    def _format_audio_row(self, row: sqlite3.Row) -> dict:
+    def _format_audio_row(self, row: sqlite3.Row, am_pm: tuple[str, str] | None = None) -> dict:
         """Convert a database audio file row into a frontend-ready dictionary."""
         return {
             "id": row["map_id"],
@@ -309,7 +309,7 @@ class FileRepository(BaseRepository):
             "raw_size": row["size"],
             "size": self._format_size(row["size"]),
             "raw_date": row["modif_date"] or 0,
-            "modif_date": self._format_timestamp(row["modif_date"]),
+            "modif_date": self._format_timestamp(row["modif_date"], am_pm=am_pm),
         }
 
     def get_active_stream_file_info(self, map_id: int) -> dict | None:
@@ -355,10 +355,12 @@ class FileRepository(BaseRepository):
 
     def get_all_audio_files(self) -> list[dict]:
         """Return all non-trashed audio files under TDrive with resolved folder paths."""
+        ext_clauses = " OR ".join("LOWER(m.name) LIKE ?" for _ in AUDIO_EXTENSIONS)
+        ext_params = [f"%.{ext.lstrip('.')}" for ext in AUDIO_EXTENSIONS]
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
-            sql = """
+            sql = f"""
             WITH RECURSIVE folder_tree(id, name, path) AS (
                 SELECT id, name, name
                 FROM folders
@@ -386,16 +388,15 @@ class FileRepository(BaseRepository):
             FROM file_folder_map m
             JOIN files fl ON m.file_id = fl.id
             JOIN folder_tree ft ON m.folder_id = ft.id
-            WHERE NOT EXISTS (
-                SELECT 1 FROM trash_metadata tm
-                WHERE tm.item_id = m.id AND tm.item_type = 'file'
-            )
+            WHERE ({ext_clauses})
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.id AND tm.item_type = 'file'
+              )
             ORDER BY m.name COLLATE NOCASE ASC
             """
-            cursor.execute(sql)
-            return [
-                self._format_audio_row(row)
-                for row in cursor.fetchall()
-                if row["name"] and row["name"].lower().endswith(AUDIO_EXTENSIONS)
-            ]
+            cursor.execute(sql, ext_params)
+            rows = cursor.fetchall()
+        am_pm = self._get_time_period_labels()
+        return [self._format_audio_row(row, am_pm=am_pm) for row in rows]
 

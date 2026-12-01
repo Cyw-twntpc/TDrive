@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import logging
+import shutil
 import sqlite3
 import struct
 import threading
@@ -129,13 +130,10 @@ class TransactionLogger:
             bak_path = self.log_path + '.bak'
             try:
                 if os.path.getsize(self.log_path) > 0:
-                    with open(self.log_path, 'rb') as src:
-                        content = src.read()
-                        if content:
-                            with open(bak_path, 'ab') as dst:
-                                dst.write(content)
-                                dst.flush()
-                                os.fsync(dst.fileno())
+                    with open(self.log_path, 'rb') as src, open(bak_path, 'ab') as dst:
+                        shutil.copyfileobj(src, dst, length=65536)
+                        dst.flush()
+                        os.fsync(dst.fileno())
                     
                     tmp_path = self.log_path + '.tmp'
                     with open(tmp_path, 'wb') as f:

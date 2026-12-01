@@ -27,50 +27,25 @@ class FolderRepository(BaseRepository):
             if not current_folder_row:
                 raise errors.PathNotFoundError(f"Folder {folder_id} not found.")
 
-            path_info = []
-            curr_id = folder_id
-            while curr_id:
-                cursor.execute(
-                    "SELECT id, name, parent_id, COALESCE(folder_type, 'normal') as folder_type, icon_data FROM folders WHERE id = ?",
-                    (curr_id,),
+            # Fetch full breadcrumb trail in a single recursive CTE instead of per-ancestor queries
+            cursor.execute("""
+                WITH RECURSIVE ancestors(id, name, parent_id, folder_type, icon_data, depth) AS (
+                    SELECT id, name, parent_id, COALESCE(folder_type, 'normal'), icon_data, 0
+                    FROM folders WHERE id = ?
+                    UNION ALL
+                    SELECT f.id, f.name, f.parent_id, COALESCE(f.folder_type, 'normal'), f.icon_data, a.depth + 1
+                    FROM folders f
+                    JOIN ancestors a ON a.parent_id = f.id
                 )
-                r = cursor.fetchone()
-                if r:
-                    path_info.insert(0, {
-                        "id": r['id'],
-                        "name": r['name'],
-                        "folder_type": r['folder_type'],
-                        "icon_data": r['icon_data'],
-                    })
-                    curr_id = r['parent_id']
-                else:
-                    break
-
-            current_folder = {
-                "id": current_folder_row['id'],
-                "name": current_folder_row['name'],
-                "parent_id": current_folder_row['parent_id'],
-                "folder_type": current_folder_row['folder_type'],
-                "icon_data": current_folder_row['icon_data'],
-                "path": path_info
-            }
-
-            folders = []
-            files = []
+                SELECT id, name, folder_type, icon_data FROM ancestors ORDER BY depth DESC
+            """, (folder_id,))
+            ancestor_rows = cursor.fetchall()
 
             cursor.execute(
                 "SELECT id, name, total_size, modif_date, thumbs_db_msg_id, COALESCE(folder_type, 'normal') as folder_type, icon_data FROM folders WHERE parent_id = ?",
                 (folder_id,),
             )
-            for row in cursor.fetchall():
-                folders.append({
-                    "id": row['id'], "name": row['name'], "raw_size": row['total_size'],
-                    "size": self._format_size(row['total_size']),
-                    "modif_date": self._format_timestamp(row['modif_date']),
-                    "thumbs_db_msg_id": row['thumbs_db_msg_id'],
-                    "folder_type": row['folder_type'],
-                    "icon_data": row['icon_data'],
-                })
+            folder_rows = cursor.fetchall()
 
             cursor.execute("""
                 SELECT m.id, m.name, f.size, m.modif_date, f.preview_msg_id 
@@ -78,21 +53,55 @@ class FolderRepository(BaseRepository):
                 JOIN files f ON m.file_id = f.id
                 WHERE m.folder_id = ?
             """, (folder_id,))
+            file_rows = cursor.fetchall()
 
-            for row in cursor.fetchall():
-                files.append({
-                    "id": row['id'], "name": row['name'], "raw_size": row['size'],
-                    "size": self._format_size(row['size']),
-                    "modif_date": self._format_timestamp(row['modif_date']),
-                    "preview_msg_id": row['preview_msg_id']
-                })
-
-            return {
-                "success": True,
-                "folders": folders,
-                "files": files,
-                "current_folder": current_folder
+        # Resolve AM/PM labels once and format rows outside _db_lock
+        am_pm = self._get_time_period_labels()
+        path_info = [
+            {
+                "id": r['id'],
+                "name": r['name'],
+                "folder_type": r['folder_type'],
+                "icon_data": r['icon_data'],
             }
+            for r in ancestor_rows
+        ]
+        current_folder = {
+            "id": current_folder_row['id'],
+            "name": current_folder_row['name'],
+            "parent_id": current_folder_row['parent_id'],
+            "folder_type": current_folder_row['folder_type'],
+            "icon_data": current_folder_row['icon_data'],
+            "path": path_info
+        }
+
+        folders = [
+            {
+                "id": row['id'], "name": row['name'], "raw_size": row['total_size'],
+                "size": self._format_size(row['total_size']),
+                "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
+                "thumbs_db_msg_id": row['thumbs_db_msg_id'],
+                "folder_type": row['folder_type'],
+                "icon_data": row['icon_data'],
+            }
+            for row in folder_rows
+        ]
+        files = [
+            {
+                "id": row['id'], "name": row['name'], "raw_size": row['size'],
+                "size": self._format_size(row['size']),
+                "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
+                "preview_msg_id": row['preview_msg_id']
+            }
+            for row in file_rows
+        ]
+
+        return {
+            "success": True,
+            "folders": folders,
+            "files": files,
+            "current_folder": current_folder
+        }
 
     def get_folder_tree(self) -> list:
         """Return active folders in the tree, excluding Recycle Bin and any trashed subtrees."""
@@ -195,7 +204,7 @@ class FolderRepository(BaseRepository):
                 self._execute_write(cursor, "UPDATE folders SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), folder_id), score=1)
 
     def move_folder(self, folder_id: int, new_parent_id: int):
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -278,19 +287,22 @@ class FolderRepository(BaseRepository):
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
-            placeholders = ','.join(['?'] * len(folder_ids))
-            query = f"""
-                SELECT m.folder_id, 
-                       COUNT(f.id) as total_files,
-                       COUNT(f.thumb_src_folder_id) as frag_count,
-                       COUNT(DISTINCT f.thumb_src_folder_id) as source_count
-                FROM file_folder_map m
-                JOIN files f ON m.file_id = f.id
-                WHERE m.folder_id IN ({placeholders})
-                GROUP BY m.folder_id
-            """
-            cursor.execute(query, folder_ids)
-            rows = cursor.fetchall()
+            rows = []
+            for i in range(0, len(folder_ids), 900):
+                batch = folder_ids[i:i + 900]
+                placeholders = ','.join(['?'] * len(batch))
+                query = f"""
+                    SELECT m.folder_id, 
+                           COUNT(f.id) as total_files,
+                           COUNT(f.thumb_src_folder_id) as frag_count,
+                           COUNT(DISTINCT f.thumb_src_folder_id) as source_count
+                    FROM file_folder_map m
+                    JOIN files f ON m.file_id = f.id
+                    WHERE m.folder_id IN ({placeholders})
+                    GROUP BY m.folder_id
+                """
+                cursor.execute(query, batch)
+                rows.extend(cursor.fetchall())
 
         fragmented = []
         for row in rows:
@@ -346,4 +358,19 @@ class FolderRepository(BaseRepository):
             cursor = conn.cursor()
             cursor.execute("SELECT 1 FROM folders WHERE id = ?", (folder_id,))
             return cursor.fetchone() is not None
+
+    def check_folders_exist_batch(self, folder_ids: list[int]) -> set[int]:
+        """Return the subset of folder_ids that currently exist in folders."""
+        if not folder_ids:
+            return set()
+        existing: set[int] = set()
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            for i in range(0, len(folder_ids), 900):
+                batch = folder_ids[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cursor.execute(f"SELECT id FROM folders WHERE id IN ({placeholders})", batch)
+                existing.update(row['id'] for row in cursor.fetchall())
+        return existing
 

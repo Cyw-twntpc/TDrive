@@ -194,6 +194,10 @@ class DatabaseConnection:
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_storage_groups_tg_id ON storage_groups(telegram_group_id);')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_storage_groups_active ON storage_groups(is_active);')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_ffm_file_id ON file_folder_map(file_id);')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_files_thumb_src ON files(thumb_src_folder_id) WHERE thumb_src_folder_id IS NOT NULL;')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_trash_date ON trash_metadata(trashed_date);')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_folders_type ON folders(folder_type);')
         
         # --- FTS5 Search Index ---
         # Create virtual table for full-text search
@@ -260,40 +264,43 @@ class DatabaseConnection:
         conn = self._get_conn()
         cursor = conn.cursor()
         
-        # Triggers for Folders
+        for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
+            cursor.execute(f'DROP TRIGGER IF EXISTS {trig}')
+
+        # Triggers for Folders using deterministic FTS5 rowid (id << 1) for O(log N) updates/deletes
         cursor.execute('''
         CREATE TRIGGER IF NOT EXISTS folders_ai AFTER INSERT ON folders BEGIN
-            INSERT INTO search_index(name, item_type, item_id, folder_id) 
-            VALUES (new.name, 'folder', new.id, new.parent_id);
+            INSERT INTO search_index(rowid, name, item_type, item_id, folder_id) 
+            VALUES ((new.id << 1), new.name, 'folder', new.id, new.parent_id);
         END;
         ''')
         cursor.execute('''
         CREATE TRIGGER IF NOT EXISTS folders_ad AFTER DELETE ON folders BEGIN
-            DELETE FROM search_index WHERE item_type='folder' AND item_id=old.id;
+            DELETE FROM search_index WHERE rowid = (old.id << 1);
         END;
         ''')
         cursor.execute('''
-        CREATE TRIGGER IF NOT EXISTS folders_au AFTER UPDATE ON folders BEGIN
+        CREATE TRIGGER IF NOT EXISTS folders_au AFTER UPDATE OF name, parent_id ON folders BEGIN
             UPDATE search_index SET name=new.name, folder_id=new.parent_id 
-            WHERE item_type='folder' AND item_id=new.id;
+            WHERE rowid = (new.id << 1);
         END;
         ''')
-        # Triggers for Files (file_folder_map)
+        # Triggers for Files (file_folder_map) using deterministic FTS5 rowid ((id << 1) | 1)
         cursor.execute('''
         CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON file_folder_map BEGIN
-            INSERT INTO search_index(name, item_type, item_id, folder_id) 
-            VALUES (new.name, 'file', new.id, new.folder_id);
+            INSERT INTO search_index(rowid, name, item_type, item_id, folder_id) 
+            VALUES (((new.id << 1) | 1), new.name, 'file', new.id, new.folder_id);
         END;
         ''')
         cursor.execute('''
         CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON file_folder_map BEGIN
-            DELETE FROM search_index WHERE item_type='file' AND item_id=old.id;
+            DELETE FROM search_index WHERE rowid = ((old.id << 1) | 1);
         END;
         ''')
         cursor.execute('''
-        CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON file_folder_map BEGIN
+        CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE OF name, folder_id ON file_folder_map BEGIN
             UPDATE search_index SET name=new.name, folder_id=new.folder_id 
-            WHERE item_type='file' AND item_id=new.id;
+            WHERE rowid = ((new.id << 1) | 1);
         END;
         ''')
         conn.commit()
@@ -305,12 +312,12 @@ class DatabaseConnection:
             with conn:
                 conn.execute("DELETE FROM search_index")
                 conn.execute("""
-                    INSERT INTO search_index(name, item_type, item_id, folder_id)
-                    SELECT name, 'folder', id, parent_id FROM folders
+                    INSERT INTO search_index(rowid, name, item_type, item_id, folder_id)
+                    SELECT (id << 1), name, 'folder', id, parent_id FROM folders
                 """)
                 conn.execute("""
-                    INSERT INTO search_index(name, item_type, item_id, folder_id)
-                    SELECT name, 'file', id, folder_id FROM file_folder_map
+                    INSERT INTO search_index(rowid, name, item_type, item_id, folder_id)
+                    SELECT ((id << 1) | 1), name, 'file', id, folder_id FROM file_folder_map
                 """)
                 logger.info("Search index rebuilt manually.")
 

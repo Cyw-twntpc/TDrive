@@ -96,55 +96,80 @@ class TrashRepository(BaseRepository):
                 if not all_folder_ids:
                     return [{"msg_ids_to_delete": msgs_to_delete, "parent_id": folder_info['parent_id']}]
 
-                f_placeholders = ','.join(['?'] * len(all_folder_ids))
-                
-                # Get thumbs_db_msg_id for all descendant folders
-                cursor.execute(f"SELECT thumbs_db_msg_id FROM folders WHERE id IN ({f_placeholders})", all_folder_ids)
-                for row in cursor.fetchall():
-                    if row['thumbs_db_msg_id'] and row['thumbs_db_msg_id'] != 0:
-                        msgs_to_delete.append(row['thumbs_db_msg_id'])
-                
+                def _chunks(seq, size=900):
+                    for i in range(0, len(seq), size):
+                        yield seq[i:i + size]
+
+                # Get thumbs_db_msg_id for all descendant folders (chunked to respect SQLite variable limits)
+                for batch in _chunks(all_folder_ids):
+                    f_ph = ','.join(['?'] * len(batch))
+                    cursor.execute(f"SELECT thumbs_db_msg_id FROM folders WHERE id IN ({f_ph})", batch)
+                    for row in cursor.fetchall():
+                        if row['thumbs_db_msg_id'] and row['thumbs_db_msg_id'] != 0:
+                            msgs_to_delete.append(row['thumbs_db_msg_id'])
+
                 # Find all files in these folders (Need map_ids for trash cleanup)
-                cursor.execute(f"SELECT id FROM file_folder_map WHERE folder_id IN ({f_placeholders})", all_folder_ids)
-                map_ids = [row['id'] for row in cursor.fetchall()]
-                
+                map_ids = []
+                files_by_id = {}
+                for batch in _chunks(all_folder_ids):
+                    f_ph = ','.join(['?'] * len(batch))
+                    cursor.execute(f"SELECT id FROM file_folder_map WHERE folder_id IN ({f_ph})", batch)
+                    map_ids.extend(row['id'] for row in cursor.fetchall())
+                    cursor.execute(
+                        f"SELECT m.file_id, f.size, f.preview_msg_id, f.map_msg_id "
+                        f"FROM file_folder_map m JOIN files f ON m.file_id = f.id "
+                        f"WHERE m.folder_id IN ({f_ph})",
+                        batch,
+                    )
+                    for row in cursor.fetchall():
+                        files_by_id.setdefault(row['file_id'], row)
+
                 results = []
                 if msgs_to_delete:
                     results.append({"msg_ids_to_delete": msgs_to_delete, "parent_id": folder_info['parent_id']})
-                
-                cursor.execute(f"SELECT m.file_id, f.size, f.preview_msg_id, f.map_msg_id FROM file_folder_map m JOIN files f ON m.file_id = f.id WHERE m.folder_id IN ({f_placeholders})", all_folder_ids)
-                files_info = cursor.fetchall()
-                
+
                 # Delete maps (Path mappings)
-                self._execute_write(cursor, f"DELETE FROM file_folder_map WHERE folder_id IN ({f_placeholders})", all_folder_ids, score=5)
-                
+                for batch in _chunks(all_folder_ids):
+                    f_ph = ','.join(['?'] * len(batch))
+                    self._execute_write(cursor, f"DELETE FROM file_folder_map WHERE folder_id IN ({f_ph})", batch, score=5)
+
                 # [FIX] Clean up Trash Metadata for these files
-                if map_ids:
-                    m_placeholders = ','.join(['?'] * len(map_ids))
-                    self._execute_write(cursor, f"DELETE FROM trash_metadata WHERE item_type = 'file' AND item_id IN ({m_placeholders})", map_ids, score=0)
-                
-                # Check orphans & Cleanup Map Files
-                for finfo in files_info:
-                    fid = finfo['file_id']
-                    map_msg_id = finfo['map_msg_id']
+                for batch in _chunks(map_ids):
+                    m_ph = ','.join(['?'] * len(batch))
+                    self._execute_write(cursor, f"DELETE FROM trash_metadata WHERE item_type = 'file' AND item_id IN ({m_ph})", batch, score=0)
 
-                    cursor.execute("SELECT 1 FROM file_folder_map WHERE file_id = ?", (fid,))
-                    if not cursor.fetchone():
-                        # It's an orphan
-                        self._execute_write(cursor, "DELETE FROM files WHERE id = ?", (fid,), score=1)
-                        
-                        res = {
-                            "orphan": True,
-                            "file_id": fid,
-                            "msg_ids_to_delete": [],
-                            "map_msg_id_to_delete": map_msg_id
-                        }
-                        if finfo['preview_msg_id']:
-                            res['msg_ids_to_delete'].append(finfo['preview_msg_id'])
-                        results.append(res)
+                # Set-based orphan check & batch delete instead of per-file N+1 queries
+                orphan_ids = []
+                unique_file_ids = list(files_by_id.keys())
+                for batch in _chunks(unique_file_ids):
+                    id_ph = ','.join(['?'] * len(batch))
+                    cursor.execute(
+                        f"SELECT id FROM files WHERE id IN ({id_ph}) "
+                        f"AND NOT EXISTS (SELECT 1 FROM file_folder_map WHERE file_id = files.id)",
+                        batch,
+                    )
+                    orphan_ids.extend(row['id'] for row in cursor.fetchall())
 
-                # Delete folders
-                self._execute_write(cursor, f"DELETE FROM folders WHERE id IN ({f_placeholders})", all_folder_ids, score=20) # Force sync
+                for batch in _chunks(orphan_ids):
+                    id_ph = ','.join(['?'] * len(batch))
+                    self._execute_write(cursor, f"DELETE FROM files WHERE id IN ({id_ph})", batch, score=len(batch))
+
+                for fid in orphan_ids:
+                    finfo = files_by_id[fid]
+                    res = {
+                        "orphan": True,
+                        "file_id": fid,
+                        "msg_ids_to_delete": [],
+                        "map_msg_id_to_delete": finfo['map_msg_id']
+                    }
+                    if finfo['preview_msg_id']:
+                        res['msg_ids_to_delete'].append(finfo['preview_msg_id'])
+                    results.append(res)
+
+                # Delete folders (reverse BFS order deletes leaves first)
+                for batch in _chunks(list(reversed(all_folder_ids))):
+                    f_ph = ','.join(['?'] * len(batch))
+                    self._execute_write(cursor, f"DELETE FROM folders WHERE id IN ({f_ph})", batch, score=20)
                 self._execute_write(cursor, "DELETE FROM trash_metadata WHERE item_id = ? AND item_type = 'folder'", (folder_id,), score=0)
                 
                 # Force commit to ensure deletion persists in memory DB
@@ -156,7 +181,7 @@ class TrashRepository(BaseRepository):
                 return results
 
     def soft_delete_item(self, item_id: int, item_type: str):
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -206,7 +231,7 @@ class TrashRepository(BaseRepository):
                 self._update_folder_size_recursively(cursor, recycle_bin_id, info['total_size'])
 
     def restore_item(self, item_id: int, item_type: str):
-        with self._db_lock:
+        with self.db.batch_write():
             conn = self._get_conn()
             with conn:
                 cursor = conn.cursor()
@@ -260,8 +285,6 @@ class TrashRepository(BaseRepository):
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
-            folders = []
-            files = []
             recycle_bin_id = self._get_recycle_bin_id(cursor)
 
             cursor.execute("""
@@ -270,17 +293,7 @@ class TrashRepository(BaseRepository):
                 JOIN trash_metadata tm ON f.id = tm.item_id AND tm.item_type = 'folder'
                 WHERE f.parent_id = ?
             """, (recycle_bin_id,))
-            for row in cursor.fetchall():
-                folders.append({
-                    "id": row['id'],
-                    "name": row['name'],
-                    "raw_size": row['total_size'],
-                    "size": self._format_size(row['total_size']),
-                    "trashed_date": self._format_timestamp(row['trashed_date']),
-                    "trashed_date_ts": row['trashed_date_ts'],
-                    "original_parent_id": row['original_parent_id'],
-                    "type": "folder"
-                })
+            folder_rows = cursor.fetchall()
 
             cursor.execute("""
                 SELECT m.id, tm.original_name as name, f.size, tm.trashed_date, tm.original_parent_id, tm.trashed_date as trashed_date_ts
@@ -289,18 +302,36 @@ class TrashRepository(BaseRepository):
                 JOIN trash_metadata tm ON m.id = tm.item_id AND tm.item_type = 'file'
                 WHERE m.folder_id = ?
             """, (recycle_bin_id,))
-            for row in cursor.fetchall():
-                files.append({
-                    "id": row['id'],
-                    "name": row['name'],
-                    "raw_size": row['size'],
-                    "size": self._format_size(row['size']),
-                    "trashed_date": self._format_timestamp(row['trashed_date']),
-                    "trashed_date_ts": row['trashed_date_ts'],
-                    "original_parent_id": row['original_parent_id'],
-                    "type": "file"
-                })
-            return {"folders": folders, "files": files, "recycle_bin_id": recycle_bin_id}
+            file_rows = cursor.fetchall()
+
+        am_pm = self._get_time_period_labels()
+        folders = [
+            {
+                "id": row['id'],
+                "name": row['name'],
+                "raw_size": row['total_size'],
+                "size": self._format_size(row['total_size']),
+                "trashed_date": self._format_timestamp(row['trashed_date'], am_pm=am_pm),
+                "trashed_date_ts": row['trashed_date_ts'],
+                "original_parent_id": row['original_parent_id'],
+                "type": "folder"
+            }
+            for row in folder_rows
+        ]
+        files = [
+            {
+                "id": row['id'],
+                "name": row['name'],
+                "raw_size": row['size'],
+                "size": self._format_size(row['size']),
+                "trashed_date": self._format_timestamp(row['trashed_date'], am_pm=am_pm),
+                "trashed_date_ts": row['trashed_date_ts'],
+                "original_parent_id": row['original_parent_id'],
+                "type": "file"
+            }
+            for row in file_rows
+        ]
+        return {"folders": folders, "files": files, "recycle_bin_id": recycle_bin_id}
 
     def empty_trash(self) -> list:
         with self._batch_lock_or_write():

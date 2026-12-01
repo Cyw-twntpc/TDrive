@@ -31,6 +31,7 @@ class ShareMetadataManager:
         self._sync_pending = False
         self._last_snapshot_msg_id: Optional[int] = None
         self._last_snapshot_group_id: Optional[int] = None
+        self._clutter_cleaned = False
 
         if hasattr(self.db, "sync_manager"):
             self.db.sync_manager.set_callback(self._trigger_background_sync, self.shared_state.loop)
@@ -39,6 +40,7 @@ class ShareMetadataManager:
         """Clear cached snapshot pointers on logout."""
         self._last_snapshot_msg_id = None
         self._last_snapshot_group_id = None
+        self._clutter_cleaned = False
         self._sync_pending = False
 
     async def _trigger_background_sync(self) -> bool:
@@ -88,7 +90,7 @@ class ShareMetadataManager:
             else:
                 logger.info("No remote share DB snapshot found. Starting with fresh in-memory share DB.")
 
-            self._replay_pending_transactions(conn)
+            await asyncio.to_thread(self._replay_pending_transactions, conn)
             return True
         except Exception as exc:
             logger.error(f"Error initializing share DB: {exc}", exc_info=True)
@@ -125,11 +127,15 @@ class ShareMetadataManager:
             except (ValueError, TypeError):
                 return 0.0
 
-        candidates = []
-        for gid in group_ids:
-            msg = await self._find_snapshot_in_group(client, gid)
-            if msg:
-                candidates.append((msg, gid))
+        scan_results = await asyncio.gather(
+            *(self._find_snapshot_in_group(client, gid) for gid in group_ids),
+            return_exceptions=True,
+        )
+        candidates = [
+            (res, gid)
+            for gid, res in zip(group_ids, scan_results)
+            if res and not isinstance(res, Exception)
+        ]
 
         if not candidates:
             return None, None
@@ -175,8 +181,22 @@ class ShareMetadataManager:
 
         def _decrypt_and_restore():
             decrypted_gzip = cr.decrypt(encrypted_bytes, key)
-            sql_dump = gzip.decompress(decrypted_gzip).decode("utf-8")
-            self._apply_snapshot_sql(conn, sql_dump)
+            raw_bytes = gzip.decompress(decrypted_gzip)
+            if raw_bytes.startswith(b"SQLite format 3\x00"):
+                temp_conn = sqlite3.connect(":memory:")
+                try:
+                    temp_conn.deserialize(raw_bytes)
+                    with self.db._db_lock:
+                        conn.execute("PRAGMA foreign_keys = OFF")
+                        temp_conn.backup(conn)
+                        self.db._create_tables()
+                        conn.commit()
+                        conn.execute("PRAGMA foreign_keys = ON")
+                finally:
+                    temp_conn.close()
+            else:
+                sql_dump = raw_bytes.decode("utf-8")
+                self._apply_snapshot_sql(conn, sql_dump)
 
         try:
             await asyncio.to_thread(_decrypt_and_restore)
@@ -233,7 +253,8 @@ class ShareMetadataManager:
         if not hasattr(self.db, "transaction_logger"):
             return
         try:
-            self.db.transaction_logger.replay(conn)
+            with self.db._db_lock:
+                self.db.transaction_logger.replay(conn)
         except Exception as exc:
             logger.error(f"Share DB transaction log replay failed: {exc}")
             if "malformed" in str(exc) or "corrupt" in str(exc):
@@ -251,27 +272,30 @@ class ShareMetadataManager:
 
         async with self._lock:
             try:
-                if hasattr(self.db, "run_integrity_check") and not self.db.run_integrity_check():
-                    logger.error("Share DB integrity check failed. Aborting cloud sync.")
-                    return False
-
                 sync_mgr = getattr(self.db, "sync_manager", None)
                 sync_seq = getattr(sync_mgr, "_change_seq", None) if sync_mgr is not None else None
 
                 def _dump_and_encrypt():
-                    with self.db._db_lock:
-                        if hasattr(self.db, "transaction_logger"):
-                            self.db.transaction_logger.rotate()
-                        conn = self.db._get_conn()
-                        dump_io = io.StringIO()
-                        for line in conn.iterdump():
-                            dump_io.write(f"{line}\n")
-                        sql_data = dump_io.getvalue().encode("utf-8")
-                    compressed = gzip.compress(sql_data)
+                    if hasattr(self.db, "run_integrity_check") and not self.db.run_integrity_check():
+                        return None
+                    temp_conn = sqlite3.connect(":memory:")
+                    try:
+                        with self.db._db_lock:
+                            if hasattr(self.db, "transaction_logger"):
+                                self.db.transaction_logger.rotate()
+                            conn = self.db._get_conn()
+                            conn.backup(temp_conn)
+                        raw_db_bytes = temp_conn.serialize()
+                    finally:
+                        temp_conn.close()
+                    compressed = gzip.compress(raw_db_bytes, compresslevel=3)
                     key = cr.generate_key_from_api_id(str(api_id))
                     return cr.encrypt(compressed, key)
 
                 encrypted_data = await asyncio.to_thread(_dump_and_encrypt)
+                if encrypted_data is None:
+                    logger.error("Share DB integrity check failed. Aborting cloud sync.")
+                    return False
 
                 file_obj = io.BytesIO(encrypted_data)
                 file_obj.name = f"tdrive_share_snapshot_{int(time.time())}.bin"
@@ -279,7 +303,7 @@ class ShareMetadataManager:
                 logger.info(f"Share DB snapshot uploaded (Msg ID: {msg.id}).")
 
                 if hasattr(self.db, "transaction_logger"):
-                    self.db.transaction_logger.clear()
+                    await asyncio.to_thread(self.db.transaction_logger.clear)
                 if sync_mgr is not None and hasattr(sync_mgr, "mark_synced"):
                     sync_mgr.mark_synced(sync_seq)
 
@@ -290,10 +314,12 @@ class ShareMetadataManager:
                     self._last_snapshot_msg_id = msg.id
                     self._last_snapshot_group_id = group_id
 
-                    old_msgs = await client.get_messages(group_id, limit=10, search=SHARE_SNAPSHOT_TAG)
-                    ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
-                    if ids_to_del:
-                        await client.delete_messages(group_id, ids_to_del)
+                    if not self._clutter_cleaned:
+                        self._clutter_cleaned = True
+                        old_msgs = await client.get_messages(group_id, limit=10, search=SHARE_SNAPSHOT_TAG)
+                        ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
+                        if ids_to_del:
+                            await client.delete_messages(group_id, ids_to_del)
                 except Exception:
                     logger.warning("Failed to clean up old share DB snapshots.", exc_info=True)
                 return True

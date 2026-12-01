@@ -46,6 +46,7 @@ class SyncManager:
         with self._lock:
             if synced_seq is None or synced_seq == self._change_seq:
                 self._dirty = False
+                self._score = 0
             self._retry_count = 0
             if self._retry_timer:
                 self._retry_timer.cancel()

@@ -35,12 +35,18 @@ class BaseRepository:
         if i == 0: return f"{bytes_num:.0f} {sizes[i]}"
         return f"{bytes_num / (k ** i):.1f} {sizes[i]}"
 
-    def _format_timestamp(self, ts: float | None) -> str:
+    def _get_time_period_labels(self) -> tuple[str, str]:
+        """Resolve localized AM/PM labels once per query batch."""
+        return (
+            get_localized_text("native.time_am", "AM"),
+            get_localized_text("native.time_pm", "PM"),
+        )
+
+    def _format_timestamp(self, ts: float | None, am_pm: tuple[str, str] | None = None) -> str:
         if ts is None: return "-"
         try:
             dt_obj = datetime.fromtimestamp(ts)
-            am_label = get_localized_text("native.time_am", "AM")
-            pm_label = get_localized_text("native.time_pm", "PM")
+            am_label, pm_label = am_pm if am_pm is not None else self._get_time_period_labels()
             return dt_obj.strftime("%Y/%m/%d %p %I:%M").replace("AM", am_label).replace("PM", pm_label)
         except Exception as e:
             logger.warning("Failed to format timestamp %s: %s", ts, e)

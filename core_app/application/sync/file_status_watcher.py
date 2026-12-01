@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 class FileStatusWatcher:
-    def __init__(self, loop: asyncio.AbstractEventLoop, db_handler: 'DatabaseConnection', status_change_callback: Callable[[List[Dict]], None], check_interval: float = 0.5):
+    def __init__(self, loop: asyncio.AbstractEventLoop, db_handler: 'DatabaseConnection', status_change_callback: Callable[[List[Dict]], None], check_interval: float = 3.0):
         self._loop = loop
         self._db = db_handler
         self._callback = status_change_callback
@@ -76,13 +76,50 @@ class FileStatusWatcher:
 
     def _run_checks(self, items: list) -> list:
         changes = []
+        remote_cache: Dict[Any, bool] = {}
+
+        # Deduplicate and batch-query remote folder IDs when real repository batch API is available
+        batch_fn = getattr(type(self._db), 'check_folders_exist_batch', None)
+        if callable(batch_fn):
+            unique_remote_ids = []
+            seen_ids = set()
+            for _, info in items:
+                if info['type'] == 'remote':
+                    target = info['target']
+                    if str(target) in ('root', '0', 'None', ''):
+                        remote_cache[target] = True
+                    else:
+                        try:
+                            fid = int(target)
+                        except (TypeError, ValueError):
+                            remote_cache[target] = False
+                            continue
+                        if fid not in seen_ids:
+                            seen_ids.add(fid)
+                            unique_remote_ids.append(fid)
+            if unique_remote_ids:
+                try:
+                    existing_ids = self._db.check_folders_exist_batch(unique_remote_ids)
+                    for _, info in items:
+                        if info['type'] == 'remote':
+                            target = info['target']
+                            if target not in remote_cache:
+                                remote_cache[target] = int(target) in existing_ids
+                except Exception as e:
+                    logger.warning(f"Failed to batch check remote folders: {e}")
+
         for task_id, info in items:
             exists = False
             
             if info['type'] == 'local':
                 exists = os.path.exists(info['target'])
             elif info['type'] == 'remote':
-                exists = self._check_remote_exists(info['target'])
+                target = info['target']
+                if target in remote_cache:
+                    exists = remote_cache[target]
+                else:
+                    exists = self._check_remote_exists(target)
+                    remote_cache[target] = exists
 
             previous_state = self._status_cache.get(task_id)
             

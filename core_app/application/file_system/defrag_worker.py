@@ -94,7 +94,7 @@ class DefragWorker:
                 
                 # Check if system is idle
                 # We wait until transfer manager has no active tasks
-                while self._is_system_busy():
+                while await self._check_system_busy_async():
                     await asyncio.sleep(10) # Check every 10 seconds if busy
                 
                 logger.info(f"DefragWorker starting defragmentation for folder {folder_id}...")
@@ -138,22 +138,24 @@ class DefragWorker:
                         self.queued_folders.remove(folder_id)
                     self.queue.task_done()
 
+    async def _check_system_busy_async(self) -> bool:
+        """Non-blocking busy check with O(1) active_tasks fast-path."""
+        if getattr(self._is_system_busy, "__func__", None) is not DefragWorker._is_system_busy:
+            return bool(self._is_system_busy())
+        active_tasks = getattr(self.shared_state, 'active_tasks', None)
+        if isinstance(active_tasks, dict) and active_tasks:
+            return True
+        return await asyncio.to_thread(self._is_system_busy)
+
     def _is_system_busy(self) -> bool:
         """Checks if the system is currently performing transfers by checking the database."""
-        conn = None
         try:
             from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
             tdb = TransferDatabaseConnection()
-            conn = tdb._get_conn()
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM main_tasks WHERE status IN ('queued', 'transferring', 'running', 'processing') LIMIT 1")
-            return cursor.fetchone() is not None
+            with tdb.locked_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1 FROM main_tasks WHERE status IN ('queued', 'transferring', 'running', 'processing') LIMIT 1")
+                return cursor.fetchone() is not None
         except Exception as e:
             logger.error(f"Error checking system busy status: {e}")
             return False
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as close_err:
-                    logger.debug(f"Failed to close transfer_db connection: {close_err}")
