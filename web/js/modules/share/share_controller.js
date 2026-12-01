@@ -30,8 +30,13 @@ const ShareController = {
             ShareController.openImportModal();
         });
 
+        let shareSearchTimer = null;
         document.getElementById('share-search-input')?.addEventListener('input', (e) => {
-            ShareView.renderShareList(ShareController._shares, e.target.value);
+            const val = e.target.value;
+            if (shareSearchTimer) clearTimeout(shareSearchTimer);
+            shareSearchTimer = setTimeout(() => {
+                ShareView.renderShareList(ShareController._shares, val);
+            }, 150);
         });
 
         document.getElementById('share-create-close-btn')?.addEventListener('click', () => ShareController._closeCreateModal());
@@ -63,8 +68,13 @@ const ShareController = {
         document.getElementById('share-import-input')?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') ShareController.previewImport();
         });
+        let shareTreeFilterTimer = null;
         document.getElementById('share-import-tree-filter')?.addEventListener('input', (e) => {
-            ShareView.renderImportPreviewTree(e.target.value);
+            const val = e.target.value;
+            if (shareTreeFilterTimer) clearTimeout(shareTreeFilterTimer);
+            shareTreeFilterTimer = setTimeout(() => {
+                ShareView.renderImportPreviewTree(val);
+            }, 150);
         });
         document.getElementById('share-import-tree-toggle-btn')?.addEventListener('click', () => {
             ShareView.toggleAllPreviewFolders();

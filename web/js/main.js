@@ -44,8 +44,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function switchPage(pageId) {
         if (AppState.currentPage === pageId) return;
-        
+        const prevPage = AppState.currentPage;
         AppState.currentPage = pageId;
+
+        if (prevPage === 'trash' && pageId !== 'trash' && typeof TrashView !== 'undefined' && TrashView._thumbnails instanceof Map) {
+            TrashView._thumbnails.clear();
+        }
         
         document.querySelectorAll('.page-view').forEach(el => el.classList.add('hidden'));
         const targetPage = document.getElementById(`page-${pageId}`);
@@ -131,6 +135,7 @@ document.addEventListener('DOMContentLoaded', () => {
         AppState.currentViewRequestId = requestId;
         AppState.currentFolderId = folderId;
         AppState.currentThumbnails = {}; // Clear thumbnail cache
+        AppState.currentThumbnailsFolderId = null;
         AppState.selectedItems.length = 0;
         AppState.lastSelectedAnchorKey = null;
         FileListView.updateToolbarState(AppState);
@@ -614,9 +619,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         // Removed folderContentsReady and searchResultsReady listeners
         if (window.tdrive_bridge.folder_content_refresh_required) {
-            window.tdrive_bridge.folder_content_refresh_required.connect((changedFolderIds) => {
+            let pendingChangedFolders = new Set();
+            let refreshBurstTimer = null;
+            const flushFolderRefresh = () => {
+                refreshBurstTimer = null;
+                const changedIds = Array.from(pendingChangedFolders);
+                pendingChangedFolders.clear();
+                if (changedIds.length === 0) return;
+
                 // 1. Refresh Tree if -1 is present (Structural change)
-                if (changedFolderIds.includes(-1)) {
+                if (changedIds.includes(-1)) {
                     ApiService.getFolderTreeData().then(rawFolderTree => {
                         if (Array.isArray(rawFolderTree)) {
                             AppState.folderTreeData = rawFolderTree;
@@ -628,12 +640,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 // 2. Refresh File List if current folder is affected
-                // Use loose equality to match IDs regardless of being Number or String
-                const isCurrentAffected = changedFolderIds.some(fid => fid == AppState.currentFolderId);
-                
+                const isCurrentAffected = changedIds.some(fid => fid == AppState.currentFolderId);
                 if (isCurrentAffected) {
                     const requestId = Date.now().toString();
                     AppState.currentViewRequestId = requestId;
+                    AppState.currentThumbnailsFolderId = null;
                     ApiService.getFolderContents(AppState.currentFolderId).then(response => {
                         if (response && response.success && AppState.currentFolderId === response.current_folder.id) {
                             AppState.currentFolderContents = response;
@@ -644,6 +655,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 if (typeof AudioPlayerHandler !== 'undefined' && typeof AudioPlayerHandler.handleCloudFilesChanged === 'function') {
                     AudioPlayerHandler.handleCloudFilesChanged();
+                }
+            };
+
+            window.tdrive_bridge.folder_content_refresh_required.connect((changedFolderIds) => {
+                if (Array.isArray(changedFolderIds)) {
+                    changedFolderIds.forEach(fid => pendingChangedFolders.add(fid));
+                }
+                if (!refreshBurstTimer) {
+                    refreshBurstTimer = setTimeout(flushFolderRefresh, 100);
                 }
             });
         }
@@ -674,14 +694,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (typeof HelpCenter !== 'undefined') {
             HelpCenter.init();
         }
-        SettingsHandler.setupEventListeners();
+        SettingsHandler.setupEventListeners({ skipInitialLoad: true });
         
         TransferManager.initialize(AppState, ApiService, UIManager, async () => {
              await refreshAll();
         });
 
+        await SettingsHandler.loadAndApply();
         await refreshAll();
-        SettingsHandler.loadAndApply();
         if (typeof ShareController !== 'undefined' && typeof ApiService.consumePendingShareLink === 'function') {
             const pendingLink = await ApiService.consumePendingShareLink();
             if (pendingLink) {
@@ -699,10 +719,14 @@ document.addEventListener('DOMContentLoaded', () => {
     initialize();
 });
 
+let _lastExternalDropOverlayKey = null;
 function updateExternalDropOverlay(active) {
     const overlay = document.getElementById('external-drop-overlay');
     if (!overlay) return;
-    if (!active || (typeof AppState !== 'undefined' && AppState.isDragging)) {
+    const isBlockedByInternalDrag = !active || (typeof AppState !== 'undefined' && AppState.isDragging);
+    if (isBlockedByInternalDrag) {
+        if (_lastExternalDropOverlayKey === 'hidden') return;
+        _lastExternalDropOverlayKey = 'hidden';
         overlay.classList.add('hidden');
         overlay.classList.remove('is-blocked');
         return;
@@ -710,6 +734,11 @@ function updateExternalDropOverlay(active) {
 
     const inSharedZone = typeof AppState !== 'undefined'
         && UIManager.isInsideSharedZone(AppState.currentFolderId, AppState.folderMap);
+    const currFolderId = typeof AppState !== 'undefined' ? AppState.currentFolderId : null;
+    const stateKey = `visible:${Boolean(inSharedZone)}:${currFolderId}`;
+    if (_lastExternalDropOverlayKey === stateKey) return;
+    _lastExternalDropOverlayKey = stateKey;
+
     const titleEl = document.getElementById('external-drop-title');
     const subEl = document.getElementById('external-drop-sub');
     const iconEl = document.getElementById('external-drop-icon-i');

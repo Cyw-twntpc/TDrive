@@ -2,9 +2,246 @@
  * Stage 3 Audio Studio window views: library/folder/playlist navigation,
  * sorting, chunked rendering, multi-selection, and drag-and-drop reordering.
  */
+const _AUDIO_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 const AudioStudioView = {
+    VIRTUAL_SCROLL_THRESHOLD: 200,
+    _trackRowMeta: new Map(),
+    _trackGroupMeta: new Map(),
+    _trackRowSeq: 0,
+    _trackVirtualState: { active: false, rafId: 0, startIdx: -1, endIdx: -1, rowHeight: 48 },
+
+    _ensureTrackListDelegation(listEl) {
+        if (!listEl || (listEl.dataset && listEl.dataset.delegatedBound === '1')) return;
+        if (listEl.dataset) listEl.dataset.delegatedBound = '1';
+
+        const getRowMeta = (el) => {
+            const row = el && el.closest ? el.closest('.audio-track-row') : null;
+            if (!row || !row.dataset.rowIdx) return { row: null, meta: null };
+            return { row, meta: AudioPlayerHandler._trackRowMeta.get(row.dataset.rowIdx) || null };
+        };
+
+        listEl.addEventListener('mousedown', (e) => {
+            const { row, meta } = getRowMeta(e.target);
+            if (!row || !meta || meta.track.missing) return;
+            if (e.target && e.target.closest('button')) return;
+            const { track, indexInGroup, groupList } = meta;
+            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !AudioPlayerHandler._selectedTrackIds.has(Number(track.id))) {
+                AudioPlayerHandler._selectedTrackIds.clear();
+                AudioPlayerHandler._selectedTrackIds.add(Number(track.id));
+                AudioPlayerHandler._lastSelectedIndex = indexInGroup;
+                AudioPlayerHandler._lastSelectedGroup = groupList;
+                AudioPlayerHandler._syncTrackRowSelectionDOM();
+            }
+        });
+
+        listEl.addEventListener('click', async (e) => {
+            const folderPlayBtn = e.target.closest('.audio-folder-play-btn');
+            if (folderPlayBtn) {
+                const header = folderPlayBtn.closest('.audio-folder-group-header');
+                const groupTracks = header && header.dataset.groupIdx
+                    ? AudioPlayerHandler._trackGroupMeta.get(header.dataset.groupIdx)
+                    : null;
+                if (groupTracks) {
+                    AudioPlayerHandler.playTrackList(groupTracks, 0, false);
+                }
+                return;
+            }
+
+            const { row, meta } = getRowMeta(e.target);
+            if (!row || !meta) return;
+            const { track, indexInGroup, groupList } = meta;
+
+            if (e.target.closest('.audio-row-play-btn')) {
+                e.stopPropagation();
+                AudioPlayerHandler.playTrackList(groupList, indexInGroup, false);
+                return;
+            }
+            if (e.target.closest('.audio-folder-badge') && track.folder_id) {
+                e.stopPropagation();
+                if (typeof window.switchPage === 'function') window.switchPage('files');
+                if (typeof window.navigateTo === 'function') window.navigateTo(track.folder_id);
+                AudioPlayerHandler.setMode(AudioPlayerHandler._currentTrack ? 'bar' : 'mini');
+                return;
+            }
+            if (e.target.closest('.audio-row-add-btn')) {
+                e.stopPropagation();
+                const idNum = Number(track.id);
+                const useSelection = AudioPlayerHandler._selectedTrackIds.has(idNum) && AudioPlayerHandler._selectedTrackIds.size > 1;
+                if (useSelection) {
+                    const selectedRows = groupList.filter(t => AudioPlayerHandler._selectedTrackIds.has(Number(t.id)));
+                    AudioPlayerHandler.openPlaylistPicker(selectedRows.map(t => t.id), selectedRows.map(t => t.name));
+                } else {
+                    AudioPlayerHandler.openPlaylistPicker([track.id], [track.name]);
+                }
+                return;
+            }
+            if (e.target.closest('.audio-remove-track-btn')) {
+                e.stopPropagation();
+                const plId = AudioPlayerHandler._studioView;
+                const res = await ApiService.removeFromPlaylist(plId, track.id);
+                if (!res || !res.success) {
+                    UIManager.handleBackendError(res);
+                    return;
+                }
+                await AudioPlayerHandler.refreshStudioData();
+                return;
+            }
+
+            if (!track.missing) {
+                AudioPlayerHandler._handleTrackRowSelection(e, track, indexInGroup, groupList);
+            }
+        });
+
+        listEl.addEventListener('dblclick', (e) => {
+            if (e.target.closest('button')) return;
+            const { row, meta } = getRowMeta(e.target);
+            if (!row || !meta || meta.track.missing) return;
+            AudioPlayerHandler.playTrackList(meta.groupList, meta.indexInGroup, false);
+        });
+
+        listEl.addEventListener('dragstart', (e) => {
+            const { row, meta } = getRowMeta(e.target);
+            if (!row || !meta || meta.track.missing) return;
+            const { track, indexInGroup, groupList, isCustomPlaylist } = meta;
+            const idNum = Number(track.id);
+            const draggedIds = AudioPlayerHandler._selectedTrackIds.has(idNum) && AudioPlayerHandler._selectedTrackIds.size > 0
+                ? groupList.filter(t => !t.missing && AudioPlayerHandler._selectedTrackIds.has(Number(t.id))).map(t => Number(t.id))
+                : [idNum];
+            AudioPlayerHandler._draggingTrack = {
+                id: idNum,
+                ids: draggedIds.length > 0 ? draggedIds : [idNum],
+                index: indexInGroup,
+                isCustomPlaylist,
+            };
+            const draggingSet = new Set(AudioPlayerHandler._draggingTrack.ids);
+            document.querySelectorAll('#audio-studio-track-list .audio-track-row').forEach((el) => {
+                if (draggingSet.has(Number(el.dataset.id))) el.classList.add('dragging');
+            });
+            if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = isCustomPlaylist ? 'copyMove' : 'copy';
+                e.dataTransfer.setData('text/plain', JSON.stringify(AudioPlayerHandler._draggingTrack.ids));
+            }
+        });
+
+        listEl.addEventListener('dragend', () => {
+            AudioPlayerHandler._draggingTrack = null;
+            AudioPlayerHandler._clearRowDragIndicators();
+        });
+
+        listEl.addEventListener('dragover', (e) => {
+            const { row, meta } = getRowMeta(e.target);
+            if (!row || !meta || meta.track.missing || !meta.isCustomPlaylist) return;
+            const dragged = AudioPlayerHandler._draggingTrack;
+            const movingSet = new Set((dragged?.ids || [dragged?.id]).map(Number));
+            if (!dragged || movingSet.has(Number(meta.track.id))) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            const rect = row.getBoundingClientRect();
+            const insertAfter = e.clientY > (rect.top + rect.height / 2);
+            row.classList.toggle('drag-over-after', insertAfter);
+            row.classList.toggle('drag-over-before', !insertAfter);
+        });
+
+        listEl.addEventListener('dragleave', (e) => {
+            const { row } = getRowMeta(e.target);
+            if (!row) return;
+            if (!e.relatedTarget || !row.contains(e.relatedTarget)) {
+                row.classList.remove('drag-over-before', 'drag-over-after');
+            }
+        });
+
+        listEl.addEventListener('drop', async (e) => {
+            const { row, meta } = getRowMeta(e.target);
+            if (!row || !meta || meta.track.missing || !meta.isCustomPlaylist) return;
+            e.preventDefault();
+            const insertAfter = row.classList.contains('drag-over-after');
+            row.classList.remove('drag-over-before', 'drag-over-after');
+            const detail = AudioPlayerHandler._activePlaylistDetail;
+            const dragged = AudioPlayerHandler._draggingTrack;
+            const movingIds = dragged ? (dragged.ids || [dragged.id]) : [];
+            AudioPlayerHandler._draggingTrack = null;
+            AudioPlayerHandler._clearRowDragIndicators();
+            if (!detail || !Array.isArray(detail.items) || movingIds.length === 0) return;
+            const orderedIds = AudioPlayerHandler._computeReorderedTrackIds(
+                detail.items.map(i => i.id),
+                movingIds,
+                meta.track.id,
+                insertAfter
+            );
+            AudioPlayerHandler._studioSort = { key: 'custom', order: 'asc' };
+            const res = await ApiService.reorderPlaylistItems(detail.id, orderedIds);
+            if (!res || !res.success) {
+                UIManager.handleBackendError(res);
+                return;
+            }
+            await AudioPlayerHandler.refreshStudioData();
+        });
+
+        listEl.addEventListener('scroll', () => {
+            const vs = AudioPlayerHandler._trackVirtualState;
+            if (!vs.active || vs.rafId) return;
+            vs.rafId = requestAnimationFrame(() => {
+                vs.rafId = 0;
+                if (vs.active) AudioPlayerHandler._renderVirtualTrackWindow(false);
+            });
+        }, { passive: true });
+    },
+
+    _renderVirtualTrackWindow(force = false) {
+        const listEl = document.getElementById('audio-studio-track-list');
+        const st = AudioPlayerHandler._trackRenderState;
+        const vs = AudioPlayerHandler._trackVirtualState;
+        if (!listEl || !vs.active) return;
+        const total = st.tracks.length;
+        if (total === 0) {
+            listEl.innerHTML = '';
+            return;
+        }
+        const rowHeight = vs.rowHeight || 48;
+        const scrollTop = listEl.scrollTop || 0;
+        const viewportHeight = listEl.clientHeight || 600;
+        const overscan = 10;
+        const startIdx = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+        const visibleCount = Math.max(1, Math.ceil(viewportHeight / rowHeight)) + overscan * 2;
+        const endIdx = Math.min(total, startIdx + visibleCount);
+
+        if (!force && startIdx === vs.startIdx && endIdx === vs.endIdx) return;
+        vs.startIdx = startIdx;
+        vs.endIdx = endIdx;
+        st.index = endIdx;
+
+        AudioPlayerHandler._trackRowMeta.clear();
+        AudioPlayerHandler._trackRowSeq = 0;
+
+        const fragment = document.createDocumentFragment();
+        const topSpacer = document.createElement('div');
+        topSpacer.className = 'virtual-spacer-top';
+        topSpacer.style.height = `${startIdx * rowHeight}px`;
+        fragment.appendChild(topSpacer);
+
+        let firstRow = null;
+        for (let i = startIdx; i < endIdx; i++) {
+            const el = AudioPlayerHandler._createTrackRowElement(st.tracks[i], i, st.tracks, st.isCustomPlaylist);
+            if (!firstRow) firstRow = el;
+            fragment.appendChild(el);
+        }
+
+        const bottomSpacer = document.createElement('div');
+        bottomSpacer.className = 'virtual-spacer-bottom';
+        bottomSpacer.style.height = `${Math.max(0, (total - endIdx) * rowHeight)}px`;
+        fragment.appendChild(bottomSpacer);
+
+        listEl.innerHTML = '';
+        listEl.appendChild(fragment);
+        if (firstRow && firstRow.offsetHeight > 0) {
+            vs.rowHeight = firstRow.offsetHeight;
+        }
+    },
+
     /** Refresh cloud audio library and local playlist summaries for Stage 3 studio. */
     async refreshStudioData() {
+        AudioPlayerHandler._libraryDirty = false;
         try {
             const audioRes = await ApiService.getAllAudioFiles();
             if (audioRes && audioRes.success && Array.isArray(audioRes.items)) {
@@ -194,18 +431,17 @@ const AudioStudioView = {
             if (key === 'size') {
                 cmp = (Number(a.raw_size) || 0) - (Number(b.raw_size) || 0);
             } else if (key === 'folder') {
-                cmp = (a.folder_path || 'TDrive').localeCompare(b.folder_path || 'TDrive', undefined, { sensitivity: 'base' });
+                cmp = _AUDIO_COLLATOR.compare(a.folder_path || 'TDrive', b.folder_path || 'TDrive');
             } else if (key === 'format') {
-                cmp = AudioPlayerHandler._extractTrackExt(a.name).localeCompare(
-                    AudioPlayerHandler._extractTrackExt(b.name),
-                    undefined,
-                    { sensitivity: 'base' }
+                cmp = _AUDIO_COLLATOR.compare(
+                    AudioPlayerHandler._extractTrackExt(a.name),
+                    AudioPlayerHandler._extractTrackExt(b.name)
                 );
             } else {
-                cmp = (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+                cmp = _AUDIO_COLLATOR.compare(a.name || '', b.name || '');
             }
             if (cmp === 0) {
-                cmp = (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+                cmp = _AUDIO_COLLATOR.compare(a.name || '', b.name || '');
             }
             return cmp * dir;
         });
@@ -262,11 +498,16 @@ const AudioStudioView = {
             AudioPlayerHandler._trackRenderState.observer.disconnect();
             AudioPlayerHandler._trackRenderState.observer = null;
         }
+        AudioPlayerHandler._ensureTrackListDelegation(listEl);
+        AudioPlayerHandler._trackRowMeta.clear();
+        AudioPlayerHandler._trackGroupMeta.clear();
+        AudioPlayerHandler._trackRowSeq = 0;
         AudioPlayerHandler._trackRenderState.tracks = [];
         AudioPlayerHandler._trackRenderState.index = 0;
 
         listEl.innerHTML = '';
         if (tracks.length === 0) {
+            AudioPlayerHandler._trackVirtualState.active = false;
             const emptyDiv = document.createElement('div');
             emptyDiv.className = 'audio-empty-state';
             emptyDiv.innerHTML = `
@@ -278,6 +519,7 @@ const AudioStudioView = {
         }
 
         if (AudioPlayerHandler._studioView === 'folders') {
+            AudioPlayerHandler._trackVirtualState.active = false;
             AudioPlayerHandler._renderGroupedByFolder(listEl, tracks);
             return;
         }
@@ -285,11 +527,23 @@ const AudioStudioView = {
         AudioPlayerHandler._trackRenderState.tracks = tracks;
         AudioPlayerHandler._trackRenderState.index = 0;
         AudioPlayerHandler._trackRenderState.isCustomPlaylist = isCustomPlaylist;
-        AudioPlayerHandler._renderNextTrackChunk();
+        AudioPlayerHandler._trackVirtualState.active = tracks.length > AudioPlayerHandler.VIRTUAL_SCROLL_THRESHOLD;
+        AudioPlayerHandler._trackVirtualState.startIdx = -1;
+        AudioPlayerHandler._trackVirtualState.endIdx = -1;
+        if (AudioPlayerHandler._trackVirtualState.active) {
+            AudioPlayerHandler._renderVirtualTrackWindow(true);
+        } else {
+            AudioPlayerHandler._renderNextTrackChunk();
+        }
     },
 
     _renderNextTrackChunk() {
         const listEl = document.getElementById('audio-studio-track-list');
+        if (AudioPlayerHandler._trackVirtualState.active) {
+            AudioPlayerHandler._renderVirtualTrackWindow(false);
+            return;
+        }
+        AudioPlayerHandler._ensureTrackListDelegation(listEl);
         const st = AudioPlayerHandler._trackRenderState;
         if (!listEl || st.index >= st.tracks.length) return;
 
@@ -334,6 +588,9 @@ const AudioStudioView = {
         groups.forEach((groupTracks, folderPath) => {
             const groupHeader = document.createElement('div');
             groupHeader.className = 'audio-folder-group-header';
+            const gKey = String(++AudioPlayerHandler._trackRowSeq);
+            groupHeader.dataset.groupIdx = gKey;
+            AudioPlayerHandler._trackGroupMeta.set(gKey, groupTracks);
             groupHeader.innerHTML = `
                 <div class="audio-folder-group-title">
                     <i class="fas fa-folder"></i>
@@ -344,9 +601,6 @@ const AudioStudioView = {
                     <i class="fas fa-play"></i>
                 </button>
             `;
-            groupHeader.querySelector('.audio-folder-play-btn')?.addEventListener('click', () => {
-                AudioPlayerHandler.playTrackList(groupTracks, 0, false);
-            });
             listEl.appendChild(groupHeader);
 
             groupTracks.forEach((track, localIdx) => {
@@ -492,85 +746,9 @@ const AudioStudioView = {
     },
 
     _bindTrackRowEvents(row, track, indexInGroup, groupList, isCustomPlaylist) {
-        if (!track.missing) {
-            row.addEventListener('mousedown', (e) => {
-                if (e.target && e.target.closest('button')) return;
-                if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !AudioPlayerHandler._selectedTrackIds.has(Number(track.id))) {
-                    AudioPlayerHandler._selectedTrackIds.clear();
-                    AudioPlayerHandler._selectedTrackIds.add(Number(track.id));
-                    AudioPlayerHandler._lastSelectedIndex = indexInGroup;
-                    AudioPlayerHandler._lastSelectedGroup = groupList;
-                    AudioPlayerHandler._syncTrackRowSelectionDOM();
-                }
-            });
-            row.addEventListener('click', (e) => AudioPlayerHandler._handleTrackRowSelection(e, track, indexInGroup, groupList));
-            row.addEventListener('dblclick', () => AudioPlayerHandler.playTrackList(groupList, indexInGroup, false));
-            row.addEventListener('dragstart', (e) => {
-                const idNum = Number(track.id);
-                const draggedIds = AudioPlayerHandler._selectedTrackIds.has(idNum) && AudioPlayerHandler._selectedTrackIds.size > 0
-                    ? groupList.filter(t => !t.missing && AudioPlayerHandler._selectedTrackIds.has(Number(t.id))).map(t => Number(t.id))
-                    : [idNum];
-                AudioPlayerHandler._draggingTrack = {
-                    id: idNum,
-                    ids: draggedIds.length > 0 ? draggedIds : [idNum],
-                    index: indexInGroup,
-                    isCustomPlaylist,
-                };
-                const draggingSet = new Set(AudioPlayerHandler._draggingTrack.ids);
-                document.querySelectorAll('#audio-studio-track-list .audio-track-row').forEach((el) => {
-                    if (draggingSet.has(Number(el.dataset.id))) el.classList.add('dragging');
-                });
-                if (e.dataTransfer) {
-                    e.dataTransfer.effectAllowed = isCustomPlaylist ? 'copyMove' : 'copy';
-                    e.dataTransfer.setData('text/plain', JSON.stringify(AudioPlayerHandler._draggingTrack.ids));
-                }
-            });
-            row.addEventListener('dragend', () => {
-                AudioPlayerHandler._draggingTrack = null;
-                AudioPlayerHandler._clearRowDragIndicators();
-            });
-            if (isCustomPlaylist) {
-                AudioPlayerHandler._bindRowDragReorder(row, track);
-            }
-        }
-
-        row.querySelector('.audio-row-play-btn')?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            AudioPlayerHandler.playTrackList(groupList, indexInGroup, false);
-        });
-
-        const folderBadge = row.querySelector('.audio-folder-badge');
-        if (folderBadge && track.folder_id) {
-            folderBadge.addEventListener('click', (e) => {
-                e.stopPropagation();
-                if (typeof window.switchPage === 'function') window.switchPage('files');
-                if (typeof window.navigateTo === 'function') window.navigateTo(track.folder_id);
-                AudioPlayerHandler.setMode(AudioPlayerHandler._currentTrack ? 'bar' : 'mini');
-            });
-        }
-
-        row.querySelector('.audio-row-add-btn')?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const idNum = Number(track.id);
-            const useSelection = AudioPlayerHandler._selectedTrackIds.has(idNum) && AudioPlayerHandler._selectedTrackIds.size > 1;
-            if (useSelection) {
-                const selectedRows = groupList.filter(t => AudioPlayerHandler._selectedTrackIds.has(Number(t.id)));
-                AudioPlayerHandler.openPlaylistPicker(selectedRows.map(t => t.id), selectedRows.map(t => t.name));
-            } else {
-                AudioPlayerHandler.openPlaylistPicker([track.id], [track.name]);
-            }
-        });
-
-        row.querySelector('.audio-remove-track-btn')?.addEventListener('click', async (e) => {
-            e.stopPropagation();
-            const plId = AudioPlayerHandler._studioView;
-            const res = await ApiService.removeFromPlaylist(plId, track.id);
-            if (!res || !res.success) {
-                UIManager.handleBackendError(res);
-                return;
-            }
-            await AudioPlayerHandler.refreshStudioData();
-        });
+        const rKey = String(++AudioPlayerHandler._trackRowSeq);
+        row.dataset.rowIdx = rKey;
+        AudioPlayerHandler._trackRowMeta.set(rKey, { track, indexInGroup, groupList, isCustomPlaylist });
     },
 
     _createTrackRowElement(track, indexInGroup, groupList, isCustomPlaylist, displayIndexOverride = null) {

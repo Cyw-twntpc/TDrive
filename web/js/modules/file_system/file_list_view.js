@@ -10,6 +10,21 @@ const FileListView = {
     ftDetailsBtn: document.getElementById('ft-details-btn'),
     ftTrashBtn: document.getElementById('ft-trash-btn'),
     ftAddPlaylistBtn: document.getElementById('ft-add-playlist-btn'),
+    VIRTUAL_SCROLL_THRESHOLD: 100,
+    _itemMap: new Map(),
+    _delegatedBound: false,
+    _virtualScroll: {
+        active: false,
+        bound: false,
+        rafId: 0,
+        startIdx: -1,
+        endIdx: -1,
+        rowHeight: 52,
+        gridItemWidth: 164,
+        gridRowHeight: 174,
+        resizeObserver: null,
+        activeDropEl: null,
+    },
     _renderState: {
         list: [],
         index: 0,
@@ -36,18 +51,60 @@ const FileListView = {
         return FileListView.PREVIEW_EXTENSIONS.audio.includes(ext);
     },
 
-    /** Bind shared drag-source and drop-target behavior for list and grid file items. */
-    _bindItemDragEvents(itemEl, item, isFolder, AppState) {
-        const isLockedRoot = isFolder && UIManager.isSharedRoot(item);
-        itemEl.addEventListener('mousedown', () => {
+    _getItemEntry(itemEl) {
+        if (!itemEl || !itemEl.dataset) return null;
+        const type = itemEl.dataset.type;
+        const idStr = String(itemEl.dataset.id);
+        const key = `${type}:${idStr}`;
+        let entry = FileListView._itemMap.get(key);
+        if (!entry && Array.isArray(FileListView._renderState?.list)) {
+            entry = FileListView._renderState.list.find(
+                (r) => r && r.item && String(r.item.id) === idStr && (r.isFolder ? 'folder' : 'file') === type
+            );
+            if (entry) FileListView._itemMap.set(key, entry);
+        }
+        return entry || null;
+    },
+
+    _getFilePreviewEventSpec(item) {
+        if (!item || !item.name || !item.name.includes('.')) return null;
+        const ext = item.name.split('.').pop().toLowerCase();
+        return [
+            [FileListView.PREVIEW_EXTENSIONS.image, 'open-gallery', { id: item.id }],
+            [FileListView.PREVIEW_EXTENSIONS.video, 'play-video', { id: item.id }],
+            [FileListView.PREVIEW_EXTENSIONS.audio, 'play-audio', { id: item.id, name: item.name }],
+            [FileListView.PREVIEW_EXTENSIONS.document, 'preview-document', { id: item.id }],
+            [FileListView.PREVIEW_EXTENSIONS.text, 'preview-text', { id: item.id, name: item.name }],
+        ].find(([exts]) => exts.includes(ext)) || null;
+    },
+
+    _ensureDelegatedListeners() {
+        const bodyEl = FileListView.fileListBodyEl;
+        if (!bodyEl || (bodyEl.dataset && bodyEl.dataset.delegatedBound === '1') || FileListView._delegatedBound) return;
+        if (bodyEl.dataset) bodyEl.dataset.delegatedBound = '1';
+        FileListView._delegatedBound = true;
+
+        bodyEl.addEventListener('mousedown', (e) => {
+            const itemEl = e.target.closest('.file-item');
+            if (!itemEl) return;
+            const entry = FileListView._getItemEntry(itemEl);
+            const isLockedRoot = entry && entry.isFolder && UIManager.isSharedRoot(entry.item);
             if (isLockedRoot || itemEl.classList.contains('is-uploading')) return;
             itemEl.draggable = itemEl.classList.contains('selected');
         });
-        itemEl.addEventListener('mouseup', () => {
-            itemEl.draggable = false;
+
+        bodyEl.addEventListener('mouseup', (e) => {
+            const itemEl = e.target.closest('.file-item');
+            if (itemEl) itemEl.draggable = false;
         });
 
-        itemEl.addEventListener('dragstart', (e) => {
+        bodyEl.addEventListener('dragstart', (e) => {
+            const itemEl = e.target.closest('.file-item');
+            const entry = FileListView._getItemEntry(itemEl);
+            const appState = FileListView._renderState.appState || (typeof AppState !== 'undefined' ? AppState : null);
+            if (!itemEl || !entry || !appState) return;
+            const { item, isFolder } = entry;
+            const isLockedRoot = isFolder && UIManager.isSharedRoot(item);
             if (isLockedRoot || itemEl.classList.contains('is-uploading') || !itemEl.draggable) {
                 e.preventDefault();
                 return;
@@ -55,41 +112,287 @@ const FileListView = {
             const isSelected = itemEl.classList.contains('selected');
             if (!isSelected) {
                 document.querySelectorAll('.file-item.selected').forEach(el => el.classList.remove('selected'));
-                AppState.selectedItems.length = 0;
+                appState.selectedItems.length = 0;
                 itemEl.classList.add('selected');
-                AppState.selectedItems.push({ ...item, type: isFolder ? 'folder' : 'file' });
+                appState.selectedItems.push({ ...item, type: isFolder ? 'folder' : 'file' });
             }
-            if (AppState.selectedItems.some(i => i.type === 'folder' && UIManager.isSharedRoot(i))) {
+            if (appState.selectedItems.some(i => i.type === 'folder' && UIManager.isSharedRoot(i))) {
                 e.preventDefault();
                 return;
             }
-            AppState.isDragging = true;
-            AppState.draggedItems = [...AppState.selectedItems];
-            const ghost = FileListView._createDragGhost(AppState.draggedItems);
+            appState.isDragging = true;
+            appState.draggedItems = [...appState.selectedItems];
+            const ghost = FileListView._createDragGhost(appState.draggedItems);
             document.body.appendChild(ghost);
-            e.dataTransfer.setDragImage(ghost, 0, 0);
-            setTimeout(() => document.body.removeChild(ghost), 0);
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', JSON.stringify(AppState.draggedItems.map(i => i.id)));
+            if (e.dataTransfer) {
+                e.dataTransfer.setDragImage(ghost, 0, 0);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', JSON.stringify(appState.draggedItems.map(i => i.id)));
+            }
+            setTimeout(() => ghost.parentNode && ghost.parentNode.removeChild(ghost), 0);
             requestAnimationFrame(() => {
                 document.querySelectorAll('.file-item.selected').forEach(el => el.classList.add('dragging'));
             });
         });
 
-        itemEl.addEventListener('dragend', () => {
-            itemEl.draggable = false;
-            AppState.isDragging = false;
-            AppState.draggedItems = [];
+        bodyEl.addEventListener('dragend', (e) => {
+            const itemEl = e.target.closest('.file-item');
+            if (itemEl) itemEl.draggable = false;
+            const appState = FileListView._renderState.appState || (typeof AppState !== 'undefined' ? AppState : null);
+            if (appState) {
+                appState.isDragging = false;
+                appState.draggedItems = [];
+            }
             document.querySelectorAll('.file-item.dragging').forEach(el => el.classList.remove('dragging'));
+            if (FileListView._virtualScroll.activeDropEl) {
+                FileListView._virtualScroll.activeDropEl.classList.remove('drop-target');
+                FileListView._virtualScroll.activeDropEl = null;
+            }
         });
 
-        if (isFolder) {
-            FileListHandler._setupDropTarget(itemEl, item.id);
+        bodyEl.addEventListener('dragover', (e) => {
+            const appState = FileListView._renderState.appState || (typeof AppState !== 'undefined' ? AppState : null);
+            if (!appState || !appState.isDragging) return;
+            const folderEl = e.target.closest('.file-item[data-type="folder"]');
+            if (!folderEl) return;
+            const targetId = Number(folderEl.dataset.id);
+            const isValid = typeof ActionController !== 'undefined' && ActionController.isValidMove(appState.draggedItems, targetId);
+            if (!isValid) {
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+                return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            if (FileListView._virtualScroll.activeDropEl && FileListView._virtualScroll.activeDropEl !== folderEl) {
+                FileListView._virtualScroll.activeDropEl.classList.remove('drop-target');
+            }
+            folderEl.classList.add('drop-target');
+            FileListView._virtualScroll.activeDropEl = folderEl;
+        });
+
+        bodyEl.addEventListener('dragleave', (e) => {
+            const folderEl = e.target.closest('.file-item[data-type="folder"]');
+            if (!folderEl) return;
+            if (!e.relatedTarget || !folderEl.contains(e.relatedTarget)) {
+                folderEl.classList.remove('drop-target');
+                if (FileListView._virtualScroll.activeDropEl === folderEl) {
+                    FileListView._virtualScroll.activeDropEl = null;
+                }
+            }
+        });
+
+        bodyEl.addEventListener('drop', (e) => {
+            const folderEl = e.target.closest('.file-item[data-type="folder"]');
+            if (!folderEl) return;
+            e.preventDefault();
+            e.stopPropagation();
+            folderEl.classList.remove('drop-target');
+            if (FileListView._virtualScroll.activeDropEl === folderEl) {
+                FileListView._virtualScroll.activeDropEl = null;
+            }
+            const appState = FileListView._renderState.appState || (typeof AppState !== 'undefined' ? AppState : null);
+            if (appState && appState.isDragging && typeof ActionController !== 'undefined') {
+                ActionController.executeMove(appState.draggedItems, Number(folderEl.dataset.id));
+            }
+        });
+
+        bodyEl.addEventListener('click', (e) => {
+            const itemEl = e.target.closest('.file-item');
+            if (!itemEl) return;
+            const entry = FileListView._getItemEntry(itemEl);
+            if (!entry) return;
+            const { item, isFolder } = entry;
+            const itemDetail = { ...item, type: isFolder ? 'folder' : 'file' };
+
+            const addPlBtn = e.target.closest('.add-playlist-btn');
+            if (addPlBtn) {
+                e.stopPropagation();
+                itemEl.dispatchEvent(new CustomEvent('item-add-playlist', {
+                    detail: { ids: [item.id], names: [item.name] },
+                    bubbles: true
+                }));
+                return;
+            }
+            if (e.target.closest('.rename-btn')) {
+                e.stopPropagation();
+                itemEl.dispatchEvent(new CustomEvent('item-rename', { detail: itemDetail, bubbles: true }));
+                return;
+            }
+            if (e.target.closest('.download-btn')) {
+                e.stopPropagation();
+                itemEl.dispatchEvent(new CustomEvent('item-download', { detail: itemDetail, bubbles: true }));
+                return;
+            }
+            if (e.target.closest('.delete-btn')) {
+                e.stopPropagation();
+                itemEl.dispatchEvent(new CustomEvent('item-delete', { detail: itemDetail, bubbles: true }));
+                return;
+            }
+
+            if (isFolder && UIManager.isSharedRoot(item)) {
+                itemEl.dispatchEvent(new CustomEvent('folder-dblclick', { detail: { id: item.id }, bubbles: true }));
+                return;
+            }
+
+            const appState = FileListView._renderState.appState || (typeof AppState !== 'undefined' ? AppState : null);
+            if (appState && typeof FileListHandler !== 'undefined' && typeof FileListHandler._handleItemSelectionClick === 'function') {
+                FileListHandler._handleItemSelectionClick(e, itemEl, item, isFolder ? 'folder' : 'file', appState);
+            }
+        });
+
+        bodyEl.addEventListener('dblclick', (e) => {
+            if (e.target.closest('button')) return;
+            const itemEl = e.target.closest('.file-item');
+            if (!itemEl || itemEl.dataset.dblclickBound === '1') return;
+            const entry = FileListView._getItemEntry(itemEl);
+            if (!entry) return;
+            const { item, isFolder } = entry;
+
+            if (isFolder) {
+                if (!UIManager.isSharedRoot(item)) {
+                    itemEl.dispatchEvent(new CustomEvent('folder-dblclick', { detail: { id: item.id }, bubbles: true }));
+                }
+                return;
+            }
+            if (item.isUploading || itemEl.classList.contains('is-uploading')) return;
+            const eventSpec = FileListView._getFilePreviewEventSpec(item);
+            if (eventSpec) {
+                itemEl.dispatchEvent(new CustomEvent(eventSpec[1], { detail: eventSpec[2], bubbles: true }));
+            } else {
+                itemEl.dispatchEvent(new CustomEvent('open-item-details', { detail: { ...item, type: 'file' }, bubbles: true }));
+            }
+        });
+    },
+
+    _ensureVirtualScrollListeners() {
+        const vs = FileListView._virtualScroll;
+        if (vs.bound) return;
+        const container = document.getElementById('file-list-container');
+        if (!container) return;
+        vs.bound = true;
+
+        const scheduleWindow = () => {
+            if (!vs.active || vs.rafId) return;
+            vs.rafId = requestAnimationFrame(() => {
+                vs.rafId = 0;
+                if (vs.active) FileListView._renderVirtualWindow(false);
+            });
+        };
+
+        container.addEventListener('scroll', scheduleWindow, { passive: true });
+        if (typeof ResizeObserver !== 'undefined') {
+            vs.resizeObserver = new ResizeObserver(() => {
+                if (vs.active) FileListView._renderVirtualWindow(true);
+            });
+            vs.resizeObserver.observe(container);
         }
     },
 
-    /** Bind shared click/double-click navigation or preview dispatch for list and grid items. */
+    _renderVirtualWindow(force = false) {
+        const state = FileListView._renderState;
+        const vs = FileListView._virtualScroll;
+        const bodyEl = FileListView.fileListBodyEl;
+        const container = document.getElementById('file-list-container');
+        if (!bodyEl || !container || !vs.active) return;
+
+        const total = state.list.length;
+        if (total === 0) {
+            bodyEl.innerHTML = '';
+            return;
+        }
+
+        const isGrid = Boolean(state.isGrid);
+        const viewportHeight = container.clientHeight || 600;
+        const scrollTop = container.scrollTop || 0;
+        let cols = 1;
+        let rowHeight = vs.rowHeight || 52;
+        if (isGrid) {
+            const containerWidth = bodyEl.clientWidth || container.clientWidth || 800;
+            cols = Math.max(1, Math.floor((containerWidth + 12) / (vs.gridItemWidth || 164)));
+            rowHeight = vs.gridRowHeight || 174;
+        }
+
+        const totalRows = Math.ceil(total / cols);
+        const overscanRows = 5;
+        const startRow = Math.max(0, Math.floor(scrollTop / rowHeight) - overscanRows);
+        const visibleRows = Math.max(1, Math.ceil(viewportHeight / rowHeight)) + overscanRows * 2;
+        const endRow = Math.min(totalRows, startRow + visibleRows);
+        const startIdx = startRow * cols;
+        const endIdx = Math.min(total, endRow * cols);
+
+        if (!force && startIdx === vs.startIdx && endIdx === vs.endIdx) {
+            return;
+        }
+        vs.startIdx = startIdx;
+        vs.endIdx = endIdx;
+        state.index = endIdx;
+
+        const topSpacerPx = startRow * rowHeight;
+        const bottomSpacerPx = Math.max(0, (totalRows - endRow) * rowHeight);
+        const fragment = document.createDocumentFragment();
+
+        const topSpacer = document.createElement('div');
+        topSpacer.className = 'virtual-spacer-top';
+        topSpacer.style.height = `${topSpacerPx}px`;
+        if (isGrid) topSpacer.style.gridColumn = '1 / -1';
+        fragment.appendChild(topSpacer);
+
+        const createFn = isGrid ? FileListView._createGridItemElement.bind(FileListView) : FileListView._createItemElement.bind(FileListView);
+        const appState = state.appState;
+        const hasFolderThumbCache = Boolean(
+            appState &&
+            appState.currentThumbnails &&
+            appState.currentThumbnailsFolderId === appState.currentFolderId
+        );
+        const selectedKeys = new Set(
+            ((appState && appState.selectedItems) || []).map((i) => `${i.type}:${i.id}`)
+        );
+
+        let firstRenderedEl = null;
+        for (let i = startIdx; i < endIdx; i++) {
+            const data = state.list[i];
+            const el = createFn(data.item, data.isFolder, appState);
+            const itemKey = `${data.isFolder ? 'folder' : 'file'}:${data.item.id}`;
+            if (selectedKeys.has(itemKey)) {
+                el.classList.add('selected');
+            }
+            if (!data.isFolder && hasFolderThumbCache && typeof FileListHandler !== 'undefined' && typeof FileListHandler._applyThumbnailToElement === 'function') {
+                const cachedThumb = appState.currentThumbnails[data.item.id];
+                if (cachedThumb) {
+                    FileListHandler._applyThumbnailToElement(el, cachedThumb);
+                }
+            }
+            if (!firstRenderedEl) firstRenderedEl = el;
+            fragment.appendChild(el);
+        }
+
+        const bottomSpacer = document.createElement('div');
+        bottomSpacer.className = 'virtual-spacer-bottom';
+        bottomSpacer.style.height = `${bottomSpacerPx}px`;
+        if (isGrid) bottomSpacer.style.gridColumn = '1 / -1';
+        fragment.appendChild(bottomSpacer);
+
+        bodyEl.innerHTML = '';
+        bodyEl.appendChild(fragment);
+
+        if (firstRenderedEl && firstRenderedEl.offsetHeight > 0) {
+            if (isGrid) {
+                vs.gridRowHeight = firstRenderedEl.offsetHeight + 12;
+                if (firstRenderedEl.offsetWidth > 0) vs.gridItemWidth = firstRenderedEl.offsetWidth + 12;
+            } else {
+                vs.rowHeight = firstRenderedEl.offsetHeight;
+            }
+        }
+    },
+
+    /** No-op compatibility hook: container delegation on fileListBodyEl handles item drag/drop. */
+    _bindItemDragEvents() {},
+
+    /** Bind lightweight double-click fallback for detached item elements while attached items prefer container delegation. */
     _bindItemDoubleClick(itemEl, item, isFolder) {
+        if (!itemEl) return;
+        itemEl.dataset.dblclickBound = '1';
         if (isFolder) {
             const eventName = UIManager.isSharedRoot(item) ? 'click' : 'dblclick';
             itemEl.addEventListener(eventName, () => {
@@ -97,16 +400,7 @@ const FileListView = {
             });
             return;
         }
-
-        const ext = item.name.split('.').pop().toLowerCase();
-        const eventSpec = [
-            [FileListView.PREVIEW_EXTENSIONS.image, 'open-gallery', { id: item.id }],
-            [FileListView.PREVIEW_EXTENSIONS.video, 'play-video', { id: item.id }],
-            [FileListView.PREVIEW_EXTENSIONS.audio, 'play-audio', { id: item.id, name: item.name }],
-            [FileListView.PREVIEW_EXTENSIONS.document, 'preview-document', { id: item.id }],
-            [FileListView.PREVIEW_EXTENSIONS.text, 'preview-text', { id: item.id, name: item.name }],
-        ].find(([exts]) => exts.includes(ext));
-
+        const eventSpec = FileListView._getFilePreviewEventSpec(item);
         itemEl.addEventListener('dblclick', () => {
             if (item.isUploading || itemEl.classList.contains('is-uploading')) return;
             if (eventSpec) {
@@ -363,18 +657,34 @@ const FileListView = {
             FileListView._renderState.observer = null;
         }
 
-        // Prepare render list
+        // Prepare render list and lookup map for delegated event handling
+        FileListView._ensureDelegatedListeners();
+        FileListView._itemMap.clear();
         const renderList = [];
-        contents.folders.forEach(f => renderList.push({ item: f, isFolder: true }));
-        contents.files.forEach(f => renderList.push({ item: f, isFolder: false }));
+        contents.folders.forEach(f => {
+            const entry = { item: f, isFolder: true };
+            renderList.push(entry);
+            FileListView._itemMap.set(`folder:${f.id}`, entry);
+        });
+        contents.files.forEach(f => {
+            const entry = { item: f, isFolder: false };
+            renderList.push(entry);
+            FileListView._itemMap.set(`file:${f.id}`, entry);
+        });
 
         FileListView._renderState.list = renderList;
         FileListView._renderState.index = 0;
         FileListView._renderState.appState = AppState;
         FileListView._renderState.isGrid = isGrid;
+        FileListView._virtualScroll.active = renderList.length > FileListView.VIRTUAL_SCROLL_THRESHOLD;
+        FileListView._virtualScroll.startIdx = -1;
+        FileListView._virtualScroll.endIdx = -1;
 
         if (renderList.length === 0) {
             FileListView._renderEmptyState(AppState);
+        } else if (FileListView._virtualScroll.active) {
+            FileListView._ensureVirtualScrollListeners();
+            FileListView._renderVirtualWindow(true);
         } else {
             FileListView._renderNextChunk();
         }
@@ -386,7 +696,12 @@ const FileListView = {
     },
 
     _renderNextChunk() {
+        FileListView._ensureDelegatedListeners();
         const state = FileListView._renderState;
+        if (FileListView._virtualScroll.active) {
+            FileListView._renderVirtualWindow(false);
+            return;
+        }
         if (state.index >= state.list.length) return;
 
         const fragment = document.createDocumentFragment();
@@ -404,6 +719,9 @@ const FileListView = {
         );
         for (let i = state.index; i < endIndex; i++) {
             const data = state.list[i];
+            if (data && data.item) {
+                FileListView._itemMap.set(`${data.isFolder ? 'folder' : 'file'}:${data.item.id}`, data);
+            }
             const el = createFn(data.item, data.isFolder, state.appState);
             if (!data.isFolder && hasFolderThumbCache && typeof FileListHandler !== 'undefined' && typeof FileListHandler._applyThumbnailToElement === 'function') {
                 const cachedThumb = state.appState.currentThumbnails[data.item.id];
@@ -446,8 +764,6 @@ const FileListView = {
         itemEl.dataset.type = isFolder ? 'folder' : 'file';
         
         if (item.isUploading) itemEl.classList.add('is-uploading');
-
-        FileListView._bindItemDragEvents(itemEl, item, isFolder, AppState);
         FileListView._bindItemDoubleClick(itemEl, item, isFolder);
 
         const iconClass = isFolder ? 'fas fa-folder folder-icon' : UIManager.getFileTypeIcon(item.name);
@@ -465,10 +781,6 @@ const FileListView = {
             </div>
             <div class="grid-name" data-tooltip="${UIManager.escapeHtml(displayName)}" data-tooltip-truncated="true">${UIManager.escapeHtml(displayName)}</div>
         `;
-
-        if (!(isFolder && UIManager.isSharedRoot(item))) {
-            FileListHandler._addSelectionListener(itemEl, item, isFolder ? 'folder' : 'file', AppState);
-        }
         return itemEl;
     },
 
@@ -489,8 +801,6 @@ const FileListView = {
         if (item.isUploading) {
             itemEl.classList.add('is-uploading');
         }
-
-        FileListView._bindItemDragEvents(itemEl, item, isFolder, AppState);
 
         let tileHtml = '';
         if (item.isUploading) {
@@ -575,28 +885,7 @@ const FileListView = {
             <div class="col file-item-col type">${typeCellText}</div>
             <div class="col file-item-col size">${sizeCellText}</div>
         `;
-        
         FileListView._bindItemDoubleClick(itemEl, item, isFolder);
-
-        if (!isSharedRootItem) {
-            FileListHandler._addSelectionListener(itemEl, item, isFolder ? 'folder' : 'file', AppState);
-        }
-        
-        // Dispatch custom events for actions to be handled by a central listener in main.js.
-        const itemDetail = { ...item, type: isFolder ? 'folder' : 'file' };
-        const addPlBtn = itemEl.querySelector('.add-playlist-btn');
-        if (addPlBtn) {
-            addPlBtn.addEventListener('click', e => {
-                e.stopPropagation();
-                itemEl.dispatchEvent(new CustomEvent('item-add-playlist', {
-                    detail: { ids: [item.id], names: [item.name] },
-                    bubbles: true
-                }));
-            });
-        }
-        itemEl.querySelector('.rename-btn')?.addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-rename', { detail: itemDetail, bubbles: true })); });
-        itemEl.querySelector('.download-btn')?.addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-download', { detail: itemDetail, bubbles: true })); });
-        itemEl.querySelector('.delete-btn')?.addEventListener('click', e => { e.stopPropagation(); itemEl.dispatchEvent(new CustomEvent('item-delete', { detail: itemDetail, bubbles: true })); });
 
         return itemEl;
     },

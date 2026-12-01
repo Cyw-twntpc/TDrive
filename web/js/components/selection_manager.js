@@ -25,8 +25,11 @@ const SelectionManager = {
         let startX = 0;
         let startY = 0;
         let autoScrollFrameId = null;
+        let moveFrameId = null;
         let lastClientX = 0;
         let lastClientY = 0;
+        let lastCtrlKey = false;
+        let cachedItemLookup = null;
 
         const getHeaderHeight = () => {
             const headerEl = config.headerSelector ? containerEl.querySelector(config.headerSelector) : null;
@@ -38,29 +41,40 @@ const SelectionManager = {
             return scopeRoot.querySelectorAll(selector);
         };
 
-        const updateSelectionBox = (clientX, clientY) => {
+        const updateSelectionBox = (clientX, clientY, ctrlHeld = false) => {
             const boxEl = config.getSelectionBox();
             if (!boxEl) return;
 
             const rect = containerEl.getBoundingClientRect();
+            const scrollTop = containerEl.scrollTop;
             const viewTop = rect.top + getHeaderHeight();
             const clampedX = Math.max(rect.left, Math.min(rect.right, clientX));
             const clampedY = Math.max(viewTop, Math.min(rect.bottom, clientY));
 
             const currentContentX = clampedX - rect.left;
-            const currentContentY = clampedY - rect.top + containerEl.scrollTop;
+            const currentContentY = clampedY - rect.top + scrollTop;
+
+            const boxLeftContent = Math.min(startX, currentContentX);
+            const boxTopContent = Math.min(startY, currentContentY);
+            const boxWidth = Math.abs(startX - currentContentX);
+            const boxHeight = Math.abs(startY - currentContentY);
 
             Object.assign(boxEl.style, {
-                left: `${Math.min(startX, currentContentX)}px`,
-                top: `${Math.min(startY, currentContentY)}px`,
-                width: `${Math.abs(startX - currentContentX)}px`,
-                height: `${Math.abs(startY - currentContentY)}px`,
+                left: `${boxLeftContent}px`,
+                top: `${boxTopContent}px`,
+                width: `${boxWidth}px`,
+                height: `${boxHeight}px`,
             });
 
-            const boxRect = boxEl.getBoundingClientRect();
-            const itemLookup = config.buildItemLookup();
+            // Compute viewport box coordinates mathematically to avoid forced synchronous reflow
+            const boxRect = {
+                left: rect.left + boxLeftContent,
+                right: rect.left + boxLeftContent + boxWidth,
+                top: rect.top - scrollTop + boxTopContent,
+                bottom: rect.top - scrollTop + boxTopContent + boxHeight,
+            };
+            const itemLookup = cachedItemLookup || config.buildItemLookup();
             const selectedKeySet = new Set(AppState.selectedItems.map(i => `${i.type}:${i.id}`));
-            const ctrlHeld = Boolean(window.event?.ctrlKey);
 
             // Batch geometry reads before mutating classes to prevent layout thrashing
             const measurements = [];
@@ -81,6 +95,7 @@ const SelectionManager = {
             });
 
             let removedAny = false;
+            let selectionChanged = false;
             measurements.forEach(({ itemEl, intersects, itemId, itemType }) => {
                 const key = `${itemType}:${itemId}`;
                 const isSelected = selectedKeySet.has(key);
@@ -95,12 +110,14 @@ const SelectionManager = {
                                 : itemData;
                             AppState.selectedItems.push(entry);
                             selectedKeySet.add(key);
+                            selectionChanged = true;
                         }
                     }
                 } else if (!ctrlHeld && isSelected) {
                     itemEl.classList.remove('selected');
                     selectedKeySet.delete(key);
                     removedAny = true;
+                    selectionChanged = true;
                 }
             });
 
@@ -108,7 +125,7 @@ const SelectionManager = {
                 const retained = AppState.selectedItems.filter(i => selectedKeySet.has(`${i.type}:${i.id}`));
                 AppState.selectedItems.splice(0, AppState.selectedItems.length, ...retained);
             }
-            if (typeof config.onUpdate === 'function') config.onUpdate(AppState);
+            if (selectionChanged && typeof config.onUpdate === 'function') config.onUpdate(AppState);
         };
 
         const autoScrollLoop = () => {
@@ -134,7 +151,7 @@ const SelectionManager = {
                 }
             }
 
-            if (scrolled) updateSelectionBox(lastClientX, lastClientY);
+            if (scrolled) updateSelectionBox(lastClientX, lastClientY, lastCtrlKey);
             autoScrollFrameId = requestAnimationFrame(autoScrollLoop);
         };
 
@@ -151,6 +168,7 @@ const SelectionManager = {
 
             containerEl.classList.add('is-selecting');
             isDragging = false;
+            cachedItemLookup = config.buildItemLookup();
             startX = e.clientX - rect.left;
             startY = e.clientY - rect.top + containerEl.scrollTop;
 
@@ -171,6 +189,7 @@ const SelectionManager = {
             const onMouseMove = (moveE) => {
                 lastClientX = moveE.clientX;
                 lastClientY = moveE.clientY;
+                lastCtrlKey = Boolean(moveE.ctrlKey);
 
                 if (!isDragging) {
                     if (Math.abs(moveE.clientX - e.clientX) < 5 && Math.abs(moveE.clientY - e.clientY) < 5) return;
@@ -182,13 +201,23 @@ const SelectionManager = {
                     }
                     if (!autoScrollFrameId) autoScrollLoop();
                 }
-                updateSelectionBox(moveE.clientX, moveE.clientY);
+                if (!moveFrameId) {
+                    moveFrameId = requestAnimationFrame(() => {
+                        moveFrameId = null;
+                        if (isDragging) updateSelectionBox(lastClientX, lastClientY, lastCtrlKey);
+                    });
+                }
             };
 
             const onMouseUp = () => {
                 containerEl.classList.remove('is-selecting');
                 isDragging = false;
+                cachedItemLookup = null;
                 boxEl.style.display = 'none';
+                if (moveFrameId) {
+                    cancelAnimationFrame(moveFrameId);
+                    moveFrameId = null;
+                }
                 if (autoScrollFrameId) {
                     cancelAnimationFrame(autoScrollFrameId);
                     autoScrollFrameId = null;

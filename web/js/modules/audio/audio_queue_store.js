@@ -249,6 +249,10 @@ Object.assign(AudioPlayerHandler, {
         const queue = AudioPlayerHandler._queue || [];
         if (countEl) countEl.textContent = String(queue.length);
 
+        if (!force && (AudioPlayerHandler._mode !== 'bar' || AudioPlayerHandler._barQueueCollapsed)) {
+            return;
+        }
+
         const queueKey = `${AudioPlayerHandler._currentIndex}|${queue.map(t => t.id).join(',')}`;
         if (!force && AudioPlayerHandler._lastRenderedQueueKey === queueKey) return;
         AudioPlayerHandler._lastRenderedQueueKey = queueKey;
@@ -262,6 +266,7 @@ Object.assign(AudioPlayerHandler, {
             return;
         }
 
+        const fragment = document.createDocumentFragment();
         queue.forEach((track, idx) => {
             const isCurrent = idx === AudioPlayerHandler._currentIndex;
             const row = document.createElement('div');
@@ -284,8 +289,9 @@ Object.assign(AudioPlayerHandler, {
                 e.stopPropagation();
                 AudioPlayerHandler._removeQueueIndex(idx);
             });
-            listEl.appendChild(row);
+            fragment.appendChild(row);
         });
+        listEl.appendChild(fragment);
     },
 
     async _removeQueueIndex(idx) {
@@ -326,9 +332,14 @@ Object.assign(AudioPlayerHandler, {
 
     /** Synchronize _allAudioFiles and active _queue after cloud file deletions, moves, or renames. */
     async handleCloudFilesChanged() {
+        if (AudioPlayerHandler._mode !== 'window' && AudioPlayerHandler._queue.length === 0) {
+            AudioPlayerHandler._libraryDirty = true;
+            return;
+        }
         try {
             const audioRes = await ApiService.getAllAudioFiles();
             if (!audioRes || !audioRes.success || !Array.isArray(audioRes.items)) return;
+            AudioPlayerHandler._libraryDirty = false;
             AudioPlayerHandler._allAudioFiles = audioRes.items;
             const byId = new Map(audioRes.items.map(item => [Number(item.id), item]));
 

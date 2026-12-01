@@ -1,5 +1,6 @@
 const TrashView = {
     RENDER_CHUNK_SIZE: 80,
+    VIRTUAL_SCROLL_THRESHOLD: 250,
     listBody: document.getElementById('trash-list-body'),
     emptyBtn: document.getElementById('empty-trash-btn'),
     selectionBox: document.getElementById('trash-selection-box'),
@@ -8,6 +9,14 @@ const TrashView = {
     restoreBtn: document.getElementById('trash-restore-btn'),
     deleteBtn: document.getElementById('trash-delete-btn'),
     _thumbnails: new Map(),
+    _itemMap: new Map(),
+    _virtualScroll: {
+        active: false,
+        rafId: 0,
+        startIdx: -1,
+        endIdx: -1,
+        rowHeight: 54,
+    },
     _renderState: {
         list: [],
         index: 0,
@@ -24,19 +33,122 @@ const TrashView = {
         }
     },
 
+    _getItemByEl(el) {
+        if (!el || !el.dataset) return null;
+        const key = `${el.dataset.type}:${el.dataset.id}`;
+        let item = TrashView._itemMap.get(key);
+        if (!item && Array.isArray(TrashView._renderState?.list)) {
+            item = TrashView._renderState.list.find(
+                (i) => i && String(i.id) === String(el.dataset.id) && i.type === el.dataset.type
+            );
+            if (item) TrashView._itemMap.set(key, item);
+        }
+        return item || null;
+    },
+
+    _ensureDelegatedListeners() {
+        const bodyEl = TrashView.listBody;
+        if (!bodyEl || (bodyEl.dataset && bodyEl.dataset.delegatedBound === '1')) return;
+        if (bodyEl.dataset) bodyEl.dataset.delegatedBound = '1';
+
+        bodyEl.addEventListener('click', (e) => {
+            const rowEl = e.target.closest('.trash-item');
+            if (!rowEl) return;
+            const item = TrashView._getItemByEl(rowEl);
+            if (!item) return;
+
+            if (e.target.closest('.restore-btn')) {
+                e.stopPropagation();
+                TrashHandler.restoreItem(item);
+                return;
+            }
+            if (e.target.closest('.delete-btn')) {
+                e.stopPropagation();
+                TrashHandler.deleteItemPermanently(item);
+                return;
+            }
+            if (typeof TrashHandler !== 'undefined' && typeof TrashHandler._handleItemSelectionClick === 'function') {
+                TrashHandler._handleItemSelectionClick(e, rowEl, item);
+            }
+        });
+    },
+
     _ensureScrollListener() {
         if (TrashView._renderState.scrollBound || !TrashView.section || typeof TrashView.section.addEventListener !== 'function') {
             return;
         }
         TrashView._renderState.scrollBound = true;
         TrashView.section.addEventListener('scroll', () => {
-            const container = TrashView.section;
             const state = TrashView._renderState;
+            const vs = TrashView._virtualScroll;
+            if (vs.active) {
+                if (!vs.rafId) {
+                    vs.rafId = requestAnimationFrame(() => {
+                        vs.rafId = 0;
+                        if (vs.active) TrashView._renderVirtualWindow(false);
+                    });
+                }
+                return;
+            }
+            const container = TrashView.section;
             if (!state || state.index >= state.list.length) return;
             if (container.scrollTop + container.clientHeight >= container.scrollHeight - 240) {
                 TrashView._renderNextChunk();
             }
-        });
+        }, { passive: true });
+    },
+
+    _renderVirtualWindow(force = false) {
+        const list = TrashView._renderState.list;
+        const vs = TrashView._virtualScroll;
+        const bodyEl = TrashView.listBody;
+        const container = TrashView.section;
+        if (!bodyEl || !container || !vs.active) return;
+        const total = list.length;
+        if (total === 0) {
+            bodyEl.innerHTML = '';
+            return;
+        }
+        const rowHeight = vs.rowHeight || 54;
+        const scrollTop = container.scrollTop || 0;
+        const viewportHeight = container.clientHeight || 600;
+        const overscan = 10;
+        const startIdx = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+        const visibleCount = Math.max(1, Math.ceil(viewportHeight / rowHeight)) + overscan * 2;
+        const endIdx = Math.min(total, startIdx + visibleCount);
+
+        if (!force && startIdx === vs.startIdx && endIdx === vs.endIdx) return;
+        vs.startIdx = startIdx;
+        vs.endIdx = endIdx;
+        TrashView._renderState.index = endIdx;
+
+        const selectedKeys = new Set(AppState.selectedItems.map((i) => `${i.type}:${i.id}`));
+        const fragment = document.createDocumentFragment();
+        const topSpacer = document.createElement('div');
+        topSpacer.className = 'virtual-spacer-top';
+        topSpacer.style.height = `${startIdx * rowHeight}px`;
+        fragment.appendChild(topSpacer);
+
+        let firstRow = null;
+        for (let i = startIdx; i < endIdx; i++) {
+            const el = TrashView._createTrashItemElement(list[i]);
+            if (selectedKeys.has(`${list[i].type}:${list[i].id}`)) {
+                el.classList.add('selected');
+            }
+            if (!firstRow) firstRow = el;
+            fragment.appendChild(el);
+        }
+
+        const bottomSpacer = document.createElement('div');
+        bottomSpacer.className = 'virtual-spacer-bottom';
+        bottomSpacer.style.height = `${Math.max(0, (total - endIdx) * rowHeight)}px`;
+        fragment.appendChild(bottomSpacer);
+
+        bodyEl.innerHTML = '';
+        bodyEl.appendChild(fragment);
+        if (firstRow && firstRow.offsetHeight > 0) {
+            vs.rowHeight = firstRow.offsetHeight;
+        }
     },
 
     _createTrashItemElement(item) {
@@ -77,27 +189,22 @@ const TrashView = {
                 const img = el.querySelector('.list-thumb-img');
                 const icon = el.querySelector('.list-thumb-icon');
                 if (img) {
+                    img.loading = 'lazy';
                     img.src = `data:image/jpeg;base64,${cachedB64}`;
                     img.classList.remove('hidden');
                 }
                 if (icon) icon.classList.add('hidden');
             }
         }
-
-        el.querySelector('.restore-btn').addEventListener('click', (e) => {
-            e.stopPropagation();
-            TrashHandler.restoreItem(item);
-        });
-        el.querySelector('.delete-btn').addEventListener('click', (e) => {
-            e.stopPropagation();
-            TrashHandler.deleteItemPermanently(item);
-        });
-
-        TrashHandler._addSelectionListener(el, item);
         return el;
     },
 
     _renderNextChunk() {
+        TrashView._ensureDelegatedListeners();
+        if (TrashView._virtualScroll.active) {
+            TrashView._renderVirtualWindow(false);
+            return;
+        }
         const state = TrashView._renderState;
         if (!TrashView.listBody || state.index >= state.list.length) return;
 
@@ -108,7 +215,9 @@ const TrashView = {
         const endIndex = Math.min(state.index + chunkSize, state.list.length);
         const fragment = document.createDocumentFragment();
         for (let i = state.index; i < endIndex; i++) {
-            fragment.appendChild(TrashView._createTrashItemElement(state.list[i]));
+            const item = state.list[i];
+            if (item) TrashView._itemMap.set(`${item.type}:${item.id}`, item);
+            fragment.appendChild(TrashView._createTrashItemElement(item));
         }
         state.index = endIndex;
         TrashView.listBody.appendChild(fragment);
@@ -131,7 +240,9 @@ const TrashView = {
     },
 
     render() {
+        TrashView._ensureDelegatedListeners();
         TrashView.listBody.innerHTML = '';
+        TrashView._itemMap.clear();
         AppState.selectedItems.length = 0; // Reset selection on render
         TrashView.updateBulkActionState();
 
@@ -143,6 +254,7 @@ const TrashView = {
         if (AppState.trashItems.length === 0) {
             TrashView._renderState.list = [];
             TrashView._renderState.index = 0;
+            TrashView._virtualScroll.active = false;
             TrashView.listBody.innerHTML = `
                 <div class="empty-state">
                     <i class="fas fa-trash-alt"></i>
@@ -154,10 +266,20 @@ const TrashView = {
         
         TrashView.emptyBtn.disabled = false;
         TrashView._ensureScrollListener();
+        AppState.trashItems.forEach((item) => {
+            if (item) TrashView._itemMap.set(`${item.type}:${item.id}`, item);
+        });
         TrashView._renderState.list = AppState.trashItems;
         TrashView._renderState.index = 0;
         TrashView._renderState.chunkSize = TrashView.RENDER_CHUNK_SIZE;
-        TrashView._renderNextChunk();
+        TrashView._virtualScroll.active = AppState.trashItems.length > TrashView.VIRTUAL_SCROLL_THRESHOLD;
+        TrashView._virtualScroll.startIdx = -1;
+        TrashView._virtualScroll.endIdx = -1;
+        if (TrashView._virtualScroll.active) {
+            TrashView._renderVirtualWindow(true);
+        } else {
+            TrashView._renderNextChunk();
+        }
     },
 
     _getOriginalPath(folderId) {

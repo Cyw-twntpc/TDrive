@@ -5,6 +5,8 @@ const TransferManager = {
     UIManager: null,
     refreshCallback: null,
     _validityCheckInterval: null,
+    _isRefreshing: false,
+    _pendingRefresh: false,
 
     initialize(AppState, ApiService, UIManager, refreshCallback) {
         TransferManager.AppState = AppState;
@@ -59,28 +61,56 @@ const TransferManager = {
     },
 
     startUpdater() {
-        if (!TransferManager.updateInterval) TransferManager.updateInterval = setInterval(() => TransferManager.tick(), 50);
+        if (!TransferManager.updateInterval) {
+            TransferManager.updateInterval = setInterval(() => TransferManager.tick(), 200);
+        }
+    },
+
+    _scheduleRefresh(feedbackTasks) {
+        if (!TransferManager.refreshCallback) return;
+        if (TransferManager._isRefreshing) {
+            TransferManager._pendingRefresh = true;
+            feedbackTasks.forEach(task => TransferView.showFileFeedback(task.name, task.status));
+            return;
+        }
+        TransferManager._isRefreshing = true;
+        TransferManager.refreshCallback().finally(() => {
+            TransferManager._isRefreshing = false;
+            feedbackTasks.forEach(task => TransferView.showFileFeedback(task.name, task.status));
+            if (TransferManager._pendingRefresh) {
+                TransferManager._pendingRefresh = false;
+                TransferManager._scheduleRefresh([]);
+            }
+        });
     },
 
     tick() {
         TransferView.updateAllUI();
-        TransferModel.checkAndArchive(); 
+        TransferModel.checkAndArchive();
 
         const allTransfers = [...TransferModel.uploads.values(), ...TransferModel.downloads.values()];
+        const completedOrFailedTasks = allTransfers.filter(
+            t => (t.status === 'completed' || t.status === 'failed') && !t.feedbackShown
+        );
+
+        if (completedOrFailedTasks.length > 0) {
+            // Mark feedbackShown synchronously before async refresh to avoid overlapping IPC storms
+            completedOrFailedTasks.forEach(task => {
+                task.feedbackShown = true;
+            });
+            TransferManager._scheduleRefresh(completedOrFailedTasks);
+        }
+
+        const hasLiveTransfer = allTransfers.some(
+            t => t.status === 'transferring' || t.status === 'initializing'
+        );
         if (allTransfers.length === 0) {
             clearInterval(TransferManager.updateInterval);
             TransferManager.updateInterval = null;
             TransferView.setPanelToReadyState();
-        }
-        
-        const completedOrFailedTasks = allTransfers.filter(t => (t.status === 'completed' || t.status === 'failed') && !t.feedbackShown);
-        if(completedOrFailedTasks.length > 0) {
-            TransferManager.refreshCallback().then(() => {
-                completedOrFailedTasks.forEach(task => {
-                    TransferView.showFileFeedback(task.name, task.status);
-                    task.feedbackShown = true;
-                });
-            });
+        } else if (!hasLiveTransfer && completedOrFailedTasks.length === 0) {
+            clearInterval(TransferManager.updateInterval);
+            TransferManager.updateInterval = null;
         }
     },
 

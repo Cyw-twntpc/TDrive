@@ -1,3 +1,5 @@
+const _MOVE_TREE_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin');
+
 const ActionView = {
     showMoveModal(appState, uiManager, uiModals, onConfirmCb) {
         const modalId = 'move-modal';
@@ -18,17 +20,41 @@ const ActionView = {
             return path;
         };
         const expandedIds = new Set(getPathToCurrent());
+        const movingFolderIds = new Set(
+            appState.selectedItems.filter(i => i.type === 'folder').map(i => i.id)
+        );
+
+        // Pre-index and pre-sort children once instead of O(F^2) filtering on every expand toggle
+        const childrenOf = new Map();
+        const roots = [];
+        for (const f of appState.folderTreeData) {
+            if (f.parent_id === null) {
+                roots.push(f);
+            } else {
+                let list = childrenOf.get(f.parent_id);
+                if (!list) {
+                    list = [];
+                    childrenOf.set(f.parent_id, list);
+                }
+                list.push(f);
+            }
+        }
+        const sortFolders = (arr) => arr.sort((a, b) => {
+            const aSR = UIManager.isSharedRoot(a);
+            const bSR = UIManager.isSharedRoot(b);
+            if (aSR && !bSR) return -1;
+            if (!aSR && bSR) return 1;
+            return _MOVE_TREE_COLLATOR.compare(UIManager.getFolderDisplayName(a), UIManager.getFolderDisplayName(b));
+        });
+        for (const list of childrenOf.values()) {
+            sortFolders(list);
+        }
 
         const renderMoveTree = () => {
             treeContainer.innerHTML = '';
-            const roots = appState.folderTreeData.filter(f => f.parent_id === null);
-
-            const isBeingMoved = (folderId) => {
-                return appState.selectedItems.some(i => i.type === 'folder' && i.id === folderId);
-            };
 
             const createNode = (folder, level) => {
-                if (isBeingMoved(folder.id)) return null;
+                if (movingFolderIds.has(folder.id)) return null;
                 const nodeEl = document.createElement('div');
                 nodeEl.className = 'tree-node';
                 nodeEl.style.paddingLeft = `${level * 20}px`;
@@ -36,15 +62,7 @@ const ActionView = {
                 contentEl.className = 'tree-content';
                 contentEl.dataset.id = folder.id;
 
-                const children = appState.folderTreeData
-                    .filter(f => f.parent_id === folder.id)
-                    .sort((a, b) => {
-                        const aSR = UIManager.isSharedRoot(a);
-                        const bSR = UIManager.isSharedRoot(b);
-                        if (aSR && !bSR) return -1;
-                        if (!aSR && bSR) return 1;
-                        return UIManager.getFolderDisplayName(a).localeCompare(UIManager.getFolderDisplayName(b), 'zh-Hans-CN-u-co-pinyin');
-                    });
+                const children = childrenOf.get(folder.id) || [];
                 const hasChildren = children.length > 0;
 
                 let toggleIcon = '';

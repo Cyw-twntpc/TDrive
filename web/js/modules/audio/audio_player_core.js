@@ -26,6 +26,8 @@ const AudioPlayerHandler = {
     _lastEndedTriggerKey: null,
     _lastErrorTriggerKey: null,
     _lastRenderedQueueKey: null,
+    _lastTransportTrackId: undefined,
+    _libraryDirty: false,
     _playRequestSeq: 0,
     _shuffleOrder: [],
     _shufflePos: -1,
@@ -317,9 +319,14 @@ const AudioPlayerHandler = {
         document.getElementById('audio-play-all-btn')?.addEventListener('click', () => AudioPlayerHandler.playCurrentStudioView(false));
         document.getElementById('audio-shuffle-all-btn')?.addEventListener('click', () => AudioPlayerHandler.playCurrentStudioView(true));
 
+        let searchTimer = null;
         document.getElementById('audio-studio-search-input')?.addEventListener('input', (e) => {
-            AudioPlayerHandler._searchQuery = (e.target.value || '').trim().toLowerCase();
-            AudioPlayerHandler._renderStudioTrackList();
+            const val = (e.target.value || '').trim().toLowerCase();
+            if (searchTimer) clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => {
+                AudioPlayerHandler._searchQuery = val;
+                AudioPlayerHandler._renderStudioTrackList();
+            }, 150);
         });
     },
 
@@ -406,6 +413,9 @@ const AudioPlayerHandler = {
         if (panel) panel.classList.toggle('collapsed', nextState);
         const icon = document.querySelector('#audio-bar-queue-toggle-btn i');
         if (icon) icon.className = nextState ? 'fas fa-chevron-up' : 'fas fa-chevron-down';
+        if (!nextState) {
+            AudioPlayerHandler._renderBarQueuePanel();
+        }
     },
 
     async togglePlay() {
@@ -509,6 +519,7 @@ const AudioPlayerHandler = {
         AudioPlayerHandler._lastEndedTriggerKey = null;
         AudioPlayerHandler._lastErrorTriggerKey = null;
         AudioPlayerHandler._lastRenderedQueueKey = null;
+        AudioPlayerHandler._lastTransportTrackId = undefined;
         AudioPlayerHandler._shuffleOrder = [];
         AudioPlayerHandler._shufflePos = -1;
         AudioPlayerHandler._playHistory = [];
@@ -541,6 +552,8 @@ const AudioPlayerHandler = {
         AudioPlayerHandler._lastSelectedIndex = -1;
         AudioPlayerHandler._lastSelectedGroup = null;
         AudioPlayerHandler._lastRenderedQueueKey = null;
+        AudioPlayerHandler._lastTransportTrackId = undefined;
+        AudioPlayerHandler._libraryDirty = false;
         if (AudioPlayerHandler._trackRenderState.observer) {
             AudioPlayerHandler._trackRenderState.observer.disconnect();
             AudioPlayerHandler._trackRenderState.observer = null;
@@ -559,6 +572,11 @@ const AudioPlayerHandler = {
         if (state.file_id && activeId !== null && Number(state.file_id) !== activeId) {
             return;
         }
+
+        const prevPlaybackState = AudioPlayerHandler._playbackState;
+        const prevVolume = AudioPlayerHandler._volume;
+        const prevMuted = AudioPlayerHandler._muted;
+        const prevRenderedTrackId = AudioPlayerHandler._lastTransportTrackId;
 
         const now = Date.now();
         AudioPlayerHandler._playbackState = state.state || 'stopped';
@@ -582,7 +600,16 @@ const AudioPlayerHandler = {
             if (typeof state.muted === 'boolean') AudioPlayerHandler._muted = state.muted;
         }
 
-        AudioPlayerHandler._renderTransportUI();
+        if (
+            prevPlaybackState === AudioPlayerHandler._playbackState
+            && prevVolume === AudioPlayerHandler._volume
+            && prevMuted === AudioPlayerHandler._muted
+            && prevRenderedTrackId === activeId
+        ) {
+            AudioPlayerHandler._renderProgressOnly();
+        } else {
+            AudioPlayerHandler._renderTransportUI();
+        }
 
         if (AudioPlayerHandler._playbackState === 'error' && AudioPlayerHandler._currentTrack) {
             const errKey = `${AudioPlayerHandler._playRequestSeq}:${AudioPlayerHandler._currentIndex}:${AudioPlayerHandler._currentTrack.id}`;
@@ -710,6 +737,7 @@ const AudioPlayerHandler = {
     },
 
     _renderTransportUI() {
+        AudioPlayerHandler._lastTransportTrackId = AudioPlayerHandler._currentTrack ? Number(AudioPlayerHandler._currentTrack.id) : null;
         const studioEl = document.getElementById('audio-studio');
         const miniPillEl = document.getElementById('audio-mini-pill');
         const isPlaying = AudioPlayerHandler._playbackState === 'playing';
@@ -785,6 +813,7 @@ const AudioPlayerHandler = {
 
     _refreshDynamicLabels() {
         AudioPlayerHandler._lastRenderedQueueKey = null;
+        AudioPlayerHandler._lastTransportTrackId = undefined;
         AudioPlayerHandler._renderTransportUI();
         if (AudioPlayerHandler._mode === 'window') {
             AudioPlayerHandler._renderStudioSidebar();

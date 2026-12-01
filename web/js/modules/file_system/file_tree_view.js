@@ -1,3 +1,5 @@
+const _TREE_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin');
+
 const FileTreeView = {
     fileTreeEl: document.getElementById('file-tree'),
 
@@ -212,7 +214,7 @@ const FileTreeView = {
                 if (!aSharedRoot && bSharedRoot) return 1;
                 const nameA = UIManager.getFolderDisplayName(folderA);
                 const nameB = UIManager.getFolderDisplayName(folderB);
-                return nameA.localeCompare(nameB, 'zh-Hans-CN-u-co-pinyin');
+                return _TREE_NAME_COLLATOR.compare(nameA, nameB);
             });
     
             sortedChildrenIds.forEach(childId => {

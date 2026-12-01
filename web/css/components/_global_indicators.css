@@ -10,11 +10,13 @@
     z-index: 9990;
     pointer-events: none;
     opacity: 0;
+    visibility: hidden;
     transition: opacity 0.25s ease-out;
 }
 
 #global-progress-bar.visible {
     opacity: 1;
+    visibility: visible;
 }
 
 #global-progress-bar .runner {
@@ -24,8 +26,11 @@
     height: 100%;
     background: linear-gradient(90deg, transparent, var(--accent), #60A5FA, transparent);
     box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.65);
-    animation: run-across 1.2s var(--ease-out) infinite;
     transform: translateX(-100%);
+}
+
+#global-progress-bar.visible .runner {
+    animation: run-across 1.2s var(--ease-out) infinite;
     will-change: transform;
 }
 

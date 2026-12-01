@@ -210,13 +210,18 @@ const DocumentHandler = {
 
         ApiService.getPreviewFile(fileId).then(response => {
             if (reqSeq !== this._loadReqSeq || this.fileId !== fileId) return;
-            if (!response || !response.base64_data) {
+            if (!response || (!response.media_url && !response.base64_data)) {
                 this._showError(window.t('preview.err_doc_load_failed'));
                 return;
             }
             filenameEl.textContent = response.file_name || window.t('preview.unknown');
             this.isFull = response.is_full;
-            this._renderBase64Pdf(response.base64_data);
+            if (response.media_url) {
+                const viewerUrl = 'vendor/pdfjs/web/viewer.html?file=' + encodeURIComponent(response.media_url);
+                this._showRender(viewerUrl);
+            } else {
+                this._renderBase64Pdf(response.base64_data);
+            }
         }).catch(err => {
             if (reqSeq !== this._loadReqSeq || this.fileId !== fileId) return;
             this._showError(window.t('preview.err_doc_load_failed') + ': ' + err.message);
@@ -298,12 +303,17 @@ const DocumentHandler = {
         this._showLoading();
         ApiService.loadFullDocument(targetId).then(response => {
             if (reqSeq !== this._loadReqSeq || this.fileId !== targetId) return;
-            if (!response || !response.base64_data) {
+            if (!response || (!response.media_url && !response.base64_data)) {
                 this._showError(window.t('preview.err_doc_load_failed'));
                 return;
             }
             this.isFull = response.is_full;
-            this._renderBase64Pdf(response.base64_data);
+            if (response.media_url) {
+                const viewerUrl = 'vendor/pdfjs/web/viewer.html?file=' + encodeURIComponent(response.media_url);
+                this._showRender(viewerUrl);
+            } else {
+                this._renderBase64Pdf(response.base64_data);
+            }
         }).catch(err => {
             if (reqSeq !== this._loadReqSeq || this.fileId !== targetId) return;
             this._showError(window.t('preview.err_doc_load_failed') + ': ' + err.message);

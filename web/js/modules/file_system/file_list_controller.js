@@ -1,3 +1,5 @@
+const _FILE_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+
 const FileListHandler = {
     _thumbLoadGen: 0,
 
@@ -55,12 +57,12 @@ const FileListHandler = {
             let valA, valB;
             switch (key) {
                 case 'name':
-                    // Use localeCompare for natural string sorting.
-                    return nameA.localeCompare(nameB, 'zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' }) * (order === 'asc' ? 1 : -1);
+                    // Use cached Intl.Collator for natural string sorting.
+                    return _FILE_NAME_COLLATOR.compare(nameA, nameB) * (order === 'asc' ? 1 : -1);
                 case 'type':
                     valA = UIManager.getFileTypeDescription(nameA, aIsFolder);
                     valB = UIManager.getFileTypeDescription(nameB, bIsFolder);
-                    return valA.localeCompare(valB) * (order === 'asc' ? 1 : -1);
+                    return _FILE_NAME_COLLATOR.compare(valA, valB) * (order === 'asc' ? 1 : -1);
                 case 'date':
                     valA = new Date(a.modif_date);
                     valB = new Date(b.modif_date);
@@ -73,7 +75,7 @@ const FileListHandler = {
             }
             if (valA < valB) return order === 'asc' ? -1 : 1;
             if (valA > valB) return order === 'asc' ? 1 : -1;
-            return nameA.localeCompare(nameB); // Secondary sort by display name
+            return _FILE_NAME_COLLATOR.compare(nameA, nameB); // Secondary sort by display name
         };
 
         const sortedFolders = [...(AppState.currentFolderContents.folders || [])].sort(sorter);
@@ -175,62 +177,67 @@ const FileListHandler = {
         FileListHandler._syncSelectionDom(appState);
     },
 
+    _handleItemSelectionClick(e, element, item, type, AppState) {
+        if (!element || !item || e.detail !== 1 || element.classList.contains('is-uploading')) return;
+        if (element.classList.contains('is-shared-root') || (type === 'folder' && UIManager.isSharedRoot(item))) return;
+
+        const itemWithType = { ...item, type: type };
+        const clickedKey = `${type}:${itemWithType.id}`;
+        const findIndex = () => AppState.selectedItems.findIndex(i => i.id === itemWithType.id && i.type === itemWithType.type);
+        let itemIndex = findIndex();
+
+        if (e.shiftKey && AppState.lastSelectedAnchorKey) {
+            const ordered = FileListHandler._getSelectableEntries(AppState);
+            const anchorIdx = ordered.findIndex(entry => `${entry.type}:${entry.id}` === AppState.lastSelectedAnchorKey);
+            const targetIdx = ordered.findIndex(entry => `${entry.type}:${entry.id}` === clickedKey);
+            if (anchorIdx !== -1 && targetIdx !== -1) {
+                const start = Math.min(anchorIdx, targetIdx);
+                const end = Math.max(anchorIdx, targetIdx);
+                const slice = ordered.slice(start, end + 1);
+                if (e.ctrlKey || e.metaKey) {
+                    const existingKeys = new Set(AppState.selectedItems.map(i => `${i.type}:${i.id}`));
+                    slice.forEach(entry => {
+                        if (!existingKeys.has(`${entry.type}:${entry.id}`)) {
+                            AppState.selectedItems.push(entry);
+                        }
+                    });
+                } else {
+                    AppState.selectedItems.length = 0;
+                    AppState.selectedItems.push(...slice);
+                }
+                FileListHandler._syncSelectionDom(AppState);
+                return;
+            }
+        }
+
+        if (e.ctrlKey || e.metaKey) { // Ctrl/Cmd+click to toggle selection
+            if (itemIndex > -1) {
+                element.classList.remove('selected');
+                AppState.selectedItems.splice(itemIndex, 1);
+            } else {
+                element.classList.add('selected');
+                AppState.selectedItems.push(itemWithType);
+            }
+            AppState.lastSelectedAnchorKey = clickedKey;
+        } else { // Single click to select one item
+            if (AppState.selectedItems.length === 1 && itemIndex === 0) {
+                AppState.lastSelectedAnchorKey = clickedKey;
+                return;
+            }
+
+            document.querySelectorAll('.file-item.selected').forEach(el => el.classList.remove('selected'));
+            AppState.selectedItems.length = 0;
+            element.classList.add('selected');
+            AppState.selectedItems.push(itemWithType);
+            AppState.lastSelectedAnchorKey = clickedKey;
+        }
+        FileListView.updateToolbarState(AppState);
+    },
+
     _addSelectionListener(element, item, type, AppState) {
         if (element.classList.contains('is-shared-root') || (type === 'folder' && UIManager.isSharedRoot(item))) return;
         element.addEventListener('click', (e) => {
-            if (e.detail !== 1 || element.classList.contains('is-uploading')) return;
-
-            const itemWithType = { ...item, type: type };
-            const clickedKey = `${type}:${itemWithType.id}`;
-            const findIndex = () => AppState.selectedItems.findIndex(i => i.id === itemWithType.id && i.type === itemWithType.type);
-            let itemIndex = findIndex();
-
-            if (e.shiftKey && AppState.lastSelectedAnchorKey) {
-                const ordered = FileListHandler._getSelectableEntries(AppState);
-                const anchorIdx = ordered.findIndex(entry => `${entry.type}:${entry.id}` === AppState.lastSelectedAnchorKey);
-                const targetIdx = ordered.findIndex(entry => `${entry.type}:${entry.id}` === clickedKey);
-                if (anchorIdx !== -1 && targetIdx !== -1) {
-                    const start = Math.min(anchorIdx, targetIdx);
-                    const end = Math.max(anchorIdx, targetIdx);
-                    const slice = ordered.slice(start, end + 1);
-                    if (e.ctrlKey || e.metaKey) {
-                        const existingKeys = new Set(AppState.selectedItems.map(i => `${i.type}:${i.id}`));
-                        slice.forEach(entry => {
-                            if (!existingKeys.has(`${entry.type}:${entry.id}`)) {
-                                AppState.selectedItems.push(entry);
-                            }
-                        });
-                    } else {
-                        AppState.selectedItems.length = 0;
-                        AppState.selectedItems.push(...slice);
-                    }
-                    FileListHandler._syncSelectionDom(AppState);
-                    return;
-                }
-            }
-
-            if (e.ctrlKey || e.metaKey) { // Ctrl/Cmd+click to toggle selection
-                if (itemIndex > -1) {
-                    element.classList.remove('selected');
-                    AppState.selectedItems.splice(itemIndex, 1);
-                } else {
-                    element.classList.add('selected');
-                    AppState.selectedItems.push(itemWithType);
-                }
-                AppState.lastSelectedAnchorKey = clickedKey;
-            } else { // Single click to select one item
-                if (AppState.selectedItems.length === 1 && itemIndex === 0) {
-                    AppState.lastSelectedAnchorKey = clickedKey;
-                    return;
-                }
-
-                document.querySelectorAll('.file-item.selected').forEach(el => el.classList.remove('selected'));
-                AppState.selectedItems.length = 0; 
-                element.classList.add('selected');
-                AppState.selectedItems.push(itemWithType);
-                AppState.lastSelectedAnchorKey = clickedKey;
-            }
-            FileListView.updateToolbarState(AppState);
+            FileListHandler._handleItemSelectionClick(e, element, item, type, AppState);
         });
     },
 
@@ -378,13 +385,16 @@ const FileListHandler = {
         });
     },
 
-    /** Apply a base64 thumbnail string to either a grid or list item element. */
-    _applyThumbnailToElement(itemEl, b64) {
-        if (!itemEl || !b64) return;
-        const src = `data:image/jpeg;base64,${b64}`;
+    /** Apply a base64 string or local HTTP URL thumbnail to either a grid or list item element. */
+    _applyThumbnailToElement(itemEl, b64OrUrl) {
+        if (!itemEl || !b64OrUrl) return;
+        const src = (b64OrUrl.startsWith('http://') || b64OrUrl.startsWith('https://') || b64OrUrl.startsWith('data:'))
+            ? b64OrUrl
+            : `data:image/jpeg;base64,${b64OrUrl}`;
 
         const gridImg = itemEl.querySelector('.grid-thumb-img');
         if (gridImg) {
+            gridImg.loading = 'lazy';
             gridImg.src = src;
             gridImg.classList.remove('hidden');
             const gridIcon = itemEl.querySelector('.grid-thumb-icon');
@@ -393,6 +403,7 @@ const FileListHandler = {
 
         const listImg = itemEl.querySelector('.list-thumb-img');
         if (listImg) {
+            listImg.loading = 'lazy';
             listImg.src = src;
             listImg.classList.remove('hidden');
             const listIcon = itemEl.querySelector('.list-thumb-icon');
@@ -400,18 +411,47 @@ const FileListHandler = {
         }
     },
 
-    async loadThumbnails(folderId) {
+    async loadThumbnails(folderId, force = false) {
         if (!folderId) return;
+        if (typeof AppState !== 'undefined' && AppState.isSearching) return;
+        if (!force && typeof AppState !== 'undefined' && AppState.currentThumbnailsFolderId === folderId && AppState.currentThumbnails) {
+            return;
+        }
         const loadGen = ++FileListHandler._thumbLoadGen;
         try {
-            const result = await ApiService.getThumbnails(folderId);
+            let thumbMap = null;
+            let mediaInfo = null;
+            if (
+                typeof ApiService.getMediaServerInfo === 'function' &&
+                window.tdrive_bridge &&
+                typeof window.tdrive_bridge.get_media_server_info === 'function'
+            ) {
+                mediaInfo = await ApiService.getMediaServerInfo();
+            }
             if (loadGen !== FileListHandler._thumbLoadGen) return;
+
+            if (mediaInfo && mediaInfo.port && typeof ApiService.getThumbnailUrls === 'function') {
+                const urlResult = await ApiService.getThumbnailUrls(folderId);
+                if (loadGen !== FileListHandler._thumbLoadGen) return;
+                if (urlResult && urlResult.success && urlResult.thumb_urls) {
+                    thumbMap = urlResult.thumb_urls;
+                } else if (urlResult && urlResult.success && urlResult.thumbnails) {
+                    thumbMap = urlResult.thumbnails;
+                }
+            } else {
+                const result = await ApiService.getThumbnails(folderId);
+                if (loadGen !== FileListHandler._thumbLoadGen) return;
+                if (result && result.success && result.thumbnails) {
+                    thumbMap = result.thumbnails;
+                }
+            }
+
             if (typeof AppState !== 'undefined' && AppState.currentFolderId !== folderId) return;
 
-            if (result && result.success && result.thumbnails) {
-                AppState.currentThumbnails = result.thumbnails; // Cache for Gallery and lazy chunks
+            if (thumbMap) {
+                AppState.currentThumbnails = thumbMap; // Cache for Gallery and virtualized chunks
                 AppState.currentThumbnailsFolderId = folderId;
-                const entries = Object.entries(result.thumbnails);
+                const entries = Object.entries(thumbMap);
                 if (entries.length === 0) return;
 
                 // Single-pass DOM index avoids repeated querySelector lookups per item
@@ -430,9 +470,9 @@ const FileListHandler = {
                     if (loadGen !== FileListHandler._thumbLoadGen) return;
                     const endIndex = Math.min(currentIndex + BATCH_SIZE, entries.length);
                     for (let i = currentIndex; i < endIndex; i++) {
-                        const [fileId, b64] = entries[i];
+                        const [fileId, thumbVal] = entries[i];
                         const itemEl = itemElMap.get(String(fileId));
-                        FileListHandler._applyThumbnailToElement(itemEl, b64);
+                        FileListHandler._applyThumbnailToElement(itemEl, thumbVal);
                     }
                     currentIndex = endIndex;
                     if (currentIndex < entries.length) {

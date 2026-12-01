@@ -1,3 +1,5 @@
+const _TRASH_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin');
+
 const TrashHandler = {
     _refreshFilesCallback: null,
 
@@ -226,7 +228,7 @@ const TrashHandler = {
                 case 'name':
                     valA = a.name;
                     valB = b.name;
-                    return valA.localeCompare(valB, 'zh-Hans-CN-u-co-pinyin') * (order === 'asc' ? 1 : -1);
+                    return _TRASH_COLLATOR.compare(valA, valB) * (order === 'asc' ? 1 : -1);
                 case 'size':
                     valA = a.raw_size || 0;
                     valB = b.raw_size || 0;
@@ -244,7 +246,7 @@ const TrashHandler = {
                     // Sort by the pre-calculated path string
                     valA = a.displayPath;
                     valB = b.displayPath;
-                    return valA.localeCompare(valB, 'zh-Hans-CN-u-co-pinyin') * (order === 'asc' ? 1 : -1);
+                    return _TRASH_COLLATOR.compare(valA, valB) * (order === 'asc' ? 1 : -1);
                 default:
                     return 0;
             }
@@ -306,29 +308,33 @@ const TrashHandler = {
         });
     },
 
-    _addSelectionListener(element, item) {
-        element.addEventListener('click', (e) => {
-            if (e.detail !== 1 || e.target.closest('.trash-action-btn')) return;
+    _handleItemSelectionClick(e, element, item) {
+        if (!element || !item || e.detail !== 1 || e.target.closest('.trash-action-btn')) return;
 
-            const itemIndex = AppState.selectedItems.findIndex(i => i.id === item.id && i.type === item.type);
+        const itemIndex = AppState.selectedItems.findIndex(i => i.id === item.id && i.type === item.type);
 
-            if (e.ctrlKey) { // Ctrl+click: Toggle
-                if (itemIndex > -1) {
-                    element.classList.remove('selected');
-                    AppState.selectedItems.splice(itemIndex, 1);
-                } else {
-                    element.classList.add('selected');
-                    AppState.selectedItems.push(item);
-                }
-            } else { // Single click: Select only this
-                if (AppState.selectedItems.length === 1 && itemIndex === 0) return; // Already selected solo
-
-                TrashView.listBody.querySelectorAll('.trash-item.selected').forEach(el => el.classList.remove('selected'));
-                AppState.selectedItems.length = 0; 
+        if (e.ctrlKey || e.metaKey) { // Ctrl+click: Toggle
+            if (itemIndex > -1) {
+                element.classList.remove('selected');
+                AppState.selectedItems.splice(itemIndex, 1);
+            } else {
                 element.classList.add('selected');
                 AppState.selectedItems.push(item);
             }
-            TrashView.updateBulkActionState();
+        } else { // Single click: Select only this
+            if (AppState.selectedItems.length === 1 && itemIndex === 0) return; // Already selected solo
+
+            TrashView.listBody.querySelectorAll('.trash-item.selected').forEach(el => el.classList.remove('selected'));
+            AppState.selectedItems.length = 0;
+            element.classList.add('selected');
+            AppState.selectedItems.push(item);
+        }
+        TrashView.updateBulkActionState();
+    },
+
+    _addSelectionListener(element, item) {
+        element.addEventListener('click', (e) => {
+            TrashHandler._handleItemSelectionClick(e, element, item);
         });
     },
 

@@ -584,7 +584,6 @@
     border: 2.5px solid transparent;
     border-top-color: var(--accent);
     border-right-color: rgba(var(--accent-rgb), 0.35);
-    animation: spin 1s linear infinite;
 }
 
 .share-orbit-ring.secondary {
@@ -592,7 +591,6 @@
     border-top-color: transparent;
     border-bottom-color: var(--accent-hover);
     border-left-color: rgba(var(--accent-rgb), 0.28);
-    animation: spin 1.5s linear infinite reverse;
 }
 
 .share-orbit-core {
@@ -605,12 +603,24 @@
     align-items: center;
     justify-content: center;
     font-size: 17px;
+}
+
+/* Scope orbit animations strictly to visible loading stage to prevent idle 60fps repaints */
+.modal-overlay:not(.hidden) #share-create-loading:not(.hidden) .share-orbit-ring {
+    animation: spin 1s linear infinite;
+}
+
+.modal-overlay:not(.hidden) #share-create-loading:not(.hidden) .share-orbit-ring.secondary {
+    animation: spin 1.5s linear infinite reverse;
+}
+
+.modal-overlay:not(.hidden) #share-create-loading:not(.hidden) .share-orbit-core {
     animation: sharePulseGlow 1.8s ease-in-out infinite;
 }
 
 @keyframes sharePulseGlow {
-    0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.28); }
-    50% { transform: scale(1.06); box-shadow: 0 0 0 10px rgba(var(--accent-rgb), 0); }
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.06); opacity: 0.85; }
 }
 
 /* Progress Track */

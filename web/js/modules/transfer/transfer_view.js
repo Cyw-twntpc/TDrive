@@ -4,6 +4,7 @@ const TransferView = {
     completedFilter: 'all',
     _completedListDirty: true,
     _showCompletedState: false,
+    _lastSectionSigs: {},
 
     updateAllUI() {
         TransferView.updateSummaryPanel();
@@ -137,8 +138,6 @@ const TransferView = {
             
             if (TransferView._completedListDirty) {
                 TransferView._renderCompletedList();
-            } else {
-                TransferView._refreshHistoryPathLabels();
             }
             return;
         }
@@ -211,6 +210,14 @@ const TransferView = {
     _renderSection(type, tasks, createCardFn) {
         const listEl = document.getElementById(`list-${type}`);
         if (!listEl) return;
+
+        if (type !== 'active') {
+            const sig = tasks.map(t => `${t.id}:${t.status}:${t.error_message || ''}:${t.speed || 0}`).join('|');
+            if (TransferView._lastSectionSigs[type] === sig && listEl.children.length === tasks.length) {
+                return;
+            }
+            TransferView._lastSectionSigs[type] = sig;
+        }
 
         if (tasks.length > 0) {
             const emptyState = listEl.querySelector('.empty-state');
@@ -579,13 +586,23 @@ const TransferView = {
     },
 
     updateMainFileListUI() {
+        const currentFolderId = TransferManager?.AppState?.currentFolderId;
+        const activeNames = new Set();
+        const activeStatuses = new Set(['transferring', 'paused', 'queued']);
+        for (const t of TransferModel.uploads.values()) {
+            if (t.parentFolderId === currentFolderId && activeStatuses.has(t.status)) {
+                activeNames.add(t.name);
+            }
+        }
+        for (const t of TransferModel.downloads.values()) {
+            if (t.parentFolderId === currentFolderId && activeStatuses.has(t.status)) {
+                activeNames.add(t.name);
+            }
+        }
+
         document.querySelectorAll('.file-item:not(.is-uploading)').forEach(el => {
-            const name = el.dataset.name;
-            // Skip folders to avoid locking them (greyed out)
             if (el.dataset.type === 'folder') return;
-            
-            const task = [...TransferModel.uploads.values(), ...TransferModel.downloads.values()].find(t => t.name === name && t.parentFolderId === TransferManager.AppState.currentFolderId);
-            el.classList.toggle('in-transfer', !!(task && ['transferring', 'paused', 'queued'].includes(task.status)));
+            el.classList.toggle('in-transfer', activeNames.has(el.dataset.name));
         });
     },
 

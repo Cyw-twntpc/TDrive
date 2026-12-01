@@ -9,14 +9,13 @@
     align-items: center;
     height: 48px;
     background-color: var(--surface-elevated);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
     padding: 0 8px 0 10px;
     border-radius: var(--radius-pill);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-dock);
     z-index: 10000;
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
     transition: opacity 0.22s ease, transform 0.3s var(--ease-spring);
     gap: 4px;
@@ -24,6 +23,9 @@
 
 .floating-toolbar.visible {
     opacity: 1;
+    visibility: visible;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
     transform: translateX(-50%) translateY(0);
     pointer-events: auto;
 }

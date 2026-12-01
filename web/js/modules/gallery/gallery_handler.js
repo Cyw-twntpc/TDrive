@@ -1,6 +1,8 @@
 /**
  * @fileoverview Manages the full-screen image gallery with filmstrip and preloading.
  */
+const _GALLERY_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+
 const GalleryHandler = {
     modal: null,
     imageEl: null,
@@ -19,6 +21,7 @@ const GalleryHandler = {
     isDown: false,
     startX: 0,
     scrollLeft: 0,
+    _filmstripObserver: null,
 
     init() {
         this.modal = document.getElementById('gallery-modal');
@@ -66,6 +69,15 @@ const GalleryHandler = {
             this.filmstripEl.scrollLeft = this.scrollLeft - walk;
         });
 
+        // Delegated click handler for filmstrip items
+        this.filmstripEl.addEventListener('click', (e) => {
+            const item = e.target.closest('.filmstrip-item');
+            if (!item || item.dataset.index === undefined) return;
+            e.stopPropagation();
+            const idx = Number(item.dataset.index);
+            if (!Number.isNaN(idx)) this.showImage(idx);
+        });
+
         // Keyboard nav
         document.addEventListener('keydown', (e) => {
             if (this.modal.classList.contains('hidden')) return;
@@ -92,12 +104,12 @@ const GalleryHandler = {
             let valA, valB;
             switch (key) {
                 case 'name':
-                    return a.name.localeCompare(b.name, 'zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' }) * (order === 'asc' ? 1 : -1);
+                    return _GALLERY_NAME_COLLATOR.compare(a.name, b.name) * (order === 'asc' ? 1 : -1);
                 case 'type':
                     // For gallery, we know they are all images, but extension might differ
                     valA = a.name.split('.').pop().toLowerCase();
                     valB = b.name.split('.').pop().toLowerCase();
-                    return valA.localeCompare(valB) * (order === 'asc' ? 1 : -1);
+                    return _GALLERY_NAME_COLLATOR.compare(valA, valB) * (order === 'asc' ? 1 : -1);
                 case 'date':
                     valA = new Date(a.modif_date);
                     valB = new Date(b.modif_date);
@@ -110,7 +122,7 @@ const GalleryHandler = {
             }
             if (valA < valB) return order === 'asc' ? -1 : 1;
             if (valA > valB) return order === 'asc' ? 1 : -1;
-            return a.name.localeCompare(b.name);
+            return _GALLERY_NAME_COLLATOR.compare(a.name, b.name);
         });
 
         this.currentImages = images;
@@ -124,8 +136,14 @@ const GalleryHandler = {
 
     close() {
         this._showReqSeq += 1;
+        if (this._filmstripObserver) {
+            this._filmstripObserver.disconnect();
+            this._filmstripObserver = null;
+        }
         this.modal.classList.add('hidden');
         this.imageEl.src = '';
+        if (this.filmstripEl) this.filmstripEl.innerHTML = '';
+        this.currentImages = [];
     },
 
     _getImageMimeType(fileName) {
@@ -161,6 +179,43 @@ const GalleryHandler = {
         }
 
         try {
+            let previewUrl = null;
+            if (
+                typeof ApiService.getMediaServerInfo === 'function' &&
+                typeof window !== 'undefined' &&
+                window.tdrive_bridge &&
+                typeof window.tdrive_bridge.get_media_server_info === 'function'
+            ) {
+                await ApiService.getMediaServerInfo();
+                if (reqSeq !== this._showReqSeq || this.modal.classList.contains('hidden')) {
+                    return;
+                }
+                previewUrl = typeof ApiService.getImagePreviewUrl === 'function'
+                    ? ApiService.getImagePreviewUrl(file.id)
+                    : null;
+            }
+
+            if (previewUrl) {
+                const loaded = await new Promise((resolve) => {
+                    const imgEl = this.imageEl;
+                    const cleanup = () => {
+                        imgEl.removeEventListener('load', onLoad);
+                        imgEl.removeEventListener('error', onErr);
+                    };
+                    const onLoad = () => { cleanup(); resolve(true); };
+                    const onErr = () => { cleanup(); resolve(false); };
+                    imgEl.addEventListener('load', onLoad, { once: true });
+                    imgEl.addEventListener('error', onErr, { once: true });
+                    imgEl.src = previewUrl;
+                });
+                if (reqSeq !== this._showReqSeq || this.modal.classList.contains('hidden')) {
+                    return;
+                }
+                if (loaded) {
+                    return;
+                }
+            }
+
             const result = await ApiService.getPreview(file.id);
             if (reqSeq !== this._showReqSeq || this.modal.classList.contains('hidden')) {
                 return;
@@ -188,37 +243,69 @@ const GalleryHandler = {
     },
 
     renderFilmstrip() {
+        if (this._filmstripObserver) {
+            this._filmstripObserver.disconnect();
+            this._filmstripObserver = null;
+        }
         this.filmstripEl.innerHTML = '';
+        const fragment = document.createDocumentFragment();
+        const deferThumbnails = this.currentImages.length > 100 && typeof IntersectionObserver !== 'undefined';
+
+        if (deferThumbnails) {
+            this._filmstripObserver = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    const img = entry.target;
+                    if (img.dataset.src) {
+                        img.src = img.dataset.src;
+                        delete img.dataset.src;
+                    }
+                    this._filmstripObserver.unobserve(img);
+                }
+            }, { root: this.filmstripEl, rootMargin: '200px' });
+        }
+
         this.currentImages.forEach((file, index) => {
             if (!file) return; // Safeguard
 
             const div = document.createElement('div');
             div.className = 'filmstrip-item';
-            
+            div.dataset.index = String(index);
+
             const img = document.createElement('img');
             img.dataset.id = file.id;
-            // Placeholder icon
-            img.src = 'img/transfer.png'; 
-            
-            // 1. Try Cache
-            if (AppState.currentThumbnails && AppState.currentThumbnails[file.id]) {
-                img.src = `data:image/jpeg;base64,${AppState.currentThumbnails[file.id]}`;
-            } 
+            img.loading = 'lazy';
+            img.src = 'img/transfer.png';
+
+            let resolvedSrc = null;
+            // 1. Try Cache (HTTP URL or base64)
+            const cachedThumb = AppState.currentThumbnails && AppState.currentThumbnails[file.id];
+            if (cachedThumb) {
+                resolvedSrc = (cachedThumb.startsWith('http://') || cachedThumb.startsWith('https://') || cachedThumb.startsWith('data:'))
+                    ? cachedThumb
+                    : `data:image/jpeg;base64,${cachedThumb}`;
+            }
             // 2. Try DOM (Fallback)
             else {
                 const listImg = document.querySelector(`.file-item[data-id="${file.id}"] .grid-thumb-img`);
-                if (listImg && !listImg.classList.contains('hidden') && listImg.src.startsWith('data:')) {
-                    img.src = listImg.src;
+                if (listImg && !listImg.classList.contains('hidden') && (listImg.src.startsWith('data:') || listImg.src.startsWith('http://'))) {
+                    resolvedSrc = listImg.src;
+                }
+            }
+
+            if (resolvedSrc) {
+                if (deferThumbnails) {
+                    img.dataset.src = resolvedSrc;
+                    this._filmstripObserver.observe(img);
+                } else {
+                    img.src = resolvedSrc;
                 }
             }
 
             div.appendChild(img);
-            div.addEventListener('click', (e) => {
-                e.stopPropagation();
-                this.showImage(index);
-            });
-            this.filmstripEl.appendChild(div);
+            fragment.appendChild(div);
         });
+        this.filmstripEl.appendChild(fragment);
     },
 
     preloadImages(currentIndex) {
@@ -231,9 +318,16 @@ const GalleryHandler = {
             seen.add(nextIndex);
 
             const file = this.currentImages[nextIndex];
-            // Fire and forget - this populates the backend LRU cache
+            // Fire and forget - warm backend LRU cache without base64 IPC when HTTP server is active
             if (file && file.id) {
-                ApiService.getPreview(file.id).catch(e => console.warn("Preload failed", e));
+                const httpPreviewUrl = typeof ApiService.getImagePreviewUrl === 'function'
+                    ? ApiService.getImagePreviewUrl(file.id)
+                    : null;
+                if (httpPreviewUrl && typeof ApiService.preloadImage === 'function') {
+                    ApiService.preloadImage(file.id);
+                } else {
+                    ApiService.getPreview(file.id).catch(e => console.warn("Preload failed", e));
+                }
             }
         }
     }

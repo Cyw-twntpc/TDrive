@@ -200,7 +200,7 @@ const SettingsHandler = {
     /**
      * Sets up event listeners for all interactive elements within the settings popover.
      */
-    setupEventListeners() {
+    setupEventListeners(options = {}) {
         document.getElementById('save-settings-btn')?.addEventListener('click', () => this.save());
 
         document.getElementById('set-default-download-path-btn').addEventListener('click', async () => {
@@ -307,13 +307,15 @@ const SettingsHandler = {
             });
         }
         
-        // Load initially if bridge is already ready
-        if (window.tdrive_bridge) {
-            this.loadAndApply();
-        } else {
-            document.addEventListener('TDriveBridgeReady', () => {
+        // Load initially if bridge is already ready unless caller handles initial load explicitly
+        if (!options || !options.skipInitialLoad) {
+            if (window.tdrive_bridge) {
                 this.loadAndApply();
-            });
+            } else {
+                document.addEventListener('TDriveBridgeReady', () => {
+                    this.loadAndApply();
+                });
+            }
         }
     }
 };

@@ -456,20 +456,40 @@ const ActionController = {
 
         const rootFolder = ActionController._appState.folderTreeData.find(f => f.parent_id === null);
         const baseFolderId = (ActionController._appState.searchScope === 'all' && rootFolder) ? rootFolder.id : ActionController._appState.currentFolderId;
-        
+
+        let renderTimer = null;
+        let hasPendingBatch = false;
+        const flushSearchRender = () => {
+            if (renderTimer) {
+                clearTimeout(renderTimer);
+                renderTimer = null;
+            }
+            if (!hasPendingBatch) return;
+            hasPendingBatch = false;
+            if (ActionController._appState.currentViewRequestId === requestId) {
+                FileListHandler.sortAndRender(ActionController._appState);
+            }
+        };
+
         const onBatch = (data) => {
             if (ActionController._appState.currentViewRequestId !== requestId) return;
             if (data.folders) ActionController._appState.currentFolderContents.folders.push(...data.folders);
             if (data.files) ActionController._appState.currentFolderContents.files.push(...data.files);
-            FileListHandler.sortAndRender(ActionController._appState);
+            hasPendingBatch = true;
+            if (!renderTimer) {
+                renderTimer = setTimeout(flushSearchRender, 80);
+            }
         };
 
         ActionController._apiService.searchDbItems(baseFolderId, ActionController._appState.searchTerm, onBatch).then(response => {
-            if (ActionController._appState.currentViewRequestId !== requestId) return;
+            if (ActionController._appState.currentViewRequestId !== requestId) {
+                if (renderTimer) clearTimeout(renderTimer);
+                return;
+            }
+            flushSearchRender();
             ActionController._uiManager.stopProgress();
             if (!response.success) {
                 ActionController._uiManager.handleBackendError({ error_code: response.error_code || 'SEARCH_FAILED' });
-            } else {
             }
         });
     },
