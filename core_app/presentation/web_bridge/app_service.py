@@ -77,6 +77,7 @@ class TDriveService:
         # Initialize sub-services
         self._auth_service = AuthService(self._shared_state)
         self._file_service = FileService(self._shared_state, self.thumb_manager, buffer=self.buffer, preview_cache=self._preview_cache)
+        self.video_player.attach_file_service(self._file_service)
         
         # Inject MetadataManager into TransferService
         self._transfer_service = TransferService(self._shared_state, self.thumb_manager, self.metadata_manager)
@@ -113,7 +114,7 @@ class TDriveService:
                     # Force emit on status change or critical states
                     if status_changed:
                         should_emit = True
-                    elif task_id in last_emit_time and (current_time - last_emit_time[task_id] < 0.03):
+                    elif task_id in last_emit_time and (current_time - last_emit_time[task_id] < 0.10):
                         should_emit = False
                     
                     if status in ['completed', 'failed', 'cancelled']:
@@ -123,7 +124,7 @@ class TDriveService:
                     else:
                         last_status[task_id] = status
                 else:
-                    if not status_changed and task_id in last_emit_time and (current_time - last_emit_time[task_id] < 0.03):
+                    if not status_changed and task_id in last_emit_time and (current_time - last_emit_time[task_id] < 0.10):
                         should_emit = False
                 
                 if should_emit:
@@ -148,7 +149,7 @@ class TDriveService:
                 delta = args[1]
                 accumulated_deltas[task_id] = accumulated_deltas.get(task_id, 0) + delta
                 
-                if task_id in last_emit_time and (current_time - last_emit_time[task_id] < 0.03):
+                if task_id in last_emit_time and (current_time - last_emit_time[task_id] < 0.10):
                     should_emit = False
                 else:
                     data = {
@@ -239,8 +240,13 @@ class TDriveService:
 
     async def start_background_services(self):
         """Starts background tasks safely decoupled from synchronous initialization phases."""
+        # Ensure local HTTP media proxy is running for streaming, thumbnails, images, and PDF previews
+        if getattr(self, "video_player", None) and not self.video_player.runner:
+            self._schedule_background_task(self.video_player.start())
         # Schedule maintenance tasks (prevent duplicate cleanup loops across re-login)
         self._schedule_background_task(self._file_service.cleanup_expired_trash())
+        if getattr(self, "_preview_cache", None) and callable(getattr(self._preview_cache, "cleanup_orphan_blobs", None)):
+            self._schedule_background_task(asyncio.to_thread(self._preview_cache.cleanup_orphan_blobs))
         existing_cleanup = getattr(self, "_memory_cache_cleanup_task", None)
         if not (isinstance(existing_cleanup, asyncio.Future) and not existing_cleanup.done()):
             cleanup_task = self._schedule_background_task(self._memory_cache_cleanup_loop())
@@ -576,11 +582,60 @@ class TDriveService:
         """Reorder tracks in a local playlist."""
         return self.playlist_manager.reorder_playlist_items(playlist_id, ordered_map_ids)
 
+    # --- Local HTTP Media Serving Helpers ---
+    def get_media_server_info(self) -> Dict[str, Any]:
+        """Return local authenticated HTTP media server port and token when active."""
+        vp = getattr(self, "video_player", None)
+        if not vp or not getattr(vp, "port", None):
+            return {"port": None, "token": None, "base_url": ""}
+        return vp.get_server_info()
+
+    async def get_thumbnail_urls(self, folder_id: int) -> Dict[str, Any]:
+        """Ensure folder thumbnails exist on disk and return local HTTP URLs instead of base64."""
+        if not self.video_player.runner:
+            await self.video_player.start()
+        if not self.video_player.port:
+            return await self._file_service.get_thumbnails(folder_id)
+        try:
+            map_to_cid = await self._file_service.preview_service.prepare_folder_thumbnail_map_ids(folder_id)
+            thumb_urls = {
+                str(map_id): self.video_player.get_thumb_url(map_id)
+                for map_id in map_to_cid.keys()
+            }
+            return {"success": True, "thumb_urls": thumb_urls}
+        except Exception as exc:
+            logger.error("Failed preparing HTTP thumbnail URLs for folder %s: %s", folder_id, exc, exc_info=True)
+            return {"success": False, "thumb_urls": {}}
+
+    async def preload_image(self, map_id: int) -> None:
+        """Warm preview cache for an adjacent gallery image without returning base64 over QWebChannel."""
+        await self._file_service.preview_service.preload_image(map_id)
+
     # --- Preview Delegates ---
     async def get_preview_file(self, map_id: int) -> dict:
+        if getattr(self, "video_player", None) and getattr(self.video_player, "port", None):
+            from core_app.application.preview.document.viewer import DocumentPreviewer
+            _pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
+                map_id, self._file_service, full=False
+            )
+            return {
+                "media_url": self.video_player.get_doc_preview_url(map_id, full=is_full),
+                "is_full": is_full,
+                "file_name": file_name,
+            }
         return await self._file_service.get_preview_file(map_id)
 
     async def load_full_document(self, map_id: int) -> dict:
+        if getattr(self, "video_player", None) and getattr(self.video_player, "port", None):
+            from core_app.application.preview.document.viewer import DocumentPreviewer
+            _pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
+                map_id, self._file_service, full=True
+            )
+            return {
+                "media_url": self.video_player.get_doc_preview_url(map_id, full=True),
+                "is_full": is_full,
+                "file_name": file_name,
+            }
         return await self._file_service.load_full_document(map_id)
 
     async def get_preview_text(self, map_id: int) -> dict:
@@ -598,6 +653,10 @@ class TDriveService:
 
     async def send_code_request(self, phone_number: str) -> Dict[str, Any]:
         return await self._auth_service.send_code_request(phone_number)
+
+    async def detect_country_by_ip(self) -> Dict[str, Any]:
+        """Detect user ISO country code from public IP via AuthService."""
+        return await self._auth_service.detect_country_by_ip()
 
     async def submit_verification_code(self, code: str) -> Dict[str, Any]:
         return await self._auth_service.submit_verification_code(code)

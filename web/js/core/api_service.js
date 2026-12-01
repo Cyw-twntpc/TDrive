@@ -83,7 +83,7 @@ const ApiService = {
     getUserAvatar: () => ApiService._callBridgePreferSignal('get_user_avatar_async', 'get_user_avatar'),
     logout: () => ApiService._callBridgePreferSignal('logout_async', 'logout'),
     getSettings: async () => {
-        const raw = await ApiService._callBridge('get_settings');
+        const raw = await ApiService._callBridgePreferSignal('get_settings_async', 'get_settings');
         if (typeof raw === 'string') {
             try { return JSON.parse(raw); } catch (e) { return {}; }
         }
@@ -183,21 +183,66 @@ const ApiService = {
         return res || { files: [], folders: [] };
     },
 
-    uploadFiles: (parentId, files) => ApiService._callBridge('upload_files', parentId, files),
-    uploadFolder: (parentId, folderPath, taskId) => ApiService._callBridge('upload_folder', parentId, folderPath, taskId),
-    downloadItems: (items, destination) => ApiService._callBridge('download_items', items, destination),
+    uploadFiles: (parentId, files) =>
+        ApiService._callBridgePreferSignal('upload_files_async', 'upload_files', parentId, files),
+    uploadFolder: (parentId, folderPath, taskId) =>
+        ApiService._callBridgePreferSignal('upload_folder_async', 'upload_folder', parentId, folderPath, taskId),
+    downloadItems: (items, destination) =>
+        ApiService._callBridgePreferSignal('download_items_async', 'download_items', items, destination),
     
-    cancelTransfer: (taskId) => ApiService._callBridge('cancel_transfer', taskId),
-    reorderTransfers: (orderedTaskIdsJson) => ApiService._callBridge('reorder_transfers', orderedTaskIdsJson),
-    pauseTransfer: (taskId) => ApiService._callBridge('pause_transfer', taskId),
-    resumeTransfer: (taskId) => ApiService._callBridge('resume_transfer', taskId),
-    removeTransferHistory: (taskId) => ApiService._callBridge('remove_transfer_history', taskId),
+    cancelTransfer: (taskId) =>
+        ApiService._callBridgePreferSignal('cancel_transfer_async', 'cancel_transfer', taskId),
+    reorderTransfers: (orderedTaskIdsJson) =>
+        ApiService._callBridgePreferSignal('reorder_transfers_async', 'reorder_transfers', orderedTaskIdsJson),
+    pauseTransfer: (taskId) =>
+        ApiService._callBridgePreferSignal('pause_transfer_async', 'pause_transfer', taskId),
+    resumeTransfer: (taskId) =>
+        ApiService._callBridgePreferSignal('resume_transfer_async', 'resume_transfer', taskId),
+    removeTransferHistory: (taskId) =>
+        ApiService._callBridgePreferSignal('remove_transfer_history_async', 'remove_transfer_history', taskId),
     
-    getIncompleteTransfers: () => ApiService._callBridge('get_incomplete_transfers'),
-    getAllFileStatuses: () => ApiService._callBridge('get_all_file_statuses'),
-    getInitialStats: () => ApiService._callBridge('get_initial_stats'),
+    getIncompleteTransfers: () =>
+        ApiService._callBridgePreferSignal('get_incomplete_transfers_async', 'get_incomplete_transfers'),
+    getAllFileStatuses: () =>
+        ApiService._callBridgePreferSignal('get_all_file_statuses_async', 'get_all_file_statuses'),
+    getInitialStats: () =>
+        ApiService._callBridgePreferSignal('get_initial_stats_async', 'get_initial_stats'),
 
-    // --- Gallery API ---
+    // --- Gallery & HTTP Media Server API ---
+    _mediaServerInfo: null,
+
+    async getMediaServerInfo() {
+        if (ApiService._mediaServerInfo && ApiService._mediaServerInfo.port) {
+            return ApiService._mediaServerInfo;
+        }
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.get_media_server_info === 'function') {
+            try {
+                const info = await ApiService._callBridge('get_media_server_info');
+                if (info && info.port && info.token) {
+                    ApiService._mediaServerInfo = info;
+                    return info;
+                }
+            } catch (e) {
+                console.debug("Media server info unavailable, using QWebChannel fallback:", e);
+            }
+        }
+        return null;
+    },
+
+    getThumbUrl(mapId) {
+        const info = ApiService._mediaServerInfo;
+        if (!info || !info.port || !info.token) return null;
+        return `http://127.0.0.1:${info.port}/thumb/${mapId}?token=${encodeURIComponent(info.token)}`;
+    },
+
+    getImagePreviewUrl(mapId) {
+        const info = ApiService._mediaServerInfo;
+        if (!info || !info.port || !info.token) return null;
+        return `http://127.0.0.1:${info.port}/preview/img/${mapId}?token=${encodeURIComponent(info.token)}`;
+    },
+
+    getThumbnailUrls: (folderId) => ApiService._callBridgeSignal('get_thumbnail_urls', 'queryResultReady', folderId),
+    preloadImage: (mapId) => ApiService._fireAndForget('preload_image', Number(mapId)),
     getThumbnails: (folderId) => ApiService._callBridgeSignal('get_thumbnails', 'queryResultReady', folderId),
     getPreview: (fileId) => ApiService._callBridgeSignal('get_preview', 'queryResultReady', fileId),
     playVideo: (fileId) => ApiService._callBridgeSignal('play_video', 'queryResultReady', fileId),
@@ -215,17 +260,24 @@ const ApiService = {
     // --- Audio Player & Local Playlist API ---
     playAudio: (fileId) => ApiService._callBridgeSignal('play_audio', 'queryResultReady', fileId),
     preloadAudio: (fileId) => ApiService._fireAndForget('preload_audio', Number(fileId)),
-    controlAudio: (action, value = 0) => ApiService._callBridge('control_audio', action, Math.round(Number(value) || 0)),
-    getAllAudioFiles: () => ApiService._callBridge('get_all_audio_files'),
-    getPlaylists: () => ApiService._callBridge('get_playlists'),
-    getPlaylistItems: (playlistId) => ApiService._callBridge('get_playlist_items', playlistId),
-    createPlaylist: (name) => ApiService._callBridge('create_playlist', name),
-    renamePlaylist: (playlistId, newName) => ApiService._callBridge('rename_playlist', playlistId, newName),
-    deletePlaylist: (playlistId) => ApiService._callBridge('delete_playlist', playlistId),
-    addToPlaylist: (playlistId, mapIds) => ApiService._callBridge('add_to_playlist', playlistId, JSON.stringify(mapIds || [])),
-    removeFromPlaylist: (playlistId, mapId) => ApiService._callBridge('remove_from_playlist', playlistId, Number(mapId)),
+    controlAudio: (action, value = 0) =>
+        ApiService._callBridgePreferSignal('control_audio_async', 'control_audio', action, Math.round(Number(value) || 0)),
+    getAllAudioFiles: () => ApiService._callBridgePreferSignal('get_all_audio_files_async', 'get_all_audio_files'),
+    getPlaylists: () => ApiService._callBridgePreferSignal('get_playlists_async', 'get_playlists'),
+    getPlaylistItems: (playlistId) =>
+        ApiService._callBridgePreferSignal('get_playlist_items_async', 'get_playlist_items', playlistId),
+    createPlaylist: (name) =>
+        ApiService._callBridgePreferSignal('create_playlist_async', 'create_playlist', name),
+    renamePlaylist: (playlistId, newName) =>
+        ApiService._callBridgePreferSignal('rename_playlist_async', 'rename_playlist', playlistId, newName),
+    deletePlaylist: (playlistId) =>
+        ApiService._callBridgePreferSignal('delete_playlist_async', 'delete_playlist', playlistId),
+    addToPlaylist: (playlistId, mapIds) =>
+        ApiService._callBridgePreferSignal('add_to_playlist_async', 'add_to_playlist', playlistId, JSON.stringify(mapIds || [])),
+    removeFromPlaylist: (playlistId, mapId) =>
+        ApiService._callBridgePreferSignal('remove_from_playlist_async', 'remove_from_playlist', playlistId, Number(mapId)),
     reorderPlaylistItems: (playlistId, orderedMapIds) =>
-        ApiService._callBridge('reorder_playlist_items', playlistId, JSON.stringify(orderedMapIds || [])),
+        ApiService._callBridgePreferSignal('reorder_playlist_items_async', 'reorder_playlist_items', playlistId, JSON.stringify(orderedMapIds || [])),
 
     // --- Share Feature API ---
     _callShareOperation(functionName, callbacksOrProgress, ...args) {

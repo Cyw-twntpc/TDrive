@@ -287,6 +287,19 @@ class Bridge(QObject):
     def notify_logout_complete(self):
         self.logout_completed.emit()
 
+    @Slot(result=dict)
+    def get_media_server_info(self):
+        return self._service.get_media_server_info()
+
+    @Slot(int, str)
+    def get_thumbnail_urls(self, folder_id, request_id):
+        coro = self._service.get_thumbnail_urls(folder_id)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(int)
+    def preload_image(self, map_id):
+        self._fire_and_forget(self._service.preload_image(map_id))
+
     @Slot(int, str)
     def get_thumbnails(self, folder_id, request_id):
         coro = self._service._file_service.get_thumbnails(folder_id)
@@ -706,6 +719,11 @@ class Bridge(QObject):
 
     # --- Non-Blocking Auth & Directory Slots (queryResultReady) ---
     @Slot(str)
+    def detect_country_by_ip_async(self, request_id: str):
+        """Detect user ISO country code from public IP without blocking the Qt event loop."""
+        self._run_background_task(self._service.detect_country_by_ip(), self.queryResultReady, request_id)
+
+    @Slot(str)
     def get_user_info_async(self, request_id: str):
         """Fetch logged-in Telegram user profile without blocking the Qt event loop."""
         self._run_background_task(self._service.get_user_info(), self.queryResultReady, request_id)
@@ -789,3 +807,194 @@ class Bridge(QObject):
         except Exception as exc:
             logger.warning(f"Failed to open logs folder: {exc}")
             return False
+
+    # --- Non-Blocking Auth, Settings, Transfer & Audio Slots (queryResultReady) ---
+    @Slot(int, str, str)
+    def verify_api_credentials_async(self, api_id: int, api_hash: str, request_id: str):
+        self._run_background_task(
+            self._service.verify_api_credentials(api_id, api_hash),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str)
+    def start_qr_login_async(self, request_id: str):
+        self._run_background_task(
+            self._service.start_qr_login(self.login_event.emit),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str, str)
+    def send_code_request_async(self, phone_number: str, request_id: str):
+        self._run_background_task(
+            self._service.send_code_request(phone_number),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str, str)
+    def submit_verification_code_async(self, code: str, request_id: str):
+        self._run_background_task(
+            self._service.submit_verification_code(code),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str, str)
+    def submit_password_async(self, password: str, request_id: str):
+        self._run_background_task(
+            self._service.submit_password(password),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str)
+    def perform_post_login_initialization_async(self, request_id: str):
+        self._run_background_task(
+            self._service.perform_post_login_initialization(),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str)
+    def reset_client_for_new_login_method_async(self, request_id: str):
+        self._run_background_task(
+            self._service.reset_client_for_new_login_method(),
+            self.queryResultReady,
+            request_id,
+        )
+
+    @Slot(str)
+    def get_settings_async(self, request_id: str):
+        coro = asyncio.to_thread(self._settings_manager.get_all)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_incomplete_transfers_async(self, request_id: str):
+        coro = asyncio.to_thread(self._service.get_incomplete_transfers)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_all_file_statuses_async(self, request_id: str):
+        coro = asyncio.to_thread(self._service._transfer_service.watcher.get_all_statuses)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_initial_stats_async(self, request_id: str):
+        coro = asyncio.to_thread(self._service.get_transfer_config)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(int, list, str)
+    def upload_files_async(self, parent_id: int, local_paths: list, request_id: str):
+        async def _op():
+            return self._service.upload_files(parent_id, local_paths, self.transfer_progress_updated.emit)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(int, str, str, str)
+    def upload_folder_async(self, parent_id: int, folder_path: str, task_id: str, request_id: str):
+        async def _op():
+            return self._service.upload_folder(parent_id, folder_path, task_id, self.transfer_progress_updated.emit)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(list, str, str)
+    def download_items_async(self, items: list, destination_dir: str, request_id: str):
+        async def _op():
+            return self._service.download_items(items, destination_dir, self.transfer_progress_updated.emit)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def cancel_transfer_async(self, task_id: str, request_id: str):
+        async def _op():
+            self._service.cancel_transfer(task_id)
+            return {"success": True}
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def pause_transfer_async(self, task_id: str, request_id: str):
+        async def _op():
+            self._service.pause_transfer(task_id, self.transfer_progress_updated.emit)
+            return {"success": True}
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def resume_transfer_async(self, task_id: str, request_id: str):
+        async def _op():
+            self._service.resume_transfer(task_id, self.transfer_progress_updated.emit)
+            return {"success": True}
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def remove_transfer_history_async(self, task_id: str, request_id: str):
+        coro = asyncio.to_thread(self._service.remove_transfer_history, task_id)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def reorder_transfers_async(self, ordered_task_ids_json: str, request_id: str):
+        async def _op():
+            try:
+                ordered_ids = json.loads(ordered_task_ids_json) if ordered_task_ids_json else []
+            except (TypeError, ValueError) as exc:
+                logger.warning("Invalid ordered task IDs JSON in reorder_transfers_async: %s", exc)
+                return {"success": False, "reordered": 0}
+            return await asyncio.to_thread(self._service.reorder_queued_tasks, ordered_ids)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, int, str)
+    def control_audio_async(self, action: str, value: int, request_id: str):
+        coro = asyncio.to_thread(self._service.control_audio, action, value)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_all_audio_files_async(self, request_id: str):
+        coro = asyncio.to_thread(self._service.get_all_audio_files)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_playlists_async(self, request_id: str):
+        coro = asyncio.to_thread(self._service.get_playlists)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def get_playlist_items_async(self, playlist_id: str, request_id: str):
+        coro = asyncio.to_thread(self._service.get_playlist_items, playlist_id)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def create_playlist_async(self, name: str, request_id: str):
+        coro = asyncio.to_thread(self._service.create_playlist, name)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str, str)
+    def rename_playlist_async(self, playlist_id: str, new_name: str, request_id: str):
+        coro = asyncio.to_thread(self._service.rename_playlist, playlist_id, new_name)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def delete_playlist_async(self, playlist_id: str, request_id: str):
+        coro = asyncio.to_thread(self._service.delete_playlist, playlist_id)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str, str)
+    def add_to_playlist_async(self, playlist_id: str, map_ids_json: str, request_id: str):
+        coro = asyncio.to_thread(self._service.add_to_playlist, playlist_id, self._parse_json_list(map_ids_json))
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, int, str)
+    def remove_from_playlist_async(self, playlist_id: str, map_id: int, request_id: str):
+        coro = asyncio.to_thread(self._service.remove_from_playlist, playlist_id, map_id)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str, str)
+    def reorder_playlist_items_async(self, playlist_id: str, ordered_map_ids_json: str, request_id: str):
+        coro = asyncio.to_thread(
+            self._service.reorder_playlist_items, playlist_id, self._parse_json_list(ordered_map_ids_json)
+        )
+        self._run_background_task(coro, self.queryResultReady, request_id)
