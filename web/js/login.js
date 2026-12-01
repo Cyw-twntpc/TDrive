@@ -1,19 +1,349 @@
 let tdrive_bridge;
 let selectedMethod = 'qr';
-let hasQrBeenGeneratedSuccessfullyOnce = false; 
+let hasQrBeenGeneratedSuccessfullyOnce = false;
+let selectedCountry = { iso: 'TW', dial: '+886', zh: '台灣', en: 'Taiwan' };
+let userSelectedCountryManually = false;
+let pendingIpCountryRequestId = null;
+let hasRequestedIpCountry = false;
+
+function getCountryList() {
+    if (Array.isArray(window.TDRIVE_COUNTRY_CODES) && window.TDRIVE_COUNTRY_CODES.length > 0) {
+        return window.TDRIVE_COUNTRY_CODES;
+    }
+    return [{ iso: 'TW', dial: '+886', zh: '台灣', en: 'Taiwan' }];
+}
+
+function getCountryDisplayName(country) {
+    const locale = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'zh-TW';
+    return locale.startsWith('zh') ? (country.zh || country.en) : (country.en || country.zh);
+}
+
+function findCountryByIso(iso) {
+    if (!iso) return null;
+    const upper = String(iso).trim().toUpperCase();
+    return getCountryList().find(c => c.iso === upper) || null;
+}
+
+function findLongestCountryByDigits(digits, preferredIso) {
+    const list = getCountryList();
+    let bestLen = 0;
+    const candidates = [];
+
+    for (const country of list) {
+        const dialDigits = country.dial.slice(1);
+        if (digits.startsWith(dialDigits)) {
+            if (dialDigits.length > bestLen) {
+                bestLen = dialDigits.length;
+                candidates.length = 0;
+                candidates.push(country);
+            } else if (dialDigits.length === bestLen) {
+                candidates.push(country);
+            }
+        }
+    }
+
+    if (candidates.length === 0) return null;
+    if (preferredIso) {
+        const upperPreferred = String(preferredIso).toUpperCase();
+        const preferred = candidates.find(c => c.iso === upperPreferred);
+        if (preferred) return preferred;
+    }
+    return candidates[0];
+}
+
+/**
+ * Normalize raw phone input into local digits, stripping formatting,
+ * leading zeros, and pasted international prefixes (+ / 00).
+ */
+function sanitizePhoneInput(rawValue, currentCountryIso) {
+    const trimmed = String(rawValue || '').trim();
+    let matchedCountry = null;
+    let digits = '';
+
+    if (trimmed.startsWith('+') || trimmed.startsWith('00')) {
+        const withoutIntl = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed.slice(2);
+        const afterPrefix = withoutIntl.replace(/\D/g, '');
+        const matched = findLongestCountryByDigits(afterPrefix, currentCountryIso);
+        if (matched) {
+            const rest = afterPrefix.slice(matched.dial.slice(1).length);
+            if (rest.length > 0 || trimmed.startsWith('+')) {
+                matchedCountry = matched;
+                digits = rest;
+            } else {
+                digits = trimmed.replace(/\D/g, '');
+            }
+        } else {
+            digits = trimmed.replace(/\D/g, '');
+        }
+    } else {
+        digits = trimmed.replace(/\D/g, '');
+    }
+
+    // Strip all leading zeros from local subscriber number
+    digits = digits.replace(/^0+/, '');
+    return { nationalNumber: digits, matchedCountry };
+}
+
+function setSelectedCountry(countryOrIso, isManual = false) {
+    const resolved = typeof countryOrIso === 'string'
+        ? findCountryByIso(countryOrIso)
+        : (countryOrIso && countryOrIso.iso ? (findCountryByIso(countryOrIso.iso) || countryOrIso) : null);
+
+    if (!resolved) return;
+
+    selectedCountry = resolved;
+    if (isManual) {
+        userSelectedCountryManually = true;
+    }
+
+    const isoBadge = document.getElementById('selectedCountryIso');
+    const dialText = document.getElementById('selectedCountryDial');
+    const hiddenInput = document.getElementById('countryCode');
+    if (isoBadge) isoBadge.textContent = resolved.iso;
+    if (dialText) dialText.textContent = resolved.dial;
+    if (hiddenInput) hiddenInput.value = resolved.dial;
+
+    const menu = document.getElementById('countryDropdownMenu');
+    if (menu && menu.classList.contains('open')) {
+        const searchInput = document.getElementById('countrySearchInput');
+        renderCountryOptions(searchInput ? searchInput.value : '');
+    }
+}
+
+/**
+ * Score a country entry against a search query (lower is better, -1 means no match).
+ * Prioritizes exact and prefix matches and suppresses noisy single-character substring matches.
+ */
+function scoreCountryMatch(country, rawQuery) {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    if (!q) return 0;
+
+    if (/^\+?\d+$/.test(q)) {
+        const digits = q.replace(/^\+/, '');
+        const dialDigits = country.dial.slice(1);
+        if (dialDigits === digits) return 0;
+        if (dialDigits.startsWith(digits)) return 1;
+        if (digits.length >= 2 && dialDigits.includes(digits)) return 2;
+        return -1;
+    }
+
+    const iso = country.iso.toLowerCase();
+    const zh = (country.zh || '').toLowerCase();
+    const en = (country.en || '').toLowerCase();
+
+    if (iso === q || zh === q || en === q) return 0;
+    if (iso.startsWith(q)) return 1;
+    if (zh.startsWith(q) || en.startsWith(q)) return 2;
+
+    const enWords = en.split(/[\s\-()']+/).filter(Boolean);
+    if (enWords.some(word => word.startsWith(q))) return 3;
+
+    // Allow single-character CJK/non-ASCII substring matches while blocking single-letter English noise
+    if (!/^[a-z0-9\s\-]+$/.test(q) && zh.includes(q)) return 4;
+    if (q.length >= 2 && (zh.includes(q) || en.includes(q))) return 5;
+    return -1;
+}
+
+function renderCountryOptions(query = '') {
+    const listEl = document.getElementById('countryOptionsList');
+    if (!listEl) return;
+
+    const filtered = getCountryList()
+        .map((country, index) => ({ country, index, score: scoreCountryMatch(country, query) }))
+        .filter(item => item.score >= 0)
+        .sort((a, b) => (a.score - b.score) || (a.index - b.index))
+        .map(item => item.country);
+
+    listEl.innerHTML = '';
+    if (filtered.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'country-empty-state';
+        const emptyMsg = window.t ? window.t('login.country_no_results') : '';
+        emptyEl.textContent = (emptyMsg && emptyMsg !== 'login.country_no_results')
+            ? emptyMsg
+            : 'No matching countries found';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    for (const country of filtered) {
+        const optionBtn = document.createElement('button');
+        optionBtn.type = 'button';
+        optionBtn.className = 'country-option' + (country.iso === selectedCountry.iso ? ' selected' : '');
+        optionBtn.dataset.iso = country.iso;
+        optionBtn.setAttribute('role', 'option');
+        optionBtn.setAttribute('aria-selected', country.iso === selectedCountry.iso ? 'true' : 'false');
+
+        const isoSpan = document.createElement('span');
+        isoSpan.className = 'country-iso-badge';
+        isoSpan.textContent = country.iso;
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'country-option-name';
+        nameSpan.textContent = getCountryDisplayName(country);
+
+        const dialSpan = document.createElement('span');
+        dialSpan.className = 'country-option-dial';
+        dialSpan.textContent = country.dial;
+
+        optionBtn.appendChild(isoSpan);
+        optionBtn.appendChild(nameSpan);
+        optionBtn.appendChild(dialSpan);
+
+        optionBtn.addEventListener('click', () => {
+            setSelectedCountry(country, true);
+            closeCountryDropdown();
+            document.getElementById('phoneNumber')?.focus();
+        });
+
+        listEl.appendChild(optionBtn);
+    }
+}
+
+function openCountryDropdown() {
+    const picker = document.getElementById('countryPicker');
+    const menu = document.getElementById('countryDropdownMenu');
+    const btn = document.getElementById('countryCodeBtn');
+    const searchInput = document.getElementById('countrySearchInput');
+    if (!picker || !menu) return;
+
+    picker.classList.add('open');
+    menu.classList.add('open');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    if (searchInput) searchInput.value = '';
+    renderCountryOptions('');
+
+    const selectedEl = document.querySelector('#countryOptionsList .country-option.selected');
+    if (selectedEl && typeof selectedEl.scrollIntoView === 'function') {
+        selectedEl.scrollIntoView({ block: 'nearest' });
+    }
+    if (searchInput) searchInput.focus();
+}
+
+function closeCountryDropdown() {
+    const picker = document.getElementById('countryPicker');
+    const menu = document.getElementById('countryDropdownMenu');
+    const btn = document.getElementById('countryCodeBtn');
+    if (picker) picker.classList.remove('open');
+    if (menu) menu.classList.remove('open');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleCountryDropdown() {
+    const menu = document.getElementById('countryDropdownMenu');
+    if (menu && menu.classList.contains('open')) {
+        closeCountryDropdown();
+    } else {
+        openCountryDropdown();
+    }
+}
+
+function handlePhoneInputChange() {
+    const phoneInput = document.getElementById('phoneNumber');
+    if (!phoneInput) return;
+    if (phoneInput.value.trim()) {
+        UIHandler.showInlineError('phoneNumber', '');
+    }
+}
+
+function requestIpCountryDetection() {
+    if (hasRequestedIpCountry) return;
+    if (window.tdrive_bridge && typeof window.tdrive_bridge.detect_country_by_ip_async === 'function') {
+        hasRequestedIpCountry = true;
+        pendingIpCountryRequestId = `ip_country_${Date.now()}`;
+        window.tdrive_bridge.detect_country_by_ip_async(pendingIpCountryRequestId);
+    }
+}
+
+const pendingLoginRequests = new Map();
+const _origLoginSyncSlots = new Map();
+
+function callLoginBridge(asyncSlot, syncSlot, args, callback) {
+    const bridge = window.tdrive_bridge;
+    if (!bridge) return;
+    const syncOverridden = _origLoginSyncSlots.has(syncSlot) && bridge[syncSlot] !== _origLoginSyncSlots.get(syncSlot);
+    if (!syncOverridden && typeof bridge[asyncSlot] === 'function' && bridge.queryResultReady) {
+        const requestId = `login_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+        const timer = setTimeout(() => {
+            if (pendingLoginRequests.has(requestId)) {
+                pendingLoginRequests.delete(requestId);
+                if (typeof callback === 'function') {
+                    callback({ success: false, error_code: 'TIMEOUT' });
+                }
+            }
+        }, 60000);
+        pendingLoginRequests.set(requestId, { callback, timer });
+        bridge[asyncSlot](...args, requestId);
+        return;
+    }
+    if (typeof bridge[syncSlot] === 'function') {
+        bridge[syncSlot](...args, callback);
+    }
+}
+
+function onQueryResultReady(payload) {
+    if (!payload) return;
+    if (payload.request_id && pendingLoginRequests.has(payload.request_id)) {
+        const entry = pendingLoginRequests.get(payload.request_id);
+        pendingLoginRequests.delete(payload.request_id);
+        if (entry && entry.timer) clearTimeout(entry.timer);
+        if (entry && typeof entry.callback === 'function') {
+            entry.callback(payload.data);
+        }
+        return;
+    }
+    if (!pendingIpCountryRequestId || payload.request_id !== pendingIpCountryRequestId) {
+        return;
+    }
+    pendingIpCountryRequestId = null;
+    if (!userSelectedCountryManually && payload.data && payload.data.success && payload.data.country_code) {
+        setSelectedCountry(payload.data.country_code, false);
+    }
+}
 
 document.addEventListener('DOMContentLoaded', () => {
+    setSelectedCountry(selectedCountry, false);
     initWebChannel();
     setupEventListeners();
+});
+
+document.addEventListener('TDriveBridgeReady', () => {
+    requestIpCountryDetection();
+});
+
+document.addEventListener('i18nChanged', () => {
+    const menu = document.getElementById('countryDropdownMenu');
+    if (menu && menu.classList.contains('open')) {
+        const searchInput = document.getElementById('countrySearchInput');
+        renderCountryOptions(searchInput ? searchInput.value : '');
+    }
 });
 
 function initWebChannel() {
     if (typeof qt !== 'undefined' && qt.webChannelTransport) {
         new QWebChannel(qt.webChannelTransport, function(channel) {
             window.tdrive_bridge = channel.objects.tdrive_bridge;
+            if (window.tdrive_bridge) {
+                [
+                    'reset_client_for_new_login_method',
+                    'verify_api_credentials',
+                    'start_qr_login',
+                    'send_code_request',
+                    'submit_verification_code',
+                    'submit_password',
+                    'perform_post_login_initialization',
+                ].forEach((slotName) => {
+                    if (typeof window.tdrive_bridge[slotName] === 'function') {
+                        _origLoginSyncSlots.set(slotName, window.tdrive_bridge[slotName]);
+                    }
+                });
+            }
             
             if (window.tdrive_bridge && window.tdrive_bridge.login_event) {
                 window.tdrive_bridge.login_event.connect(on_login_event);
+            }
+            if (window.tdrive_bridge && window.tdrive_bridge.queryResultReady) {
+                window.tdrive_bridge.queryResultReady.connect(onQueryResultReady);
             }
             document.dispatchEvent(new Event("TDriveBridgeReady"));
         });
@@ -49,8 +379,8 @@ function setupEventListeners() {
             showScreen(targetScreen);
 
             if (targetScreen === 'methodScreen' && window.tdrive_bridge) {
-                window.tdrive_bridge.reset_client_for_new_login_method(result => {
-                    if (!result.success) console.error("Failed to reset client on backend.");
+                callLoginBridge('reset_client_for_new_login_method_async', 'reset_client_for_new_login_method', [], result => {
+                    if (!result || !result.success) console.error("Failed to reset client on backend.");
                 });
             }
         });
@@ -69,6 +399,52 @@ function setupEventListeners() {
     addEnterSupport('phoneNumber', 'submitPhoneBtn');
     addEnterSupport('verificationCode', 'submitCodeBtn');
     addEnterSupport('password', 'submitPasswordBtn');
+
+    const countryCodeBtn = document.getElementById('countryCodeBtn');
+    const countrySearchInput = document.getElementById('countrySearchInput');
+    const phoneNumberInput = document.getElementById('phoneNumber');
+
+    if (countryCodeBtn) {
+        countryCodeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggleCountryDropdown();
+        });
+    }
+
+    if (countrySearchInput) {
+        countrySearchInput.addEventListener('input', (e) => {
+            renderCountryOptions(e.target.value);
+        });
+        countrySearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                closeCountryDropdown();
+                countryCodeBtn?.focus();
+            } else if (e.key === 'Enter') {
+                const firstOption = document.querySelector('#countryOptionsList .country-option');
+                if (firstOption) {
+                    e.preventDefault();
+                    firstOption.click();
+                }
+            }
+        });
+    }
+
+    if (phoneNumberInput) {
+        phoneNumberInput.addEventListener('input', handlePhoneInputChange);
+    }
+
+    document.addEventListener('click', (e) => {
+        const wrapper = document.getElementById('phoneInputWrapper');
+        if (wrapper && !wrapper.contains(e.target)) {
+            closeCountryDropdown();
+        }
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeCountryDropdown();
+        }
+    });
 
     let isDragging = false;
     document.addEventListener('mousedown', (e) => {
@@ -127,6 +503,7 @@ const UIHandler = {
 };
 
 function showScreen(screenId) {
+    closeCountryDropdown();
     document.querySelectorAll('.screen').forEach(el => el.classList.remove('active'));
     document.getElementById(screenId)?.classList.add('active');
 }
@@ -172,12 +549,12 @@ function submitApiCredentials() {
 
     setLoading('submitApiBtn', true);
     if(window.tdrive_bridge) {
-        window.tdrive_bridge.verify_api_credentials(Number(apiId), apiHash, function(result) {
+        callLoginBridge('verify_api_credentials_async', 'verify_api_credentials', [Number(apiId), apiHash], function(result) {
             setLoading('submitApiBtn', false);
-            if (result.success) {
+            if (result && result.success) {
                 showScreen('methodScreen');
             } else {
-                UIHandler.showInlineError('apiId', UIHandler.getErrorMessage(result));
+                UIHandler.showInlineError('apiId', UIHandler.getErrorMessage(result || {}));
             }
         });
     }
@@ -199,8 +576,8 @@ function startQrLogin() {
     document.getElementById('centerRefreshQrBtn').addEventListener('click', startQrLogin);
     
     if(window.tdrive_bridge) {
-        window.tdrive_bridge.start_qr_login(function(result) {
-            if (result.success) {
+        callLoginBridge('start_qr_login_async', 'start_qr_login', [], function(result) {
+            if (result && result.success) {
                 hasQrBeenGeneratedSuccessfullyOnce = true;
                 const img = document.createElement('img');
                 img.src = result.qr_url;
@@ -214,7 +591,7 @@ function startQrLogin() {
                 document.getElementById('centerRefreshQrBtn').addEventListener('click', startQrLogin);
 
             } else {
-                showErrorScreen(window.t('login.qr_gen_failed_title'), UIHandler.getErrorMessage(result) !== window.t('errors.UNKNOWN') ? UIHandler.getErrorMessage(result) : window.t('login.qr_gen_failed_desc'));
+                showErrorScreen(window.t('login.qr_gen_failed_title'), UIHandler.getErrorMessage(result || {}) !== window.t('errors.UNKNOWN') ? UIHandler.getErrorMessage(result || {}) : window.t('login.qr_gen_failed_desc'));
             }
         });
     }
@@ -249,18 +626,25 @@ function on_login_event(event) {
 
 function submitPhoneNumber() {
     UIHandler.showInlineError('phoneNumber', '');
-    const phone = document.getElementById('phoneNumber').value.trim();
-    if (!phone) { UIHandler.showInlineError('phoneNumber', window.t('validation.phone_empty')); return; }
+    const phoneInput = document.getElementById('phoneNumber');
+    const { nationalNumber, matchedCountry } = sanitizePhoneInput(phoneInput ? phoneInput.value : '', selectedCountry.iso);
+    const effectiveCountry = matchedCountry || selectedCountry;
+
+    if (!nationalNumber) { UIHandler.showInlineError('phoneNumber', window.t('validation.phone_empty')); return; }
+    if (nationalNumber.length < 4) { UIHandler.showInlineError('phoneNumber', window.t('validation.phone_invalid')); return; }
+
+    const fullPhone = `${effectiveCountry.dial}${nationalNumber}`;
+    const displayPhone = `${effectiveCountry.dial} ${nationalNumber}`;
 
     setLoading('submitPhoneBtn', true);
     if(window.tdrive_bridge) {
-        window.tdrive_bridge.send_code_request(phone, function(result) {
+        callLoginBridge('send_code_request_async', 'send_code_request', [fullPhone], function(result) {
             setLoading('submitPhoneBtn', false);
-            if (result.success) {
-                document.getElementById('verificationMessage').textContent = window.t('validation.code_sent_to') + phone;
+            if (result && result.success) {
+                document.getElementById('verificationMessage').textContent = window.t('validation.code_sent_to') + displayPhone;
                 showScreen('verificationScreen');
             } else {
-                UIHandler.showInlineError('phoneNumber', UIHandler.getErrorMessage(result));
+                UIHandler.showInlineError('phoneNumber', UIHandler.getErrorMessage(result || {}));
             }
         });
     }
@@ -273,12 +657,12 @@ function submitVerificationCode() {
 
     setLoading('submitCodeBtn', true);
     if(window.tdrive_bridge) {
-        window.tdrive_bridge.submit_verification_code(code, function(result) {
+        callLoginBridge('submit_verification_code_async', 'submit_verification_code', [code], function(result) {
             setLoading('submitCodeBtn', false);
-            if (result.success) {
+            if (result && result.success) {
                 result.password_needed ? showScreen('passwordScreen') : loginSuccess();
             } else {
-                UIHandler.showInlineError('verificationCode', UIHandler.getErrorMessage(result));
+                UIHandler.showInlineError('verificationCode', UIHandler.getErrorMessage(result || {}));
             }
         });
     }
@@ -291,12 +675,12 @@ function submitPassword() {
     
     setLoading('submitPasswordBtn', true);
     if(window.tdrive_bridge) {
-        window.tdrive_bridge.submit_password(password, function(result) {
+        callLoginBridge('submit_password_async', 'submit_password', [password], function(result) {
             setLoading('submitPasswordBtn', false);
-            if (result.success) {
+            if (result && result.success) {
                 loginSuccess();
             } else {
-                UIHandler.showInlineError('password', UIHandler.getErrorMessage(result));
+                UIHandler.showInlineError('password', UIHandler.getErrorMessage(result || {}));
             }
         });
     }
@@ -306,11 +690,11 @@ function loginSuccess() {
     showScreen('successScreen');
     setTimeout(() => {
         if(window.tdrive_bridge) {
-            window.tdrive_bridge.perform_post_login_initialization(function(result) {
-                if (result.success) {
+            callLoginBridge('perform_post_login_initialization_async', 'perform_post_login_initialization', [], function(result) {
+                if (result && result.success) {
                     window.tdrive_bridge.notify_login_complete();
                 } else {
-                    UIHandler.handleBackendError(result);
+                    UIHandler.handleBackendError(result || {});
                     showScreen('methodScreen');
                 }
             });

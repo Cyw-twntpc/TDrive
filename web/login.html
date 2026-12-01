@@ -8,13 +8,14 @@
     <!-- FontAwesome -->
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css">
     <!-- Custom CSS -->
-    <link rel="stylesheet" href="css/login.css?v=2">
+    <link rel="stylesheet" href="css/login.css?v=5">
     <!-- QWebChannel -->
     <script type="text/javascript" src="js/qwebchannel.js"></script>
     <!-- Custom JS -->
     <script type="text/javascript" src="js/i18n.js"></script>
     <script type="text/javascript" src="js/components/tooltip_manager.js?v=1"></script>
-    <script type="text/javascript" src="js/login.js?v=5" defer></script>
+    <script type="text/javascript" src="js/country_codes.js?v=1" defer></script>
+    <script type="text/javascript" src="js/login.js?v=8" defer></script>
 </head>
 <body oncontextmenu="return false;">
     
@@ -122,9 +123,28 @@
                         <h3 class="section-title" data-i18n="login.phone_title"></h3>
                         <p class="text-muted" data-i18n="login.phone_desc"></p>
                     </div>
-                    <div class="form-group">
+                    <div class="form-group phone-form-group">
                         <label class="form-label" data-i18n="login.phone_label"></label>
-                        <input type="tel" id="phoneNumber" class="form-input" data-i18n-placeholder="login.phone_placeholder" spellcheck="false" autocomplete="off">
+                        <div class="phone-input-wrapper" id="phoneInputWrapper">
+                            <div class="phone-input-row">
+                                <div class="country-picker" id="countryPicker">
+                                    <button type="button" class="country-code-btn" id="countryCodeBtn" aria-haspopup="listbox" aria-expanded="false">
+                                        <span class="country-iso-badge" id="selectedCountryIso">TW</span>
+                                        <span class="country-dial-text" id="selectedCountryDial">+886</span>
+                                        <i class="fas fa-chevron-down country-chevron"></i>
+                                    </button>
+                                    <input type="hidden" id="countryCode" value="+886">
+                                </div>
+                                <input type="tel" id="phoneNumber" class="form-input phone-number-input" data-i18n-placeholder="login.phone_placeholder" inputmode="numeric" spellcheck="false" autocomplete="off">
+                            </div>
+                            <div class="country-dropdown-menu" id="countryDropdownMenu" role="listbox">
+                                <div class="country-search-box">
+                                    <i class="fas fa-search"></i>
+                                    <input type="text" id="countrySearchInput" class="country-search-input" data-i18n-placeholder="login.country_search_placeholder" spellcheck="false" autocomplete="off">
+                                </div>
+                                <div class="country-options-list" id="countryOptionsList"></div>
+                            </div>
+                        </div>
                         <div class="error-message" id="phoneNumberError"></div>
                     </div>
                     <button class="btn" id="submitPhoneBtn">
