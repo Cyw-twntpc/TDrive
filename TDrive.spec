@@ -110,6 +110,91 @@ a = Analysis(
     noarchive=False,
 )
 
+# Prune unused Qt6 modules, debug/devtools PAKs, QML, unused plugins, and unneeded locales
+# while preserving the verified transitive DLL closure for QtWidgets + QtWebEngineWidgets + IME.
+_REQUIRED_QT6_DLLS = frozenset({
+    'qt6core.dll',
+    'qt6gui.dll',
+    'qt6network.dll',
+    'qt6opengl.dll',
+    'qt6openglwidgets.dll',
+    'qt6pdf.dll',
+    'qt6positioning.dll',
+    'qt6printsupport.dll',
+    'qt6qml.dll',
+    'qt6qmlmeta.dll',
+    'qt6qmlmodels.dll',
+    'qt6qmlworkerscript.dll',
+    'qt6quick.dll',
+    'qt6quickwidgets.dll',
+    'qt6svg.dll',
+    'qt6webchannel.dll',
+    'qt6webenginecore.dll',
+    'qt6webenginewidgets.dll',
+    'qt6widgets.dll',
+})
+_DROP_PLUGIN_DIRS = frozenset({
+    'assetimporters',
+    'canbus',
+    'designer',
+    'geometryloaders',
+    'geoservices',
+    'multimedia',
+    'platforminputcontexts',
+    'position',
+    'qmllint',
+    'qmltooling',
+    'renderers',
+    'renderplugins',
+    'sceneparsers',
+    'scxmldatamodel',
+    'sensors',
+    'sqldrivers',
+    'texttospeech',
+    'webview',
+})
+_KEEP_WEBENGINE_LOCALES = frozenset({'en-us.pak', 'zh-tw.pak', 'zh-cn.pak'})
+_KEEP_PDFJS_LOCALES = frozenset({'en-us', 'zh-tw', 'zh-cn'})
+
+
+def _should_keep_bundle_entry(entry) -> bool:
+    norm = entry[0].replace('\\', '/').lower()
+    base = norm.rsplit('/', 1)[-1]
+
+    if norm.startswith('pyside6/qml/'):
+        return False
+
+    if norm.startswith('pyside6/resources/'):
+        if base.endswith('.debug.pak') or base.endswith('.debug.bin') or base == 'qtwebengine_devtools_resources.pak':
+            return False
+
+    if norm.startswith('pyside6/translations/qtwebengine_locales/'):
+        return base in _KEEP_WEBENGINE_LOCALES
+
+    if norm.startswith('pyside6/translations/') and base.endswith('.qm'):
+        return base.endswith('_zh_tw.qm') or base.endswith('_zh_cn.qm') or base.endswith('_en.qm')
+
+    if norm.startswith('pyside6/plugins/'):
+        parts = norm.split('/')
+        if len(parts) >= 3 and parts[2] in _DROP_PLUGIN_DIRS:
+            return False
+
+    if norm.startswith('pyside6/') and '/' not in norm[len('pyside6/'):]:
+        if base.startswith('qt6') and base.endswith('.dll') and base not in _REQUIRED_QT6_DLLS:
+            return False
+
+    if norm.startswith('web/vendor/pdfjs/web/locale/'):
+        parts = norm.split('/')
+        # Keep locale.json at root of locale/ and selected language directories
+        if len(parts) >= 6 and '.' not in parts[5]:
+            return parts[5] in _KEEP_PDFJS_LOCALES
+
+    return True
+
+
+a.binaries = [entry for entry in a.binaries if _should_keep_bundle_entry(entry)]
+a.datas = [entry for entry in a.datas if _should_keep_bundle_entry(entry)]
+
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
