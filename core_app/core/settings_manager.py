@@ -24,6 +24,8 @@ class SettingsManager:
         "useDefaultDownloadPath": False,
         "maxConcurrentTransfers": 3,
         "autoDetectClipboardShare": True,
+        "autoCheckUpdates": True,
+        "skippedUpdateVersion": "",
         "viewMode": "list",
         "sortKey": "name",
         "sortOrder": "asc",

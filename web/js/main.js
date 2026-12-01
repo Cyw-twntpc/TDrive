@@ -701,6 +701,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         await SettingsHandler.loadAndApply();
+        if (typeof SystemManager !== 'undefined') {
+            SystemManager.init();
+        }
         await refreshAll();
         if (typeof ShareController !== 'undefined' && typeof ApiService.consumePendingShareLink === 'function') {
             const pendingLink = await ApiService.consumePendingShareLink();
@@ -857,6 +860,9 @@ document.addEventListener('i18nChanged', () => {
         }
         if (typeof ShareController !== 'undefined' && typeof ShareController.refreshOnLanguageChange === 'function') {
             ShareController.refreshOnLanguageChange();
+        }
+        if (typeof SystemManager !== 'undefined' && typeof SystemManager.refreshOnLanguageChange === 'function') {
+            SystemManager.refreshOnLanguageChange();
         }
     }
 });

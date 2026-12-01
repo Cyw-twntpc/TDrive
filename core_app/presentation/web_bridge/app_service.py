@@ -5,6 +5,7 @@ import platform
 import time
 from typing import Dict, Any, List, Callable, Optional
 
+from core_app.core.app_info import APP_VERSION, OFFICE_DOCUMENT_EXTENSIONS
 from core_app.core.errors import ErrorCode
 from core_app.core.shared_state import SharedState
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
@@ -26,6 +27,8 @@ from core_app.application.preview.audio.player import AudioPlayerManager
 from core_app.application.preview.audio.playlist_manager import PlaylistManager
 from core_app.application.auth.session_manager import SessionManager
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+from core_app.application.system.vendor_manager import VendorComponentManager
+from core_app.application.system.update_manager import UpdateManager
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,8 @@ class TDriveService:
             self.share_metadata_manager,
             self.thumb_manager,
         )
+        self.vendor_manager = VendorComponentManager()
+        self.update_manager = UpdateManager()
 
     # --- Helper: Progress Adapter ---
     
@@ -374,6 +379,11 @@ class TDriveService:
 
     async def close(self):
         """Gracefully stop background workers, timers, clients, and local storage."""
+        if getattr(self, "vendor_manager", None):
+            self.vendor_manager.cancel_all()
+        if getattr(self, "update_manager", None):
+            self.update_manager.cancel_download()
+
         needs_db_sync = self._has_unsynced_db_changes()
         needs_share_db_sync = self._has_unsynced_share_db_changes()
         await self._cancel_and_drain_tasks()
@@ -450,6 +460,14 @@ class TDriveService:
         """
         Starts the streaming proxy (if needed) and returns the stream URL.
         """
+        if getattr(self, "vendor_manager", None) and not self.vendor_manager.is_installed("vlc"):
+            logger.info("VLC runtime missing when requesting play_video for file_id=%s", file_id)
+            return {
+                "success": False,
+                "error_code": ErrorCode.COMPONENT_MISSING,
+                "missing_component": "vlc",
+            }
+
         if getattr(self, "audio_player", None):
             state = self.audio_player.get_state().get("state")
             if state in ("playing", "buffering"):
@@ -475,6 +493,14 @@ class TDriveService:
 
     async def play_audio(self, file_id: int) -> Dict[str, Any]:
         """Start streaming proxy if needed and begin headless VLC audio playback on its worker."""
+        if getattr(self, "vendor_manager", None) and not self.vendor_manager.is_installed("vlc"):
+            logger.info("VLC runtime missing when requesting play_audio for file_id=%s", file_id)
+            return {
+                "success": False,
+                "error_code": ErrorCode.COMPONENT_MISSING,
+                "missing_component": "vlc",
+            }
+
         self._audio_play_seq += 1
         req_seq = self._audio_play_seq
 
@@ -612,7 +638,26 @@ class TDriveService:
         await self._file_service.preview_service.preload_image(map_id)
 
     # --- Preview Delegates ---
+    async def _check_document_runtime_ready(self, map_id: int) -> Optional[Dict[str, Any]]:
+        """Ensure LibreOffice is installed before converting non-PDF Office documents."""
+        if getattr(self, "vendor_manager", None) is None:
+            return None
+        file_name = await asyncio.to_thread(self._get_file_name_by_id, map_id, "")
+        ext = os.path.splitext(file_name)[1].lower()
+        if ext in OFFICE_DOCUMENT_EXTENSIONS and not self.vendor_manager.is_installed("LibreOffice"):
+            logger.info("LibreOffice runtime missing for Office preview of '%s'", file_name)
+            return {
+                "success": False,
+                "error_code": ErrorCode.COMPONENT_MISSING,
+                "missing_component": "LibreOffice",
+                "file_name": file_name,
+            }
+        return None
+
     async def get_preview_file(self, map_id: int) -> dict:
+        missing = await self._check_document_runtime_ready(map_id)
+        if missing is not None:
+            return missing
         if getattr(self, "video_player", None) and getattr(self.video_player, "port", None):
             from core_app.application.preview.document.viewer import DocumentPreviewer
             _pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
@@ -626,6 +671,9 @@ class TDriveService:
         return await self._file_service.get_preview_file(map_id)
 
     async def load_full_document(self, map_id: int) -> dict:
+        missing = await self._check_document_runtime_ready(map_id)
+        if missing is not None:
+            return missing
         if getattr(self, "video_player", None) and getattr(self.video_player, "port", None):
             from core_app.application.preview.document.viewer import DocumentPreviewer
             _pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
@@ -886,6 +934,7 @@ class TDriveService:
 
         return {
             "success": True,
+            "app_version": APP_VERSION,
             "connected": is_connected,
             "relay_ready": bool(getattr(state, "relay_channel_id", None) and getattr(state, "relay_invite_hash", None)),
             "storage_groups_count": len(group_map),
@@ -897,6 +946,7 @@ class TDriveService:
             "has_pending_db_sync": bool(self._has_unsynced_db_changes() or self._has_unsynced_share_db_changes()),
             "preview_cache_bytes": preview_bytes,
             "thumb_cache_bytes": thumb_bytes,
+            "components": self.vendor_manager.get_all_statuses() if getattr(self, "vendor_manager", None) else {},
             "platform": f"{platform.system()} {platform.release()}".strip(),
             "python_version": platform.python_version(),
         }
@@ -931,3 +981,53 @@ class TDriveService:
         if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
             self._file_service.clear_memory_caches()
         return {"success": True, **cleared}
+
+    # --- Runtime Components & Auto-Update ---
+    def get_components_status(self) -> Dict[str, Any]:
+        """Return installation and resume statuses for all runtime vendor components."""
+        return {
+            "success": True,
+            "app_version": APP_VERSION,
+            "components": self.vendor_manager.get_all_statuses(),
+        }
+
+    async def download_component(
+        self,
+        component_name: str,
+        reinstall: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download, verify SHA-256, and extract a runtime component."""
+        return await self.vendor_manager.ensure_component(
+            component_name,
+            reinstall=bool(reinstall),
+            progress_callback=progress_callback,
+        )
+
+    def cancel_component_download(self, component_name: str) -> Dict[str, Any]:
+        """Cancel an in-flight component download while preserving partial progress."""
+        cancelled = self.vendor_manager.cancel_download(component_name)
+        return {"success": True, "cancelled": bool(cancelled), "component": component_name}
+
+    async def check_for_updates(self, force: bool = False) -> Dict[str, Any]:
+        """Check GitHub Releases for a newer version without initiating a download."""
+        return await self.update_manager.check_for_updates(force=bool(force))
+
+    async def download_update(
+        self,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download the update installer explicitly approved by the user."""
+        return await self.update_manager.download_update(progress_callback=progress_callback)
+
+    def cancel_update_download(self) -> Dict[str, Any]:
+        """Cancel an active installer download."""
+        return {"success": True, "cancelled": bool(self.update_manager.cancel_download())}
+
+    def skip_update_version(self, version: str) -> Dict[str, Any]:
+        """Record a skipped version so background checks stay quiet for that release."""
+        return self.update_manager.skip_version(version)
+
+    def install_downloaded_update(self, installer_path: str = "") -> Dict[str, Any]:
+        """Launch the downloaded installer so TDrive can shut down and upgrade cleanly."""
+        return self.update_manager.launch_installer(installer_path or None)

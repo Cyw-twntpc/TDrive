@@ -93,7 +93,15 @@
         "CANNOT_ADD_FILE_IN_TRASH": "無法在回收桶中新增檔案。",
         "INVALID_FOLDER_NAME": "資料夾名稱 '{name}' 包含無效字元。",
         "CANNOT_CREATE_FOLDER_IN_TRASH": "無法在回收桶中建立資料夾。",
-        "ITEM_ALREADY_IN_TRASH": "項目已在回收桶中。"
+        "ITEM_ALREADY_IN_TRASH": "項目已在回收桶中。",
+        "COMPONENT_MISSING": "尚未安裝所需的擴充元件。",
+        "COMPONENT_DOWNLOAD_FAILED": "擴充元件下載失敗，請檢查網路連線後重試。",
+        "COMPONENT_VERIFY_FAILED": "擴充元件 SHA-256 校驗失敗，已自動清除損毀檔案。",
+        "COMPONENT_EXTRACT_FAILED": "擴充元件解壓縮失敗。",
+        "UPDATE_CHECK_FAILED": "檢查版本更新失敗，請檢查網路連線。",
+        "UPDATE_DOWNLOAD_FAILED": "更新安裝檔下載失敗，請重試。",
+        "UPDATE_VERIFY_FAILED": "更新安裝檔 SHA-256 校驗失敗。",
+        "UPDATE_LAUNCH_FAILED": "無法啟動更新安裝程式。"
     },
     "validation": {
         "api_id_invalid": "請輸入有效的 API ID (僅限數字)",
@@ -331,7 +339,10 @@
         "current_location": "目前位置",
         "btn_restore_settings": "恢復預設值",
         "bot_limit_title": "Worker Bot 數量已達上限",
-        "bot_limit_msg": "Telegram 帳號可建立的 Bot 數量已達上限，傳輸仍可正常進行，但並行加速可能受限。"
+        "bot_limit_msg": "Telegram 帳號可建立的 Bot 數量已達上限，傳輸仍可正常進行，但並行加速可能受限。",
+        "settings_components": "擴充元件",
+        "settings_updates": "應用程式更新",
+        "settings_auto_check_updates": "啟動時自動檢查版本更新"
     },
     "meta": {
         "res": "解析度",
@@ -607,6 +618,51 @@
         "diag_sync_ok_toast": "已完成主資料庫與分享紀錄雲端同步",
         "diag_cache_cleared_toast": "已清理 {count} 筆預覽快取（釋放 {size}）",
         "diag_logs_failed": "無法開啟日誌資料夾",
-        "diag_copied_toast": "已複製安全診斷報告至剪貼簿"
+        "diag_copied_toast": "已複製安全診斷報告至剪貼簿",
+        "diag_components_label": "執行期擴充元件"
+    },
+    "components": {
+        "modal_title": "下載擴充元件",
+        "vlc_name": "VLC 影音引擎",
+        "vlc_desc": "用於串流播放雲端影片與音訊檔案。",
+        "libreoffice_name": "LibreOffice 文件引擎",
+        "libreoffice_desc": "用於轉換 Word、Excel、PowerPoint 等 Office 文件預覽。",
+        "status_installed": "已安裝",
+        "status_missing": "未安裝",
+        "status_paused": "已暫停（支援續傳）",
+        "status_downloading": "下載中...",
+        "status_resuming": "斷點續傳中...",
+        "status_verifying": "正在驗證 SHA-256 雜湊值...",
+        "status_extracting": "正在解壓縮並部署元件...",
+        "btn_download": "立即下載",
+        "btn_resume": "繼續下載",
+        "btn_reinstall": "重新安裝",
+        "auto_download_note": "系統將自動下載壓縮檔、驗證 SHA-256 並解壓至本機資料夾。",
+        "reinstall_prompt": "正在重新下載並校驗擴充元件壓縮檔...",
+        "resume_hint": "已保留已下載進度，點擊即可斷點續傳",
+        "toast_installed": "{name} 已安裝完成，可立即使用"
+    },
+    "update": {
+        "modal_title": "發現新版本",
+        "current_version_label": "目前版本",
+        "checking": "正在檢查版本更新...",
+        "up_to_date": "目前已是最新版本 (v{ver})",
+        "available_short": "可更新至 v{ver}",
+        "published_on": "發布日期",
+        "changelog_label": "更新項目",
+        "no_release_notes": "包含功能改進與問題修復。",
+        "btn_check": "檢查更新",
+        "btn_view": "查看更新",
+        "btn_download": "下載更新檔",
+        "btn_install": "立即安裝並重啟",
+        "btn_skip": "略過此版本",
+        "btn_later": "稍後提醒",
+        "btn_open_release": "前往下載頁面",
+        "toast_available": "TDrive 有新版本 v{ver} 可供下載安裝",
+        "toast_skipped": "已略過版本 v{ver} 的更新提示",
+        "ready_to_install": "安裝檔校驗完成，請點擊「立即安裝並重啟」繼續。",
+        "confirm_install_title": "確認安裝更新",
+        "confirm_install_active_transfers": "目前仍有進行中的傳輸任務，安裝更新將先安全關閉 TDrive 並在完成後自動重啟，確定繼續嗎？",
+        "uac_cancelled": "已取消系統管理員授權，您隨時可再次點擊安裝。"
     }
 }

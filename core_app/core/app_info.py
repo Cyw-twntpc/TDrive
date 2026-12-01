@@ -1,0 +1,82 @@
+"""Centralized application metadata, GitHub release endpoints, and vendor component definitions."""
+
+import os
+from typing import Dict, Tuple
+
+APP_NAME = "TDrive"
+APP_VERSION = "2.0.0"
+APP_PUBLISHER = "TDrive"
+APP_DESCRIPTION = "Telegram-Powered Unlimited Cloud Storage"
+APP_COPYRIGHT = "Copyright (c) 2025-2026 TDrive"
+
+GITHUB_OWNER = "Cyw-twntpc"
+GITHUB_REPO = "TDrive"
+RUNTIME_ASSETS_TAG = "runtime-assets"
+
+# Office extensions that require LibreOffice headless conversion before PDF rendering.
+OFFICE_DOCUMENT_EXTENSIONS = frozenset({
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp"
+})
+
+# Pinned runtime component specifications hosted under the dedicated GitHub Release tag.
+VENDOR_COMPONENTS: Dict[str, Dict] = {
+    "vlc": {
+        "id": "vlc",
+        "archive_name": "vlc.zip",
+        "marker_files": ("libvlc.dll", "libvlccore.dll"),
+        "approx_size_bytes": 50873695,
+        "sha256": "8cd6d4818fa2a50cffe1dfacaaac2463c415ca9f94a8f03ebfa722b8c769df92",
+    },
+    "LibreOffice": {
+        "id": "LibreOffice",
+        "archive_name": "LibreOffice.zip",
+        "marker_files": ("App/libreoffice/program/soffice.exe",),
+        "approx_size_bytes": 177678889,
+        "sha256": "8a1e991f37e28847ac2b80cb022256a531b99fba08be1da9ed2caac74e929817",
+    },
+}
+
+
+def get_app_version_tuple(version_str: str = APP_VERSION) -> Tuple[int, int, int, int]:
+    """Convert a semantic version string into a 4-part Windows version tuple."""
+    clean = str(version_str or "0.0.0").strip().lstrip("vV")
+    parts = []
+    for seg in clean.split(".")[:4]:
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts[:4])  # type: ignore[return-value]
+
+
+def get_github_releases_api_url() -> str:
+    """Return the GitHub Releases API endpoint, allowing test/mirror override via env."""
+    override = os.environ.get("TDRIVE_UPDATE_API_URL", "").strip()
+    if override:
+        return override
+    return f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases?per_page=15"
+
+
+def get_github_releases_page_url() -> str:
+    """Return the public GitHub Releases web URL."""
+    return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+
+
+def get_vendor_base_url() -> str:
+    """Return the base download URL for runtime vendor archives."""
+    override = os.environ.get("TDRIVE_VENDOR_BASE_URL", "").strip()
+    if override:
+        return override.rstrip("/")
+    return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{RUNTIME_ASSETS_TAG}"
+
+
+def get_vendor_download_url(component_name: str) -> str:
+    """Resolve the direct archive download URL for a registered vendor component."""
+    spec = VENDOR_COMPONENTS.get(component_name)
+    archive_name = spec["archive_name"] if spec else f"{component_name}.zip"
+    return f"{get_vendor_base_url()}/{archive_name}"
+
+
+def get_vendor_checksums_url() -> str:
+    """Return the SHA256SUMS.txt URL for runtime vendor archives."""
+    return f"{get_vendor_base_url()}/SHA256SUMS.txt"

@@ -519,6 +519,7 @@ class MainWindow(QMainWindow):
         # Connect bridge signals
         self.bridge.play_video_requested.connect(self.handle_play_video)
         self.bridge.logout_completed.connect(self.on_logout_complete)
+        self.bridge.update_install_requested.connect(self.handle_update_install_exit)
 
         self.player_widget = None
         self._setup_win32_frameless()
@@ -873,6 +874,19 @@ class MainWindow(QMainWindow):
             self.player_widget.close_player()
 
         # Start background shutdown task
+        self._shutdown_task = asyncio.create_task(self._graceful_shutdown())
+        self.tdrive_service._shared_state.background_tasks.add(self._shutdown_task)
+        self._shutdown_task.add_done_callback(self.tdrive_service._shared_state.background_tasks.discard)
+
+    def handle_update_install_exit(self) -> None:
+        """Gracefully sync cloud metadata and exit so the launched update installer can upgrade files."""
+        existing_task = getattr(self, "_shutdown_task", None)
+        if isinstance(existing_task, asyncio.Future) and not existing_task.done():
+            return
+        logger.info("Update installer launched; initiating graceful application shutdown...")
+        self.hide()
+        if self.player_widget:
+            self.player_widget.close_player()
         self._shutdown_task = asyncio.create_task(self._graceful_shutdown())
         self.tdrive_service._shared_state.background_tasks.add(self._shutdown_task)
         self._shutdown_task.add_done_callback(self.tdrive_service._shared_state.background_tasks.discard)

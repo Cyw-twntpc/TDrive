@@ -60,6 +60,7 @@
                 </button>
                 <button id="settings-btn" class="rail-util-btn" data-popover="settings-popover">
                     <i class="fas fa-cog"></i>
+                    <span id="settings-update-badge" class="rail-update-dot hidden"></span>
                 </button>
                 <button id="user-btn" data-popover="user-popover">
                     <i class="fas fa-user-circle"></i>
@@ -767,6 +768,34 @@
                     </div>
                 </div>
             </div>
+
+            <div>
+                <div class="settings-group-title" data-i18n="dialog.settings_components"></div>
+                <div class="settings-card">
+                    <div id="settings-components-list"></div>
+                </div>
+            </div>
+
+            <div>
+                <div class="settings-group-title" data-i18n="dialog.settings_updates"></div>
+                <div class="settings-card">
+                    <div class="setting-item">
+                        <label><span data-i18n="update.current_version_label"></span>: <strong id="settings-app-version">v2.0.0</strong></label>
+                        <div class="setting-control-group">
+                            <button id="settings-open-update-btn" type="button" class="btn settings-comp-btn hidden" data-i18n="update.btn_view"></button>
+                            <button id="check-updates-btn" type="button" class="btn btn-secondary settings-comp-btn" data-i18n="update.btn_check"></button>
+                        </div>
+                    </div>
+                    <div class="setting-item">
+                        <label for="auto-check-updates-toggle" data-i18n="dialog.settings_auto_check_updates"></label>
+                        <label class="switch">
+                            <input type="checkbox" id="auto-check-updates-toggle" checked>
+                            <span class="slider round"></span>
+                        </label>
+                    </div>
+                    <div id="settings-update-status" class="settings-update-status"></div>
+                </div>
+            </div>
         </div>
         <div class="settings-modal-footer">
             <button id="restore-settings-btn" class="btn btn-ghost-danger" data-i18n="dialog.btn_restore_settings">恢復預設值</button>
@@ -1271,6 +1300,72 @@
         </div>
     </div>
 
+    <!-- Runtime Component Download Modal -->
+    <div id="component-download-modal" class="modal-overlay hidden unselectable">
+        <div class="modal-content small-modal">
+            <div class="modal-header">
+                <h2 id="comp-dl-title" data-i18n="components.modal_title"></h2>
+                <button id="comp-dl-close-btn" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <p id="comp-dl-desc" class="system-modal-desc"></p>
+                <div class="system-progress-meta">
+                    <span id="comp-dl-stage-text"></span>
+                    <span id="comp-dl-percent" class="tabular">0%</span>
+                </div>
+                <div class="system-progress-track">
+                    <div id="comp-dl-progress-fill" class="system-progress-fill"></div>
+                </div>
+                <div id="comp-dl-metrics" class="system-progress-sub tabular"></div>
+                <p id="comp-dl-error" class="modal-error hidden"></p>
+            </div>
+            <div class="modal-footer">
+                <button id="comp-dl-cancel-btn" type="button" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+                <button id="comp-dl-retry-btn" type="button" class="btn hidden" data-i18n="preview.btn_retry"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Application Update Modal (User-Controlled) -->
+    <div id="app-update-modal" class="modal-overlay hidden unselectable">
+        <div class="modal-content medium-modal">
+            <div class="modal-header">
+                <h2 data-i18n="update.modal_title"></h2>
+                <button id="update-modal-close-btn" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <div class="update-version-banner">
+                    <div class="update-ver-pills">
+                        <span id="update-current-ver" class="update-ver-badge">v2.0.0</span>
+                        <i class="fas fa-arrow-right"></i>
+                        <span id="update-latest-ver" class="update-ver-badge is-new">v2.0.0</span>
+                    </div>
+                    <span id="update-published-date" class="update-published-date"></span>
+                </div>
+                <div class="update-changelog-label" data-i18n="update.changelog_label"></div>
+                <div id="update-release-notes" class="update-changelog-box"></div>
+                <div id="update-progress-wrap" class="hidden" style="margin-top: 12px;">
+                    <div class="system-progress-meta">
+                        <span id="update-progress-stage"></span>
+                        <span id="update-progress-pct" class="tabular">0%</span>
+                    </div>
+                    <div class="system-progress-track">
+                        <div id="update-progress-fill" class="system-progress-fill"></div>
+                    </div>
+                </div>
+                <p id="update-error-msg" class="modal-error hidden" style="margin-top: 10px;"></p>
+            </div>
+            <div class="modal-footer">
+                <button id="update-skip-btn" type="button" class="btn btn-ghost-danger" data-i18n="update.btn_skip"></button>
+                <button id="update-later-btn" type="button" class="btn btn-secondary" data-i18n="update.btn_later"></button>
+                <button id="update-cancel-dl-btn" type="button" class="btn btn-secondary hidden" data-i18n="dialog.btn_cancel"></button>
+                <button id="update-open-release-btn" type="button" class="btn hidden" data-i18n="update.btn_open_release"></button>
+                <button id="update-download-btn" type="button" class="btn hidden" data-i18n="update.btn_download"></button>
+                <button id="update-install-btn" type="button" class="btn hidden" data-i18n="update.btn_install"></button>
+            </div>
+        </div>
+    </div>
+
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
     <div id="tdrive-context-menu" class="tdrive-context-menu hidden unselectable" role="menu"></div>
     <div id="external-drop-overlay" class="external-drop-overlay hidden unselectable">
@@ -1312,6 +1407,7 @@
     <script type="text/javascript" src="js/modules/share/share_view.js?v=1"></script>
     <script type="text/javascript" src="js/modules/share/share_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/help/help_center.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/system/system_manager.js?v=1"></script>
     <script type="text/javascript" src="js/main.js?v=9"></script>
 </body>
 </html>

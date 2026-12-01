@@ -4,9 +4,12 @@ import os
 import shutil
 import sys
 import threading
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 from telethon import TelegramClient
+
+from core_app.core.app_info import APP_NAME, VENDOR_COMPONENTS
 
 # Use a forward reference for type hinting to avoid circular imports.
 if TYPE_CHECKING:
@@ -184,7 +187,58 @@ def get_resource_path(relative_path: Union[str, Path]) -> Path:
     return base_path / relative_path
 
 
-VENDOR_DIR = str(get_resource_path(Path("core_app") / "vendor"))
+def get_app_data_dir() -> Path:
+    """Return the writable application data root (%LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
+    if getattr(sys, "frozen", False):
+        if sys.platform == "win32":
+            local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            return Path(local_app_data) / APP_NAME
+        return Path.home() / ".tdrive"
+    return Path(__file__).resolve().parents[2]
+
+
+def _compute_default_vendor_dir() -> Path:
+    """Compute the default writable directory where runtime vendor components live."""
+    if getattr(sys, "frozen", False):
+        return get_app_data_dir() / "vendor"
+    return Path(__file__).resolve().parents[2] / "core_app" / "vendor"
+
+
+_DEFAULT_VENDOR_DIR = str(_compute_default_vendor_dir())
+VENDOR_DIR = _DEFAULT_VENDOR_DIR
+
+
+def _is_vendor_dir_overridden() -> bool:
+    return os.path.normcase(os.path.abspath(VENDOR_DIR)) != os.path.normcase(os.path.abspath(_DEFAULT_VENDOR_DIR))
+
+
+def get_writable_vendor_dir() -> Path:
+    """Return the writable directory where runtime vendor components (vlc, LibreOffice) live."""
+    if _is_vendor_dir_overridden():
+        return Path(VENDOR_DIR)
+    return _compute_default_vendor_dir()
+
+
+def get_vendor_search_dirs() -> list[Path]:
+    """Return deduplicated ordered directories searched for installed vendor components."""
+    if _is_vendor_dir_overridden():
+        return [Path(VENDOR_DIR)]
+
+    candidates = [get_writable_vendor_dir()]
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "vendor")
+    candidates.append(get_resource_path(Path("core_app") / "vendor"))
+
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(str(candidate)))
+        if key not in seen:
+            seen.add(key)
+            ordered.append(candidate)
+    return ordered
+
+
 _extracted_cache = {}
 _EXTRACT_LOCKS_GUARD = threading.Lock()
 _EXTRACT_LOCKS: dict[str, threading.Lock] = {}
@@ -199,33 +253,169 @@ def _get_extract_lock(name: str) -> threading.Lock:
         return lock
 
 
-def ensure_extracted(name: str) -> str:
-    """Extract name.7z -> name/ on first call using a per-archive lock and atomic directory swap."""
-    cached = _extracted_cache.get(name)
-    if cached:
-        return cached
-    archive = os.path.join(VENDOR_DIR, f'{name}.7z')
-    target = os.path.join(VENDOR_DIR, name)
-    if os.path.isdir(target) or not os.path.isfile(archive):
-        _extracted_cache[name] = target
-        return target
+def is_vendor_dir_valid(name: str, directory: Union[str, Path]) -> bool:
+    """Verify that a vendor directory exists and contains all required marker files."""
+    base = Path(directory)
+    if not base.is_dir():
+        return False
+    spec = VENDOR_COMPONENTS.get(name)
+    if not spec:
+        try:
+            return any(base.iterdir())
+        except OSError:
+            return False
+    for rel_marker in spec.get("marker_files", ()):
+        if not (base / rel_marker).is_file():
+            return False
+    return True
 
+
+def invalidate_vendor_cache(name: Optional[str] = None) -> None:
+    """Clear cached extracted vendor directory paths so subsequent lookups re-scan disk."""
+    with _EXTRACT_LOCKS_GUARD:
+        if name is None:
+            _extracted_cache.clear()
+        else:
+            _extracted_cache.pop(name, None)
+
+
+def find_installed_vendor_dir(name: str, search_dirs: Optional[list[Path]] = None) -> Optional[str]:
+    """Locate an already-extracted valid vendor component across configured search directories."""
+    dirs = search_dirs if search_dirs is not None else get_vendor_search_dirs()
+    for base_dir in dirs:
+        candidate = Path(base_dir) / name
+        if is_vendor_dir_valid(name, candidate):
+            return str(candidate)
+    return None
+
+
+def _promote_single_root_dir(staging_dir: Path, component_name: Optional[str]) -> Path:
+    """Flatten a single top-level wrapper folder when markers live directly inside it."""
+    if not component_name:
+        return staging_dir
+    if is_vendor_dir_valid(component_name, staging_dir):
+        return staging_dir
+    try:
+        entries = list(staging_dir.iterdir())
+    except OSError:
+        return staging_dir
+    if len(entries) == 1 and entries[0].is_dir() and is_vendor_dir_valid(component_name, entries[0]):
+        return entries[0]
+    return staging_dir
+
+
+def extract_zip_safely(
+    archive_path: Union[str, Path],
+    target_dir: Union[str, Path],
+    component_name: Optional[str] = None,
+) -> None:
+    """Safely extract a .zip archive with Zip-Slip guards, marker check, and atomic directory swap."""
+    archive = Path(archive_path)
+    target = Path(target_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    pid_tid = f"{os.getpid()}_{threading.get_ident()}"
+    staging_dir = target.parent / f".{target.name}_stage_{pid_tid}"
+    backup_dir = target.parent / f".{target.name}_bak_{pid_tid}"
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staging_root = staging_dir.resolve()
+        with zipfile.ZipFile(archive, mode="r") as zf:
+            for info in zf.infolist():
+                member_name = info.filename
+                if not member_name:
+                    continue
+                # Reject absolute paths, drive prefixes, and parent-directory traversal
+                norm_parts = Path(member_name).parts
+                if Path(member_name).is_absolute() or ".." in norm_parts or (":" in norm_parts[0] if norm_parts else False):
+                    raise ValueError(f"Unsafe zip entry path rejected: {member_name}")
+                dest_path = (staging_root / member_name).resolve()
+                if dest_path != staging_root and staging_root not in dest_path.parents:
+                    raise ValueError(f"Zip-Slip path traversal rejected: {member_name}")
+
+                if info.is_dir():
+                    dest_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+
+        payload_root = _promote_single_root_dir(staging_dir, component_name)
+        if component_name and not is_vendor_dir_valid(component_name, payload_root):
+            raise ValueError(f"Extracted archive for '{component_name}' is missing required marker files.")
+
+        if target.exists():
+            os.replace(target, backup_dir)
+        os.replace(payload_root, target)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        # Roll back previous installation if swap failed mid-way
+        if not target.exists() and backup_dir.exists():
+            try:
+                os.replace(backup_dir, target)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def ensure_extracted(name: str) -> str:
+    """Locate or extract a vendor component (.zip or .7z) into the writable vendor directory."""
+    cached = _extracted_cache.get(name)
+    if cached and is_vendor_dir_valid(name, cached):
+        return cached
+
+    existing = find_installed_vendor_dir(name)
+    if existing:
+        _extracted_cache[name] = existing
+        return existing
+
+    writable_base = get_writable_vendor_dir()
+    target = writable_base / name
     lock = _get_extract_lock(name)
+
     with lock:
         cached = _extracted_cache.get(name)
-        if cached:
+        if cached and is_vendor_dir_valid(name, cached):
             return cached
-        if not os.path.isdir(target) and os.path.isfile(archive):
-            import py7zr
-            tmp_dir = f"{target}_tmp_{os.getpid()}_{threading.get_ident()}"
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            try:
-                with py7zr.SevenZipFile(archive, mode='r') as z:
-                    z.extractall(path=tmp_dir)
-                if not os.path.isdir(target):
-                    os.replace(tmp_dir, target)
-            finally:
+
+        existing = find_installed_vendor_dir(name)
+        if existing:
+            _extracted_cache[name] = existing
+            return existing
+
+        # Search for bundled or pre-staged archives (.zip first, then .7z)
+        for search_dir in get_vendor_search_dirs():
+            zip_archive = Path(search_dir) / f"{name}.zip"
+            if zip_archive.is_file():
+                extract_zip_safely(zip_archive, target, component_name=name)
+                if is_vendor_dir_valid(name, target):
+                    _extracted_cache[name] = str(target)
+                    return str(target)
+
+            seven_z_archive = Path(search_dir) / f"{name}.7z"
+            if seven_z_archive.is_file():
+                import py7zr
+                writable_base.mkdir(parents=True, exist_ok=True)
+                tmp_dir = writable_base / f".{name}_tmp_{os.getpid()}_{threading.get_ident()}"
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-        _extracted_cache[name] = target
-        return target
+                try:
+                    with py7zr.SevenZipFile(seven_z_archive, mode="r") as z:
+                        z.extractall(path=tmp_dir)
+                    payload_root = _promote_single_root_dir(tmp_dir, name)
+                    if is_vendor_dir_valid(name, payload_root):
+                        if target.exists():
+                            shutil.rmtree(target, ignore_errors=True)
+                        os.replace(payload_root, target)
+                        _extracted_cache[name] = str(target)
+                        return str(target)
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Never cache a missing/invalid directory so later in-app downloads take effect immediately.
+    return str(target)
 

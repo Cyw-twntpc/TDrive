@@ -210,6 +210,14 @@ const DocumentHandler = {
 
         ApiService.getPreviewFile(fileId).then(response => {
             if (reqSeq !== this._loadReqSeq || this.fileId !== fileId) return;
+            if (response && response.error_code === 'COMPONENT_MISSING' && typeof SystemManager !== 'undefined') {
+                this.closeDocument();
+                SystemManager.ensureComponentAndRetry(
+                    response.missing_component || 'LibreOffice',
+                    () => DocumentHandler.openDocument(fileId)
+                );
+                return;
+            }
             if (!response || (!response.media_url && !response.base64_data)) {
                 this._showError(window.t('preview.err_doc_load_failed'));
                 return;
@@ -303,6 +311,14 @@ const DocumentHandler = {
         this._showLoading();
         ApiService.loadFullDocument(targetId).then(response => {
             if (reqSeq !== this._loadReqSeq || this.fileId !== targetId) return;
+            if (response && response.error_code === 'COMPONENT_MISSING' && typeof SystemManager !== 'undefined') {
+                this.closeDocument();
+                SystemManager.ensureComponentAndRetry(
+                    response.missing_component || 'LibreOffice',
+                    () => DocumentHandler.openDocument(targetId)
+                );
+                return;
+            }
             if (!response || (!response.media_url && !response.base64_data)) {
                 this._showError(window.t('preview.err_doc_load_failed'));
                 return;

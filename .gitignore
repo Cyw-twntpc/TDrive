@@ -13,3 +13,7 @@ docs/
 tests/
 .hypothesis/
 .pytest_cache/
+build/
+dist/
+dist/
+build/

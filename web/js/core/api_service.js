@@ -388,4 +388,70 @@ const ApiService = {
     forceCloudSync: () => ApiService._callBridgeSignal('force_cloud_sync_async', 'queryResultReady'),
     clearPreviewCache: () => ApiService._callBridgeSignal('clear_preview_cache_async', 'queryResultReady'),
     openLogsFolder: () => ApiService._callBridge('open_logs_folder'),
+
+    // --- Runtime Components & Auto-Update API ---
+    _callLongOperation(functionName, progressSignalName, finishedSignalName, onProgress, ...args) {
+        return new Promise((resolve, reject) => {
+            const bridge = window.tdrive_bridge;
+            if (!bridge || typeof bridge[functionName] !== 'function' || !bridge[finishedSignalName]) {
+                reject(new Error(`Bridge method '${functionName}' or signal '${finishedSignalName}' is not available.`));
+                return;
+            }
+            const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            let settled = false;
+
+            const cleanup = () => {
+                try { bridge[finishedSignalName].disconnect(onFinished); } catch (e) { /* ignore */ }
+                if (progressSignalName && bridge[progressSignalName] && onProgressHandler) {
+                    try { bridge[progressSignalName].disconnect(onProgressHandler); } catch (e) { /* ignore */ }
+                }
+            };
+
+            const onProgressHandler = (payload) => {
+                if (!settled && payload && payload.request_id === requestId && typeof onProgress === 'function') {
+                    onProgress(payload);
+                }
+            };
+
+            const onFinished = (payload) => {
+                if (settled || !payload || payload.request_id !== requestId) return;
+                settled = true;
+                cleanup();
+                resolve(payload.data || { success: false, error_code: 'INTERNAL_ERROR' });
+            };
+
+            if (progressSignalName && bridge[progressSignalName]) {
+                bridge[progressSignalName].connect(onProgressHandler);
+            }
+            bridge[finishedSignalName].connect(onFinished);
+            bridge[functionName](...args, requestId);
+        });
+    },
+
+    getComponentsStatus: () => ApiService._callBridgeSignal('get_components_status_async', 'queryResultReady'),
+    downloadComponent: (componentName, options = {}) =>
+        ApiService._callLongOperation(
+            'download_component_async',
+            'component_progress_updated',
+            'component_operation_finished',
+            options?.onProgress,
+            String(componentName || ''),
+            Boolean(options?.reinstall)
+        ),
+    cancelComponentDownload: (componentName) =>
+        ApiService._callBridge('cancel_component_download', String(componentName || '')),
+    checkForUpdates: (force = false) =>
+        ApiService._callBridgeSignal('check_for_updates_async', 'queryResultReady', Boolean(force)),
+    downloadUpdate: (options = {}) =>
+        ApiService._callLongOperation(
+            'download_update_async',
+            'update_progress_updated',
+            'update_operation_finished',
+            options?.onProgress
+        ),
+    cancelUpdateDownload: () => ApiService._callBridge('cancel_update_download'),
+    skipUpdateVersion: (version) => ApiService._callBridge('skip_update_version', String(version || '')),
+    installUpdate: (installerPath = '') =>
+        ApiService._callBridgeSignal('install_update_async', 'queryResultReady', String(installerPath || '')),
+    openExternalUrl: (url) => ApiService._callBridge('open_external_url', String(url || '')),
 };

@@ -534,6 +534,13 @@ const ActionController = {
         try {
             const result = await ActionController._apiService.playVideo(fileId);
             if (!result.success) {
+                if (result.error_code === 'COMPONENT_MISSING' && typeof SystemManager !== 'undefined') {
+                    SystemManager.ensureComponentAndRetry(
+                        result.missing_component || 'vlc',
+                        () => ActionController.handlePlayVideo(fileId)
+                    );
+                    return;
+                }
                 ActionController._uiManager.handleBackendError(result);
             }
         } catch (error) {

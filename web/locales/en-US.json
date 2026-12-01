@@ -93,7 +93,15 @@
         "CANNOT_ADD_FILE_IN_TRASH": "Cannot add files inside the Recycle Bin.",
         "INVALID_FOLDER_NAME": "Folder name '{name}' contains invalid characters.",
         "CANNOT_CREATE_FOLDER_IN_TRASH": "Cannot create folders inside the Recycle Bin.",
-        "ITEM_ALREADY_IN_TRASH": "Item is already in the Recycle Bin."
+        "ITEM_ALREADY_IN_TRASH": "Item is already in the Recycle Bin.",
+        "COMPONENT_MISSING": "Required runtime component is not installed.",
+        "COMPONENT_DOWNLOAD_FAILED": "Component download failed. Please check your network and retry.",
+        "COMPONENT_VERIFY_FAILED": "Component SHA-256 verification failed. Corrupted file removed.",
+        "COMPONENT_EXTRACT_FAILED": "Failed to extract runtime component archive.",
+        "UPDATE_CHECK_FAILED": "Failed to check for updates. Please verify your network connection.",
+        "UPDATE_DOWNLOAD_FAILED": "Failed to download update installer. Please retry.",
+        "UPDATE_VERIFY_FAILED": "Update installer SHA-256 verification failed.",
+        "UPDATE_LAUNCH_FAILED": "Failed to launch update installer."
     },
     "validation": {
         "api_id_invalid": "Please enter a valid API ID (numbers only)",
@@ -331,7 +339,10 @@
         "current_location": "Current location",
         "btn_restore_settings": "Restore Defaults",
         "bot_limit_title": "Worker Bot Limit Reached",
-        "bot_limit_msg": "Your Telegram account has reached the maximum number of bots. Transfers will continue normally, but parallel acceleration may be limited."
+        "bot_limit_msg": "Your Telegram account has reached the maximum number of bots. Transfers will continue normally, but parallel acceleration may be limited.",
+        "settings_components": "Runtime Components",
+        "settings_updates": "Software Updates",
+        "settings_auto_check_updates": "Check for updates automatically on startup"
     },
     "meta": {
         "res": "Resolution",
@@ -607,6 +618,51 @@
         "diag_sync_ok_toast": "Main and share metadata synced to cloud",
         "diag_cache_cleared_toast": "Cleared {count} cached entries ({size} freed)",
         "diag_logs_failed": "Failed to open logs folder",
-        "diag_copied_toast": "Sanitized diagnostics report copied"
+        "diag_copied_toast": "Sanitized diagnostics report copied",
+        "diag_components_label": "Runtime Components"
+    },
+    "components": {
+        "modal_title": "Download Runtime Component",
+        "vlc_name": "VLC Media Engine",
+        "vlc_desc": "Required for cloud video and audio streaming playback.",
+        "libreoffice_name": "LibreOffice Document Engine",
+        "libreoffice_desc": "Required for Word, Excel, and PowerPoint document previews.",
+        "status_installed": "Installed",
+        "status_missing": "Not Installed",
+        "status_paused": "Paused (Resumable)",
+        "status_downloading": "Downloading...",
+        "status_resuming": "Resuming download...",
+        "status_verifying": "Verifying SHA-256 checksum...",
+        "status_extracting": "Extracting and deploying files...",
+        "btn_download": "Download",
+        "btn_resume": "Resume",
+        "btn_reinstall": "Reinstall",
+        "auto_download_note": "TDrive will download, SHA-256 verify, and extract the package automatically.",
+        "reinstall_prompt": "Re-downloading and verifying component package...",
+        "resume_hint": "Partial progress preserved; click Retry to resume",
+        "toast_installed": "{name} is installed and ready"
+    },
+    "update": {
+        "modal_title": "New Version Available",
+        "current_version_label": "Current Version",
+        "checking": "Checking for updates...",
+        "up_to_date": "You are on the latest version (v{ver})",
+        "available_short": "Update available: v{ver}",
+        "published_on": "Released",
+        "changelog_label": "Release Notes",
+        "no_release_notes": "Includes improvements and bug fixes.",
+        "btn_check": "Check for Updates",
+        "btn_view": "View Update",
+        "btn_download": "Download Update",
+        "btn_install": "Install & Restart",
+        "btn_skip": "Skip This Version",
+        "btn_later": "Remind Later",
+        "btn_open_release": "Open Releases Page",
+        "toast_available": "TDrive v{ver} is available to download and install",
+        "toast_skipped": "Skipped update notifications for v{ver}",
+        "ready_to_install": "Installer verified. Click Install & Restart to continue.",
+        "confirm_install_title": "Install Update & Restart",
+        "confirm_install_active_transfers": "Transfers are currently active. Installing the update will safely close TDrive and restart once finished. Continue?",
+        "uac_cancelled": "Administrator elevation was cancelled. You can retry installation anytime."
     }
 }

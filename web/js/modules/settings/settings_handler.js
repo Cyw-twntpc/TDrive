@@ -74,6 +74,7 @@ const SettingsHandler = {
             const themeSelect = document.getElementById('theme-select');
             const concurrencySelect = document.getElementById('concurrency-select');
             const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
+            const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
 
             // Apply language state
             if (langSelect && window.i18n) {
@@ -92,6 +93,11 @@ const SettingsHandler = {
             if (clipboardShareToggle) {
                 const autoDetect = settings.autoDetectClipboardShare !== false && settings.autoDetectClipboardShare !== 'false';
                 clipboardShareToggle.checked = autoDetect;
+            }
+
+            if (autoUpdateToggle) {
+                const autoCheck = settings.autoCheckUpdates !== false && settings.autoCheckUpdates !== 'false';
+                autoUpdateToggle.checked = autoCheck;
             }
 
             // Apply default download path state
@@ -169,6 +175,7 @@ const SettingsHandler = {
         const themeSelect = document.getElementById('theme-select');
         const concurrencySelect = document.getElementById('concurrency-select');
         const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
+        const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
         const selectedTheme = themeSelect && themeSelect.value === 'dark' ? 'dark' : 'light';
         const concurrencyLimit = concurrencySelect
             ? Math.max(1, Math.min(10, parseInt(concurrencySelect.value, 10) || 3))
@@ -185,6 +192,9 @@ const SettingsHandler = {
             }
             if (clipboardShareToggle) {
                 window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(clipboardShareToggle.checked)));
+            }
+            if (autoUpdateToggle) {
+                window.tdrive_bridge.save_setting('autoCheckUpdates', JSON.stringify(Boolean(autoUpdateToggle.checked)));
             }
         }
 
@@ -283,6 +293,22 @@ const SettingsHandler = {
                 SettingsHandler._notifyAutosaved();
             });
         }
+
+        const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
+        if (autoUpdateToggle) {
+            autoUpdateToggle.addEventListener('change', (e) => {
+                if (window.tdrive_bridge) {
+                    window.tdrive_bridge.save_setting('autoCheckUpdates', JSON.stringify(Boolean(e.target.checked)));
+                }
+                SettingsHandler._notifyAutosaved();
+            });
+        }
+
+        document.getElementById('settings-btn')?.addEventListener('click', () => {
+            if (typeof SystemManager !== 'undefined' && typeof SystemManager.refreshSettingsComponents === 'function') {
+                SystemManager.refreshSettingsComponents();
+            }
+        });
         
         const restoreBtn = document.getElementById('restore-settings-btn');
         if (restoreBtn) {

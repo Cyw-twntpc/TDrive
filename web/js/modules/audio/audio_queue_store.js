@@ -146,6 +146,15 @@ Object.assign(AudioPlayerHandler, {
             const res = await ApiService.playAudio(track.id);
             if (reqSeq !== AudioPlayerHandler._playRequestSeq || (res && res.stale)) return;
             if (!res || !res.success) {
+                if (res && res.error_code === 'COMPONENT_MISSING' && typeof SystemManager !== 'undefined') {
+                    AudioPlayerHandler._playbackState = 'stopped';
+                    AudioPlayerHandler._renderTransportUI();
+                    SystemManager.ensureComponentAndRetry(
+                        res.missing_component || 'vlc',
+                        () => AudioPlayerHandler._playTrackAtIndex(index, { pushHistory: false })
+                    );
+                    return;
+                }
                 AudioPlayerHandler._playbackState = 'error';
                 AudioPlayerHandler._renderTransportUI();
                 UIManager.handleBackendError(res);

@@ -261,6 +261,28 @@ const HelpCenter = {
             .replace('{preview}', fmtBytes(data.preview_cache_bytes))
             .replace('{thumb}', fmtBytes(data.thumb_cache_bytes));
 
+        const comps = data.components || {};
+        const renderCompLine = (compId, label) => {
+            const info = comps[compId] || {};
+            const ok = Boolean(info.installed);
+            const statusText = ok
+                ? HelpCenter._t('components.status_installed', 'Installed')
+                : (info.resumable ? HelpCenter._t('components.status_paused', 'Paused') : HelpCenter._t('components.status_missing', 'Not Installed'));
+            const dlAction = ok
+                ? ''
+                : `<button type="button" class="btn btn-secondary settings-comp-btn" data-diag-comp="${esc(compId)}">${esc(info.resumable ? HelpCenter._t('components.btn_resume', 'Resume') : HelpCenter._t('components.btn_download', 'Download'))}</button>`;
+            return `
+                <div class="diag-comp-item">
+                    <span>${esc(label)}</span>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        <span class="help-status-pill ${ok ? 'is-ok' : 'is-warn'}">${esc(statusText)}</span>
+                        ${dlAction}
+                    </div>
+                </div>
+            `;
+        };
+        const appVerText = data.app_version ? `v${data.app_version}` : '';
+
         grid.innerHTML = `
             <div class="help-diag-card">
                 <div class="help-diag-label">
@@ -274,7 +296,7 @@ const HelpCenter = {
                     <span>${esc(HelpCenter._t('help.diag_sync_label', 'Cloud Metadata Sync'))}</span>
                     <span class="help-status-pill ${pendingSync ? 'is-warn' : 'is-ok'}">${esc(pendingSync ? HelpCenter._t('help.diag_sync_pending', 'Pending') : HelpCenter._t('help.diag_sync_clean', 'Synced'))}</span>
                 </div>
-                <div class="help-diag-sub">${esc(data.platform || '')} · Python ${esc(data.python_version || '')}</div>
+                <div class="help-diag-sub">${appVerText ? `TDrive ${esc(appVerText)} · ` : ''}${esc(data.platform || '')} · Python ${esc(data.python_version || '')}</div>
             </div>
             <div class="help-diag-card">
                 <div class="help-diag-label"><span>${esc(HelpCenter._t('help.diag_storage_label', 'Storage Groups'))}</span></div>
@@ -286,7 +308,23 @@ const HelpCenter = {
                 <div class="help-diag-value">${esc(botsVal)}</div>
                 <div class="help-diag-sub tabular">${esc(HelpCenter._t('help.diag_cache_label', 'Local Cache'))}: ${esc(fmtBytes(totalCache))} (${esc(cacheSub)})</div>
             </div>
+            <div class="help-diag-card" style="grid-column: 1 / -1;">
+                <div class="help-diag-label"><span>${esc(HelpCenter._t('help.diag_components_label', 'Runtime Components'))}</span></div>
+                <div class="diag-comp-list">
+                    ${renderCompLine('vlc', HelpCenter._t('components.vlc_name', 'VLC Media Engine'))}
+                    ${renderCompLine('LibreOffice', HelpCenter._t('components.libreoffice_name', 'LibreOffice Document Engine'))}
+                </div>
+            </div>
         `;
+
+        grid.querySelectorAll('[data-diag-comp]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const compId = btn.dataset.diagComp;
+                if (typeof SystemManager !== 'undefined') {
+                    SystemManager.ensureComponentAndRetry(compId, () => HelpCenter.refreshDiagnostics());
+                }
+            });
+        });
     },
 
     async handleForceSync() {
@@ -349,8 +387,10 @@ const HelpCenter = {
         })();
         if (!data) return;
 
+        const comps = data.components || {};
         const reportLines = [
             '=== TDrive Diagnostics Report ===',
+            `App Version: v${data.app_version || 'unknown'}`,
             `Platform: ${data.platform} (Python ${data.python_version})`,
             `Telegram Connected: ${Boolean(data.connected)}`,
             `Share Relay Ready: ${Boolean(data.relay_ready)}`,
@@ -359,6 +399,8 @@ const HelpCenter = {
             `Pending DB Sync: ${Boolean(data.has_pending_db_sync)}`,
             `Preview Cache Bytes: ${data.preview_cache_bytes}`,
             `Thumb Cache Bytes: ${data.thumb_cache_bytes}`,
+            `VLC Engine Installed: ${Boolean(comps.vlc?.installed)}`,
+            `LibreOffice Engine Installed: ${Boolean(comps.LibreOffice?.installed)}`,
         ];
         const ok = await ApiService.copyToClipboard(reportLines.join('\n'));
         if (ok) {

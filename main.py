@@ -21,6 +21,7 @@ from qasync import QEventLoop
 
 from core_app.core import logger_config
 from core_app.core.settings_manager import SettingsManager
+from core_app.core.utils import get_app_data_dir
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.presentation.native_ui.link_handler import (
     ClipboardLinkMonitor,
@@ -177,9 +178,11 @@ async def _shutdown_remaining_resources(controller: AppController, loop: asyncio
 
 
 def _resolve_app_root() -> str:
-    """Return the writable application root directory (EXE folder when frozen, else repo root)."""
+    """Return the writable application data root (%LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
     if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
+        app_root = str(get_app_data_dir())
+        os.makedirs(app_root, exist_ok=True)
+        return app_root
     return os.path.dirname(os.path.abspath(__file__))
 
 

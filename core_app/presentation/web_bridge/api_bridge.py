@@ -5,7 +5,8 @@ import logging
 import asyncio
 import json
 from typing import Optional
-from PySide6.QtCore import QObject, Slot, Signal, QEventLoop as QtEventLoop
+from PySide6.QtCore import QObject, Slot, Signal, QUrl, QEventLoop as QtEventLoop
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
 from core_app.presentation.web_bridge.app_service import TDriveService
 from core_app.presentation.native_ui.gui_utils import core_select_files, core_select_directory, reveal_in_explorer
@@ -43,6 +44,11 @@ class Bridge(QObject):
     share_link_received = Signal(str)
     clipboard_copied_by_app = Signal(str)
     clipboard_monitor_toggled = Signal(bool)
+    component_progress_updated = Signal(dict)
+    component_operation_finished = Signal(dict)
+    update_progress_updated = Signal(dict)
+    update_operation_finished = Signal(dict)
+    update_install_requested = Signal()
 
     def emit_external_paths_dropped(self, paths: list[str]) -> None:
         """Forward OS dropped filesystem paths to the Web UI via QWebChannel."""
@@ -998,3 +1004,75 @@ class Bridge(QObject):
             self._service.reorder_playlist_items, playlist_id, self._parse_json_list(ordered_map_ids_json)
         )
         self._run_background_task(coro, self.queryResultReady, request_id)
+
+    # --- Runtime Components & Auto-Update Slots ---
+    @Slot(str)
+    def get_components_status_async(self, request_id: str):
+        """Query installed/resumable runtime component states asynchronously."""
+        coro = asyncio.to_thread(self._service.get_components_status)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, bool, str)
+    def download_component_async(self, component_name: str, reinstall: bool, request_id: str):
+        """Download, SHA-256 verify, and extract a vendor component with streaming progress."""
+        def _on_progress(progress_data: dict):
+            self.component_progress_updated.emit({"request_id": request_id, **progress_data})
+
+        coro = self._service.download_component(
+            component_name,
+            reinstall=bool(reinstall),
+            progress_callback=_on_progress,
+        )
+        self._run_background_task(coro, self.component_operation_finished, request_id)
+
+    @Slot(str, result=dict)
+    def cancel_component_download(self, component_name: str) -> dict:
+        """Cancel an in-flight component download while preserving .part progress."""
+        return self._service.cancel_component_download(component_name)
+
+    @Slot(bool, str)
+    def check_for_updates_async(self, force: bool, request_id: str):
+        """Check GitHub Releases API for a newer version without downloading anything."""
+        coro = self._service.check_for_updates(force=bool(force))
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str)
+    def download_update_async(self, request_id: str):
+        """Download the update installer explicitly confirmed by the user."""
+        def _on_progress(progress_data: dict):
+            self.update_progress_updated.emit({"request_id": request_id, **progress_data})
+
+        coro = self._service.download_update(progress_callback=_on_progress)
+        self._run_background_task(coro, self.update_operation_finished, request_id)
+
+    @Slot(result=dict)
+    def cancel_update_download(self) -> dict:
+        """Cancel an active installer download."""
+        return self._service.cancel_update_download()
+
+    @Slot(str, result=dict)
+    def skip_update_version(self, version: str) -> dict:
+        """Persist a version string that the user chose to skip."""
+        return self._service.skip_update_version(version)
+
+    @Slot(str, str)
+    def install_update_async(self, installer_path: str, request_id: str):
+        """Launch the verified installer and trigger graceful shutdown when started."""
+        async def _op():
+            res = await asyncio.to_thread(self._service.install_downloaded_update, installer_path)
+            self.queryResultReady.emit({"data": res, "request_id": request_id})
+            if res.get("success"):
+                await asyncio.sleep(0.1)
+                self.update_install_requested.emit()
+
+        self._fire_and_forget(_op())
+
+    @Slot(str, result=bool)
+    def open_external_url(self, url: str) -> bool:
+        """Open a validated HTTPS URL in the user's default system browser."""
+        clean = str(url or "").strip()
+        parsed = QUrl(clean)
+        if not parsed.isValid() or parsed.scheme().lower() != "https":
+            logger.warning("Rejected non-HTTPS external URL: %s", clean)
+            return False
+        return bool(QDesktopServices.openUrl(parsed))
