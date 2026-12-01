@@ -87,6 +87,13 @@ class ImagePreviewer:
                 del reader
                 return None
 
+            orig_size = reader.size()
+            if orig_size.isValid():
+                if orig_size.width() <= 1920 and orig_size.height() <= 1080:
+                    del reader
+                    return None
+                reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.KeepAspectRatio))
+
             image = reader.read()
             del reader
 
@@ -95,13 +102,63 @@ class ImagePreviewer:
                 del image
                 return None
 
-            result = self._generate_preview(image)
+            if orig_size.isValid():
+                result = self._qimage_to_bytes(image, "JPG", quality=85)
+            else:
+                result = self._generate_preview(image)
             del image
             return result
 
         except Exception as e:
             logger.error(f"Error generating preview for {file_path}: {e}", exc_info=True)
             return None
+
+    @staticmethod
+    def generate_preview_and_thumbnail(file_path: str) -> tuple[Optional[bytes], Optional[bytes]]:
+        """Decode image once (capped at 1080p) and return (preview_bytes_or_None, thumb_bytes_or_None)."""
+        try:
+            reader = QImageReader(file_path)
+            reader.setAutoTransform(True)
+
+            if not reader.canRead():
+                logger.warning(f"Cannot read image: {file_path}")
+                del reader
+                return None, None
+
+            orig_size = reader.size()
+            needs_preview = True
+            if orig_size.isValid():
+                needs_preview = orig_size.width() > 1920 or orig_size.height() > 1080
+                if needs_preview:
+                    reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.KeepAspectRatio))
+
+            image = reader.read()
+            del reader
+
+            if image.isNull():
+                logger.warning(f"Failed to load image: {file_path}")
+                del image
+                return None, None
+
+            preview_bytes: Optional[bytes] = None
+            if orig_size.isValid():
+                if needs_preview:
+                    preview_bytes = ImagePreviewer._qimage_to_bytes(image, "JPG", quality=85)
+            else:
+                if image.width() > 1920 or image.height() > 1080:
+                    preview_img = image.scaled(1920, 1080, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    preview_bytes = ImagePreviewer._qimage_to_bytes(preview_img, "JPG", quality=85)
+
+            if image.width() > 400 or image.height() > 400:
+                thumb_img = image.scaled(400, 400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            else:
+                thumb_img = image
+            thumb_bytes = ImagePreviewer._qimage_to_bytes(thumb_img, "JPG", quality=80)
+            del image
+            return preview_bytes, thumb_bytes
+        except Exception as e:
+            logger.error(f"Error generating preview/thumbnail for {file_path}: {e}", exc_info=True)
+            return None, None
 
     def _generate_preview(self, image: QImage) -> Optional[bytes]:
         try:
@@ -130,6 +187,10 @@ class ImagePreviewer:
         if data:
             return base64.b64encode(data).decode('utf-8')
         return None
+
+    def get_cached_preview_bytes(self, content_id: int) -> Optional[bytes]:
+        """Return raw cached JPEG preview bytes without base64 encoding."""
+        return self._preview_cache.get(content_id)
 
     def invalidate(self, content_id: int):
         """Invalidate cached image preview for a deleted file."""

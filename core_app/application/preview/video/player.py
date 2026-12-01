@@ -3,6 +3,7 @@ import logging
 import asyncio
 import secrets
 import mimetypes
+import time
 from aiohttp import web
 from typing import TYPE_CHECKING
 
@@ -31,12 +32,21 @@ class VideoStreamer:
     def __init__(self, stream_buffer: 'StreamBuffer', db_handler: 'DatabaseConnection'):
         self.buffer = stream_buffer
         self.db = db_handler
+        self._file_service = None
         self.app = web.Application()
         self.app.router.add_get('/stream/{file_id}', self.handle_stream)
+        self.app.router.add_get('/thumb/{file_id}', self.handle_thumb)
+        self.app.router.add_get('/preview/img/{map_id}', self.handle_preview_image)
+        self.app.router.add_get('/preview/doc/{map_id}', self.handle_preview_document)
         self.runner = None
         self.site = None
         self.port = None
         self.session_token = secrets.token_urlsafe(16)
+        self._file_info_cache: dict[int, tuple[float, object]] = {}
+
+    def attach_file_service(self, file_service) -> None:
+        """Attach FileService so local HTTP routes can serve cached thumbnails, images, and PDFs."""
+        self._file_service = file_service
 
     async def start(self):
         self.runner = web.AppRunner(self.app)
@@ -59,6 +69,31 @@ class VideoStreamer:
         if not self.port:
             return ""
         return f"http://127.0.0.1:{self.port}/stream/{file_id}?token={self.session_token}"
+
+    def get_thumb_url(self, map_id: int) -> str:
+        if not self.port:
+            return ""
+        return f"http://127.0.0.1:{self.port}/thumb/{map_id}?token={self.session_token}"
+
+    def get_image_preview_url(self, map_id: int) -> str:
+        if not self.port:
+            return ""
+        return f"http://127.0.0.1:{self.port}/preview/img/{map_id}?token={self.session_token}"
+
+    def get_doc_preview_url(self, map_id: int, full: bool = False) -> str:
+        if not self.port:
+            return ""
+        flag = 1 if full else 0
+        return f"http://127.0.0.1:{self.port}/preview/doc/{map_id}?full={flag}&token={self.session_token}"
+
+    def get_server_info(self) -> dict:
+        if not self.port:
+            return {"port": None, "token": None, "base_url": ""}
+        return {
+            "port": self.port,
+            "token": self.session_token,
+            "base_url": f"http://127.0.0.1:{self.port}",
+        }
 
     @staticmethod
     def _resolve_mime_type(file_name: str | None) -> str:
@@ -154,7 +189,7 @@ class VideoStreamer:
             while remaining > 0:
                 if request.transport and request.transport.is_closing():
                     break
-                data = await self.buffer.read(content_id, offset, min(remaining, 64 * 1024), file_size, file_hash, category=category)
+                data = await self.buffer.read(content_id, offset, min(remaining, 512 * 1024), file_size, file_hash, category=category)
                 if not data:
                     break
                 await response.write(data)
@@ -170,8 +205,120 @@ class VideoStreamer:
             return web.Response(status=500)
 
     async def _get_file_info(self, map_id: int):
+        cache = getattr(self, '_file_info_cache', None)
+        now = time.monotonic()
+        if isinstance(cache, dict):
+            entry = cache.get(map_id)
+            if entry is not None and (now - entry[0]) < 5.0:
+                return entry[1]
+
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
+        info = await loop.run_in_executor(
             None,
             lambda: FileRepository(self.db).get_active_stream_file_info(map_id),
         )
+        if isinstance(cache, dict) and info is not None:
+            if len(cache) >= 128:
+                oldest_key = min(cache, key=lambda k: cache[k][0])
+                cache.pop(oldest_key, None)
+            cache[map_id] = (now, info)
+        return info
+
+    async def handle_thumb(self, request: web.Request):
+        """Serve raw JPEG thumbnail bytes for map_id over localhost HTTP with long browser cache TTL."""
+        if request.query.get('token') != self.session_token:
+            return web.Response(status=403, text="Forbidden")
+        fs = getattr(self, '_file_service', None)
+        thumb_mgr = getattr(fs, 'thumb_manager', None) if fs else None
+        if not thumb_mgr:
+            return web.Response(status=503, text="Thumbnail service unavailable")
+        try:
+            map_id = int(request.match_info['file_id'])
+            file_info = await self._get_file_info(map_id)
+            if not file_info:
+                return web.Response(status=404, text="Thumbnail not found")
+            raw_bytes = await asyncio.to_thread(thumb_mgr.get_thumbnail_bytes, int(file_info['content_id']))
+            if not raw_bytes:
+                return web.Response(status=404, text="Thumbnail not cached")
+            return web.Response(
+                status=200,
+                body=raw_bytes,
+                headers={
+                    'Content-Type': 'image/jpeg',
+                    'Cache-Control': 'private, max-age=86400',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            )
+        except Exception as e:
+            logger.error(f"HTTP thumbnail error: {e}", exc_info=True)
+            return web.Response(status=500)
+
+    async def handle_preview_image(self, request: web.Request):
+        """Serve raw image preview bytes for map_id directly to WebEngine <img> elements."""
+        if request.query.get('token') != self.session_token:
+            return web.Response(status=403, text="Forbidden")
+        fs = getattr(self, '_file_service', None)
+        preview_svc = getattr(fs, 'preview_service', None) if fs else None
+        if not preview_svc:
+            return web.Response(status=503, text="Preview service unavailable")
+        try:
+            map_id = int(request.match_info['map_id'])
+            img_bytes = await preview_svc.get_preview_bytes(map_id)
+            if not img_bytes:
+                return web.Response(status=404, text="Preview not found")
+            return web.Response(
+                status=200,
+                body=img_bytes,
+                headers={
+                    'Content-Type': 'image/jpeg',
+                    'Cache-Control': 'private, max-age=3600',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            )
+        except Exception as e:
+            logger.error(f"HTTP image preview error: {e}", exc_info=True)
+            return web.Response(status=500)
+
+    async def handle_preview_document(self, request: web.Request):
+        """Serve raw PDF preview/full document bytes with HTTP Range support for PDF.js."""
+        if request.query.get('token') != self.session_token:
+            return web.Response(status=403, text="Forbidden")
+        fs = getattr(self, '_file_service', None)
+        if not fs:
+            return web.Response(status=503, text="Document service unavailable")
+        try:
+            map_id = int(request.match_info['map_id'])
+            full = request.query.get('full') == '1'
+            from core_app.application.preview.document.viewer import DocumentPreviewer
+            pdf_bytes, _is_full, _fname = await DocumentPreviewer.get_preview_bytes(map_id, fs, full=full)
+            total = len(pdf_bytes)
+            range_header = request.headers.get('Range')
+            cors_headers = {
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+                'Cache-Control': 'private, max-age=3600',
+                'Accept-Ranges': 'bytes',
+                'Content-Type': 'application/pdf',
+            }
+            if range_header and total > 0:
+                start_byte, end_byte, invalid = self._parse_range_header(range_header, total)
+                if invalid:
+                    return web.Response(status=416, headers={'Content-Range': f'bytes */{total}', **cors_headers})
+                body = pdf_bytes[start_byte:end_byte + 1]
+                return web.Response(
+                    status=206,
+                    body=body,
+                    headers={
+                        **cors_headers,
+                        'Content-Range': f'bytes {start_byte}-{end_byte}/{total}',
+                        'Content-Length': str(len(body)),
+                    },
+                )
+            return web.Response(
+                status=200,
+                body=pdf_bytes,
+                headers={**cors_headers, 'Content-Length': str(total)},
+            )
+        except Exception as e:
+            logger.error(f"HTTP document preview error: {e}", exc_info=True)
+            return web.Response(status=500)

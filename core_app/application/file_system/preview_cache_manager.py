@@ -67,14 +67,42 @@ class PreviewCacheManager:
         )
         self._lock = threading.Lock()
         self._closed = False
+        self._conn: Optional[sqlite3.Connection] = None
+        self._pending_touches: dict[str, tuple[float, int]] = {}
+        self._last_touch_flush: float = time.monotonic()
         os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
         os.makedirs(self._blob_dir, exist_ok=True)
         self._init_db()
 
     def _get_conn(self) -> sqlite3.Connection:
+        """Open a standalone SQLite connection (used directly by diagnostics/tests)."""
         conn = sqlite3.connect(self._db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        """Return the persistent thread-safe connection (caller must hold self._lock)."""
+        if self._conn is None:
+            conn = sqlite3.connect(self._db_path, timeout=10, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA busy_timeout = 10000")
+            self._conn = conn
+        return self._conn
+
+    def _flush_pending_touches_locked(self, conn: sqlite3.Connection) -> None:
+        """Persist buffered read timestamps and access counts (caller must hold self._lock)."""
+        if not self._pending_touches:
+            return
+        rows = [(ts, delta, key) for key, (ts, delta) in self._pending_touches.items()]
+        conn.executemany(
+            "UPDATE preview_cache SET last_accessed_at = ?, access_count = access_count + ? WHERE cache_key = ?",
+            rows,
+        )
+        self._pending_touches.clear()
+        self._last_touch_flush = time.monotonic()
 
     @staticmethod
     def _safe_unlink(path: str) -> None:
@@ -113,64 +141,88 @@ class PreviewCacheManager:
         except OSError as exc:
             logger.debug("Orphan cache blob cleanup skipped: %s", exc)
 
+    def cleanup_orphan_blobs(self) -> None:
+        """Scan blob directory and delete unindexed or leftover .tmp files asynchronously."""
+        with self._lock:
+            if self._closed:
+                return
+            conn = self._ensure_conn()
+            referenced = {
+                os.path.normpath(self._abs_blob_path(row[0]))
+                for row in conn.execute("SELECT rel_path FROM preview_cache").fetchall()
+            }
+        try:
+            for root, _, filenames in os.walk(self._blob_dir):
+                for fname in filenames:
+                    full_path = os.path.normpath(os.path.join(root, fname))
+                    if fname.endswith(".tmp") or full_path not in referenced:
+                        self._safe_unlink(full_path)
+        except OSError as exc:
+            logger.debug("Orphan cache blob cleanup skipped: %s", exc)
+
     def _init_db(self) -> None:
         with self._lock:
-            conn = self._get_conn()
-            try:
-                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
-                conn.execute("PRAGMA journal_mode = WAL")
+            conn = self._ensure_conn()
+            existing = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='preview_cache'"
+            ).fetchone()
+            if existing is not None:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(preview_cache)").fetchall()
+                }
+                if "cache_key" not in cols or "access_count" not in cols:
+                    conn.execute("DROP TABLE IF EXISTS preview_cache")
+                    shutil.rmtree(self._blob_dir, ignore_errors=True)
+                    os.makedirs(self._blob_dir, exist_ok=True)
 
-                existing = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='preview_cache'"
-                ).fetchone()
-                if existing is not None:
-                    cols = {
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(preview_cache)").fetchall()
-                    }
-                    if "cache_key" not in cols or "access_count" not in cols:
-                        conn.execute("DROP TABLE IF EXISTS preview_cache")
-                        shutil.rmtree(self._blob_dir, ignore_errors=True)
-                        os.makedirs(self._blob_dir, exist_ok=True)
-
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS preview_cache (
-                        cache_key TEXT PRIMARY KEY,
-                        content_id INTEGER NOT NULL,
-                        chunk_index INTEGER NOT NULL DEFAULT -1,
-                        category TEXT NOT NULL,
-                        content_type TEXT NOT NULL,
-                        source_hash_digest TEXT NOT NULL,
-                        rel_path TEXT NOT NULL,
-                        stored_size INTEGER NOT NULL,
-                        orig_size INTEGER NOT NULL,
-                        is_compressed INTEGER NOT NULL DEFAULT 0,
-                        is_encrypted INTEGER NOT NULL DEFAULT 1,
-                        created_at REAL NOT NULL,
-                        last_accessed_at REAL NOT NULL,
-                        access_count INTEGER NOT NULL DEFAULT 0
-                    )
-                """)
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_lru "
-                    "ON preview_cache(category, last_accessed_at ASC, access_count ASC)"
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS preview_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    content_id INTEGER NOT NULL,
+                    chunk_index INTEGER NOT NULL DEFAULT -1,
+                    category TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    source_hash_digest TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    stored_size INTEGER NOT NULL,
+                    orig_size INTEGER NOT NULL,
+                    is_compressed INTEGER NOT NULL DEFAULT 0,
+                    is_encrypted INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    last_accessed_at REAL NOT NULL,
+                    access_count INTEGER NOT NULL DEFAULT 0
                 )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_preview_cache_global_lru "
-                    "ON preview_cache(last_accessed_at ASC, access_count ASC)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_preview_cache_content "
-                    "ON preview_cache(content_id)"
-                )
-                self._cleanup_orphan_blobs(conn)
-                conn.commit()
-            finally:
-                conn.close()
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_lru_v2 "
+                "ON preview_cache(category, last_accessed_at ASC, access_count ASC, created_at ASC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_cache_global_lru_v2 "
+                "ON preview_cache(last_accessed_at ASC, access_count ASC, created_at ASC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_cache_content "
+                "ON preview_cache(content_id)"
+            )
+            conn.commit()
 
     def _delete_row_and_blob(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
         conn.execute("DELETE FROM preview_cache WHERE cache_key = ?", (row["cache_key"],))
         self._safe_unlink(self._abs_blob_path(row["rel_path"]))
+
+    def _delete_rows_and_blobs(self, conn: sqlite3.Connection, rows) -> None:
+        if not rows:
+            return
+        keys = []
+        for row in rows:
+            key = row["cache_key"]
+            keys.append(key)
+            self._pending_touches.pop(key, None)
+            self._safe_unlink(self._abs_blob_path(row["rel_path"]))
+        placeholders = ",".join("?" for _ in keys)
+        conn.execute(f"DELETE FROM preview_cache WHERE cache_key IN ({placeholders})", keys)
 
     def _evict_for_write(
         self,
@@ -192,25 +244,32 @@ class PreviewCacheManager:
             )
             return False
 
-        # Step A: Enforce per-category quota (least-recently-read first)
+        self._flush_pending_touches_locked(conn)
+
+        # Step A: Enforce per-category quota (least-recently-read first in batches)
         cat_total = conn.execute(
             "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache WHERE category = ? AND cache_key != ?",
             (category, exclude_key),
         ).fetchone()[0]
         cat_target = cat_cap - incoming_size
         while cat_total > cat_target:
-            row = conn.execute(
+            rows = conn.execute(
                 """SELECT cache_key, rel_path, stored_size
                    FROM preview_cache
                    WHERE category = ? AND cache_key != ?
                    ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                   LIMIT 1""",
+                   LIMIT 16""",
                 (category, exclude_key),
-            ).fetchone()
-            if not row:
+            ).fetchall()
+            if not rows:
                 break
-            self._delete_row_and_blob(conn, row)
-            cat_total -= row["stored_size"]
+            to_delete = []
+            for row in rows:
+                to_delete.append(row)
+                cat_total -= row["stored_size"]
+                if cat_total <= cat_target:
+                    break
+            self._delete_rows_and_blobs(conn, to_delete)
 
         # Step B: Enforce global total cap across all categories
         global_total = conn.execute(
@@ -219,18 +278,23 @@ class PreviewCacheManager:
         ).fetchone()[0]
         global_target = total_cap - incoming_size
         while global_total > global_target:
-            row = conn.execute(
+            rows = conn.execute(
                 """SELECT cache_key, rel_path, stored_size
                    FROM preview_cache
                    WHERE cache_key != ?
                    ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                   LIMIT 1""",
+                   LIMIT 16""",
                 (exclude_key,),
-            ).fetchone()
-            if not row:
+            ).fetchall()
+            if not rows:
                 break
-            self._delete_row_and_blob(conn, row)
-            global_total -= row["stored_size"]
+            to_delete = []
+            for row in rows:
+                to_delete.append(row)
+                global_total -= row["stored_size"]
+                if global_total <= global_target:
+                    break
+            self._delete_rows_and_blobs(conn, to_delete)
 
         # Step C: Disk free-space guard (fail-open if disk stays below reserve watermark)
         while True:
@@ -240,15 +304,15 @@ class PreviewCacheManager:
                 break
             if free_bytes - incoming_size >= MIN_FREE_DISK_BYTES:
                 break
-            row = conn.execute(
+            rows = conn.execute(
                 """SELECT cache_key, rel_path, stored_size
                    FROM preview_cache
                    WHERE cache_key != ?
                    ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                   LIMIT 1""",
+                   LIMIT 16""",
                 (exclude_key,),
-            ).fetchone()
-            if not row:
+            ).fetchall()
+            if not rows:
                 logger.warning(
                     "Low disk space (%d free bytes < %d reserve); skipping disk cache write for %s",
                     free_bytes,
@@ -256,7 +320,7 @@ class PreviewCacheManager:
                     exclude_key,
                 )
                 return False
-            self._delete_row_and_blob(conn, row)
+            self._delete_rows_and_blobs(conn, rows)
 
         return True
 
@@ -291,19 +355,40 @@ class PreviewCacheManager:
         with self._lock:
             if self._closed:
                 return False
-            conn = self._get_conn()
+            conn = self._ensure_conn()
             try:
                 if not self._evict_for_write(conn, len(stored_payload), category, cache_key):
                     conn.commit()
                     return False
-
                 old_row = conn.execute(
                     "SELECT rel_path FROM preview_cache WHERE cache_key = ?", (cache_key,)
                 ).fetchone()
-                self._write_blob_atomic(abs_path, stored_payload)
+                conn.commit()
+            except (OSError, sqlite3.OperationalError) as exc:
+                logger.warning("Preview disk cache prepare skipped (fail-open) for %s: %s", cache_key, exc)
+                try:
+                    conn.rollback()
+                except sqlite3.Error as rb_exc:
+                    logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                return False
+
+        # Perform blocking disk write outside SQLite lock
+        try:
+            self._write_blob_atomic(abs_path, stored_payload)
+        except OSError as exc:
+            logger.warning("Preview disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
+            self._safe_unlink(abs_path)
+            return False
+
+        with self._lock:
+            if self._closed:
+                self._safe_unlink(abs_path)
+                return False
+            conn = self._ensure_conn()
+            try:
                 if old_row and os.path.normpath(old_row["rel_path"]) != os.path.normpath(rel_path):
                     self._safe_unlink(self._abs_blob_path(old_row["rel_path"]))
-
+                self._pending_touches.pop(cache_key, None)
                 conn.execute(
                     """INSERT OR REPLACE INTO preview_cache
                        (cache_key, content_id, chunk_index, category, content_type,
@@ -328,15 +413,13 @@ class PreviewCacheManager:
                 conn.commit()
                 return True
             except (OSError, sqlite3.OperationalError) as exc:
-                logger.warning("Preview disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
+                logger.warning("Preview disk cache metadata commit failed for %s: %s", cache_key, exc)
                 try:
                     conn.rollback()
                 except sqlite3.Error as rb_exc:
                     logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
                 self._safe_unlink(abs_path)
                 return False
-            finally:
-                conn.close()
 
     def put_chunk(
         self,
@@ -362,13 +445,34 @@ class PreviewCacheManager:
         with self._lock:
             if self._closed:
                 return False
-            conn = self._get_conn()
+            conn = self._ensure_conn()
             try:
                 if not self._evict_for_write(conn, len(encrypted_data), category, cache_key):
                     conn.commit()
                     return False
+                conn.commit()
+            except (OSError, sqlite3.OperationalError) as exc:
+                logger.warning("Chunk disk cache prepare skipped (fail-open) for %s: %s", cache_key, exc)
+                try:
+                    conn.rollback()
+                except sqlite3.Error as rb_exc:
+                    logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                return False
 
-                self._write_blob_atomic(abs_path, encrypted_data)
+        try:
+            self._write_blob_atomic(abs_path, encrypted_data)
+        except OSError as exc:
+            logger.warning("Chunk disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
+            self._safe_unlink(abs_path)
+            return False
+
+        with self._lock:
+            if self._closed:
+                self._safe_unlink(abs_path)
+                return False
+            conn = self._ensure_conn()
+            try:
+                self._pending_touches.pop(cache_key, None)
                 conn.execute(
                     """INSERT OR REPLACE INTO preview_cache
                        (cache_key, content_id, chunk_index, category, content_type,
@@ -392,15 +496,13 @@ class PreviewCacheManager:
                 conn.commit()
                 return True
             except (OSError, sqlite3.OperationalError) as exc:
-                logger.warning("Chunk disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
+                logger.warning("Chunk disk cache metadata commit failed for %s: %s", cache_key, exc)
                 try:
                     conn.rollback()
                 except sqlite3.Error as rb_exc:
                     logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
                 self._safe_unlink(abs_path)
                 return False
-            finally:
-                conn.close()
 
     def get(
         self,
@@ -413,112 +515,134 @@ class PreviewCacheManager:
         with self._lock:
             if self._closed:
                 return None
-            conn = self._get_conn()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM preview_cache WHERE cache_key = ?", (cache_key,)
-                ).fetchone()
-                if not row:
-                    return None
-                if expected_types is not None and row["content_type"] not in expected_types:
-                    return None
-                if expected_hash and row["source_hash_digest"] != _hash_digest(expected_hash):
-                    self._delete_row_and_blob(conn, row)
-                    conn.commit()
-                    return None
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT * FROM preview_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+            if not row:
+                return None
+            if expected_types is not None and row["content_type"] not in expected_types:
+                return None
+            if expected_hash and row["source_hash_digest"] != _hash_digest(expected_hash):
+                self._delete_row_and_blob(conn, row)
+                conn.commit()
+                return None
+            row_dict = dict(row)
+            abs_path = self._abs_blob_path(row_dict["rel_path"])
+            if not os.path.exists(abs_path):
+                self._delete_row_and_blob(conn, row)
+                conn.commit()
+                return None
 
-                abs_path = self._abs_blob_path(row["rel_path"])
-                if not os.path.exists(abs_path):
-                    self._delete_row_and_blob(conn, row)
-                    conn.commit()
-                    return None
-
-                try:
-                    with open(abs_path, "rb") as f:
-                        raw_bytes = f.read()
-                    if expected_hash:
-                        payload = (
-                            crypto_handler.decrypt(raw_bytes, _derive_key(expected_hash))
-                            if row["is_encrypted"]
-                            else raw_bytes
-                        )
-                        data = gzip.decompress(payload) if row["is_compressed"] else payload
-                        decoded = True
-                    else:
-                        data = raw_bytes
-                        decoded = not bool(row["is_encrypted"]) and not bool(row["is_compressed"])
-                except (ValueError, OSError, gzip.BadGzipFile, EOFError) as exc:
-                    logger.warning("Corrupt preview cache blob removed for %s: %s", cache_key, exc)
-                    self._delete_row_and_blob(conn, row)
-                    conn.commit()
-                    return None
-
-                now = time.time()
-                conn.execute(
-                    "UPDATE preview_cache SET last_accessed_at = ?, access_count = access_count + 1 WHERE cache_key = ?",
-                    (now, cache_key),
+        # Read and decrypt outside SQLite lock
+        try:
+            with open(abs_path, "rb") as f:
+                raw_bytes = f.read()
+            if expected_hash:
+                payload = (
+                    crypto_handler.decrypt(raw_bytes, _derive_key(expected_hash))
+                    if row_dict["is_encrypted"]
+                    else raw_bytes
                 )
+                data = gzip.decompress(payload) if row_dict["is_compressed"] else payload
+                decoded = True
+            else:
+                data = raw_bytes
+                decoded = not bool(row_dict["is_encrypted"]) and not bool(row_dict["is_compressed"])
+        except (ValueError, OSError, gzip.BadGzipFile, EOFError) as exc:
+            logger.warning("Corrupt preview cache blob removed for %s: %s", cache_key, exc)
+            with self._lock:
+                if not self._closed:
+                    conn = self._ensure_conn()
+                    cur_row = conn.execute(
+                        "SELECT cache_key, rel_path, source_hash_digest FROM preview_cache WHERE cache_key = ?",
+                        (cache_key,),
+                    ).fetchone()
+                    if cur_row and cur_row["source_hash_digest"] == row_dict["source_hash_digest"]:
+                        self._delete_row_and_blob(conn, cur_row)
+                        conn.commit()
+            return None
+
+        now = time.time()
+        with self._lock:
+            if self._closed:
+                return None
+            prev_delta = self._pending_touches.get(cache_key, (0.0, 0))[1]
+            new_delta = prev_delta + 1
+            self._pending_touches[cache_key] = (now, new_delta)
+            if len(self._pending_touches) >= 32 or (time.monotonic() - self._last_touch_flush) >= 15.0:
+                conn = self._ensure_conn()
+                self._flush_pending_touches_locked(conn)
                 conn.commit()
 
-                result = dict(row)
-                result["last_accessed_at"] = now
-                result["access_count"] = int(row["access_count"]) + 1
-                result["data"] = data
-                result["decoded"] = decoded
-                result["compressed_size"] = row["stored_size"]
-                return result
-            finally:
-                conn.close()
+        row_dict["last_accessed_at"] = now
+        row_dict["access_count"] = int(row_dict["access_count"]) + new_delta
+        row_dict["data"] = data
+        row_dict["decoded"] = decoded
+        row_dict["compressed_size"] = row_dict["stored_size"]
+        return row_dict
 
     def get_chunk(self, content_id: int, chunk_index: int, expected_hash: str) -> Optional[bytes]:
         """Fetch, decrypt, and record read stats for a cached media chunk."""
         if not expected_hash:
             return None
         cache_key = f"chunk:{content_id}:{chunk_index}"
+        expected_digest = _hash_digest(expected_hash)
         with self._lock:
             if self._closed:
                 return None
-            conn = self._get_conn()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM preview_cache WHERE cache_key = ?", (cache_key,)
-                ).fetchone()
-                if not row:
-                    return None
-                if row["source_hash_digest"] != _hash_digest(expected_hash):
-                    self._delete_row_and_blob(conn, row)
-                    conn.commit()
-                    return None
-
-                abs_path = self._abs_blob_path(row["rel_path"])
-                if not os.path.exists(abs_path):
-                    self._delete_row_and_blob(conn, row)
-                    conn.commit()
-                    return None
-
-                try:
-                    with open(abs_path, "rb") as f:
-                        encrypted_bytes = f.read()
-                    plaintext = (
-                        crypto_handler.decrypt(encrypted_bytes, _derive_key(expected_hash))
-                        if row["is_encrypted"]
-                        else encrypted_bytes
-                    )
-                except (ValueError, OSError) as exc:
-                    logger.warning("Corrupt chunk cache blob removed for %s: %s", cache_key, exc)
-                    self._delete_row_and_blob(conn, row)
-                    conn.commit()
-                    return None
-
-                now = time.time()
-                conn.execute(
-                    "UPDATE preview_cache SET last_accessed_at = ?, access_count = access_count + 1 WHERE cache_key = ?",
-                    (now, cache_key),
-                )
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT rel_path, source_hash_digest, is_encrypted FROM preview_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["source_hash_digest"] != expected_digest:
+                self._delete_row_and_blob(conn, {"cache_key": cache_key, "rel_path": row["rel_path"]})
                 conn.commit()
-                return plaintext
-            finally:
-                conn.close()
+                return None
+            rel_path = row["rel_path"]
+            is_encrypted = row["is_encrypted"]
+            abs_path = self._abs_blob_path(rel_path)
+            if not os.path.exists(abs_path):
+                self._delete_row_and_blob(conn, {"cache_key": cache_key, "rel_path": rel_path})
+                conn.commit()
+                return None
+
+        try:
+            with open(abs_path, "rb") as f:
+                encrypted_bytes = f.read()
+            plaintext = (
+                crypto_handler.decrypt(encrypted_bytes, _derive_key(expected_hash))
+                if is_encrypted
+                else encrypted_bytes
+            )
+        except (ValueError, OSError) as exc:
+            logger.warning("Corrupt chunk cache blob removed for %s: %s", cache_key, exc)
+            with self._lock:
+                if not self._closed:
+                    conn = self._ensure_conn()
+                    cur_row = conn.execute(
+                        "SELECT cache_key, rel_path, source_hash_digest FROM preview_cache WHERE cache_key = ?",
+                        (cache_key,),
+                    ).fetchone()
+                    if cur_row and cur_row["source_hash_digest"] == expected_digest:
+                        self._delete_row_and_blob(conn, cur_row)
+                        conn.commit()
+            return None
+
+        now = time.time()
+        with self._lock:
+            if self._closed:
+                return None
+            prev_delta = self._pending_touches.get(cache_key, (0.0, 0))[1]
+            self._pending_touches[cache_key] = (now, prev_delta + 1)
+            if len(self._pending_touches) >= 32 or (time.monotonic() - self._last_touch_flush) >= 15.0:
+                conn = self._ensure_conn()
+                self._flush_pending_touches_locked(conn)
+                conn.commit()
+        return plaintext
 
     def delete(self, content_id: int) -> None:
         """Delete whole-file and chunk cache entries associated with content_id."""
@@ -531,117 +655,121 @@ class PreviewCacheManager:
         with self._lock:
             if self._closed:
                 return
-            conn = self._get_conn()
-            try:
-                deleted = 0
-                for i in range(0, len(content_ids), 900):
-                    batch = content_ids[i:i + 900]
-                    placeholders = ",".join("?" for _ in batch)
-                    rows = conn.execute(
-                        f"SELECT cache_key, rel_path FROM preview_cache WHERE content_id IN ({placeholders})",
-                        batch,
-                    ).fetchall()
-                    for row in rows:
-                        self._safe_unlink(self._abs_blob_path(row["rel_path"]))
-                    cur = conn.execute(
-                        f"DELETE FROM preview_cache WHERE content_id IN ({placeholders})",
-                        batch,
-                    )
-                    deleted += cur.rowcount or 0
-                if deleted > 0:
-                    conn.execute("PRAGMA incremental_vacuum(32)")
-                conn.commit()
-            finally:
-                conn.close()
+            conn = self._ensure_conn()
+            deleted = 0
+            for i in range(0, len(content_ids), 900):
+                batch = content_ids[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT cache_key, rel_path FROM preview_cache WHERE content_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    self._pending_touches.pop(row["cache_key"], None)
+                    self._safe_unlink(self._abs_blob_path(row["rel_path"]))
+                cur = conn.execute(
+                    f"DELETE FROM preview_cache WHERE content_id IN ({placeholders})",
+                    batch,
+                )
+                deleted += cur.rowcount or 0
+            if deleted > 0:
+                conn.execute("PRAGMA incremental_vacuum(32)")
+            conn.commit()
 
     def get_total_size(self, category: Optional[str] = None) -> int:
         with self._lock:
             if self._closed:
                 return 0
-            conn = self._get_conn()
-            try:
-                if category:
-                    cur = conn.execute(
-                        "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache WHERE category = ?",
-                        (category,),
-                    )
-                else:
-                    cur = conn.execute("SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache")
-                return cur.fetchone()[0]
-            finally:
-                conn.close()
+            conn = self._ensure_conn()
+            if category:
+                cur = conn.execute(
+                    "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache WHERE category = ?",
+                    (category,),
+                )
+            else:
+                cur = conn.execute("SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache")
+            return cur.fetchone()[0]
 
     def clear_all(self) -> dict[str, int]:
         """Remove all cached preview entries and encrypted blobs from disk and database."""
         with self._lock:
             if self._closed:
                 return {"cleared_entries": 0, "freed_bytes": 0}
-            conn = self._get_conn()
-            try:
-                rows = conn.execute(
-                    "SELECT cache_key, rel_path, stored_size FROM preview_cache"
-                ).fetchall()
-                cleared_entries = len(rows)
-                freed_bytes = sum(int(row["stored_size"] or 0) for row in rows)
-                for row in rows:
-                    self._delete_row_and_blob(conn, row)
-                self._cleanup_orphan_blobs(conn)
-                if cleared_entries > 0:
-                    conn.execute("PRAGMA incremental_vacuum(64)")
-                conn.commit()
-                return {"cleared_entries": cleared_entries, "freed_bytes": freed_bytes}
-            finally:
-                conn.close()
+            conn = self._ensure_conn()
+            self._pending_touches.clear()
+            rows = conn.execute(
+                "SELECT cache_key, rel_path, stored_size FROM preview_cache"
+            ).fetchall()
+            cleared_entries = len(rows)
+            freed_bytes = sum(int(row["stored_size"] or 0) for row in rows)
+            for row in rows:
+                self._delete_row_and_blob(conn, row)
+            self._cleanup_orphan_blobs(conn)
+            if cleared_entries > 0:
+                conn.execute("PRAGMA incremental_vacuum(64)")
+            conn.commit()
+            return {"cleared_entries": cleared_entries, "freed_bytes": freed_bytes}
 
     def get_read_stats(self, cache_key: str) -> Optional[dict]:
         """Return read tracking metadata for a cache key."""
         with self._lock:
             if self._closed:
                 return None
-            conn = self._get_conn()
-            try:
-                row = conn.execute(
-                    "SELECT cache_key, category, stored_size, created_at, last_accessed_at, access_count "
-                    "FROM preview_cache WHERE cache_key = ?",
-                    (cache_key,),
-                ).fetchone()
-                return dict(row) if row else None
-            finally:
-                conn.close()
+            conn = self._ensure_conn()
+            self._flush_pending_touches_locked(conn)
+            conn.commit()
+            row = conn.execute(
+                "SELECT cache_key, category, stored_size, created_at, last_accessed_at, access_count "
+                "FROM preview_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def evict(self, incoming_size: int) -> None:
         """Evict least-recently-read entries until total + incoming <= global cap."""
         with self._lock:
             if self._closed:
                 return
-            conn = self._get_conn()
-            try:
-                total_cap = min(MAX_TOTAL_CACHE_SIZE, MAX_CACHE_SIZE)
-                total = conn.execute("SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache").fetchone()[0]
-                target = total_cap - incoming_size
-                evicted = 0
-                while total > target:
-                    row = conn.execute(
-                        """SELECT cache_key, rel_path, stored_size
-                           FROM preview_cache
-                           ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                           LIMIT 1"""
-                    ).fetchone()
-                    if not row:
-                        break
-                    self._delete_row_and_blob(conn, row)
+            conn = self._ensure_conn()
+            self._flush_pending_touches_locked(conn)
+            total_cap = min(MAX_TOTAL_CACHE_SIZE, MAX_CACHE_SIZE)
+            total = conn.execute("SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache").fetchone()[0]
+            target = total_cap - incoming_size
+            evicted = 0
+            while total > target:
+                rows = conn.execute(
+                    """SELECT cache_key, rel_path, stored_size
+                       FROM preview_cache
+                       ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
+                       LIMIT 16"""
+                ).fetchall()
+                if not rows:
+                    break
+                to_delete = []
+                for row in rows:
+                    to_delete.append(row)
                     total -= row["stored_size"]
                     evicted += 1
-                if evicted > 0:
-                    conn.execute("PRAGMA incremental_vacuum(32)")
-                conn.commit()
-            finally:
-                conn.close()
+                    if total <= target:
+                        break
+                self._delete_rows_and_blobs(conn, to_delete)
+            if evicted > 0:
+                conn.execute("PRAGMA incremental_vacuum(32)")
+            conn.commit()
 
     def close(self) -> None:
-        """Mark cache manager closed under lock so logout cleanup does not race active writes."""
+        """Flush buffered read stats and close the SQLite connection safely under lock."""
         with self._lock:
             self._closed = True
+            if self._conn is not None:
+                try:
+                    self._flush_pending_touches_locked(self._conn)
+                    self._conn.commit()
+                    self._conn.close()
+                except sqlite3.Error as exc:
+                    logger.debug("Error closing preview cache connection: %s", exc)
+                finally:
+                    self._conn = None
 
     def reopen(self) -> None:
         """Re-initialize cache directory and SQLite schema if previously closed (e.g. re-login)."""

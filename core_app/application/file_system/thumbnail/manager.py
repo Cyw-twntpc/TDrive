@@ -4,6 +4,7 @@ import base64
 import os
 import shutil
 import threading
+import time
 from typing import Dict, Optional
 
 from core_app.core.settings_manager import SettingsManager
@@ -39,7 +40,14 @@ class ThumbnailManager:
         self._lock = threading.RLock()
         self._db_handler = DatabaseConnection()
         self.conn = None
+        self._cached_total_bytes: int = 0
+        self._pending_access_updates: Dict[int, float] = {}
+        self._last_access_flush: float = time.monotonic()
         self._init_local_db()
+
+    @staticmethod
+    def _now_julianday() -> float:
+        return (time.time() / 86400.0) + 2440587.5
 
     def _init_local_db(self):
         with self._lock:
@@ -47,6 +55,8 @@ class ThumbnailManager:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
             self.conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
             self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA busy_timeout=10000")
             self.conn.execute('''
                 CREATE TABLE IF NOT EXISTS local_thumbs (
                     file_id INTEGER PRIMARY KEY,
@@ -61,32 +71,78 @@ class ThumbnailManager:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_local_thumbs_last_accessed ON local_thumbs(last_accessed_at)"
             )
+            self._cached_total_bytes = int(
+                self.conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
+            )
+            self._pending_access_updates.clear()
+            self._last_access_flush = time.monotonic()
             self.conn.commit()
+
+    def _flush_access_updates_locked(self, commit: bool = False) -> None:
+        """Persist debounced thumbnail access timestamps into SQLite (caller holds _lock)."""
+        if not self.conn or not self._pending_access_updates:
+            return
+        updates = [(ts, fid) for fid, ts in self._pending_access_updates.items()]
+        self.conn.executemany(
+            "UPDATE local_thumbs SET last_accessed_at = ? WHERE file_id = ?",
+            updates,
+        )
+        self._pending_access_updates.clear()
+        self._last_access_flush = time.monotonic()
+        if commit:
+            self.conn.commit()
+
+    def _sum_existing_bytes_locked(self, file_ids: list) -> int:
+        if not self.conn or not file_ids:
+            return 0
+        existing = 0
+        for i in range(0, len(file_ids), 900):
+            batch = file_ids[i:i + 900]
+            placeholders = ",".join("?" for _ in batch)
+            existing += int(
+                self.conn.execute(
+                    f"SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs WHERE file_id IN ({placeholders})",
+                    batch,
+                ).fetchone()[0]
+            )
+        return existing
 
     def _evict_if_needed_locked(self) -> None:
         """Evict least-recently-used thumbnails when total BLOB size exceeds max_cache_bytes."""
         if not self.conn or self._max_cache_bytes <= 0:
             return
-        total = self.conn.execute(
-            "SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs"
-        ).fetchone()[0]
+        self._flush_access_updates_locked()
+        if self._cached_total_bytes <= self._max_cache_bytes:
+            return
         evicted = 0
-        while total > self._max_cache_bytes:
-            row = self.conn.execute(
-                "SELECT file_id, COALESCE(LENGTH(thumb_data), 0) FROM local_thumbs ORDER BY last_accessed_at ASC LIMIT 1"
-            ).fetchone()
-            if not row:
+        while self._cached_total_bytes > self._max_cache_bytes:
+            rows = self.conn.execute(
+                "SELECT file_id, COALESCE(LENGTH(thumb_data), 0) FROM local_thumbs ORDER BY last_accessed_at ASC LIMIT 50"
+            ).fetchall()
+            if not rows:
+                self._cached_total_bytes = 0
                 break
-            self.conn.execute("DELETE FROM local_thumbs WHERE file_id = ?", (row[0],))
-            total -= row[1]
-            evicted += 1
+            to_delete = []
+            for fid, size in rows:
+                to_delete.append(fid)
+                self._cached_total_bytes = max(0, self._cached_total_bytes - int(size))
+                evicted += 1
+                if self._cached_total_bytes <= self._max_cache_bytes:
+                    break
+            placeholders = ",".join("?" for _ in to_delete)
+            self.conn.execute(f"DELETE FROM local_thumbs WHERE file_id IN ({placeholders})", to_delete)
         if evicted > 0:
             self.conn.execute("PRAGMA incremental_vacuum(32)")
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError as e:
+                logger.debug("Thumbnail WAL checkpoint skipped during eviction: %s", e)
 
     def _ensure_disk_space_locked(self, incoming_bytes: int) -> bool:
         """Ensure sufficient free disk space remains after caching thumbnails; fail-open if low."""
         if not self.conn:
             return False
+        self._flush_access_updates_locked()
         cache_dir = os.path.dirname(os.path.abspath(self.db_path))
         evicted = 0
         while True:
@@ -97,19 +153,27 @@ class ThumbnailManager:
             if free_bytes - incoming_bytes >= MIN_FREE_DISK_BYTES:
                 if evicted > 0:
                     self.conn.execute("PRAGMA incremental_vacuum(32)")
+                    try:
+                        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.OperationalError as e:
+                        logger.debug("Thumbnail WAL checkpoint skipped after disk cleanup: %s", e)
                 return True
-            row = self.conn.execute(
-                "SELECT file_id FROM local_thumbs ORDER BY last_accessed_at ASC LIMIT 1"
-            ).fetchone()
-            if not row:
+            rows = self.conn.execute(
+                "SELECT file_id, COALESCE(LENGTH(thumb_data), 0) FROM local_thumbs ORDER BY last_accessed_at ASC LIMIT 50"
+            ).fetchall()
+            if not rows:
                 logger.warning(
                     "Low disk space (%d free bytes < %d reserve); skipping thumbnail cache write",
                     free_bytes,
                     MIN_FREE_DISK_BYTES,
                 )
                 return False
-            self.conn.execute("DELETE FROM local_thumbs WHERE file_id = ?", (row[0],))
-            evicted += 1
+            del_ids = [r[0] for r in rows]
+            reclaimed = sum(int(r[1]) for r in rows)
+            placeholders = ",".join("?" for _ in del_ids)
+            self.conn.execute(f"DELETE FROM local_thumbs WHERE file_id IN ({placeholders})", del_ids)
+            self._cached_total_bytes = max(0, self._cached_total_bytes - reclaimed)
+            evicted += len(del_ids)
 
     # --- Cloud Package Import / Export ---
 
@@ -131,10 +195,16 @@ class ThumbnailManager:
                     self.conn.commit()
                     return
 
+                old_bytes = self._sum_existing_bytes_locked([r[0] for r in rows])
+                now_jd = self._now_julianday()
+                rows_with_ts = [(fid, blob, now_jd) for fid, blob in rows]
                 self.conn.executemany(
-                    "INSERT OR REPLACE INTO local_thumbs (file_id, thumb_data, last_accessed_at) VALUES (?, ?, julianday('now'))",
-                    rows,
+                    "INSERT OR REPLACE INTO local_thumbs (file_id, thumb_data, last_accessed_at) VALUES (?, ?, ?)",
+                    rows_with_ts,
                 )
+                for fid, _ in rows:
+                    self._pending_access_updates.pop(fid, None)
+                self._cached_total_bytes = max(0, self._cached_total_bytes - old_bytes + incoming_bytes)
                 self._evict_if_needed_locked()
                 self.conn.commit()
                 logger.info(f"Imported {len(rows)} thumbnails into local cache.")
@@ -197,25 +267,74 @@ class ThumbnailManager:
                 if not self._ensure_disk_space_locked(incoming_bytes):
                     self.conn.commit()
                     return
-                data_to_insert = [(fid, blob) for fid, blob in new_thumbnails.items()]
+                fids = list(new_thumbnails.keys())
+                old_bytes = self._sum_existing_bytes_locked(fids)
+                now_jd = self._now_julianday()
+                data_to_insert = [(fid, blob, now_jd) for fid, blob in new_thumbnails.items()]
                 self.conn.executemany(
-                    "INSERT OR REPLACE INTO local_thumbs (file_id, thumb_data, last_accessed_at) VALUES (?, ?, julianday('now'))",
+                    "INSERT OR REPLACE INTO local_thumbs (file_id, thumb_data, last_accessed_at) VALUES (?, ?, ?)",
                     data_to_insert,
                 )
+                for fid in fids:
+                    self._pending_access_updates.pop(fid, None)
+                self._cached_total_bytes = max(0, self._cached_total_bytes - old_bytes + incoming_bytes)
                 self._evict_if_needed_locked()
                 self.conn.commit()
             except Exception as e:
                 logger.error(f"Error saving local thumbs: {e}")
 
+    def get_existing_file_ids(self, file_ids: list) -> set[int]:
+        """Return subset of file_ids whose thumbnails are present in local SQLite cache."""
+        if not file_ids:
+            return set()
+        with self._lock:
+            if not self.conn:
+                return set()
+            try:
+                found: set[int] = set()
+                cur = self.conn.cursor()
+                for i in range(0, len(file_ids), 900):
+                    batch = file_ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur.execute(
+                        f"SELECT file_id FROM local_thumbs WHERE file_id IN ({placeholders}) AND thumb_data IS NOT NULL",
+                        batch,
+                    )
+                    for row in cur.fetchall():
+                        found.add(int(row[0]))
+                return found
+            except Exception as e:
+                logger.error(f"Error checking existing thumbnail IDs: {e}")
+                return set()
+
+    def get_thumbnail_bytes(self, file_id: int) -> Optional[bytes]:
+        """Return raw JPEG thumbnail bytes for a single file_id without base64 encoding."""
+        with self._lock:
+            if not self.conn:
+                return None
+            try:
+                row = self.conn.execute(
+                    "SELECT thumb_data FROM local_thumbs WHERE file_id = ?", (file_id,)
+                ).fetchone()
+                if not row or not row[0]:
+                    return None
+                self._pending_access_updates[file_id] = self._now_julianday()
+                if len(self._pending_access_updates) >= 50 or (time.monotonic() - self._last_access_flush) >= 30.0:
+                    self._flush_access_updates_locked(commit=True)
+                return bytes(row[0])
+            except Exception as e:
+                logger.error(f"Error reading raw local thumb {file_id}: {e}")
+                return None
+
     def get_thumbnails(self, file_ids: list) -> Dict[str, str]:
         """Gets base64 thumbnails for the given file_ids from the local cache."""
         if not file_ids:
             return {}
+        raw_blobs: list[tuple[int, bytes]] = []
         with self._lock:
             if not self.conn:
                 return {}
             try:
-                result = {}
                 hit_ids = []
                 cursor = self.conn.cursor()
                 for i in range(0, len(file_ids), 900):
@@ -226,21 +345,22 @@ class ThumbnailManager:
                     )
                     for fid, blob in cursor.fetchall():
                         if blob:
-                            result[str(fid)] = base64.b64encode(blob).decode('utf-8')
+                            raw_blobs.append((fid, blob))
                             hit_ids.append(fid)
                 if hit_ids:
-                    for i in range(0, len(hit_ids), 900):
-                        batch = hit_ids[i:i + 900]
-                        placeholders = ",".join("?" for _ in batch)
-                        self.conn.execute(
-                            f"UPDATE local_thumbs SET last_accessed_at = julianday('now') WHERE file_id IN ({placeholders})",
-                            batch,
-                        )
-                    self.conn.commit()
-                return result
+                    now_jd = self._now_julianday()
+                    for fid in hit_ids:
+                        self._pending_access_updates[fid] = now_jd
+                    if len(self._pending_access_updates) >= 50 or (time.monotonic() - self._last_access_flush) >= 30.0:
+                        self._flush_access_updates_locked(commit=True)
             except Exception as e:
                 logger.error(f"Error reading local thumbs: {e}")
                 return {}
+
+        return {
+            str(fid): base64.b64encode(blob).decode('utf-8')
+            for fid, blob in raw_blobs
+        }
 
     def delete_thumbnails(self, file_ids: list[int]):
         """Delete thumbnails for permanently deleted files from local cache."""
@@ -250,15 +370,19 @@ class ThumbnailManager:
             if not self.conn:
                 return
             try:
+                deleted_bytes = self._sum_existing_bytes_locked(list(file_ids))
                 deleted = 0
                 for i in range(0, len(file_ids), 900):
                     batch = file_ids[i:i + 900]
+                    for fid in batch:
+                        self._pending_access_updates.pop(fid, None)
                     placeholders = ",".join("?" for _ in batch)
                     cur = self.conn.execute(
                         f"DELETE FROM local_thumbs WHERE file_id IN ({placeholders})", batch
                     )
                     deleted += cur.rowcount or 0
                 if deleted > 0:
+                    self._cached_total_bytes = max(0, self._cached_total_bytes - deleted_bytes)
                     self.conn.execute("PRAGMA incremental_vacuum(32)")
                 self.conn.commit()
             except Exception as e:
@@ -268,10 +392,10 @@ class ThumbnailManager:
 
     def get_folder_thumbnails(self, folder_id: int) -> Dict[str, str]:
         try:
-            conn = self._db_handler._get_conn()
-            cur = conn.cursor()
-            cur.execute("SELECT file_id FROM file_folder_map WHERE folder_id = ?", (folder_id,))
-            file_ids = [row['file_id'] for row in cur.fetchall()]
+            with self._db_handler.locked_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT file_id FROM file_folder_map WHERE folder_id = ?", (folder_id,))
+                file_ids = [row['file_id'] for row in cur.fetchall()]
             return self.get_thumbnails(file_ids)
         except Exception as e:
             logger.error(f"Fallback get_folder_thumbnails failed: {e}")
@@ -289,14 +413,14 @@ class ThumbnailManager:
 
     def get_serialized_db(self, folder_id: int) -> Optional[bytes]:
         try:
-            conn = self._db_handler._get_conn()
-            cur = conn.cursor()
-            cur.execute('''
-                SELECT file_id FROM file_folder_map WHERE folder_id = ?
-                UNION
-                SELECT id as file_id FROM files WHERE thumb_src_folder_id = ?
-            ''', (folder_id, folder_id))
-            file_ids = [row['file_id'] for row in cur.fetchall()]
+            with self._db_handler.locked_connection() as conn:
+                cur = conn.cursor()
+                cur.execute('''
+                    SELECT file_id FROM file_folder_map WHERE folder_id = ?
+                    UNION
+                    SELECT id as file_id FROM files WHERE thumb_src_folder_id = ?
+                ''', (folder_id, folder_id))
+                file_ids = [row['file_id'] for row in cur.fetchall()]
             return self.build_package_bytes(file_ids)
         except Exception as e:
             logger.error(f"Fallback get_serialized_db failed: {e}")
@@ -307,6 +431,7 @@ class ThumbnailManager:
         with self._lock:
             try:
                 if hasattr(self, 'conn') and self.conn:
+                    self._flush_access_updates_locked(commit=True)
                     self.conn.close()
                     self.conn = None
             except Exception as e:

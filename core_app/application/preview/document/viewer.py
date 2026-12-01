@@ -1,6 +1,9 @@
-import os
-import logging
 import asyncio
+import logging
+import os
+import shutil
+import threading
+from pathlib import Path
 
 from core_app.core import crypto_handler
 from core_app.core import utils
@@ -11,9 +14,10 @@ from core_app.infrastructure.telegram.telegram_comms import download_data_as_byt
 logger = logging.getLogger(__name__)
 
 EXTENSIONS = {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp'}
+_SOFFICE_SEM = threading.Semaphore(2)
 
 
-def generate_pdf_preview(file_path: str, ext: str) -> tuple:
+def generate_pdf_preview(file_path: str, ext: str, include_source_hash: bool = True) -> tuple:
     """Generate 10-page PDF preview + thumbnail from a document file.
     Returns (preview_pdf_bytes, thumbnail_jpg_bytes, source_hash).
     If file size < 8MB, preview_pdf_bytes will be None to signal bypass."""
@@ -36,7 +40,7 @@ def generate_pdf_preview(file_path: str, ext: str) -> tuple:
         pix = page.get_pixmap(matrix=mat)
         thumb_bytes = pix.tobytes('jpeg')
         
-        source_hash = crypto_handler.hash_data(file_path)
+        source_hash = crypto_handler.hash_data(file_path) if include_source_hash else ""
 
         return preview_bytes, thumb_bytes, source_hash
     finally:
@@ -46,32 +50,67 @@ def generate_pdf_preview(file_path: str, ext: str) -> tuple:
 
 class DocumentPreviewer:
     @staticmethod
-    def _decode_cache(cached_or_bytes):
-        import base64
+    def _extract_cached_bytes(cached_or_bytes) -> bytes:
         import gzip
         if isinstance(cached_or_bytes, dict):
             raw = cached_or_bytes["data"]
             if not cached_or_bytes.get("decoded") and cached_or_bytes.get("is_compressed", True):
                 raw = gzip.decompress(raw)
-            return base64.b64encode(raw).decode("utf-8")
-        return base64.b64encode(gzip.decompress(cached_or_bytes)).decode("utf-8")
+            return raw
+        return gzip.decompress(cached_or_bytes)
+
+    @staticmethod
+    async def get_preview_bytes(map_id: int, file_service, full: bool = False) -> tuple[bytes, bool, str]:
+        """Resolve raw PDF bytes (preview or full) without base64 encoding."""
+        file_info = await file_service._get_file_info(map_id)
+        allowed = ('document_full',) if full else ('document_preview', 'document_full')
+        cached = await asyncio.to_thread(
+            DocumentPreviewer._read_cache,
+            file_service,
+            file_info['content_id'],
+            file_info['file_hash'],
+            allowed,
+        )
+        if cached:
+            raw_pdf = await asyncio.to_thread(DocumentPreviewer._extract_cached_bytes, cached)
+            return raw_pdf, (cached['content_type'] == 'document_full'), file_info['name']
+
+        res = await (DocumentPreviewer.load_full(map_id, file_service, _skip_cache_check=True) if full else DocumentPreviewer.get_preview(map_id, file_service))
+        cached_after = await asyncio.to_thread(
+            DocumentPreviewer._read_cache,
+            file_service,
+            file_info['content_id'],
+            file_info['file_hash'],
+            allowed,
+        )
+        if cached_after:
+            raw_pdf = await asyncio.to_thread(DocumentPreviewer._extract_cached_bytes, cached_after)
+            return raw_pdf, bool(res.get('is_full', full)), file_info['name']
+        import base64
+        return base64.b64decode(res['base64_data']), bool(res.get('is_full', full)), res.get('file_name', file_info['name'])
+
+    @staticmethod
+    def _decode_cache(cached_or_bytes):
+        import base64
+        return base64.b64encode(DocumentPreviewer._extract_cached_bytes(cached_or_bytes)).decode("utf-8")
 
     @staticmethod
     def _process_pdf_preview(original_bytes: bytes, ext: str):
         import tempfile
-        import os
         fd, tmp_path = tempfile.mkstemp(suffix=ext)
         with os.fdopen(fd, 'wb') as f:
             f.write(original_bytes)
         try:
-            return generate_pdf_preview(tmp_path, ext)
+            try:
+                return generate_pdf_preview(tmp_path, ext, include_source_hash=False)
+            except TypeError:
+                return generate_pdf_preview(tmp_path, ext)
         finally:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
     @staticmethod
     def _process_full_document(original_bytes: bytes, ext: str):
-        import os
         import tempfile
         import subprocess
         from core_app.core.utils import ensure_extracted
@@ -79,26 +118,26 @@ class DocumentPreviewer:
         fd, tmp_path = tempfile.mkstemp(suffix=ext)
         with os.fdopen(fd, 'wb') as f:
             f.write(original_bytes)
+        profile_dir = tempfile.mkdtemp(prefix="tdrive_lo_")
+        pdf_path = None
         try:
-            import fitz
             soffice = ensure_extracted('LibreOffice')
             soffice_exe = os.path.join(soffice, 'App', 'libreoffice', 'program', 'soffice.exe')
             outdir = os.path.dirname(tmp_path)
-            subprocess.run(
-                [soffice_exe, '--headless', '--convert-to', 'pdf',
-                 '--outdir', outdir, tmp_path],
-                check=True
-            )
+            user_install_arg = f"-env:UserInstallation={Path(profile_dir).as_uri()}"
+            with _SOFFICE_SEM:
+                subprocess.run(
+                    [soffice_exe, user_install_arg, '--headless', '--convert-to', 'pdf',
+                     '--outdir', outdir, tmp_path],
+                    check=True
+                )
             base_name = os.path.splitext(os.path.basename(tmp_path))[0]
             pdf_path = os.path.join(outdir, f"{base_name}.pdf")
-            doc = fitz.open(pdf_path)
-            try:
-                full_bytes = doc.tobytes()
-            finally:
-                doc.close()
-            return full_bytes
+            with open(pdf_path, 'rb') as f:
+                return f.read()
         finally:
-            if 'pdf_path' in locals() and os.path.exists(pdf_path):
+            shutil.rmtree(profile_dir, ignore_errors=True)
+            if pdf_path and os.path.exists(pdf_path):
                 os.unlink(pdf_path)
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -184,34 +223,46 @@ class DocumentPreviewer:
                     logger.error(f"DocumentPreviewer.get_preview: downloaded file is empty for map_id={map_id}")
                     raise ValueError("Downloaded file is empty or missing.")
                 ext = os.path.splitext(file_info['name'])[1]
-                pdf_bytes, thumb_bytes, source_hash = await asyncio.to_thread(DocumentPreviewer._process_pdf_preview, original_bytes, ext)
+                pdf_bytes, thumb_bytes, _source_hash = await asyncio.to_thread(DocumentPreviewer._process_pdf_preview, original_bytes, ext)
 
-                # Upload generated preview to Telegram for future use
-                preview_hash = await asyncio.to_thread(crypto_handler.hash_bytes, pdf_bytes)
-                upload_group_index, active_gid = utils.get_upload_target(
-                    file_service.shared_state, file_service.shared_state.group_id
-                )
-                logger.debug(f"DocumentPreviewer.get_preview: uploading generated preview to active group {upload_group_index}")
-                preview_upload_info = await upload_data_as_file(
-                    client, active_gid,
-                    pdf_bytes, preview_hash
-                )
-                if preview_upload_info:
-                    raw_preview_msg_id = preview_upload_info[0][1]
-                    preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
-                    logger.debug(f"DocumentPreviewer.get_preview: encoded preview_msg_id -> global_id={preview_msg_id}")
-                    content_id = file_info['content_id']
-                    def _update_preview():
-                        db = DatabaseConnection()
-                        FileRepository(db).update_file_preview_info(content_id, preview_msg_id, preview_hash)
-                    await asyncio.to_thread(_update_preview)
+                async def _persist_generated_assets() -> None:
+                    try:
+                        if pdf_bytes:
+                            preview_hash = await asyncio.to_thread(crypto_handler.hash_bytes, pdf_bytes)
+                            upload_group_index, active_gid = utils.get_upload_target(
+                                file_service.shared_state, file_service.shared_state.group_id
+                            )
+                            logger.debug(
+                                f"DocumentPreviewer.get_preview: uploading generated preview to active group {upload_group_index}"
+                            )
+                            preview_upload_info = await upload_data_as_file(
+                                client, active_gid, pdf_bytes, preview_hash
+                            )
+                            if preview_upload_info:
+                                raw_preview_msg_id = preview_upload_info[0][1]
+                                preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
+                                logger.debug(
+                                    f"DocumentPreviewer.get_preview: encoded preview_msg_id -> global_id={preview_msg_id}"
+                                )
+                                content_id = file_info['content_id']
+                                def _update_preview():
+                                    db = DatabaseConnection()
+                                    FileRepository(db).update_file_preview_info(content_id, preview_msg_id, preview_hash)
+                                await asyncio.to_thread(_update_preview)
 
-                # Save thumbnail locally
-                if thumb_bytes and hasattr(file_service, 'thumb_manager') and file_service.thumb_manager:
-                    await asyncio.to_thread(
-                        file_service.thumb_manager.save_thumbnails,
-                        {file_info['content_id']: thumb_bytes}
-                    )
+                        if thumb_bytes and hasattr(file_service, 'thumb_manager') and file_service.thumb_manager:
+                            await asyncio.to_thread(
+                                file_service.thumb_manager.save_thumbnails,
+                                {file_info['content_id']: thumb_bytes}
+                            )
+                    except Exception as bg_exc:
+                        logger.warning(f"Background preview asset upload failed for map_id={map_id}: {bg_exc}", exc_info=True)
+
+                shared_state = getattr(file_service, 'shared_state', None)
+                if shared_state is not None and callable(getattr(type(shared_state), 'create_background_task', None)):
+                    shared_state.create_background_task(_persist_generated_assets())
+                else:
+                    await _persist_generated_assets()
 
             if getattr(file_service, 'preview_cache', None):
                 logger.debug(f"DocumentPreviewer.get_preview: saving to cache for content_id={file_info['content_id']}")

@@ -8,15 +8,29 @@ from core_app.core.utils import ensure_extracted
 
 logger = logging.getLogger(__name__)
 
-vlc_path = ensure_extracted('vlc')
-os.environ['PYTHON_VLC_MODULE_PATH'] = vlc_path
-if hasattr(os, 'add_dll_directory'):
-    try:
-        os.add_dll_directory(vlc_path)
-    except Exception as e:
-        logger.debug("Failed to register VLC DLL directory %s: %s", vlc_path, e)
+_vlc_load_lock = threading.Lock()
+_vlc_module = None
 
-import vlc
+
+def _load_vlc_module():
+    """Lazily extract bundled VLC binaries (once) and import python-vlc."""
+    global _vlc_module
+    if _vlc_module is not None:
+        return _vlc_module
+    with _vlc_load_lock:
+        if _vlc_module is not None:
+            return _vlc_module
+        vlc_path = ensure_extracted('vlc')
+        os.environ['PYTHON_VLC_MODULE_PATH'] = vlc_path
+        if hasattr(os, 'add_dll_directory'):
+            try:
+                os.add_dll_directory(vlc_path)
+            except Exception as e:
+                logger.debug("Failed to register VLC DLL directory %s: %s", vlc_path, e)
+        import vlc as imported_vlc
+        _vlc_module = imported_vlc
+        return _vlc_module
+
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                                QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
                                QStyle, QStyleOptionSlider)
@@ -372,8 +386,9 @@ class VideoPlayerWidget(QWidget):
 
     def _init_vlc_player(self, stream_url: str) -> None:
         """Bind libVLC instance to the native window surface and start playback."""
+        vlc = _load_vlc_module()
         if not hasattr(self, 'instance') or self.instance is None:
-            self.instance = vlc.Instance('--no-xlib', '--network-caching=5000', '--quiet')
+            self.instance = vlc.Instance('--no-xlib', '--network-caching=1500', '--quiet')
             self.player = self.instance.media_player_new()
 
         self.player.video_set_mouse_input(False)
@@ -602,6 +617,7 @@ class VideoPlayerWidget(QWidget):
         # If stuck for > 2 ticks (400ms) and playing, it's buffering!
         is_stuck = self.is_playing and self.stuck_ticks > 2
         
+        vlc = _load_vlc_module()
         if getattr(self, 'is_seeking', False):
             self.seek_wait_ticks = getattr(self, 'seek_wait_ticks', 0) + 1
             # Must wait at least 400ms (2 ticks), must not be stuck, must be Playing, and time must actually advance

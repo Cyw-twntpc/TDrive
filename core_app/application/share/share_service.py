@@ -54,6 +54,7 @@ class ShareService:
         self._refresh_callback: Optional[Callable[[List[int]], None]] = None
         # Short-lived cache of decrypted package_dict keyed by canonical share link so preview -> confirm avoids double download
         self._preview_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._sharer_profile_cache: Optional[Tuple[int, float, Dict[str, Optional[str]]]] = None
         self._active_op_count: int = 0
 
     def has_active_operations(self) -> bool:
@@ -62,6 +63,7 @@ class ShareService:
 
     _PREVIEW_CACHE_TTL_SEC = 300.0
     _PREVIEW_CACHE_MAX_ITEMS = 5
+    _PROFILE_CACHE_TTL_SEC = 600.0
 
     @staticmethod
     def _format_preview_size(size_bytes: float) -> str:
@@ -145,6 +147,11 @@ class ShareService:
 
     async def _fetch_sharer_profile(self, client) -> Dict[str, Optional[str]]:
         """Retrieve the current Telegram user's display name and compressed 64x64 JPEG avatar."""
+        now_mono = time.monotonic()
+        cached = self._sharer_profile_cache
+        if cached and cached[0] == id(client) and (now_mono - cached[1]) < self._PROFILE_CACHE_TTL_SEC:
+            return dict(cached[2])
+
         name = "TDrive User"
         avatar_b64 = None
         try:
@@ -162,7 +169,9 @@ class ShareService:
         except Exception as exc:
             logger.debug(f"Sharer avatar unavailable or skipped: {exc}")
 
-        return {"name": name, "avatar_b64": avatar_b64}
+        profile = {"name": name, "avatar_b64": avatar_b64}
+        self._sharer_profile_cache = (id(client), time.monotonic(), profile)
+        return dict(profile)
 
     async def _resolve_file_thumbnails(
         self, client, unique_files: Dict[str, Dict[str, Any]]
@@ -197,16 +206,28 @@ class ShareService:
                         return cur.fetchall()
 
                 pkg_rows = await asyncio.to_thread(_load_folder_thumbs_info)
-                for pkg in pkg_rows:
-                    if pkg["thumbs_db_msg_id"] and pkg["thumbs_db_msg_id"] != 0:
-                        g_idx, raw_id = utils.decode_global_msg_id(pkg["thumbs_db_msg_id"])
-                        target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                sem = asyncio.Semaphore(4)
+
+                async def _pull_pkg(pkg):
+                    g_idx, raw_id = utils.decode_global_msg_id(pkg["thumbs_db_msg_id"])
+                    target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                    async with sem:
                         db_bytes = await telegram_comms.download_data_as_bytes(
                             client, target_gid, [raw_id], pkg["thumbs_db_hash"]
                         )
-                        if db_bytes:
-                            await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
-                thumbs = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
+                    if db_bytes:
+                        await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
+
+                pull_tasks = [
+                    _pull_pkg(pkg)
+                    for pkg in pkg_rows
+                    if pkg["thumbs_db_msg_id"] and pkg["thumbs_db_msg_id"] != 0
+                ]
+                if pull_tasks:
+                    await asyncio.gather(*pull_tasks, return_exceptions=True)
+                    newly_fetched = await asyncio.to_thread(self.thumb_manager.get_thumbnails, list(missing_ids))
+                    if newly_fetched:
+                        thumbs.update(newly_fetched)
 
         result: Dict[str, str] = {}
         for fid_str, b64_val in thumbs.items():
@@ -296,6 +317,7 @@ class ShareService:
                     alive_ids.add(int(msg.id))
 
         valid_records: Dict[str, Dict[str, Any]] = {}
+        stale_hashes: List[str] = []
         for fhash, rec in existing_relay.items():
             chunk_ids = [
                 chunk[1] for chunk in (rec.get("relay_chunks") or [])
@@ -308,7 +330,14 @@ class ShareService:
                 valid_records[fhash] = rec
             else:
                 logger.warning("Stale relay record detected for %s (deleted from relay); purging.", fhash)
-                await asyncio.to_thread(self.share_repo.delete_relay_file, fhash)
+                stale_hashes.append(fhash)
+
+        if stale_hashes:
+            def _purge_stale():
+                with self.share_db.batch_write():
+                    for fhash in stale_hashes:
+                        self.share_repo.delete_relay_file(fhash)
+            await asyncio.to_thread(_purge_stale)
         return valid_records
 
     async def _prepare_share_files_for_relay(
@@ -329,8 +358,20 @@ class ShareService:
         api_id = self.shared_state.api_id
 
         self._emit_progress(progress_cb, "forwarding", 0, total_unique, 0)
+        mm = self.shared_state.metadata_manager
+        prefetched_maps: Dict[int, Dict[str, Any]] = {}
+        map_msg_ids = [info["map_msg_id"] for info in unique_files.values() if info.get("map_msg_id")]
+        if len(map_msg_ids) > 1 and callable(getattr(type(mm), "_fetch_map_files_batch", None)):
+            try:
+                prefetched_maps = await mm._fetch_map_files_batch(client, api_id, map_msg_ids, evict_cache=False)
+            except Exception as exc:
+                logger.debug(f"Share map batch prefetch failed, falling back per-file: {exc}")
+
         for idx, (fhash, finfo) in enumerate(unique_files.items(), start=1):
-            map_data = await self.shared_state.metadata_manager.fetch_map_file(client, api_id, finfo["map_msg_id"])
+            mid = finfo["map_msg_id"]
+            map_data = prefetched_maps.get(mid)
+            if map_data is None:
+                map_data = await mm.fetch_map_file(client, api_id, mid)
             file_entry = map_data.get(str(finfo["file_id"])) if isinstance(map_data, dict) else None
             chunks = file_entry.get("c", []) if isinstance(file_entry, dict) else []
             meta = file_entry.get("m", {}) if isinstance(file_entry, dict) else {}

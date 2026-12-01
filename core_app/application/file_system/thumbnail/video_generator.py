@@ -22,19 +22,20 @@ class VideoThumbnailGenerator:
         try:
             import cv2
             cap = cv2.VideoCapture(file_path)
-            if not cap.isOpened():
-                return None
+            try:
+                if not cap.isOpened():
+                    return None
 
-            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            target_frame = int(frame_count * 0.1) if frame_count > 0 else 30
+                frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                target_frame = max(0, int(frame_count * 0.1)) if frame_count > 0 else 30
 
-            cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-            ret, frame = cap.read()
-            if not ret:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
                 ret, frame = cap.read()
-
-            cap.release()
+                if not ret:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = cap.read()
+            finally:
+                cap.release()
 
             if not ret or frame is None:
                 return None

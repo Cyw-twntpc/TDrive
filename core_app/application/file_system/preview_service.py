@@ -66,7 +66,11 @@ class PreviewService:
             missing_file_ids = expecting_thumb_file_ids - {int(k) for k in thumbs.keys()}
             if missing_file_ids:
                 await self._download_missing_thumb_packages(folder_id, files_info, missing_file_ids)
-                thumbs = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
+                newly_fetched = await asyncio.to_thread(
+                    self.thumb_manager.get_thumbnails, list(missing_file_ids)
+                )
+                if newly_fetched:
+                    thumbs.update(newly_fetched)
 
             mapped = thumbs if return_file_id_keys else self._map_thumbnails_to_map_ids(thumbs, id_map)
             logger.debug(f"PreviewService returning {len(mapped)} thumbnails for {folder_id} (Mapped IDs)")
@@ -74,6 +78,40 @@ class PreviewService:
         except Exception as e:
             logger.error(f"Error fetching thumbnails: {e}", exc_info=True)
             return {"success": False, "thumbnails": {}}
+
+    async def prepare_folder_thumbnail_map_ids(self, folder_id: int) -> Dict[int, int]:
+        """Ensure folder thumbnails are cached on disk and return {map_id: content_id} without base64."""
+        def _get_folder_files_info():
+            db = DatabaseConnection()
+            with db.locked_connection() as conn:
+                cur = conn.cursor()
+                cur.execute('''
+                    SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb
+                    FROM file_folder_map m
+                    JOIN files f ON m.file_id = f.id
+                    WHERE m.folder_id = ? AND f.has_thumb = 1
+                ''', (folder_id,))
+                return cur.fetchall()
+
+        files_info = await asyncio.to_thread(_get_folder_files_info)
+        if not files_info:
+            return {}
+
+        file_ids = [row['file_id'] for row in files_info]
+        existing_ids = await asyncio.to_thread(self.thumb_manager.get_existing_file_ids, file_ids)
+        missing_file_ids = set(file_ids) - existing_ids
+        if missing_file_ids:
+            await self._download_missing_thumb_packages(folder_id, files_info, missing_file_ids)
+            newly_existing = await asyncio.to_thread(
+                self.thumb_manager.get_existing_file_ids, list(missing_file_ids)
+            )
+            existing_ids |= newly_existing
+
+        return {
+            int(row['map_id']): int(row['file_id'])
+            for row in files_info
+            if int(row['file_id']) in existing_ids
+        }
 
     async def _download_missing_thumb_packages(
         self, folder_id: int, files_info, missing_file_ids: set[int]
@@ -99,16 +137,29 @@ class PreviewService:
         if not client:
             return
 
-        for pkg in cloud_packages:
-            if pkg['thumbs_db_msg_id'] and pkg['thumbs_db_msg_id'] != 0:
+        sem = asyncio.Semaphore(4)
+
+        async def _download_and_import(pkg):
+            g_idx, raw_id = utils.decode_global_msg_id(pkg['thumbs_db_msg_id'])
+            target_gid = self.shared_state.get_telegram_group_id(g_idx)
+            async with sem:
                 logger.debug(f"Downloading thumbs package for folder {pkg['id']} (msg_id: {pkg['thumbs_db_msg_id']})...")
-                g_idx, raw_id = utils.decode_global_msg_id(pkg['thumbs_db_msg_id'])
-                target_gid = self.shared_state.get_telegram_group_id(g_idx)
                 db_bytes = await telegram_comms.download_data_as_bytes(
                     client, target_gid, [raw_id], pkg['thumbs_db_hash']
                 )
-                if db_bytes:
-                    await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
+            if db_bytes:
+                await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
+
+        tasks = [
+            _download_and_import(pkg)
+            for pkg in cloud_packages
+            if pkg['thumbs_db_msg_id'] and pkg['thumbs_db_msg_id'] != 0
+        ]
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, Exception):
+                    logger.warning(f"Failed downloading thumbnail package: {res}")
 
     @staticmethod
     def _map_thumbnails_to_map_ids(thumbs: Dict[str, str], id_map: Dict[int, int]) -> Dict[str, str]:
@@ -183,18 +234,18 @@ class PreviewService:
             )
         return await asyncio.to_thread(lambda d: base64.b64encode(d).decode('utf-8'), preview_bytes)
 
-    async def get_preview(self, map_id: int) -> Dict[str, Any]:
-        """Resolve an image preview from memory LRU, SQLite disk cache, or Telegram with dedup."""
+    async def get_preview_bytes(self, map_id: int) -> Optional[bytes]:
+        """Resolve raw image preview JPEG bytes from memory LRU, SQLite disk cache, or Telegram with dedup."""
         try:
             info = await asyncio.to_thread(self._get_file_preview_info_sync, map_id)
             if not info:
                 logger.error("File not found")
-                return {"success": False}
+                return None
 
             content_id = info['content_id']
-            preview_b64 = self.previewer.get_cached_preview(content_id)
-            if preview_b64:
-                return {"success": True, "preview": preview_b64}
+            cached_mem = self.previewer.get_cached_preview_bytes(content_id)
+            if cached_mem:
+                return cached_mem
 
             if self.preview_cache:
                 cached = await asyncio.to_thread(
@@ -202,15 +253,11 @@ class PreviewService:
                 )
                 if cached and cached.get('data'):
                     self.previewer.cache_preview(content_id, cached['data'])
-                    b64_str = await asyncio.to_thread(
-                        lambda d: base64.b64encode(d).decode('utf-8'), cached['data']
-                    )
-                    return {"success": True, "preview": b64_str}
+                    return cached['data']
 
             if content_id in self._active_preview_downloads:
                 try:
-                    shared_b64 = await self._active_preview_downloads[content_id]
-                    return {"success": True, "preview": shared_b64} if shared_b64 else {"success": False}
+                    return await self._active_preview_downloads[content_id]
                 except Exception as e:
                     logger.debug(f"In-flight preview download wait failed for content_id={content_id}: {e}")
 
@@ -223,19 +270,30 @@ class PreviewService:
                     logger.error("Client not connected")
                     if not download_future.done():
                         download_future.set_result(None)
-                    return {"success": False}
+                    return None
 
                 preview_bytes = await self._download_preview_payload(client, map_id, info)
                 if preview_bytes:
-                    b64_str = await self._cache_and_encode_preview(content_id, info['file_hash'], preview_bytes)
+                    self.previewer.cache_preview(content_id, preview_bytes)
+                    if self.preview_cache:
+                        await asyncio.to_thread(
+                            self.preview_cache.put,
+                            content_id,
+                            preview_bytes,
+                            'image_preview',
+                            info['file_hash'],
+                            len(preview_bytes),
+                            None,
+                            False,
+                        )
                     if not download_future.done():
-                        download_future.set_result(b64_str)
-                    return {"success": True, "preview": b64_str}
+                        download_future.set_result(preview_bytes)
+                    return preview_bytes
 
                 logger.error("Download failed")
                 if not download_future.done():
                     download_future.set_result(None)
-                return {"success": False}
+                return None
             except Exception as exc:
                 if not download_future.done():
                     download_future.set_exception(exc)
@@ -243,8 +301,23 @@ class PreviewService:
             finally:
                 self._active_preview_downloads.pop(content_id, None)
         except Exception as e:
-            logger.error(f"Error fetching preview: {e}", exc_info=True)
+            logger.error(f"Error fetching preview bytes: {e}", exc_info=True)
+            return None
+
+    async def preload_image(self, map_id: int) -> None:
+        """Warm Tier-1/Tier-2 preview caches for an upcoming gallery image."""
+        try:
+            await self.get_preview_bytes(map_id)
+        except Exception as exc:
+            logger.debug("Image preload skipped for map_id=%s: %s", map_id, exc)
+
+    async def get_preview(self, map_id: int) -> Dict[str, Any]:
+        """Resolve a base64 image preview for QWebChannel compatibility."""
+        preview_bytes = await self.get_preview_bytes(map_id)
+        if not preview_bytes:
             return {"success": False}
+        b64_str = await asyncio.to_thread(lambda d: base64.b64encode(d).decode('utf-8'), preview_bytes)
+        return {"success": True, "preview": b64_str}
 
     async def download_full_file(self, content_id: int, file_size: int, file_hash: str) -> bytes:
         """Download and decrypt all chunks belonging to content_id in storage-group order."""

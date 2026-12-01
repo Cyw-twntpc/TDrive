@@ -78,9 +78,9 @@ class StreamBuffer:
         start_chunk_idx = offset // self.chunk_size
         end_offset = min(offset + length, file_size)
         end_chunk_idx = (end_offset - 1) // self.chunk_size
-
-        buffer = io.BytesIO()
-        current_read_pos = offset
+        is_trailer_probe = (
+            length <= 65536 and offset > 0 and offset >= max(0, file_size - 256 * 1024)
+        )
 
         # Retrieve chunks information from DB
         chunk_map = await self._get_chunk_map(file_id)
@@ -97,9 +97,39 @@ class StreamBuffer:
                     if not task.done():
                         task.cancel()
                     del self._active_readaheads[k]
-
-        async with self._state_lock:
             self._last_chunk_requested[file_id] = end_chunk_idx
+
+        async def _schedule_readahead(from_chunk_idx: int) -> None:
+            if is_trailer_probe:
+                return
+            for ra_offset in range(1, 3):
+                target_chunk = from_chunk_idx + ra_offset
+                if (target_chunk + 1) not in chunk_map:
+                    continue
+                cache_key = (file_id, target_chunk)
+                lock_key = f"{file_id}_{target_chunk}"
+                async with self._state_lock:
+                    if (
+                        cache_key not in self._cache
+                        and cache_key not in self._active_readaheads
+                        and lock_key not in self._active_downloads
+                    ):
+                        task = asyncio.create_task(
+                            self._readahead(file_id, target_chunk, file_hash, chunk_map, category=category)
+                        )
+                        self._active_readaheads[cache_key] = task
+
+        # Zero-copy fast path for single-chunk reads
+        if start_chunk_idx == end_chunk_idx:
+            chunk_data = await self._get_chunk(file_id, start_chunk_idx, file_hash, chunk_map, category=category)
+            chunk_start = start_chunk_idx * self.chunk_size
+            slice_start = max(0, offset - chunk_start)
+            slice_end = min(len(chunk_data), end_offset - chunk_start)
+            await _schedule_readahead(start_chunk_idx)
+            return chunk_data[slice_start:slice_end] if slice_start < slice_end else b""
+
+        buffer = io.BytesIO()
+        current_read_pos = offset
 
         for chunk_idx in range(start_chunk_idx, end_chunk_idx + 1):
             chunk_data = await self._get_chunk(file_id, chunk_idx, file_hash, chunk_map, category=category)
@@ -115,25 +145,7 @@ class StreamBuffer:
                 buffer.write(chunk_data[slice_start:slice_end])
                 current_read_pos += (slice_end - slice_start)
 
-            # Trigger dynamic readahead (depth = 2) only for chunks that exist in chunk_map
-            for ra_offset in range(1, 3):
-                target_chunk = chunk_idx + ra_offset
-                if (target_chunk + 1) not in chunk_map:
-                    continue
-                cache_key = (file_id, target_chunk)
-                lock_key = f"{file_id}_{target_chunk}"
-
-                # Check and register readahead atomically so concurrent range requests don't duplicate tasks.
-                async with self._state_lock:
-                    if (
-                        cache_key not in self._cache
-                        and cache_key not in self._active_readaheads
-                        and lock_key not in self._active_downloads
-                    ):
-                        task = asyncio.create_task(
-                            self._readahead(file_id, target_chunk, file_hash, chunk_map, category=category)
-                        )
-                        self._active_readaheads[cache_key] = task
+            await _schedule_readahead(chunk_idx)
 
         result = buffer.getvalue()
         return result
@@ -166,11 +178,23 @@ class StreamBuffer:
                         raise IOError(f"Empty encrypted chunk from {client_name}")
                     key = cr.generate_key(file_hash[:32], file_hash[-32:])
                     decrypted_data = await asyncio.to_thread(cr.decrypt, encrypted_data, key)
-                    # Store raw Telegram ciphertext directly on disk (zero re-encryption)
-                    await asyncio.to_thread(
-                        self._preview_cache.put_chunk,
-                        file_id, chunk_idx, encrypted_data, category, file_hash, len(decrypted_data),
-                    )
+                    # Store raw Telegram ciphertext directly on disk asynchronously (zero re-encryption)
+                    cache_ref = self._preview_cache
+
+                    async def _persist_chunk_bg():
+                        try:
+                            await asyncio.to_thread(
+                                cache_ref.put_chunk,
+                                file_id, chunk_idx, encrypted_data, category, file_hash, len(decrypted_data),
+                            )
+                        except Exception as cache_exc:
+                            logger.debug("Background chunk cache write skipped for %s/%s: %s", file_id, chunk_idx, cache_exc)
+
+                    ss = self.shared_state
+                    if callable(getattr(type(ss), 'create_background_task', None)):
+                        ss.create_background_task(_persist_chunk_bg())
+                    else:
+                        await _persist_chunk_bg()
                 else:
                     decrypted_data = await telegram_comms.download_data_as_bytes(
                         client, target_gid, [raw_id], file_hash
@@ -225,6 +249,8 @@ class StreamBuffer:
 
         loop = asyncio.get_running_loop()
         download_future = loop.create_future()
+        # Prevent "Future exception was never retrieved" warnings when waiters cancel or exit early
+        download_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         self._active_downloads[lock_key] = download_future
 
         try:
@@ -235,7 +261,8 @@ class StreamBuffer:
                 )
                 if disk_data is not None:
                     await self._add_to_cache(cache_key, disk_data)
-                    download_future.set_result(disk_data)
+                    if not download_future.done():
+                        download_future.set_result(disk_data)
                     return disk_data
 
             # 3. Download and Decrypt from Telegram
@@ -245,9 +272,14 @@ class StreamBuffer:
 
             # 4. Update Memory Cache
             await self._add_to_cache(cache_key, decrypted_data)
-            download_future.set_result(decrypted_data)
+            if not download_future.done():
+                download_future.set_result(decrypted_data)
             return decrypted_data
 
+        except asyncio.CancelledError:
+            if not download_future.done():
+                download_future.set_exception(RuntimeError(f"In-flight chunk download cancelled for {lock_key}"))
+            raise
         except Exception as e:
             if not download_future.done():
                 download_future.set_exception(e)

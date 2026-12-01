@@ -8,8 +8,6 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PIL import Image
-
 from core_app.infrastructure.database.main_db.database import DatabaseConnection, FOLDER_TYPE_SHARED_ROOT
 
 logger = logging.getLogger(__name__)
@@ -47,6 +45,7 @@ def compress_avatar_bytes(raw_bytes: bytes, size: int = 64) -> Optional[str]:
     """Center-crop and resize a Telegram profile photo into a compact JPEG base64 string."""
     if not raw_bytes:
         return None
+    from PIL import Image
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             img = img.convert("RGB")

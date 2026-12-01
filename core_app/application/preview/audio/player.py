@@ -51,6 +51,7 @@ class AudioPlayerManager:
         self._duration_ms: int = 0
         self._pending_seek_ms: Optional[int] = None
         self._pending_seek_until: float = 0.0
+        self._last_emitted_poll_key: Optional[tuple] = None
 
         self._init_timer()
 
@@ -196,7 +197,18 @@ class AudioPlayerManager:
                         if mapped_state == "ended" and self._duration_ms > 0:
                             self._current_ms = self._duration_ms
                         self._control_timer(False)
-                should_emit = True
+
+                    poll_key = (
+                        mapped_state,
+                        self._current_ms // 250,
+                        self._duration_ms,
+                        self._volume,
+                        self._muted,
+                        self._current_file_id,
+                    )
+                    if mapped_state in ("ended", "error", "stopped") or poll_key != self._last_emitted_poll_key:
+                        self._last_emitted_poll_key = poll_key
+                        should_emit = True
             except Exception as exc:
                 logger.warning("Failed to poll VLC audio state: %s", exc)
                 return

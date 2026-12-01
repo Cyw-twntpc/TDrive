@@ -30,10 +30,15 @@ def _detect_language(file_name: str) -> str:
 
 
 def _decode_window(data: bytes) -> str:
-    """Detect encoding per-window via chardet, fallback to utf-8."""
+    """Fast-path UTF-8 decoding before falling back to bounded chardet detection."""
+    if not data.startswith((b'\xff\xfe', b'\xfe\xff', b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        try:
+            return data.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            pass
     try:
         import chardet
-        enc = chardet.detect(data)['encoding']
+        enc = chardet.detect(data[:65536])['encoding']
         if enc:
             return data.decode(enc, errors='replace')
     except Exception as e:
@@ -166,6 +171,7 @@ class TextPreviewer:
 
         loop = asyncio.get_running_loop()
         download_future = loop.create_future()
+        download_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         self._active_downloads[content_id] = download_future
         try:
             logger.info(f"Downloading full file content_id={content_id} from Telegram")
@@ -178,6 +184,10 @@ class TextPreviewer:
             if not download_future.done():
                 download_future.set_result(data)
             return data
+        except asyncio.CancelledError:
+            if not download_future.done():
+                download_future.set_exception(RuntimeError(f"In-flight text download cancelled for content_id={content_id}"))
+            raise
         except Exception as exc:
             if not download_future.done():
                 download_future.set_exception(exc)
@@ -191,34 +201,41 @@ class TextPreviewer:
 
         def _compute():
             enc = 'utf-8'
-            try:
-                import chardet
-                # Use a larger sample for better detection
-                sample_size = min(len(data), 5 * 1024 * 1024)
-                res = chardet.detect(data[:sample_size])
-                if res and res['encoding']:
-                    enc = res['encoding']
-                    
-                # Fix encoding issues for pagination where BOM is lost in subsequent pages
-                enc_lower = enc.lower()
-                if enc_lower == 'ascii':
-                    enc = 'utf-8'
-                elif enc_lower == 'utf-16':
-                    if data.startswith(b'\xff\xfe'):
-                        enc = 'utf-16le'
-                    elif data.startswith(b'\xfe\xff'):
-                        enc = 'utf-16be'
-                    else:
-                        enc = 'utf-16le'
-                elif enc_lower == 'utf-32':
-                    if data.startswith(b'\xff\xfe\x00\x00'):
-                        enc = 'utf-32le'
-                    elif data.startswith(b'\x00\x00\xfe\xff'):
-                        enc = 'utf-32be'
-                    else:
-                        enc = 'utf-32le'
-            except Exception as e:
-                logger.debug(f"Page index encoding detection failed, using utf-8: {e}")
+            sample = data[:65536]
+            utf8_valid = False
+            if not sample.startswith((b'\xff\xfe', b'\xfe\xff', b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+                try:
+                    sample.decode('utf-8')
+                    utf8_valid = True
+                except UnicodeDecodeError:
+                    pass
+            if not utf8_valid:
+                try:
+                    import chardet
+                    res = chardet.detect(sample)
+                    if res and res['encoding']:
+                        enc = res['encoding']
+                        
+                    # Fix encoding issues for pagination where BOM is lost in subsequent pages
+                    enc_lower = enc.lower()
+                    if enc_lower == 'ascii':
+                        enc = 'utf-8'
+                    elif enc_lower == 'utf-16':
+                        if data.startswith(b'\xff\xfe'):
+                            enc = 'utf-16le'
+                        elif data.startswith(b'\xfe\xff'):
+                            enc = 'utf-16be'
+                        else:
+                            enc = 'utf-16le'
+                    elif enc_lower == 'utf-32':
+                        if data.startswith(b'\xff\xfe\x00\x00'):
+                            enc = 'utf-32le'
+                        elif data.startswith(b'\x00\x00\xfe\xff'):
+                            enc = 'utf-32be'
+                        else:
+                            enc = 'utf-32le'
+                except Exception as e:
+                    logger.debug(f"Page index encoding detection failed, using utf-8: {e}")
             
             enc_lower = enc.lower()
             if 'utf-16le' in enc_lower:
@@ -278,7 +295,7 @@ class TextPreviewer:
             if pos == -1: pos = MB
             else: pos += 1
             window_data = full_data[:pos]
-            text = _decode_window(window_data)
+            text = await asyncio.to_thread(_decode_window, window_data)
             return {
                 'url': None,
                 'content': text,
@@ -289,7 +306,7 @@ class TextPreviewer:
             }
         elif is_code and file_size <= MB:
             window_data = full_data
-            text = _decode_window(window_data)
+            text = await asyncio.to_thread(_decode_window, window_data)
             return {
                 'url': None,
                 'content': text,

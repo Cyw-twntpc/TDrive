@@ -27,6 +27,10 @@ class ImageThumbnailGenerator:
                 del reader
                 return None
 
+            orig_size = reader.size()
+            if orig_size.isValid() and (orig_size.width() > 400 or orig_size.height() > 400):
+                reader.setScaledSize(orig_size.scaled(400, 400, Qt.KeepAspectRatio))
+
             image = reader.read()
             del reader
 
