@@ -169,15 +169,15 @@ class BotManager:
         return added
 
     async def init_saved_bots(self, shared_state: SharedState) -> None:
-        """Initialize all registered bots from the database and connect them."""
+        """Initialize all registered bots from the database and connect them concurrently."""
         bots = self.get_all_bots()
         if not bots:
             logger.info("[init] No saved worker bots found in DB.")
             return
 
         logger.info(f"[init] Loading {len(bots)} saved worker bots from DB...")
-        loaded_count = 0
-        for bot_info in bots:
+
+        async def _boot_one(bot_info: Dict) -> bool:
             username = bot_info.get('username', '?')
             bot_id = bot_info.get('bot_id', '?')
             group_joined = bot_info.get('group_joined', 0)
@@ -185,21 +185,28 @@ class BotManager:
 
             added, token_expired = await self._start_worker_client(
                 shared_state, username, bot_info['token'],
-                group_joined=group_joined, require_get_me=True, log_prefix="[init]"
+                group_joined=group_joined, require_get_me=False, log_prefix="[init]"
             )
             if added:
-                loaded_count += 1
-            elif token_expired and await self._refresh_and_retry_expired_bot(shared_state, bot_id, username, group_joined):
-                loaded_count += 1
+                return True
+            if token_expired and await self._refresh_and_retry_expired_bot(shared_state, bot_id, username, group_joined):
+                return True
+            return False
 
+        results = await asyncio.gather(*(_boot_one(b) for b in bots), return_exceptions=True)
+        loaded_count = sum(1 for r in results if r is True)
         logger.info(f"[init] Done: {loaded_count}/{len(bots)} bots loaded into pool")
 
     async def recover_lost_bots(self, shared_state: SharedState, target_count: int = 5) -> None:
         """Sync DB with @BotFather /mybots and boot missing or stale worker bots."""
-        del target_count
         client = shared_state.client
         if not client or not client.is_connected():
             logger.warning("[recover] Main client not connected. Skipping bot recovery.")
+            return
+
+        connected_pool = [b for b in getattr(shared_state, 'clients_pool', []) if b and b.is_connected()]
+        if len(connected_pool) >= target_count:
+            logger.debug(f"[recover] Worker pool already has {len(connected_pool)} connected bots; skipping BotFather recovery.")
             return
 
         self.db.sync_manager.set_busy(True)

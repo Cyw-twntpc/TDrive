@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 _CACHE_LOCK = threading.RLock()
 _ACTIVE_LANG_CACHE: Optional[Tuple[str, int, int, str]] = None
 _LOCALE_JSON_CACHE: Dict[Path, Tuple[int, int, Dict[str, Any]]] = {}
+_SETTINGS_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 
 class SettingsManager:
     """Manages application settings stored in a physical JSON file."""
@@ -39,7 +40,7 @@ class SettingsManager:
         """Ensures the settings directory and file exist, initializing with defaults if necessary."""
         if not os.path.exists(self.settings_dir):
             try:
-                os.makedirs(self.settings_dir)
+                os.makedirs(self.settings_dir, exist_ok=True)
             except Exception as e:
                 logger.error(f"Failed to create settings directory {self.settings_dir}: {e}")
                 
@@ -48,16 +49,28 @@ class SettingsManager:
             self.restore_defaults()
 
     def get_all(self):
-        """Returns all current settings as a dictionary."""
+        """Returns all current settings as a dictionary using mtime/size cache."""
         try:
             if not os.path.exists(self.settings_file):
                 self._ensure_file_exists()
+            stat = os.stat(self.settings_file)
+            with _CACHE_LOCK:
+                cached = _SETTINGS_CACHE.get(self.settings_file)
+                if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                    result = self.DEFAULT_SETTINGS.copy()
+                    result.update(cached[2])
+                    return result
+
             with open(self.settings_file, "r", encoding="utf-8") as f:
                 settings = json.load(f)
-                
+
+            if isinstance(settings, dict):
+                with _CACHE_LOCK:
+                    _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, dict(settings))
             # Merge with defaults to ensure missing keys are present
             result = self.DEFAULT_SETTINGS.copy()
-            result.update(settings)
+            if isinstance(settings, dict):
+                result.update(settings)
             return result
         except Exception as e:
             logger.error(f"Error reading settings file: {e}")
@@ -70,20 +83,41 @@ class SettingsManager:
 
     def set(self, key, value):
         """Updates a specific setting value and saves to file."""
-        settings = self.get_all()
-        settings[key] = value
-        self._save(settings)
+        with _CACHE_LOCK:
+            settings = self.get_all()
+            settings[key] = value
+            self._save(settings)
+
+    def set_many(self, updates: Dict[str, Any]):
+        """Updates multiple setting values in a single atomic write."""
+        if not updates:
+            return
+        with _CACHE_LOCK:
+            settings = self.get_all()
+            settings.update(updates)
+            self._save(settings)
 
     def _save(self, settings):
-        """Writes the settings dictionary to the physical file."""
+        """Atomically writes the settings dictionary to the physical file."""
         global _ACTIVE_LANG_CACHE
-        try:
-            with open(self.settings_file, "w", encoding="utf-8") as f:
-                json.dump(settings, f, ensure_ascii=False, indent=4)
-            with _CACHE_LOCK:
+        tmp_path = f"{self.settings_file}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with _CACHE_LOCK:
+            try:
+                os.makedirs(self.settings_dir, exist_ok=True)
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(settings, f, ensure_ascii=False, indent=4)
+                    f.flush()
+                os.replace(tmp_path, self.settings_file)
+                stat = os.stat(self.settings_file)
+                _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, dict(settings))
                 _ACTIVE_LANG_CACHE = None
-        except Exception as e:
-            logger.error(f"Error saving settings file: {e}")
+            except Exception as e:
+                logger.error(f"Error saving settings file: {e}")
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
     def restore_defaults(self):
         """Restores all settings to their default values and saves to file."""

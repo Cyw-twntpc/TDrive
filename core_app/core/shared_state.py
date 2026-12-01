@@ -19,6 +19,8 @@ class SharedState:
         # --- Authentication & Client ---
         self.client: Optional[TelegramClient] = None
         self.clients_pool: list[TelegramClient] = []
+        self.bot_cooldown_until: Dict[int, float] = {}
+        self._reconnect_lock: Optional[asyncio.Lock] = None
         self.api_id: Optional[int] = None
         self.api_hash: Optional[str] = None
         # Telegram group ID for storing uploaded files.

@@ -3,9 +3,9 @@ import os
 import json
 import asyncio
 import base64
-import qrcode
 import io
 import shutil
+import aiohttp
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, ApiIdInvalidError, PasswordHashInvalidError, PhoneNumberInvalidError
 from telethon.sessions import StringSession
@@ -23,9 +23,30 @@ from core_app.application.auth.session_manager import SessionManager
 
 logger = logging.getLogger(__name__)
 
+_IP_GEO_PROVIDERS = (
+    ("https://api.country.is/", "country"),
+    ("https://ipwho.is/", "country_code"),
+    ("https://ipapi.co/json/", "country_code"),
+)
+
+
+def _extract_country_code(payload: Any, key: str) -> Optional[str]:
+    """Extract and validate an ISO 3166-1 alpha-2 country code from a JSON payload."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get(key)
+    if not isinstance(raw, str):
+        return None
+    code = raw.strip().upper()
+    if len(code) == 2 and code.isascii() and code.isalpha():
+        return code
+    return None
+
+
 class AuthService:
     def __init__(self, shared_state: 'SharedState'):
         self.shared_state = shared_state
+        self._cached_ip_country: Optional[str] = None
 
     # --- Credential Management ---
 
@@ -90,12 +111,12 @@ class AuthService:
     # --- Core Authentication Logic ---
     
     async def check_startup_login(self) -> Dict[str, Any]:
-        api_id, api_hash = self._get_saved_api_credentials()
+        api_id, api_hash = await asyncio.to_thread(self._get_saved_api_credentials)
         if not (api_id and api_hash):
             logger.info("No saved API credentials found. Login required.")
             return {"logged_in": False}
             
-        session = SessionManager.load_session(api_id)
+        session = await asyncio.to_thread(SessionManager.load_session, api_id)
         client = TelegramClient(session, api_id, api_hash)
         
         try:
@@ -181,6 +202,7 @@ class AuthService:
             return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
             
         try:
+            import qrcode
             qr_login = await client.qr_login()
             
             qr = qrcode.QRCode(version=1, box_size=10, border=5)
@@ -214,6 +236,37 @@ class AuthService:
         except Exception as e:
             logger.warning(f"Error during QR login wait: {e}")
             event_callback({"status": "failed", "error_code": ErrorCode.INTERNAL_ERROR})
+
+    async def detect_country_by_ip(self) -> Dict[str, Any]:
+        """Detect the user's ISO 3166-1 alpha-2 country code from public IP providers."""
+        if self._cached_ip_country:
+            return {"success": True, "country_code": self._cached_ip_country}
+
+        timeout = aiohttp.ClientTimeout(total=3.0, connect=2.0)
+        headers = {"User-Agent": "TDrive/1.0", "Accept": "application/json"}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                for url, key in _IP_GEO_PROVIDERS:
+                    try:
+                        async with session.get(url) as resp:
+                            if resp.status != 200:
+                                logger.debug("IP geolocation provider %s returned status %s", url, resp.status)
+                                continue
+                            payload = await resp.json(content_type=None)
+                            code = _extract_country_code(payload, key)
+                            if code:
+                                self._cached_ip_country = code
+                                return {"success": True, "country_code": code}
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("IP geolocation lookup failed for %s: %s", url, exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("IP geolocation session failed: %s", exc)
+
+        return {"success": False, "country_code": ""}
 
     async def send_code_request(self, phone_number: str) -> Dict[str, Any]:
         client = self.shared_state.client
@@ -308,8 +361,12 @@ class AuthService:
         if not isinstance(groups, list) or not groups:
             return []
 
-        for _idx, tg_id, _name in groups:
-            await self._await_if_coro(telegram_comms._ensure_permanently_muted(self.shared_state, tg_id))
+        mute_tasks = [
+            self._await_if_coro(telegram_comms._ensure_permanently_muted(self.shared_state, tg_id))
+            for _idx, tg_id, _name in groups
+        ]
+        if mute_tasks:
+            await asyncio.gather(*mute_tasks, return_exceptions=True)
 
         active_idx, active_tg_id, _ = max(groups, key=lambda x: x[0])
         self.shared_state.group_id_map = {idx: tg_id for idx, tg_id, _ in groups}
@@ -391,11 +448,13 @@ class AuthService:
                     self.shared_state.metadata_manager = MetadataManager(db, self.shared_state)
 
                 group_ids_list = list(self.shared_state.group_id_map.values())
-                await self.shared_state.metadata_manager.initialize_db(
-                    client, group_id=group_ids_list, api_id=self.shared_state.api_id
+                await asyncio.gather(
+                    self.shared_state.metadata_manager.initialize_db(
+                        client, group_id=group_ids_list, api_id=self.shared_state.api_id
+                    ),
+                    self._initialize_share_subsystem(client, group_ids_list),
                 )
                 self._sync_storage_groups_table(db, groups)
-                await self._initialize_share_subsystem(client, group_ids_list)
 
             logger.info("TDrive initialization successful.")
             return {"success": True}

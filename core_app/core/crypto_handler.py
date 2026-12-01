@@ -35,6 +35,19 @@ def _get_fallback_hwid() -> bytes:
         keyring.set_password(_KEYRING_SERVICE, _KEYRING_FALLBACK_HWID_KEY, fallback_hwid)
     return fallback_hwid.encode('utf-8')
 
+@functools.lru_cache(maxsize=32)
+def _derive_pbkdf2_key(salt: bytes, machine_specific_pepper: bytes) -> bytes:
+    """Cache 500k-iteration PBKDF2-HMAC-SHA256 derivation by (salt, pepper+hwid)."""
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=500000,
+        backend=default_backend()
+    )
+    return kdf.derive(machine_specific_pepper)
+
+
 def _get_encryption_key(api_id: str) -> bytes:
     """Generates a deterministic 32-byte key from api_id, pepper, and hardware ID."""
     salt = hashlib.sha256(f"tdrive-salt-{api_id}".encode()).digest()
@@ -46,15 +59,7 @@ def _get_encryption_key(api_id: str) -> bytes:
         hwid = _get_fallback_hwid()
     
     machine_specific_pepper = _get_pepper() + hwid
-
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=500000,
-        backend=default_backend()
-    )
-    return kdf.derive(machine_specific_pepper)
+    return _derive_pbkdf2_key(salt, machine_specific_pepper)
 
 @functools.lru_cache(maxsize=32)
 def generate_key_from_api_id(api_id: str) -> bytes:
@@ -124,15 +129,20 @@ def encrypt(plaintext: bytes, key: bytes) -> bytes:
     iv = os.urandom(12)
     cipher = Cipher(algorithms.AES(key), modes.GCM(iv), backend=default_backend())
     encryptor = cipher.encryptor()
-    ciphertext = encryptor.update(plaintext) + encryptor.finalize()
-    tag = encryptor.tag
-    return iv + ciphertext + tag
+    out = bytearray(12 + len(plaintext) + 16)
+    mv = memoryview(out)
+    mv[:12] = iv
+    written = encryptor.update_into(plaintext, mv[12:])
+    encryptor.finalize()
+    mv[12 + written:12 + written + 16] = encryptor.tag
+    return bytes(out)
 
 def decrypt(encrypted_data: bytes, key: bytes) -> bytes:
     try:
-        iv = encrypted_data[:12]
-        tag = encrypted_data[-16:]
-        ciphertext = encrypted_data[12:-16]
+        mv = memoryview(encrypted_data)
+        iv = bytes(mv[:12])
+        tag = bytes(mv[-16:])
+        ciphertext = mv[12:-16]
         cipher = Cipher(algorithms.AES(key), modes.GCM(iv, tag), backend=default_backend())
         decryptor = cipher.decryptor()
         plaintext = decryptor.update(ciphertext) + decryptor.finalize()

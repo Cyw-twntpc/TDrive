@@ -24,7 +24,7 @@ SERVER_NAME = "TDrive_SingleInstance_v1"
 
 def extract_valid_share_link(text: Optional[str]) -> Optional[str]:
     """Find and cryptographically authenticate the first valid tdrive://s/ link in arbitrary text."""
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not text or len(text) > 16384:
         return None
     texts_to_scan = [text]
     if "%" in text:

@@ -1,9 +1,10 @@
 import logging
 import asyncio
 import os
+import shutil
 import sys
+import threading
 from pathlib import Path
-import py7zr
 from typing import TYPE_CHECKING, Optional, Union
 from telethon import TelegramClient
 
@@ -86,7 +87,8 @@ def decode_global_msg_id(global_id: int) -> tuple[int, int]:
 
 
 
-async def ensure_client_connected(shared_state: 'SharedState') -> Optional[TelegramClient]:
+async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[TelegramClient]:
+    """Serialize Telegram client reconnection behind a single-flight lock per event loop."""
     if shared_state.client and shared_state.client.is_connected():
         return shared_state.client
 
@@ -119,8 +121,8 @@ async def ensure_client_connected(shared_state: 'SharedState') -> Optional[Teleg
                     except Exception as e:
                         logger.warning(f"Error disconnecting old client: {e}") 
 
-                # Load encrypted StringSession instead of plain SQLite session file
-                session = SessionManager.load_session(api_id)
+                # Load encrypted StringSession instead of plain SQLite session file off the event loop
+                session = await asyncio.to_thread(SessionManager.load_session, api_id)
                 new_client = TelegramClient(session, api_id, api_hash)
                 await new_client.connect()
                 
@@ -150,6 +152,25 @@ async def ensure_client_connected(shared_state: 'SharedState') -> Optional[Teleg
     return None
 
 
+async def ensure_client_connected(shared_state: 'SharedState') -> Optional[TelegramClient]:
+    if shared_state.client and shared_state.client.is_connected():
+        return shared_state.client
+
+    loop = asyncio.get_running_loop()
+    lock = getattr(shared_state, '_reconnect_lock', None)
+    lock_loop = getattr(shared_state, '_reconnect_lock_loop', None)
+    if lock is None or lock_loop is not loop:
+        lock = asyncio.Lock()
+        try:
+            shared_state._reconnect_lock = lock
+            shared_state._reconnect_lock_loop = loop
+        except AttributeError:
+            pass
+
+    async with lock:
+        return await _reconnect_client_locked(shared_state)
+
+
 def check_path_exists(path: str) -> bool:
     return os.path.exists(path)
 
@@ -165,16 +186,46 @@ def get_resource_path(relative_path: Union[str, Path]) -> Path:
 
 VENDOR_DIR = str(get_resource_path(Path("core_app") / "vendor"))
 _extracted_cache = {}
+_EXTRACT_LOCKS_GUARD = threading.Lock()
+_EXTRACT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_extract_lock(name: str) -> threading.Lock:
+    with _EXTRACT_LOCKS_GUARD:
+        lock = _EXTRACT_LOCKS.get(name)
+        if lock is None:
+            lock = threading.Lock()
+            _EXTRACT_LOCKS[name] = lock
+        return lock
+
 
 def ensure_extracted(name: str) -> str:
-    """Extract name.7z -> name/ on first call. Returns path to extracted dir."""
-    if name in _extracted_cache:
-        return _extracted_cache[name]
+    """Extract name.7z -> name/ on first call using a per-archive lock and atomic directory swap."""
+    cached = _extracted_cache.get(name)
+    if cached:
+        return cached
     archive = os.path.join(VENDOR_DIR, f'{name}.7z')
     target = os.path.join(VENDOR_DIR, name)
-    if not os.path.isdir(target) and os.path.isfile(archive):
-        with py7zr.SevenZipFile(archive, mode='r') as z:
-            z.extractall(path=target)
-    _extracted_cache[name] = target
-    return target
+    if os.path.isdir(target) or not os.path.isfile(archive):
+        _extracted_cache[name] = target
+        return target
+
+    lock = _get_extract_lock(name)
+    with lock:
+        cached = _extracted_cache.get(name)
+        if cached:
+            return cached
+        if not os.path.isdir(target) and os.path.isfile(archive):
+            import py7zr
+            tmp_dir = f"{target}_tmp_{os.getpid()}_{threading.get_ident()}"
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            try:
+                with py7zr.SevenZipFile(archive, mode='r') as z:
+                    z.extractall(path=tmp_dir)
+                if not os.path.isdir(target):
+                    os.replace(tmp_dir, target)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        _extracted_cache[name] = target
+        return target
 
