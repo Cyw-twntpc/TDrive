@@ -26,7 +26,9 @@ class DownloadStrategy(TransferStrategy):
                 progress_callback(item['task_id'], item.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.CONNECTION_FAILED)
             return
 
+        loop = asyncio.get_running_loop()
         tasks_to_run = []
+        single_file_entries = []
         for item in items:
             if item['type'] == 'folder':
                 tasks_to_run.append(
@@ -35,44 +37,54 @@ class DownloadStrategy(TransferStrategy):
             else:
                 task_id = item['task_id']
                 db_id = item['db_id']
-                
-                loop = asyncio.get_running_loop()
-                
-                # Fetch basic details from DB
                 file_details_basic = await loop.run_in_executor(None, self.context.file_repo.get_file_details, db_id)
-                if not file_details_basic: 
+                if not file_details_basic:
                     progress_callback(task_id, item['name'], 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
                     continue
+                single_file_entries.append((item, file_details_basic))
 
-                # Fetch Chunks from Metadata Manager (Cloud Map)
-                file_id = file_details_basic['file_id']
-                chunks = await self.context.metadata_manager.get_file_chunks(client, self.context.shared_state.api_id, file_id)
-                
-                # Construct full file details
-                file_details = {
-                    "name": file_details_basic['name'],
-                    "size": file_details_basic['size'],
-                    "hash": file_details_basic['hash'],
-                    "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
-                }
+        chunks_by_fid = {}
+        mm = self.context.metadata_manager
+        if len(single_file_entries) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
+            chunks_by_fid = await mm.get_files_chunks_batch(
+                client,
+                self.context.shared_state.api_id,
+                [basic['file_id'] for _, basic in single_file_entries],
+            )
 
-                save_path = await loop.run_in_executor(None, fp.get_unique_filepath, destination_dir, file_details['name'])
+        for item, file_details_basic in single_file_entries:
+            task_id = item['task_id']
+            db_id = item['db_id']
+            file_id = file_details_basic['file_id']
+            if file_id in chunks_by_fid:
+                chunks = chunks_by_fid[file_id]
+            else:
+                chunks = await mm.get_file_chunks(client, self.context.shared_state.api_id, file_id)
 
-                await self.context.controller.add_download_task_async(
-                    task_id, db_id, save_path, file_details['size'], is_folder=False, file_details=file_details
+            file_details = {
+                "name": file_details_basic['name'],
+                "size": file_details_basic['size'],
+                "hash": file_details_basic['hash'],
+                "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
+            }
+
+            save_path = await loop.run_in_executor(None, fp.get_unique_filepath, destination_dir, file_details['name'])
+
+            await self.context.controller.add_download_task_async(
+                task_id, db_id, save_path, file_details['size'], is_folder=False, file_details=file_details
+            )
+
+            progress_callback(task_id, file_details['name'], 0, file_details['size'], 'queued', 0, is_folder=False)
+
+            tasks_to_run.append(
+                self._download_single_item(
+                    client, task_id, task_id,
+                    save_path, file_details,
+                    progress_callback,
+                    is_new_task=True
                 )
-                
-                progress_callback(task_id, file_details['name'], 0, file_details['size'], 'queued', 0, is_folder=False)
+            )
 
-                tasks_to_run.append(
-                    self._download_single_item(
-                        client, task_id, task_id, 
-                        save_path, file_details, 
-                        progress_callback,
-                        is_new_task=True
-                    )
-                )
-        
         await asyncio.gather(*tasks_to_run, return_exceptions=True)
 
     async def _download_folder(self, client, main_task_id: str, folder_item: Dict, dest_path: str, progress_callback: Callable):
@@ -123,15 +135,24 @@ class DownloadStrategy(TransferStrategy):
             child_tasks_map = {}
             tasks_to_run = []
 
+            mm = self.context.metadata_manager
+            chunks_by_fid = {}
+            if len(file_items) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
+                chunks_by_fid = await mm.get_files_chunks_batch(
+                    client,
+                    self.context.shared_state.api_id,
+                    [f['file_id'] for f in file_items if f.get('file_id') is not None],
+                )
+
             for f in file_items:
                 sub_task_id = str(uuid.uuid4())
-                
+                raw_chunks = chunks_by_fid.get(f['file_id'], [])
                 file_details = {
                     "name": f['name'],
                     "size": f['size'],
                     "hash": f['hash'],
-                    "chunks": [], 
-                    "file_id": f['file_id'] 
+                    "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in raw_chunks],
+                    "file_id": f['file_id']
                 }
                 
                 child_tasks_map[sub_task_id] = {
@@ -157,8 +178,13 @@ class DownloadStrategy(TransferStrategy):
             progress_callback(main_task_id, root_folder_name, -1, total_size, 'transferring', 0)
             await asyncio.gather(*tasks_to_run, return_exceptions=True)
             
-            task_info = await self.context.controller.get_task_async(main_task_id)
-            if task_info and task_info['status'] not in ['cancelled', 'failed', 'paused']:
+            ctrl = self.context.controller
+            if callable(getattr(type(ctrl), 'get_main_task_status_async', None)):
+                task_status = await ctrl.get_main_task_status_async(main_task_id)
+            else:
+                task_info = await ctrl.get_task_async(main_task_id)
+                task_status = task_info.get('status') if task_info else None
+            if task_status and task_status not in ['cancelled', 'failed', 'paused']:
                 await self.context.controller.mark_sub_task_completed_async(main_task_id, main_task_id)
                 progress_callback(main_task_id, root_folder_name, 0, total_size, 'completed', 0)
                 self.context.watcher.add_watch(main_task_id, local_root_path, 'local')
@@ -184,15 +210,21 @@ class DownloadStrategy(TransferStrategy):
         if is_new_task:
             return 0
         try:
-            task_info = await self.context.controller.get_task_async(main_task_id)
+            ctrl = self.context.controller
             sub_status = None
-            if task_info:
-                if task_info.get('is_folder'):
-                    child = task_info.get('child_tasks', {}).get(sub_task_id)
-                    if child:
-                        sub_status = child.get('status')
-                elif main_task_id == sub_task_id:
-                    sub_status = task_info.get('status')
+            if callable(getattr(type(ctrl), 'get_sub_task_status_async', None)):
+                sub_status = await ctrl.get_sub_task_status_async(sub_task_id)
+                if sub_status is None and main_task_id == sub_task_id and callable(getattr(type(ctrl), 'get_main_task_status_async', None)):
+                    sub_status = await ctrl.get_main_task_status_async(main_task_id)
+            else:
+                task_info = await ctrl.get_task_async(main_task_id)
+                if task_info:
+                    if task_info.get('is_folder'):
+                        child = task_info.get('child_tasks', {}).get(sub_task_id)
+                        if child:
+                            sub_status = child.get('status')
+                    elif main_task_id == sub_task_id:
+                        sub_status = task_info.get('status')
             if sub_status == 'completed':
                 return file_details['size']
         except Exception as e:

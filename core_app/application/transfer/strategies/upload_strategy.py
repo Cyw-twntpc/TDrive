@@ -76,20 +76,28 @@ class UploadStrategy(TransferStrategy):
             
             for item in upload_items:
                 await self._finalize_thumbnails(client, item['task_id'])
+
+            await self.context.metadata_manager.sync_db_to_cloud(
+                client, self.context.shared_state.group_id, self.context.shared_state.api_id
+            )
         
         finally:
             # Release sync_manager only after the whole batch finishes to avoid mid-upload snapshots
             self.context.db.sync_manager.set_busy(False)
             self.context._trigger_folder_refresh([parent_id])
 
-    def _scan_local_folder(self, local_folder_path: str) -> tuple[int, list[tuple[str, int]]]:
-        """Walk local_folder_path (with Windows long-path support) and collect normalized files and sizes."""
+    def _scan_local_tree(
+        self, local_folder_path: str
+    ) -> tuple[int, list[tuple[str, int]], list[tuple[str, list[str]]]]:
+        """Single-pass walk collecting total size, normalized file tuples, and directory hierarchy."""
         total = 0
         files_list = []
+        dir_walk_entries: list[tuple[str, list[str]]] = []
         scan_path = local_folder_path
         if os.name == 'nt' and not scan_path.startswith(r'\\?\\'):
             scan_path = r'\\?\\' + os.path.abspath(scan_path)
-        for root, _dirs, files in os.walk(scan_path):
+        for root, dirs, files in os.walk(scan_path):
+            dir_walk_entries.append((root, list(dirs)))
             for f in files:
                 full_path = os.path.join(root, f)
                 try:
@@ -99,51 +107,70 @@ class UploadStrategy(TransferStrategy):
                     files_list.append((stored_path, f_size))
                 except OSError as e:
                     logger.warning(f"[SizeCalc] Skipping file due to error: {full_path} - {e}")
+        return total, files_list, dir_walk_entries
+
+    def _scan_local_folder(self, local_folder_path: str) -> tuple[int, list[tuple[str, int]]]:
+        """Walk local_folder_path (with Windows long-path support) and collect normalized files and sizes."""
+        total, files_list, _ = self._scan_local_tree(local_folder_path)
         return total, files_list
 
     async def _ensure_remote_folder_hierarchy(
-        self, parent_id: int, local_folder_path: str, base_folder_name: str, main_task_id: str
+        self,
+        parent_id: int,
+        local_folder_path: str,
+        base_folder_name: str,
+        main_task_id: str,
+        dir_walk_entries: Optional[list[tuple[str, list[str]]]] = None,
     ) -> dict[str, int]:
-        """Create root and nested remote folders idempotently and return normalized local-path -> folder_id map."""
+        """Create root and nested remote folders idempotently inside one WAL batch."""
         loop = asyncio.get_running_loop()
-        try:
-            root_remote_id = await loop.run_in_executor(None, self.context.folder_repo.add_folder, parent_id, base_folder_name)
-            await self.context.controller.record_created_artifact_async(main_task_id, 'folder', root_remote_id)
-        except errors.ItemAlreadyExistsError:
-            existing = await loop.run_in_executor(None, self.context.folder_repo.get_folder_contents, parent_id)
-            found = next((f for f in existing['folders'] if f['name'] == base_folder_name), None)
-            if not found:
-                raise Exception(
-                    get_localized_text("errors.FOLDER_EXISTS_NOT_FOUND", "Folder already exists but could not be found.")
-                )
-            root_remote_id = found['id']
+        if dir_walk_entries is None:
+            scan_path_structure = os.path.abspath(local_folder_path)
+            if os.name == 'nt' and not scan_path_structure.startswith(r'\\?\\'):
+                scan_path_structure = r'\\?\\' + scan_path_structure
+            dir_walk_entries = await loop.run_in_executor(
+                None, lambda: [(root, list(dirs)) for root, dirs, _ in os.walk(scan_path_structure)]
+            )
 
         local_folder_normalized = self.context._normalize_path(local_folder_path).lower()
-        path_to_remote_id = {local_folder_normalized: root_remote_id}
 
-        scan_path_structure = os.path.abspath(local_folder_path)
-        if os.name == 'nt' and not scan_path_structure.startswith(r'\\?\\'):
-            scan_path_structure = r'\\?\\' + scan_path_structure
-
-        def _collect_local_subdirs(root_path: str) -> list[tuple[str, list[str]]]:
-            return [(root, dirs) for root, dirs, _ in os.walk(root_path)]
-
-        dir_walk_entries = await loop.run_in_executor(None, _collect_local_subdirs, scan_path_structure)
-        for root, dirs in dir_walk_entries:
-            current_remote_id = path_to_remote_id.get(self.context._normalize_path(root).lower())
-            if current_remote_id is None:
-                continue
-            for d in dirs:
-                local_dir_key = self.context._normalize_path(os.path.join(root, d)).lower()
+        def _create_hierarchy_sync() -> tuple[dict[str, int], list[int]]:
+            created_folder_ids: list[int] = []
+            with self.context.db.batch_write():
                 try:
-                    new_folder_id = await loop.run_in_executor(None, self.context.folder_repo.add_folder, current_remote_id, d)
-                    await self.context.controller.record_created_artifact_async(main_task_id, 'folder', new_folder_id)
-                    path_to_remote_id[local_dir_key] = new_folder_id
+                    root_remote_id = self.context.folder_repo.add_folder(parent_id, base_folder_name)
+                    created_folder_ids.append(root_remote_id)
                 except errors.ItemAlreadyExistsError:
-                    contents = await loop.run_in_executor(None, self.context.folder_repo.get_folder_contents, current_remote_id)
-                    found = next((f for f in contents['folders'] if f['name'] == d), None)
-                    if found:
-                        path_to_remote_id[local_dir_key] = found['id']
+                    existing = self.context.folder_repo.get_folder_contents(parent_id)
+                    found = next((f for f in existing['folders'] if f['name'] == base_folder_name), None)
+                    if not found:
+                        raise Exception(
+                            get_localized_text("errors.FOLDER_EXISTS_NOT_FOUND", "Folder already exists but could not be found.")
+                        )
+                    root_remote_id = found['id']
+
+                path_to_remote_id = {local_folder_normalized: root_remote_id}
+                for root, dirs in dir_walk_entries:
+                    current_remote_id = path_to_remote_id.get(self.context._normalize_path(root).lower())
+                    if current_remote_id is None:
+                        continue
+                    for d in dirs:
+                        local_dir_key = self.context._normalize_path(os.path.join(root, d)).lower()
+                        try:
+                            new_folder_id = self.context.folder_repo.add_folder(current_remote_id, d)
+                            created_folder_ids.append(new_folder_id)
+                            path_to_remote_id[local_dir_key] = new_folder_id
+                        except errors.ItemAlreadyExistsError:
+                            contents = self.context.folder_repo.get_folder_contents(current_remote_id)
+                            found = next((f for f in contents['folders'] if f['name'] == d), None)
+                            if found:
+                                path_to_remote_id[local_dir_key] = found['id']
+
+            return path_to_remote_id, created_folder_ids
+
+        path_to_remote_id, created_folder_ids = await loop.run_in_executor(None, _create_hierarchy_sync)
+        for fid in created_folder_ids:
+            await self.context.controller.record_created_artifact_async(main_task_id, 'folder', fid)
 
         return path_to_remote_id
 
@@ -220,7 +247,7 @@ class UploadStrategy(TransferStrategy):
 
         try:
             loop = asyncio.get_running_loop()
-            total_size, file_list = await loop.run_in_executor(None, self._scan_local_folder, local_folder_path)
+            total_size, file_list, dir_walk_entries = await loop.run_in_executor(None, self._scan_local_tree, local_folder_path)
 
             await self.context.controller.add_upload_task_async(
                 main_task_id, local_folder_path, parent_id, total_size, is_folder=True
@@ -235,7 +262,7 @@ class UploadStrategy(TransferStrategy):
 
             try:
                 path_to_remote_id = await self._ensure_remote_folder_hierarchy(
-                    parent_id, local_folder_path, base_folder_name, main_task_id
+                    parent_id, local_folder_path, base_folder_name, main_task_id, dir_walk_entries=dir_walk_entries
                 )
                 self.context._trigger_folder_refresh([parent_id, -1])
 
@@ -254,8 +281,14 @@ class UploadStrategy(TransferStrategy):
                 self.context._trigger_folder_refresh(affected_folders)
                 await self._finalize_thumbnails(client, main_task_id)
 
-                task_info = await self.context.controller.get_task_async(main_task_id)
-                if task_info and task_info['status'] not in ['cancelled', 'failed', 'paused']:
+                ctrl = self.context.controller
+                status_fn = getattr(type(ctrl), 'get_main_task_status_async', None)
+                if callable(status_fn):
+                    task_status = await ctrl.get_main_task_status_async(main_task_id)
+                else:
+                    task_info = await ctrl.get_task_async(main_task_id)
+                    task_status = task_info.get('status') if task_info else None
+                if task_status and task_status not in ['cancelled', 'failed', 'paused']:
                     await self.context.controller.mark_sub_task_completed_async(main_task_id, main_task_id)
                     progress_callback(main_task_id, base_folder_name, 0, total_size, 'completed', 0)
                     self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
@@ -284,15 +317,21 @@ class UploadStrategy(TransferStrategy):
 
         loop = asyncio.get_running_loop()
         try:
-            task_info = await self.context.controller.get_task_async(main_task_id)
+            ctrl = self.context.controller
             sub_status = None
-            if task_info:
-                if task_info.get('is_folder'):
-                    child = task_info.get('child_tasks', {}).get(sub_task_id)
-                    if child:
-                        sub_status = child.get('status')
-                elif main_task_id == sub_task_id:
-                    sub_status = task_info.get('status')
+            if callable(getattr(type(ctrl), 'get_sub_task_status_async', None)):
+                sub_status = await ctrl.get_sub_task_status_async(sub_task_id)
+                if sub_status is None and main_task_id == sub_task_id and callable(getattr(type(ctrl), 'get_main_task_status_async', None)):
+                    sub_status = await ctrl.get_main_task_status_async(main_task_id)
+            else:
+                task_info = await ctrl.get_task_async(main_task_id)
+                if task_info:
+                    if task_info.get('is_folder'):
+                        child = task_info.get('child_tasks', {}).get(sub_task_id)
+                        if child:
+                            sub_status = child.get('status')
+                    elif main_task_id == sub_task_id:
+                        sub_status = task_info.get('status')
             if sub_status == 'completed':
                 return await loop.run_in_executor(None, os.path.getsize, file_path)
         except OSError:
@@ -333,7 +372,15 @@ class UploadStrategy(TransferStrategy):
                 progress_callback(main_task_id, remaining, 0)
 
             if main_task_id == sub_task_id:
-                await self.context.metadata_manager.sync_db_to_cloud(client, self.context.shared_state.group_id, self.context.shared_state.api_id)
+                sync_mgr = getattr(self.context.db, 'sync_manager', None)
+                is_batch_busy = (
+                    getattr(sync_mgr, '_busy_count', 0) > 0
+                    or bool(getattr(sync_mgr, '_busy', False))
+                )
+                if not is_batch_busy:
+                    await self.context.metadata_manager.sync_db_to_cloud(
+                        client, self.context.shared_state.group_id, self.context.shared_state.api_id
+                    )
                 progress_callback(main_task_id, file_name, total_size, total_size, 'completed', 0)
                 self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
             return
@@ -376,8 +423,9 @@ class UploadStrategy(TransferStrategy):
         loop = asyncio.get_running_loop()
         ext = os.path.splitext(file_path)[1].lower()
         if ext in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.ico', '.tiff'}:
-            thumb_bytes = await loop.run_in_executor(None, ImageThumbnailGenerator.generate, file_path)
-            preview_bytes = await loop.run_in_executor(None, ImagePreviewer().generate, file_path)
+            thumb_bytes, preview_bytes = await loop.run_in_executor(
+                None, lambda p: ImagePreviewer.generate_preview_and_thumbnail(p)[::-1], file_path
+            )
             return thumb_bytes, preview_bytes, None
         if ext in {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.webm', '.flv'}:
             thumb_bytes = await loop.run_in_executor(None, VideoThumbnailGenerator.generate, file_path)
@@ -417,7 +465,10 @@ class UploadStrategy(TransferStrategy):
         """Return known metadata or look up persisted task metadata from QueueRepository."""
         if known_file_details is not None or is_new_task:
             return known_file_details
-        task_data = await self.context.controller.get_task_async(main_task_id)
+        ctrl = self.context.controller
+        if callable(getattr(type(ctrl), 'get_sub_task_file_details_async', None)):
+            return await ctrl.get_sub_task_file_details_async(sub_task_id)
+        task_data = await ctrl.get_task_async(main_task_id)
         if not task_data:
             return None
         if task_data.get('is_folder'):
@@ -622,7 +673,15 @@ class UploadStrategy(TransferStrategy):
                 )
 
                 if main_task_id == sub_task_id:
-                    await self.context.metadata_manager.sync_db_to_cloud(client, self.context.shared_state.group_id, self.context.shared_state.api_id)
+                    sync_mgr = getattr(self.context.db, 'sync_manager', None)
+                    is_batch_busy = (
+                        getattr(sync_mgr, '_busy_count', 0) > 0
+                        or bool(getattr(sync_mgr, '_busy', False))
+                    )
+                    if not is_batch_busy:
+                        await self.context.metadata_manager.sync_db_to_cloud(
+                            client, self.context.shared_state.group_id, self.context.shared_state.api_id
+                        )
                     progress_callback(main_task_id, file_name, total_size, total_size, 'completed', 0)
                     self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
 

@@ -18,6 +18,7 @@ from telethon.errors import (
     UserAlreadyParticipantError,
 )
 import asyncio
+from contextvars import ContextVar
 import logging
 import random
 import io
@@ -43,6 +44,7 @@ RETRIABLE_EXCEPTIONS = (
 )
 
 _rotation_lock = asyncio.Lock()
+_CHUNK_RETRY_POLICY: ContextVar[tuple[int, float] | None] = ContextVar("_chunk_retry_policy", default=None)
 
 T = TypeVar('T')
 
@@ -318,6 +320,9 @@ async def upload_single_chunk(client, group_id: int, part_bytes: bytes, progress
             force_document=True,
             progress_callback=progress_callback
         )
+    policy = _CHUNK_RETRY_POLICY.get()
+    if policy is not None:
+        return await _retry_with_backoff(_upload_chunk, max_retries=policy[0], max_flood_wait=policy[1])
     return await _retry_with_backoff(_upload_chunk)
 
 async def upload_data_as_file(client, group_id: int, data_bytes: bytes, original_hash: str, 
@@ -331,19 +336,20 @@ async def upload_data_as_file(client, group_id: int, data_bytes: bytes, original
         key = cr.generate_key(original_hash[:32], original_hash[-32:])
         total_size = len(data_bytes)
         
-        chunks = []
-        for i in range(0, total_size, fp.CHUNK_SIZE):
-            chunks.append(data_bytes[i:i + fp.CHUNK_SIZE])
-            
+        mv = memoryview(data_bytes)
+        num_chunks = max(1, (total_size + fp.CHUNK_SIZE - 1) // fp.CHUNK_SIZE) if total_size > 0 else 1
+
         split_files_info = []
         uploaded_accumulated = 0
-        
-        for idx, chunk in enumerate(chunks):
+
+        for idx in range(num_chunks):
+            start = idx * fp.CHUNK_SIZE
+            chunk_view = mv[start:start + fp.CHUNK_SIZE]
             part_num = idx + 1
-            encrypted_chunk = await loop.run_in_executor(None, cr.encrypt, chunk, key)
+            encrypted_chunk = await loop.run_in_executor(None, cr.encrypt, chunk_view, key)
             part_hash = await loop.run_in_executor(None, cr.hash_bytes, encrypted_chunk)
             base_offset = uploaded_accumulated
-            plain_chunk_len = len(chunk)
+            plain_chunk_len = len(chunk_view)
             
             async def _upload_chunk():
                 f = io.BytesIO(encrypted_chunk)
@@ -413,6 +419,9 @@ async def download_single_chunk(client, message, progress_callback: Callable | N
     """Downloads a single media chunk with backoff and retry."""
     async def _download_chunk():
         return await client.download_media(message, file=bytes, progress_callback=progress_callback)
+    policy = _CHUNK_RETRY_POLICY.get()
+    if policy is not None:
+        return await _retry_with_backoff(_download_chunk, max_retries=policy[0], max_flood_wait=policy[1])
     return await _retry_with_backoff(_download_chunk)
 
 

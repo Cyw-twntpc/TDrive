@@ -1,9 +1,17 @@
+import ctypes
 import logging
 import os
+import threading
 from typing import Generator, Any, Set, Optional
 from core_app.core import crypto_handler as cr
 
+if os.name == 'nt':
+    import msvcrt
+
 logger = logging.getLogger(__name__)
+
+# Windows NTFS FSCTL_SET_SPARSE control code for zero-overhead logical pre-allocation.
+_FSCTL_SET_SPARSE = 0x000900C4
 
 # The size of each file chunk in bytes.
 CHUNK_SIZE = int(1024 * 1024 * 8)
@@ -39,14 +47,30 @@ def stream_split_and_encrypt(file_path: str, key: bytes, completed_parts: Option
 
     logger.debug(f"Finished stream splitting for '{file_path}'.")
 
-def decrypt_bytes_and_write(encrypted_bytes: bytes, output_path: str, key: bytes, offset: int):
+def decrypt_bytes_and_write(
+    encrypted_bytes: bytes,
+    output_path: str,
+    key: bytes,
+    offset: int,
+    file_handle: Optional[Any] = None,
+    write_lock: Optional[threading.Lock] = None,
+):
     """Decrypts bytes and writes to offset in output_file (Thread-safe)."""
     try:
         decrypted_content = cr.decrypt(encrypted_bytes, key)
-        
-        with open(output_path, 'r+b') as f_out:
-            f_out.seek(offset)
-            f_out.write(decrypted_content)
+
+        if file_handle is not None:
+            if write_lock is not None:
+                with write_lock:
+                    file_handle.seek(offset)
+                    file_handle.write(decrypted_content)
+            else:
+                file_handle.seek(offset)
+                file_handle.write(decrypted_content)
+        else:
+            with open(output_path, 'r+b') as f_out:
+                f_out.seek(offset)
+                f_out.write(decrypted_content)
     except IOError as e:
         raise IOError(f"An error occurred while writing to output file '{output_path}': {e}") from e
 
@@ -80,11 +104,23 @@ def prepare_download_file(file_path: str, expected_size: int):
                 f.truncate(0)
     
     try:
-        # Pre-allocate file with zeros
         with open(file_path, 'wb') as f:
             if expected_size > 0:
-                f.seek(expected_size - 1)
-                f.write(b'\0')
+                sparse_ok = False
+                if os.name == 'nt':
+                    try:
+                        handle = msvcrt.get_osfhandle(f.fileno())
+                        bytes_returned = ctypes.c_ulong(0)
+                        if ctypes.windll.kernel32.DeviceIoControl(
+                            handle, _FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(bytes_returned), None
+                        ):
+                            f.truncate(expected_size)
+                            sparse_ok = True
+                    except Exception as sparse_exc:
+                        logger.debug(f"Sparse file allocation unavailable for '{file_path}': {sparse_exc}")
+                if not sparse_ok:
+                    f.seek(expected_size - 1)
+                    f.write(b'\0')
         logger.info(f"Pre-allocated file '{file_path}' with size {expected_size}.")
     except IOError as e:
         logger.error(f"Failed to prepare download file '{file_path}': {e}")

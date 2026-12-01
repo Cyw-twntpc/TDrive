@@ -16,7 +16,8 @@ class TransferController:
         self.queue_repo = QueueRepository(self.transfer_db)
         self._today_traffic = 0
         self._unsaved_traffic = 0
-        self._traffic_save_threshold = 500 * 1024 # 500 KB
+        self._traffic_save_threshold = 5 * 1024 * 1024 # 5 MB
+        self._last_traffic_flush = time.monotonic()
         self._last_date_str = self._get_today_str()
         self._load_initial_traffic()
         self._traffic_lock = asyncio.Lock()
@@ -51,11 +52,16 @@ class TransferController:
             
             self._today_traffic += delta
             self._unsaved_traffic += delta
-            
-            if self._unsaved_traffic >= self._traffic_save_threshold:
+            now_mono = time.monotonic()
+            should_flush = (
+                self._unsaved_traffic >= self._traffic_save_threshold
+                or (self._unsaved_traffic > 0 and (now_mono - self._last_traffic_flush) >= 3.0)
+            )
+            if should_flush:
                 try:
                     to_save = self._unsaved_traffic
                     self._unsaved_traffic = 0
+                    self._last_traffic_flush = now_mono
                     date_str = self._last_date_str
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(None, self._persist_traffic_chunk, date_str, to_save)
@@ -284,6 +290,18 @@ class TransferController:
     async def get_task_async(self, *args, **kwargs):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, lambda: self.get_task(*args, **kwargs))
+
+    async def get_main_task_status_async(self, task_id: str) -> Optional[str]:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self.queue_repo.get_main_task_status, task_id)
+
+    async def get_sub_task_status_async(self, sub_task_id: str) -> Optional[str]:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self.queue_repo.get_sub_task_status, sub_task_id)
+
+    async def get_sub_task_file_details_async(self, sub_task_id: str) -> Optional[dict]:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self.queue_repo.get_sub_task_file_details, sub_task_id)
 
     async def record_created_artifact_async(self, *args, **kwargs):
         loop = asyncio.get_running_loop()

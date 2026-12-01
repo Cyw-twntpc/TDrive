@@ -454,11 +454,19 @@ class TransferService:
             logger.debug(f"Skipping upload reconciliation for task {main_task_id}; main_db not ready: {e}")
             return False
 
-    def reconcile_completed_uploads(self) -> int:
+    def reconcile_completed_uploads(self, all_tasks: Optional[Dict[str, Dict]] = None) -> int:
         """Promote stale incomplete upload tasks whose files are already fully persisted in main_db."""
-        all_tasks = self.controller.get_incomplete_transfers()
+        if all_tasks is None:
+            all_tasks = self.controller.get_incomplete_transfers()
         uploads = all_tasks.get("uploads", {}) if isinstance(all_tasks, dict) else {}
         reconciled = 0
+        if not uploads:
+            return 0
+
+        repo = getattr(self.controller, "queue_repo", None)
+        artifacts_grouped = None
+        if repo is not None and callable(getattr(type(repo), "get_all_created_artifacts_grouped", None)):
+            artifacts_grouped = repo.get_all_created_artifacts_grouped()
 
         for task_id, info in uploads.items():
             status = info.get("status")
@@ -471,7 +479,10 @@ class TransferService:
             if active_task and not active_task.done():
                 continue
 
-            artifacts = self.controller.get_created_artifacts(task_id)
+            if artifacts_grouped is not None:
+                artifacts = artifacts_grouped.get(task_id, [])
+            else:
+                artifacts = self.controller.get_created_artifacts(task_id)
             has_file_artifact = isinstance(artifacts, list) and any(
                 isinstance(a, dict) and a.get("artifact_type") == "file" for a in artifacts
             )
@@ -487,6 +498,7 @@ class TransferService:
                     has_file_artifact,
                 ):
                     self.controller.mark_sub_task_completed(task_id, task_id)
+                    info["status"] = "completed"
                     self.watcher.add_watch(task_id, info.get("parent_id"), "remote")
                     reconciled += 1
             else:
@@ -507,11 +519,13 @@ class TransferService:
                         has_file_artifact,
                     ):
                         self.controller.mark_sub_task_completed(task_id, sub_id)
+                        sub_data["status"] = "completed"
                         reconciled += 1
                     else:
                         all_children_completed = False
                 if all_children_completed:
                     self.controller.mark_sub_task_completed(task_id, task_id)
+                    info["status"] = "completed"
                     if info.get("parent_id") is not None:
                         self.watcher.add_watch(task_id, info.get("parent_id"), "remote")
 
@@ -521,8 +535,9 @@ class TransferService:
 
     def get_incomplete_transfers(self) -> Dict[str, Dict]:
         """Reconcile any already-persisted stale uploads before returning transfer DB state."""
-        self.reconcile_completed_uploads()
-        return self.controller.get_incomplete_transfers()
+        all_tasks = self.controller.get_incomplete_transfers()
+        self.reconcile_completed_uploads(all_tasks=all_tasks)
+        return all_tasks
 
     def set_concurrency_limit(self, limit: int):
         """Dynamically update concurrency limit without dropping waiting tasks."""

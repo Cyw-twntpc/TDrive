@@ -2,11 +2,12 @@ import asyncio
 import itertools
 import logging
 import os
-import random
+import threading
 import time
 import weakref
 from collections import defaultdict
 from typing import Callable, List, Set
+from telethon.errors import FloodWaitError
 
 from core_app.core import crypto_handler as cr
 from core_app.core import utils
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 CALLBACK_ELAPSED = 0.5
 MAX_INFLIGHT_UPLOAD_CHUNKS = 12
+MAX_INFLIGHT_DOWNLOAD_CHUNKS = 12
 MAX_CHUNK_FAILOVER_ATTEMPTS = 3
 PART_SUFFIX = ".tdrive.part"
 
@@ -27,6 +29,7 @@ class TransferDispatcher:
 
     _upload_rr_counter = itertools.count()
     _chunk_buffer_sems: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    _download_chunk_buffer_sems: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     @classmethod
     def _get_chunk_buffer_sem(cls, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
@@ -37,9 +40,27 @@ class TransferDispatcher:
             cls._chunk_buffer_sems[loop] = sem
         return sem
 
+    @classmethod
+    def _get_download_buffer_sem(cls, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+        """Return a per-event-loop semaphore capping global in-flight downloaded chunks."""
+        sem = cls._download_chunk_buffer_sems.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(MAX_INFLIGHT_DOWNLOAD_CHUNKS)
+            cls._download_chunk_buffer_sems[loop] = sem
+        return sem
+
+    @staticmethod
+    def _mark_bot_cooldown(shared_state: 'SharedState', client, seconds: float) -> None:
+        """Record per-client FloodWait cooldown timestamp on shared_state."""
+        cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
+        if isinstance(cooldowns, dict) and client is not None and seconds > 0:
+            until = time.monotonic() + float(seconds)
+            if until > cooldowns.get(id(client), 0.0):
+                cooldowns[id(client)] = until
+
     @staticmethod
     def _select_failover_clients(shared_state: 'SharedState', start_index: int = 0) -> list:
-        """Build ordered failover list: rotated worker bots first, main client as final fallback."""
+        """Build ordered failover list: healthy rotated worker bots first, cooled-down bots only as fallback."""
         worker_bots = [
             bot for bot in getattr(shared_state, 'clients_pool', [])
             if bot and bot.is_connected()
@@ -55,6 +76,15 @@ class TransferDispatcher:
 
         if not ordered:
             raise ConnectionError("No connected clients available for transfer.")
+
+        cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
+        if isinstance(cooldowns, dict) and cooldowns:
+            now = time.monotonic()
+            healthy = [c for c in ordered if cooldowns.get(id(c), 0.0) <= now]
+            if healthy:
+                return healthy[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+            ordered.sort(key=lambda c: cooldowns.get(id(c), 0.0))
+
         return ordered[:MAX_CHUNK_FAILOVER_ATTEMPTS]
 
     @staticmethod
@@ -89,16 +119,28 @@ class TransferDispatcher:
         part_bytes: bytes,
         progress_cb: Callable,
     ) -> int:
-        """Upload one encrypted chunk, rotating to remaining healthy bots/main client on failure."""
+        """Upload one encrypted chunk, rotating immediately to healthy bots/main client on FloodWait or failure."""
         rr_idx = next(TransferDispatcher._upload_rr_counter)
         candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=rr_idx)
         last_exc: Exception | None = None
+        cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
+        has_fallback = len(candidates) > 1
 
         for attempt_idx, client in enumerate(candidates):
             client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
+            if isinstance(cooldowns, dict):
+                remaining = cooldowns.get(id(client), 0.0) - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(min(remaining, 60.0))
+
             target_idx, target_upload_group_id = utils.get_upload_target(shared_state, group_id)
+            policy_token = telegram_comms._CHUNK_RETRY_POLICY.set(
+                (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
+            )
             try:
-                message = await telegram_comms.upload_single_chunk(client, target_upload_group_id, part_bytes, progress_cb)
+                message = await telegram_comms.upload_single_chunk(
+                    client, target_upload_group_id, part_bytes, progress_cb
+                )
                 global_msg_id = utils.encode_global_msg_id(target_idx, message.id)
                 logger.debug(f"Upload chunk {part_num} ({client_name}): target_group={target_upload_group_id} (idx={target_idx}), global_id={global_msg_id}")
                 shared_state.current_group_msg_count += 1
@@ -106,11 +148,20 @@ class TransferDispatcher:
                 return global_msg_id
             except asyncio.CancelledError:
                 raise
+            except FloodWaitError as exc:
+                last_exc = exc
+                TransferDispatcher._mark_bot_cooldown(shared_state, client, exc.seconds + 1.0)
+                logger.warning(
+                    f"Upload chunk {part_num} hit FloodWait ({exc.seconds}s) on {client_name} "
+                    f"(attempt {attempt_idx + 1}/{len(candidates)})"
+                )
             except Exception as exc:
                 last_exc = exc
                 logger.warning(f"Upload chunk {part_num} failed on {client_name} (attempt {attempt_idx + 1}/{len(candidates)}): {exc}")
                 if attempt_idx + 1 < len(candidates):
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.05)
+            finally:
+                telegram_comms._CHUNK_RETRY_POLICY.reset(policy_token)
 
         raise last_exc  # type: ignore[misc]
 
@@ -125,20 +176,49 @@ class TransferDispatcher:
         part_num: int,
         part_hash: str,
         progress_cb: Callable,
+        msg_map: dict | None = None,
+        worker_msg_maps: dict | None = None,
+        file_handle=None,
+        write_lock=None,
     ) -> None:
-        """Download, verify hash, and write one chunk with automatic bot failover on RPC/hash errors."""
+        """Download, verify hash, and write one chunk using prefetched Message handles and bot failover."""
         candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=part_num - 1)
         last_exc: Exception | None = None
+        cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
+        has_fallback = len(candidates) > 1
+        main_client = getattr(shared_state, 'client', None)
 
         for attempt_idx, client in enumerate(candidates):
             client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
-            try:
-                client_msgs = await client.get_messages(target_group_id, ids=[raw_msg_id])
-                if not client_msgs or not client_msgs[0]:
-                    raise ValueError(f"Worker {client_name} could not access message {raw_msg_id} in group {target_group_id}")
-                worker_message = client_msgs[0]
+            if isinstance(cooldowns, dict):
+                remaining = cooldowns.get(id(client), 0.0) - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(min(remaining, 60.0))
 
-                encrypted_bytes = await telegram_comms.download_single_chunk(client, worker_message, progress_cb)
+            try:
+                worker_message = None
+                if msg_map is not None and client is main_client:
+                    worker_message = msg_map.get((target_group_id, raw_msg_id))
+                elif worker_msg_maps is not None:
+                    bot_cache = worker_msg_maps.get(id(client))
+                    if bot_cache:
+                        worker_message = bot_cache.get((target_group_id, raw_msg_id))
+
+                if worker_message is None:
+                    client_msgs = await client.get_messages(target_group_id, ids=[raw_msg_id])
+                    if not client_msgs or not client_msgs[0]:
+                        raise ValueError(f"Worker {client_name} could not access message {raw_msg_id} in group {target_group_id}")
+                    worker_message = client_msgs[0]
+
+                policy_token = telegram_comms._CHUNK_RETRY_POLICY.set(
+                    (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
+                )
+                try:
+                    encrypted_bytes = await telegram_comms.download_single_chunk(
+                        client, worker_message, progress_cb
+                    )
+                finally:
+                    telegram_comms._CHUNK_RETRY_POLICY.reset(policy_token)
                 if not encrypted_bytes:
                     raise ValueError(f"Download failed for chunk {part_num}")
 
@@ -147,15 +227,35 @@ class TransferDispatcher:
                     raise ValueError(f"Hash mismatch for chunk {part_num}. Expected {part_hash}, got {actual_hash}")
 
                 offset = (part_num - 1) * fp.CHUNK_SIZE
-                await loop.run_in_executor(None, fp.decrypt_bytes_and_write, encrypted_bytes, final_path, key, offset)
+                if file_handle is not None:
+                    await loop.run_in_executor(
+                        None,
+                        lambda: fp.decrypt_bytes_and_write(
+                            encrypted_bytes,
+                            final_path,
+                            key,
+                            offset,
+                            file_handle=file_handle,
+                            write_lock=write_lock,
+                        ),
+                    )
+                else:
+                    await loop.run_in_executor(None, fp.decrypt_bytes_and_write, encrypted_bytes, final_path, key, offset)
                 return
             except asyncio.CancelledError:
                 raise
+            except FloodWaitError as exc:
+                last_exc = exc
+                TransferDispatcher._mark_bot_cooldown(shared_state, client, exc.seconds + 1.0)
+                logger.warning(
+                    f"Download chunk {part_num} hit FloodWait ({exc.seconds}s) on {client_name} "
+                    f"(attempt {attempt_idx + 1}/{len(candidates)})"
+                )
             except Exception as exc:
                 last_exc = exc
                 logger.warning(f"Download chunk {part_num} failed on {client_name} (attempt {attempt_idx + 1}/{len(candidates)}): {exc}")
                 if attempt_idx + 1 < len(candidates):
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.05)
 
         raise last_exc  # type: ignore[misc]
 
@@ -242,7 +342,6 @@ class TransferDispatcher:
                 active_chunk_progress[part_num] = 0
                 try:
                     part_hash = await loop.run_in_executor(None, cr.hash_bytes, part_bytes)
-                    await asyncio.sleep(random.uniform(0.02, 0.08))
                     global_msg_id = await TransferDispatcher._upload_chunk_with_failover(
                         shared_state, group_id, part_num, part_bytes, get_progress_cb(part_num)
                     )
@@ -343,8 +442,42 @@ class TransferDispatcher:
 
         active_bots = [b for b in getattr(shared_state, 'clients_pool', []) if b and b.is_connected()]
         max_workers = len(active_bots) if active_bots else 1
+
+        # Pre-fetch chunk Message handles in batches per assigned worker bot when multiple chunks exist
+        worker_msg_maps: dict[int, dict] = {}
+        if active_bots and total_pending > 1:
+            bot_group_ids: dict[int, dict[int, list[int]]] = {id(b): defaultdict(list) for b in active_bots}
+            for chunk in chunks:
+                p_num = chunk['part_num']
+                if p_num not in completed_parts:
+                    g_idx, raw_id = utils.decode_global_msg_id(chunk['message_id'])
+                    target_gid = shared_state.get_telegram_group_id(g_idx)
+                    assigned_bot = active_bots[(p_num - 1) % len(active_bots)]
+                    bot_group_ids[id(assigned_bot)][target_gid].append(raw_id)
+
+            async def _fetch_for_bot(bot_client, grouped_ids):
+                try:
+                    return id(bot_client), await TransferDispatcher._fetch_download_messages_batched(bot_client, grouped_ids)
+                except Exception as exc:
+                    logger.debug(f"Worker batch message prefetch failed, will fall back per-chunk: {exc}")
+                    return id(bot_client), {}
+
+            prefetch_results = await asyncio.gather(
+                *[_fetch_for_bot(b, bot_group_ids[id(b)]) for b in active_bots if bot_group_ids[id(b)]]
+            )
+            for bot_obj_id, fetched in prefetch_results:
+                if fetched:
+                    worker_msg_maps[bot_obj_id] = fetched
+
+        download_buf_sem = TransferDispatcher._get_download_buffer_sem(loop)
         for _ in range(max_workers):
             await queue.put(None)
+
+        download_handle = None
+        write_lock = None
+        if await loop.run_in_executor(None, os.path.exists, part_path):
+            download_handle = await loop.run_in_executor(None, open, part_path, 'r+b')
+            write_lock = threading.Lock()
 
         async def worker():
             while True:
@@ -366,11 +499,13 @@ class TransferDispatcher:
 
                 active_chunk_progress[part_num] = 0
                 try:
-                    await asyncio.sleep(random.uniform(0.1, 0.5))
-                    await TransferDispatcher._download_chunk_with_failover(
-                        shared_state, loop, key, part_path, target_group_id, raw_msg_id,
-                        part_num, part_hash, get_progress_cb(part_num)
-                    )
+                    async with download_buf_sem:
+                        await TransferDispatcher._download_chunk_with_failover(
+                            shared_state, loop, key, part_path, target_group_id, raw_msg_id,
+                            part_num, part_hash, get_progress_cb(part_num),
+                            msg_map=msg_map, worker_msg_maps=worker_msg_maps,
+                            file_handle=download_handle, write_lock=write_lock,
+                        )
                     active_chunk_progress.pop(part_num, None)
                     completed_bytes_ref[0] = min(total_size, completed_bytes_ref[0] + fp.CHUNK_SIZE)
                     if chunk_callback:
@@ -395,6 +530,12 @@ class TransferDispatcher:
             for w in worker_tasks:
                 w.cancel()
             raise
+        finally:
+            if download_handle is not None:
+                try:
+                    await loop.run_in_executor(None, download_handle.flush)
+                finally:
+                    await loop.run_in_executor(None, download_handle.close)
 
         # Atomically promote .tdrive.part to final path only after all chunks succeed and verify
         if await loop.run_in_executor(None, os.path.exists, part_path):
