@@ -23,8 +23,20 @@ class SettingsManager:
         "defaultDownloadPath": "",
         "useDefaultDownloadPath": False,
         "maxConcurrentTransfers": 3,
+        "transferSpeedLimitEnabled": False,
+        "uploadSpeedLimitMbps": 0.0,
+        "downloadSpeedLimitMbps": 0.0,
+        "preventSleepDuringTransfer": True,
         "autoDetectClipboardShare": True,
         "autoCheckUpdates": True,
+        "minimizeToTrayOnClose": True,
+        "showTrayMinimizeNotification": True,
+        "autoPauseVideoInBackground": True,
+        "autoPauseAudioInBackground": False,
+        "confirmExitOnActiveTransfer": True,
+        "autoStartOnBoot": True,
+        "startMinimizedOnBoot": True,
+        "previewCacheLimitGb": 3,
         "skippedUpdateVersion": "",
         "viewMode": "list",
         "sortKey": "name",
@@ -82,6 +94,18 @@ class SettingsManager:
         """Gets a specific setting value."""
         settings = self.get_all()
         return settings.get(key, default if default is not None else self.DEFAULT_SETTINGS.get(key))
+
+    def has_explicit_key(self, key: str) -> bool:
+        """Return True if key is explicitly persisted in the physical settings JSON file."""
+        try:
+            if not os.path.exists(self.settings_file):
+                return False
+            with open(self.settings_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            return isinstance(raw, dict) and key in raw
+        except Exception as exc:
+            logger.debug("Failed checking explicit settings key '%s': %s", key, exc)
+            return False
 
     def set(self, key, value):
         """Updates a specific setting value and saves to file."""

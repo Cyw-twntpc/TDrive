@@ -14,9 +14,12 @@ from core_app.core.settings_manager import SettingsManager
 logger = logging.getLogger(__name__)
 
 DB_PATH = "./file/user_data/local_previews.db"
-MAX_TOTAL_CACHE_SIZE = 3 * 1024 * 1024 * 1024  # 3 GB global cap
+_DEFAULT_MAX_TOTAL_CACHE_SIZE = 3 * 1024 * 1024 * 1024  # 3 GB global cap
+MAX_TOTAL_CACHE_SIZE = _DEFAULT_MAX_TOTAL_CACHE_SIZE
 MAX_CACHE_SIZE = MAX_TOTAL_CACHE_SIZE
 MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # 512 MB disk reserve watermark
+MIN_CACHE_LIMIT_GB = 1
+MAX_CACHE_LIMIT_GB = 10
 
 CATEGORY_QUOTAS: dict[str, int] = {
     "video_chunk": 1536 * 1024 * 1024,  # 1.5 GB
@@ -70,9 +73,35 @@ class PreviewCacheManager:
         self._conn: Optional[sqlite3.Connection] = None
         self._pending_touches: dict[str, tuple[float, int]] = {}
         self._last_touch_flush: float = time.monotonic()
+        try:
+            limit_gb = int(SettingsManager().get("previewCacheLimitGb", 3) or 3)
+        except (TypeError, ValueError):
+            limit_gb = 3
+        limit_gb = max(MIN_CACHE_LIMIT_GB, min(MAX_CACHE_LIMIT_GB, limit_gb))
+        self._max_total_cache_bytes = limit_gb * 1024 * 1024 * 1024
         os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
         os.makedirs(self._blob_dir, exist_ok=True)
         self._init_db()
+
+    def _resolve_total_cap(self) -> int:
+        """Return active global cache cap in bytes, honoring test overrides on module constants."""
+        if (
+            MAX_TOTAL_CACHE_SIZE != _DEFAULT_MAX_TOTAL_CACHE_SIZE
+            or MAX_CACHE_SIZE != _DEFAULT_MAX_TOTAL_CACHE_SIZE
+        ):
+            return min(MAX_TOTAL_CACHE_SIZE, MAX_CACHE_SIZE)
+        return self._max_total_cache_bytes
+
+    def set_max_cache_size_gb(self, limit_gb: int) -> int:
+        """Update global cache cap (1-10 GB) and evict excess entries if current cache exceeds it."""
+        try:
+            parsed = int(limit_gb)
+        except (TypeError, ValueError):
+            parsed = 3
+        clamped = max(MIN_CACHE_LIMIT_GB, min(MAX_CACHE_LIMIT_GB, parsed))
+        self._max_total_cache_bytes = clamped * 1024 * 1024 * 1024
+        self.evict(0)
+        return clamped
 
     def _get_conn(self) -> sqlite3.Connection:
         """Open a standalone SQLite connection (used directly by diagnostics/tests)."""
@@ -232,8 +261,13 @@ class PreviewCacheManager:
         exclude_key: str,
     ) -> bool:
         """Enforce per-category quota, global cap, and disk free-space watermark using LRU read order."""
-        total_cap = min(MAX_TOTAL_CACHE_SIZE, MAX_CACHE_SIZE)
-        cat_cap = min(CATEGORY_QUOTAS.get(category, total_cap), total_cap)
+        total_cap = self._resolve_total_cap()
+        base_cat_cap = CATEGORY_QUOTAS.get(category, total_cap)
+        if total_cap > _DEFAULT_MAX_TOTAL_CACHE_SIZE:
+            scaled_cat_cap = int(base_cat_cap * (total_cap / _DEFAULT_MAX_TOTAL_CACHE_SIZE))
+            cat_cap = min(scaled_cat_cap, total_cap)
+        else:
+            cat_cap = min(base_cat_cap, total_cap)
         if incoming_size > cat_cap or incoming_size > total_cap:
             logger.debug(
                 "Skipping cache write for %s (%d bytes): exceeds category (%d) or total (%d) cap",
@@ -732,7 +766,7 @@ class PreviewCacheManager:
                 return
             conn = self._ensure_conn()
             self._flush_pending_touches_locked(conn)
-            total_cap = min(MAX_TOTAL_CACHE_SIZE, MAX_CACHE_SIZE)
+            total_cap = self._resolve_total_cap()
             total = conn.execute("SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache").fetchone()[0]
             target = total_cap - incoming_size
             evicted = 0
