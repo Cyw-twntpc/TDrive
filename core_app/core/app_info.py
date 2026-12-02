@@ -1,10 +1,35 @@
 """Centralized application metadata, GitHub release endpoints, and vendor component definitions."""
 
 import os
+import sys
+from pathlib import Path
 from typing import Dict, Tuple
 
+
+def load_app_version() -> str:
+    """Resolve the semantic application version from the root/bundled VERSION file."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(Path(meipass) / "VERSION")
+        candidates.append(Path(sys.executable).resolve().parent / "VERSION")
+    else:
+        candidates.append(Path(__file__).resolve().parents[2] / "VERSION")
+
+    for path in candidates:
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8").strip().lstrip("vV")
+            if raw:
+                return raw
+            raise RuntimeError(f"Application VERSION file is empty: {path}")
+
+    searched = ", ".join(str(p) for p in candidates)
+    raise RuntimeError(f"Application VERSION file not found (searched: {searched})")
+
+
 APP_NAME = "TDrive"
-APP_VERSION = "2.0.0"
+APP_VERSION = load_app_version()
 APP_PUBLISHER = "TDrive"
 APP_DESCRIPTION = "Telegram-Powered Unlimited Cloud Storage"
 APP_COPYRIGHT = "Copyright (c) 2025-2026 TDrive"

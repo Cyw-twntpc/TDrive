@@ -8,7 +8,7 @@
 
 <h3>Your Private, Unlimited Desktop Cloud Drive — Powered by Telegram</h3>
 
-[![Version](https://img.shields.io/badge/version-v2.0.0-2563eb?style=for-the-badge)](https://github.com/Cyw-twntpc/TDrive/releases)
+[![Version](https://img.shields.io/github/v/release/Cyw-twntpc/TDrive?label=version&color=2563eb&style=for-the-badge)](https://github.com/Cyw-twntpc/TDrive/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Cyw-twntpc/TDrive/releases)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-Architecture%20%26%20Specs-6366f1?style=for-the-badge)](docs/README.md)
@@ -106,7 +106,7 @@ Your files belong exclusively to you:
 ## Quick Start
 
 ### 1. Install TDrive on Windows
-1. Download the latest **`TDrive-Setup-2.0.0.exe`** installer from the [**Releases**](https://github.com/Cyw-twntpc/TDrive/releases) page.
+1. Download the latest **`TDrive-Setup-*.exe`** installer from the [**Latest Release**](https://github.com/Cyw-twntpc/TDrive/releases/latest) page.
 2. Run the installer and choose an installation mode:
    * **Full Installation (Recommended):** Installs TDrive along with the optional **VLC Media Engine** (~51 MB) for video/audio playback and **LibreOffice Document Engine** (~178 MB) for Word/Excel/PowerPoint previews.
    * **Compact Installation:** Installs only the lightweight core app. If you preview an Office document or play media later, TDrive will offer to download the needed engine automatically on demand (with pause/resume and SHA-256 integrity checks).

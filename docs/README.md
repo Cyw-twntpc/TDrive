@@ -1,6 +1,6 @@
 # TDrive Technical Documentation
 
-Welcome to the developer and architecture documentation for **TDrive** (`v2.0.0`) — a desktop cloud drive client built on Telegram MTProto storage with local AES-256-GCM encryption, in-memory SQLite indexing, and native media streaming.
+Welcome to the developer and architecture documentation for **TDrive** — a desktop cloud drive client built on Telegram MTProto storage with local AES-256-GCM encryption, in-memory SQLite indexing, and native media streaming.
 
 > Looking for the end-user guide and Windows installer instructions? See the main [README](../README.md).
 

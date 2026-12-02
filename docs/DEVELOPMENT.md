@@ -45,7 +45,7 @@ venv\Scripts\python.exe main.py
 
 ## Packaging & Release Pipeline
 
-TDrive `v2.0.0` uses a two-stage Windows build pipeline managed by **`scripts/build_installer.py`**, **`TDrive.spec`**, and **`installer/TDrive.iss`**.
+TDrive uses a two-stage Windows build pipeline managed by **`scripts/build_installer.py`**, **`TDrive.spec`**, and **`installer/TDrive.iss`**, with the root **`VERSION`** file serving as the single source of truth read by `core_app/core/app_info.py`, PyInstaller, and Inno Setup.
 
 ### 1. PyInstaller Onedir Bundle (`TDrive.spec`)
 * Bundles `main.py`, `core_app` submodules, and `web/` into `dist/TDrive/`.

@@ -395,6 +395,10 @@
     color: var(--accent);
 }
 
+.settings-version-pill:empty {
+    display: none;
+}
+
 .settings-license-pill {
     background: var(--surface-canvas);
     border: 1px solid var(--border-subtle);

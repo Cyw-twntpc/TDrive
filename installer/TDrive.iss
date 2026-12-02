@@ -1,7 +1,13 @@
 ; Inno Setup 6 installation script for TDrive (PyInstaller Onedir + Optional Verified Vendor Runtimes)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define VerFile FileOpen(AddBackslash(SourcePath) + "..\VERSION")
+  #if VerFile == 0
+    #error "Failed to open root VERSION file at ..\VERSION"
+  #endif
+  #define MyAppVersion Trim(StringChange(FileRead(VerFile), "v", ""))
+  #expr FileClose(VerFile)
+  #undef VerFile
 #endif
 
 #define MyAppName "TDrive"

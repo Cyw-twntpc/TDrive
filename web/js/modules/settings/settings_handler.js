@@ -62,6 +62,12 @@ const SettingsHandler = {
             SettingsHandler.refreshCacheStats();
         } else if (target === 'components' && typeof SystemManager !== 'undefined' && typeof SystemManager.refreshSettingsComponents === 'function') {
             SystemManager.refreshSettingsComponents();
+        } else if (target === 'about' && typeof SystemManager !== 'undefined') {
+            if (SystemManager._appVersion && typeof SystemManager.renderSettingsVersion === 'function') {
+                SystemManager.renderSettingsVersion();
+            } else if (typeof SystemManager.refreshSettingsComponents === 'function') {
+                SystemManager.refreshSettingsComponents();
+            }
         }
     },
 
