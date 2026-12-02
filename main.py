@@ -19,6 +19,10 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from qasync import QEventLoop
 
+from core_app.application.system.autostart_manager import (
+    is_autostart_launch,
+    resolve_initial_autostart_setting,
+)
 from core_app.core import logger_config
 from core_app.core.settings_manager import SettingsManager
 from core_app.core.utils import get_app_data_dir
@@ -29,12 +33,14 @@ from core_app.presentation.native_ui.link_handler import (
     extract_share_link_from_argv,
     register_windows_url_protocol,
 )
+from core_app.presentation.native_ui.tray_manager import SystemTrayManager
 from core_app.presentation.web_bridge.app_service import TDriveService
 from core_app.presentation.native_ui.windows.login_window import LoginWindow
 from core_app.presentation.native_ui.windows.main_window import MainWindow
 from core_app.presentation.native_ui.windows.splash_screen import SplashScreen
 
 logger = logging.getLogger(__name__)
+
 
 class AppController(QObject):
     def __init__(
@@ -44,7 +50,9 @@ class AppController(QObject):
         splash: QWidget = None,
         single_instance: SingleInstanceBridge = None,
         clipboard_monitor: ClipboardLinkMonitor = None,
+        tray_manager: SystemTrayManager = None,
         initial_share_link: str = None,
+        autostart_launch: bool = False,
     ):
         super().__init__()
         self.app = app
@@ -54,31 +62,71 @@ class AppController(QObject):
         self.main_window = None
         self._single_instance = single_instance
         self._clipboard_monitor = clipboard_monitor
+        self._tray_manager = tray_manager
         self._pending_share_link = initial_share_link
+        self._autostart_launch = bool(autostart_launch)
+        self._pending_external_activation = False
         self.tdrive_service = TDriveService(loop=self.loop)
 
         if self._single_instance is not None:
             self._single_instance.activation_received.connect(self.handle_external_activation)
         if self._clipboard_monitor is not None:
             self._clipboard_monitor.share_link_detected.connect(self.handle_clipboard_share_link)
+        if self._tray_manager is not None:
+            self._tray_manager.set_state_provider(self._collect_tray_state)
+            self._tray_manager.open_requested.connect(self.show_or_activate_window)
+            self._tray_manager.view_transfers_requested.connect(self.handle_tray_view_transfers)
+            self._tray_manager.toggle_transfers_requested.connect(self.handle_tray_toggle_transfers)
+            self._tray_manager.audio_action_requested.connect(self.handle_tray_audio_action)
+            self._tray_manager.exit_requested.connect(self.request_exit)
+
+    def _collect_tray_state(self) -> dict:
+        """Gather live login, transfer queue, and audio player state for the system tray menu."""
+        is_logged_in = bool(
+            self.main_window is not None
+            and getattr(self.tdrive_service, "_shared_state", None)
+            and self.tdrive_service._shared_state.is_logged_in
+        )
+        transfers = {"active": 0, "paused": 0, "total": 0}
+        audio = {"state": "stopped", "file_id": None, "file_name": ""}
+
+        if is_logged_in:
+            transfer_service = getattr(self.tdrive_service, "_transfer_service", None)
+            if transfer_service is not None and hasattr(transfer_service, "get_tray_transfer_summary"):
+                transfers = transfer_service.get_tray_transfer_summary()
+            audio_player = getattr(self.tdrive_service, "audio_player", None)
+            if audio_player is not None and hasattr(audio_player, "get_state"):
+                audio = audio_player.get_state()
+
+        return {
+            "is_logged_in": is_logged_in,
+            "transfers": transfers,
+            "audio": audio,
+        }
+
+    def show_or_activate_window(self) -> None:
+        """Restore and raise whichever TDrive window is currently active."""
+        if self.main_window is not None:
+            self.main_window.bring_to_front()
+            return
+        if self.login_window is not None:
+            if hasattr(self.login_window, "bring_to_front"):
+                self.login_window.bring_to_front()
+            else:
+                self.login_window.show()
+                self.login_window.raise_()
+                self.login_window.activateWindow()
+            return
+        self._pending_external_activation = True
 
     def handle_external_activation(self, share_link: str = "") -> None:
         """Bring active TDrive window to front and forward any external share link."""
-        if self.main_window is not None:
-            self.main_window.bring_to_front()
-            if share_link:
-                if self.main_window.bridge is not None:
-                    self.main_window.bridge.deliver_share_link(share_link)
-                else:
-                    self._pending_share_link = share_link
-            return
-
-        if self.login_window is not None:
-            self.login_window.show()
-            self.login_window.raise_()
-            self.login_window.activateWindow()
+        self.show_or_activate_window()
         if share_link:
-            self._pending_share_link = share_link
+            if self.main_window is not None and self.main_window.bridge is not None:
+                self.main_window.bridge.deliver_share_link(share_link)
+            else:
+                self._pending_share_link = share_link
 
     def handle_clipboard_share_link(self, share_link: str) -> None:
         """Raise logged-in main window and pre-fill Import modal when a valid link is copied."""
@@ -87,11 +135,58 @@ class AppController(QObject):
         self.main_window.bring_to_front()
         self.main_window.bridge.deliver_share_link(share_link)
 
+    def handle_tray_view_transfers(self) -> None:
+        """Surface the main window and navigate to the Transfers dashboard."""
+        if self.main_window is None:
+            self.show_or_activate_window()
+            return
+        self.main_window.bring_to_front()
+        if self.main_window.bridge is not None:
+            self.main_window.bridge.tray_action_requested.emit("open_transfers")
+
+    def handle_tray_toggle_transfers(self, action: str) -> None:
+        """Forward global pause-all or resume-all transfer requests from the tray menu."""
+        if self.main_window is None or self.main_window.bridge is None:
+            return
+        if action == "pause_all":
+            self.main_window.bridge.tray_action_requested.emit("pause_all_transfers")
+        elif action == "resume_all":
+            self.main_window.bridge.tray_action_requested.emit("resume_all_transfers")
+
+    def handle_tray_audio_action(self, action: str) -> None:
+        """Forward play/pause, track skip, or Audio Studio open actions from the tray menu."""
+        if self.main_window is None or self.main_window.bridge is None:
+            return
+        if action == "open_studio":
+            self.main_window.bring_to_front()
+        self.main_window.bridge.tray_action_requested.emit(f"audio_{action}")
+
+    def request_exit(self, force_no_prompt: bool = False) -> None:
+        """Request full application termination from the tray menu or OS session shutdown."""
+        if self.main_window is not None:
+            self.main_window.request_quit(force_no_prompt=force_no_prompt)
+            return
+        if self.login_window is not None:
+            self.login_window.close()
+            return
+        if self._tray_manager is not None:
+            self._tray_manager.hide()
+        self.app.quit()
+
     def start(self):
         login_status = self.loop.run_until_complete(self.tdrive_service.check_startup_login())
-        
+
         if login_status.get("logged_in"):
-            self.show_main_window(self.tdrive_service)
+            tray_available = self._tray_manager is not None and self._tray_manager.is_available()
+            start_minimized = bool(SettingsManager().get("startMinimizedOnBoot", True))
+            start_hidden = (
+                self._autostart_launch
+                and tray_available
+                and start_minimized
+                and not self._pending_external_activation
+                and not self._pending_share_link
+            )
+            self.show_main_window(self.tdrive_service, start_hidden=start_hidden)
             # Queue background services to start safely AFTER the event loop officially runs forever
             self.tdrive_service._shared_state.create_background_task(self.tdrive_service.start_background_services())
         else:
@@ -100,23 +195,26 @@ class AppController(QObject):
             api_id = login_status.get("api_id")
             api_hash = login_status.get("api_hash")
             self.show_login_window(api_id=api_id, api_hash=api_hash)
-            
+
         if self.splash:
             self.splash.close()
 
     def show_login_window(self, api_id=None, api_hash=None):
         self.login_window = LoginWindow(self.tdrive_service, self.loop, api_id=api_id, api_hash=api_hash)
         self.login_window.login_successful.connect(self.on_login_successful)
+        if self._tray_manager is not None:
+            self._tray_manager.show()
+            self._tray_manager.refresh_state()
         self.login_window.show()
 
-    def show_main_window(self, service_instance: TDriveService):
+    def show_main_window(self, service_instance: TDriveService, start_hidden: bool = False):
         if self.login_window:
             self.login_window.close()
             self.login_window = None
-        
-        self.main_window = MainWindow(service_instance, self.loop)
+
+        self.main_window = MainWindow(service_instance, self.loop, tray_manager=self._tray_manager)
         self.main_window.logged_out.connect(self.on_logout)
-        
+
         # Re-wire the connection status emitter to the new main window's bridge
         # to ensure UI updates for connection status are handled correctly.
         if self.main_window.bridge and self.main_window.bridge.connection_status_changed:
@@ -126,11 +224,26 @@ class AppController(QObject):
             self.main_window.bridge.clipboard_copied_by_app.connect(self._clipboard_monitor.ignore_link)
             self.main_window.bridge.clipboard_monitor_toggled.connect(self._clipboard_monitor.set_enabled)
 
+        if self._tray_manager is not None and self.main_window.bridge is not None:
+            self.main_window.bridge.language_changed.connect(lambda _lang: self._tray_manager.refresh_labels())
+            if hasattr(service_instance, "audio_player") and service_instance.audio_player is not None:
+                self.main_window.bridge.audio_state_changed.connect(lambda _s: self._tray_manager.refresh_state())
+
         if self._pending_share_link and self.main_window.bridge is not None:
             self.main_window.bridge.set_pending_share_link(self._pending_share_link)
             self._pending_share_link = None
-        
-        self.main_window.showMaximized()
+
+        if self._tray_manager is not None:
+            self._tray_manager.show()
+            self._tray_manager.refresh_state()
+
+        if start_hidden and not self._pending_external_activation:
+            self.main_window._pending_show_maximized = True
+            self.main_window._restore_maximized = True
+            logger.info("Started silently in system tray (--autostart).")
+        else:
+            self._pending_external_activation = False
+            self.main_window.showMaximized()
 
     def on_login_successful(self, service_instance: TDriveService):
         self.show_main_window(service_instance)
@@ -145,6 +258,7 @@ class AppController(QObject):
         DatabaseConnection._instance = None
         self.tdrive_service = TDriveService(loop=self.loop)
         self.show_login_window()
+
 
 def _has_live_clients(service: TDriveService) -> bool:
     """Return True if the main Telegram client or any worker bot client is still connected."""
@@ -195,10 +309,17 @@ def main():
     app = QApplication(sys.argv)
 
     initial_share_link = extract_share_link_from_argv(sys.argv)
+    autostart_launch = is_autostart_launch(sys.argv)
     if SingleInstanceBridge.try_forward_to_existing(initial_share_link or ""):
         return
 
+    single_instance = SingleInstanceBridge()
+    if not single_instance.acquire_instance_lock():
+        SingleInstanceBridge.try_forward_with_retry(initial_share_link or "")
+        return
+
     logger_config.setup_logging()
+    app.setQuitOnLastWindowClosed(False)
 
     # Set AppUserModelID for Windows taskbar icon
     myappid = 'tdrive.client.v1'
@@ -208,35 +329,44 @@ def main():
         logger.warning(f"Could not set AppUserModelID: {e}")
 
     register_windows_url_protocol()
+    settings_manager = SettingsManager()
+    resolve_initial_autostart_setting(settings_manager)
 
-    single_instance = SingleInstanceBridge()
     single_instance.start_server()
     clipboard_monitor = ClipboardLinkMonitor(
         app,
-        enabled=bool(SettingsManager().get("autoDetectClipboardShare", True)),
+        enabled=bool(settings_manager.get("autoDetectClipboardShare", True)),
     )
-    
-    # Show the custom animated splash screen
-    splash = SplashScreen()
-    splash.show()
-    
+    tray_manager = SystemTrayManager()
+
+    # Skip splash screen during silent Windows boot auto-start when tray and startMinimizedOnBoot are enabled
+    splash = None
+    start_minimized_boot = bool(settings_manager.get("startMinimizedOnBoot", True))
+    if not (autostart_launch and tray_manager.is_available() and start_minimized_boot):
+        splash = SplashScreen()
+        splash.show()
+
     loop = QEventLoop(app)
     asyncio.set_event_loop(loop)
-    
+
     controller = AppController(
         app,
         loop,
         splash,
         single_instance=single_instance,
         clipboard_monitor=clipboard_monitor,
+        tray_manager=tray_manager,
         initial_share_link=initial_share_link,
+        autostart_launch=autostart_launch,
     )
+    app.commitDataRequest.connect(lambda _mgr: controller.request_exit(force_no_prompt=True))
 
     with loop:
         try:
             controller.start()
             loop.run_forever()
         finally:
+            tray_manager.hide()
             single_instance.close()
             service = getattr(controller, "tdrive_service", None)
             has_pending = any(not task.done() for task in asyncio.all_tasks(loop))
@@ -245,6 +375,7 @@ def main():
                     loop.run_until_complete(_shutdown_remaining_resources(controller, loop))
                 except Exception as exc:
                     logger.error(f"Failed to drain pending tasks on shutdown: {exc}", exc_info=True)
+
 
 if __name__ == "__main__":
     main()

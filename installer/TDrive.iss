@@ -47,6 +47,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
 #endif
 
+[CustomMessages]
+english.LaunchAtStartup=Start TDrive automatically when Windows starts
+#if FileExists(CompilerPath + "Languages\ChineseTraditional.isl")
+chinesetraditional.LaunchAtStartup=開機時自動啟動 TDrive
+#endif
+
 [Types]
 Name: "full"; Description: "Full installation (Recommended - includes media and Office engines)"
 Name: "compact"; Description: "Core application only (Download extra engines on demand later)"
@@ -59,6 +65,7 @@ Name: "libreoffice"; Description: "LibreOffice Document Engine (~178 MB - Word/E
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:LaunchAtStartup}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "..\dist\TDrive\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: core
@@ -74,6 +81,8 @@ Root: HKCU; Subkey: "Software\Classes\tdrive"; ValueType: string; ValueName: "";
 Root: HKCU; Subkey: "Software\Classes\tdrive"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\tdrive\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
 Root: HKCU; Subkey: "Software\Classes\tdrive\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+; Register optional Windows auto-start entry (checked by default)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"" --autostart"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -306,5 +315,13 @@ begin
   begin
     WizardForm.StatusLabel.Caption := 'Extracting LibreOffice Document Engine...';
     ExtractArchiveToVendor('LibreOffice.zip', 'LibreOffice', 'App\libreoffice\program\soffice.exe');
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName}');
   end;
 end;

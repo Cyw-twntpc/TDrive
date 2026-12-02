@@ -456,10 +456,15 @@ class MainWindow(QMainWindow):
     logged_out = Signal()
     _RESIZE_BORDER_PX = 4
 
-    def __init__(self, tdrive_service: TDriveService, loop: asyncio.AbstractEventLoop):
+    def __init__(self, tdrive_service: TDriveService, loop: asyncio.AbstractEventLoop, tray_manager=None):
         super().__init__()
         self.tdrive_service = tdrive_service
         self._loop = loop
+        self._tray_manager = tray_manager
+        self._force_quit = False
+        self._force_quit_no_prompt = False
+        self._pending_show_maximized = False
+        self._restore_maximized = False
         self._is_logging_out = False
         self._win32_frameless_applied = False
         self._current_theme = SettingsManager().get("theme", "light")
@@ -522,8 +527,51 @@ class MainWindow(QMainWindow):
         self.bridge.update_install_requested.connect(self.handle_update_install_exit)
 
         self.player_widget = None
+        self._app_state_signal_connected = False
+        app = QApplication.instance()
+        if app is not None:
+            app.applicationStateChanged.connect(self._on_application_state_changed)
+            self._app_state_signal_connected = True
         self._setup_win32_frameless()
         self.apply_theme(self._current_theme)
+
+    def _disconnect_app_state_signal(self) -> None:
+        if not getattr(self, "_app_state_signal_connected", False):
+            return
+        self._app_state_signal_connected = False
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.applicationStateChanged.disconnect(self._on_application_state_changed)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _handle_entered_background(self, reason: str) -> None:
+        """Pause active video/audio playback when TDrive enters the background according to user settings."""
+        if self._is_logging_out:
+            return
+        existing_task = getattr(self, "_shutdown_task", None)
+        if isinstance(existing_task, asyncio.Future) and not existing_task.done():
+            return
+
+        settings = SettingsManager()
+        if bool(settings.get("autoPauseVideoInBackground", True)):
+            if self.player_widget is not None and hasattr(self.player_widget, "pause_for_background"):
+                paused_video = self.player_widget.pause_for_background()
+                if paused_video:
+                    logger.debug("Auto-paused video playback on background (%s).", reason)
+
+        if bool(settings.get("autoPauseAudioInBackground", False)):
+            audio_player = getattr(self.tdrive_service, "audio_player", None)
+            if audio_player is not None and hasattr(audio_player, "get_state"):
+                audio_state = str((audio_player.get_state() or {}).get("state") or "").lower()
+                if audio_state in ("playing", "opening", "buffering"):
+                    logger.debug("Auto-pausing audio playback on background (%s).", reason)
+                    audio_player.dispatch_control("pause")
+
+    def _on_application_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            self._handle_entered_background("inactive")
 
     def _setup_win32_frameless(self) -> None:
         """Enable native Win32 frame styles and DWM attributes without triggering D3D11 black flicker."""
@@ -760,7 +808,15 @@ class MainWindow(QMainWindow):
         self._setup_win32_frameless()
 
     def bring_to_front(self) -> None:
-        """Restore if minimized and pulse foreground activation so TDrive surfaces cleanly."""
+        """Restore if hidden or minimized and pulse foreground activation so TDrive surfaces cleanly."""
+        if self._pending_show_maximized:
+            self._pending_show_maximized = False
+            self.showMaximized()
+        elif not self.isVisible():
+            if self._restore_maximized:
+                self.showMaximized()
+            else:
+                self.show()
         if self.isMinimized():
             self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
         self.show()
@@ -785,12 +841,15 @@ class MainWindow(QMainWindow):
                 m = 0 if maximized else self._RESIZE_BORDER_PX
                 self._root_layout.setContentsMargins(m, m, m, m)
             self._apply_chrome_theme("dark" if self.player_widget is not None else self._current_theme)
+            if self.isMinimized():
+                self._handle_entered_background("minimized")
         super().changeEvent(event)
 
     def on_logout_complete(self):
         """Handle logout completion by shutting down active player and notifying AppController."""
         logger.info("Logout complete signal received. Returning to login window.")
         self._is_logging_out = True
+        self._disconnect_app_state_signal()
         if self.player_widget:
             self.player_widget.close_player()
         self.logged_out.emit()
@@ -832,6 +891,12 @@ class MainWindow(QMainWindow):
             if app is not None:
                 app.quit()
 
+    def request_quit(self, force_no_prompt: bool = False) -> None:
+        """Bypass minimize-to-tray and initiate application exit through closeEvent."""
+        self._force_quit = True
+        self._force_quit_no_prompt = bool(force_no_prompt)
+        self.close()
+
     def closeEvent(self, event: QCloseEvent):
         if self._is_logging_out:
             event.accept()
@@ -842,6 +907,21 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
+        settings = SettingsManager()
+        minimize_to_tray = bool(settings.get("minimizeToTrayOnClose", True))
+        if (
+            not self._force_quit
+            and self._tray_manager is not None
+            and self._tray_manager.is_available()
+            and minimize_to_tray
+        ):
+            self._restore_maximized = self.isMaximized()
+            self._handle_entered_background("tray")
+            self.hide()
+            event.ignore()
+            self._tray_manager.notify_minimized_once()
+            return
+
         transfer_service = getattr(self.tdrive_service, "_transfer_service", None)
         has_active_transfers = bool(
             transfer_service and hasattr(transfer_service, "has_active_transfers") and transfer_service.has_active_transfers()
@@ -850,7 +930,10 @@ class MainWindow(QMainWindow):
             hasattr(self.tdrive_service, "has_active_share_operations")
             and self.tdrive_service.has_active_share_operations()
         )
-        if has_active_transfers or has_active_shares:
+        confirm_exit = bool(settings.get("confirmExitOnActiveTransfer", True))
+        if confirm_exit and not self._force_quit_no_prompt and (has_active_transfers or has_active_shares):
+            if not self.isVisible():
+                self.bring_to_front()
             reply = QMessageBox.question(
                 self,
                 get_localized_text("native.exit_confirm_title", "Confirm Exit"),
@@ -862,10 +945,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No
             )
             if reply != QMessageBox.StandardButton.Yes:
+                self._force_quit = False
+                self._force_quit_no_prompt = False
                 event.ignore()
                 return
 
-        # Hide window immediately for better UX
+        # Hide window and tray icon immediately for cleaner shutdown UX
+        self._disconnect_app_state_signal()
+        if self._tray_manager is not None:
+            self._tray_manager.hide()
         self.hide()
         event.ignore() # Prevent Qt from killing the app immediately
 
@@ -884,6 +972,11 @@ class MainWindow(QMainWindow):
         if isinstance(existing_task, asyncio.Future) and not existing_task.done():
             return
         logger.info("Update installer launched; initiating graceful application shutdown...")
+        self._force_quit = True
+        self._force_quit_no_prompt = True
+        self._disconnect_app_state_signal()
+        if self._tray_manager is not None:
+            self._tray_manager.hide()
         self.hide()
         if self.player_widget:
             self.player_widget.close_player()

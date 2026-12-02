@@ -1,15 +1,17 @@
 """System-wide TDrive share link capture: HKCU protocol registration, single-instance IPC, and clipboard monitor."""
 
+import ctypes
 import json
 import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 from urllib.parse import unquote
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QLockFile, QObject, QStandardPaths, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
@@ -20,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 SHARE_LINK_PATTERN = re.compile(r"tdrive://s/([A-Za-z0-9_-]{20,256})", re.IGNORECASE)
 SERVER_NAME = "TDrive_SingleInstance_v1"
+MUTEX_NAME = "Local\\TDrive_SingleInstance_Mutex_v1"
+_ERROR_ALREADY_EXISTS = 183
 
 
 def extract_valid_share_link(text: Optional[str]) -> Optional[str]:
@@ -114,15 +118,53 @@ def register_windows_url_protocol(
 
 
 class SingleInstanceBridge(QObject):
-    """Single-instance QLocalServer/QLocalSocket IPC for forwarding external share link activations."""
+    """Single-instance OS mutex + QLocalServer/QLocalSocket IPC for duplicate launch protection and link forwarding."""
 
     activation_received = Signal(str)
 
-    def __init__(self, server_name: str = SERVER_NAME, parent=None):
+    def __init__(self, server_name: str = SERVER_NAME, mutex_name: str = MUTEX_NAME, parent=None):
         super().__init__(parent)
         self._server_name = server_name
+        self._mutex_name = mutex_name
         self._server: Optional[QLocalServer] = None
         self._pending_sockets: set[QLocalSocket] = set()
+        self._win_mutex_handle: Optional[int] = None
+        self._lock_file: Optional[QLockFile] = None
+
+    def acquire_instance_lock(self, mutex_name: Optional[str] = None) -> bool:
+        """Acquire an OS-level exclusivity lock; returns False if another instance holds it."""
+        target_name = mutex_name or self._mutex_name
+        if sys.platform == "win32":
+            if self._win_mutex_handle:
+                return True
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_bool
+
+            handle = kernel32.CreateMutexW(None, False, target_name)
+            last_err = ctypes.get_last_error()
+            if not handle:
+                logger.warning("CreateMutexW failed for '%s' (err=%s); continuing via IPC.", target_name, last_err)
+                return True
+            if last_err == _ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                logger.info("Detected active TDrive instance via mutex '%s'.", target_name)
+                return False
+            self._win_mutex_handle = handle
+            return True
+
+        if self._lock_file is not None and self._lock_file.isLocked():
+            return True
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", target_name)
+        runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.TempLocation) or "/tmp"
+        lock_file = QLockFile(str(Path(runtime_dir) / f"{safe_name}.lock"))
+        lock_file.setStaleLockTime(0)
+        if not lock_file.tryLock(0):
+            return False
+        self._lock_file = lock_file
+        return True
 
     @classmethod
     def try_forward_to_existing(
@@ -156,6 +198,24 @@ class SingleInstanceBridge(QObject):
             return False
         finally:
             socket.close()
+
+    @classmethod
+    def try_forward_with_retry(
+        cls,
+        share_link: str = "",
+        server_name: str = SERVER_NAME,
+        timeout_ms: int = 500,
+        max_wait_ms: int = 3000,
+        retry_interval_ms: int = 150,
+    ) -> bool:
+        """Retry forwarding activation briefly while a newly launched primary instance starts its IPC server."""
+        deadline = time.monotonic() + (max_wait_ms / 1000.0)
+        while True:
+            if cls.try_forward_to_existing(share_link=share_link, server_name=server_name, timeout_ms=timeout_ms):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(retry_interval_ms / 1000.0)
 
     def start_server(self) -> bool:
         """Start listening on QLocalServer for secondary instance activations."""
@@ -240,7 +300,7 @@ class SingleInstanceBridge(QObject):
             _drain_and_maybe_process(force=True)
 
     def close(self) -> None:
-        """Stop listening on the local IPC server."""
+        """Stop listening on the local IPC server and release the OS instance lock."""
         for sock in list(self._pending_sockets):
             try:
                 sock.abort()
@@ -252,6 +312,18 @@ class SingleInstanceBridge(QObject):
             self._server.close()
             self._server.deleteLater()
             self._server = None
+        if self._win_mutex_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._win_mutex_handle))
+            except Exception as exc:
+                logger.debug("Error closing single-instance mutex handle: %s", exc)
+            self._win_mutex_handle = None
+        if self._lock_file is not None:
+            try:
+                self._lock_file.unlock()
+            except Exception as exc:
+                logger.debug("Error unlocking single-instance lock file: %s", exc)
+            self._lock_file = None
 
 
 class ClipboardLinkMonitor(QObject):

@@ -84,6 +84,14 @@ class LoginWindow(QMainWindow):
         logger.info("Login process complete. Emitting login_successful signal.")
         self._is_ready_to_close = True
         self.login_successful.emit(self.tdrive_service)
+
+    def bring_to_front(self) -> None:
+        """Restore and raise LoginWindow when activated via tray or second-instance launch."""
+        if self.isMinimized():
+            self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
         
     def handle_window_action(self, action: str):
         if action == "minimize":

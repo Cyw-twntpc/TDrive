@@ -67,6 +67,8 @@ class Bridge(QObject):
     # --- Window Action Signals ---
     window_action = Signal(str)
     theme_changed = Signal(str)
+    language_changed = Signal(str)
+    tray_action_requested = Signal(str)
 
     def __init__(self, tdrive_service: TDriveService, loop: asyncio.AbstractEventLoop, parent=None):
         super().__init__(parent)
@@ -630,17 +632,101 @@ class Bridge(QObject):
             self.clipboard_monitor_toggled.emit(enabled)
             return
 
+        if key in (
+            "minimizeToTrayOnClose",
+            "showTrayMinimizeNotification",
+            "autoPauseVideoInBackground",
+            "autoPauseAudioInBackground",
+            "confirmExitOnActiveTransfer",
+            "startMinimizedOnBoot",
+        ):
+            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
+            self._settings_manager.set(key, enabled)
+            return
+
+        if key == "transferSpeedLimitEnabled":
+            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
+            self._settings_manager.set(key, enabled)
+            transfer_service = getattr(self._service, "_transfer_service", None)
+            if transfer_service is not None and hasattr(transfer_service, "apply_speed_limits"):
+                transfer_service.apply_speed_limits(enabled=enabled)
+            return
+
+        if key in ("uploadSpeedLimitMbps", "downloadSpeedLimitMbps"):
+            from core_app.application.transfer.rate_limiter import clamp_speed_limit_mbps
+
+            clamped = clamp_speed_limit_mbps(val)
+            self._settings_manager.set(key, clamped)
+            transfer_service = getattr(self._service, "_transfer_service", None)
+            if transfer_service is not None and hasattr(transfer_service, "apply_speed_limits"):
+                if key == "uploadSpeedLimitMbps":
+                    transfer_service.apply_speed_limits(upload_mbps=clamped)
+                else:
+                    transfer_service.apply_speed_limits(download_mbps=clamped)
+            return
+
+        if key == "preventSleepDuringTransfer":
+            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
+            self._settings_manager.set(key, enabled)
+            transfer_service = getattr(self._service, "_transfer_service", None)
+            if transfer_service is not None and hasattr(transfer_service, "set_prevent_sleep"):
+                transfer_service.set_prevent_sleep(enabled)
+            return
+
+        if key == "previewCacheLimitGb":
+            try:
+                parsed_gb = int(val)
+            except (TypeError, ValueError):
+                parsed_gb = 3
+            clamped_gb = max(1, min(10, parsed_gb))
+            self._settings_manager.set(key, clamped_gb)
+            preview_cache = getattr(self._service, "_preview_cache", None)
+            if preview_cache is not None and hasattr(preview_cache, "set_max_cache_size_gb"):
+                preview_cache.set_max_cache_size_gb(clamped_gb)
+            return
+
+        if key == "autoStartOnBoot":
+            from core_app.application.system import autostart_manager
+
+            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
+            self._settings_manager.set(key, enabled)
+            autostart_manager.set_autostart_enabled(enabled)
+            return
+
+        if key == "language":
+            lang_code = str(val or "zh-TW")
+            self._settings_manager.set(key, lang_code)
+            self.language_changed.emit(lang_code)
+            return
+
         self._settings_manager.set(key, val)
 
     @Slot()
     def restore_default_settings(self):
+        from core_app.application.system import autostart_manager
+
         self._settings_manager.restore_defaults()
         self.theme_changed.emit(self._settings_manager.get("theme", "light"))
+        self.language_changed.emit(self._settings_manager.get("language", "zh-TW"))
         self.clipboard_monitor_toggled.emit(bool(self._settings_manager.get("autoDetectClipboardShare", True)))
+        autostart_manager.set_autostart_enabled(bool(self._settings_manager.get("autoStartOnBoot", True)))
+        preview_cache = getattr(self._service, "_preview_cache", None)
+        if preview_cache is not None and hasattr(preview_cache, "set_max_cache_size_gb"):
+            preview_cache.set_max_cache_size_gb(int(self._settings_manager.get("previewCacheLimitGb", 3) or 3))
         transfer_service = getattr(self._service, "_transfer_service", None)
         if transfer_service is not None:
             default_limit = self._settings_manager.get("maxConcurrentTransfers", 3)
             transfer_service.set_concurrency_limit(default_limit)
+            if hasattr(transfer_service, "apply_speed_limits"):
+                transfer_service.apply_speed_limits(
+                    enabled=bool(self._settings_manager.get("transferSpeedLimitEnabled", False)),
+                    upload_mbps=self._settings_manager.get("uploadSpeedLimitMbps", 0.0),
+                    download_mbps=self._settings_manager.get("downloadSpeedLimitMbps", 0.0),
+                )
+            if hasattr(transfer_service, "set_prevent_sleep"):
+                transfer_service.set_prevent_sleep(
+                    bool(self._settings_manager.get("preventSleepDuringTransfer", True))
+                )
 
     def set_pending_share_link(self, share_link: str) -> None:
         """Queue a captured share link until the web UI finishes initializing."""

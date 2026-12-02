@@ -585,6 +585,20 @@ class VideoPlayerWidget(QWidget):
         self.is_playing = False
         self.show_controls()
 
+    def pause_for_background(self) -> bool:
+        """Pause active video playback and hide floating overlays when minimizing window to tray."""
+        was_playing = bool(getattr(self, "is_playing", False))
+        if was_playing:
+            self.pause()
+        for overlay_attr in ("loading_overlay", "state_overlay"):
+            overlay = getattr(self, overlay_attr, None)
+            if overlay is not None:
+                try:
+                    overlay.hide()
+                except Exception as exc:
+                    logger.debug("Failed hiding video %s: %s", overlay_attr, exc)
+        return was_playing
+
     def toggle_play(self):
         if self.is_playing:
             self.pause()
