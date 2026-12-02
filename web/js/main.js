@@ -401,6 +401,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 btn.removeAttribute('title');
             }
             SettingsHandler?.savePreference?.('viewMode', AppState.viewMode);
+            SettingsHandler?._syncWorkspaceSelects?.();
             FileListHandler.sortAndRender(AppState);
         });
 
@@ -616,6 +617,35 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (window.tdrive_bridge.connection_status_changed) {
             window.tdrive_bridge.connection_status_changed.connect((status) => UIManager.handleConnectionStatus(status));
+        }
+        if (window.tdrive_bridge.tray_action_requested) {
+            window.tdrive_bridge.tray_action_requested.connect((action) => {
+                if (action === 'open_transfers') {
+                    switchPage('transfer');
+                } else if (action === 'pause_all_transfers') {
+                    if (typeof TransferManager !== 'undefined' && typeof TransferManager.pauseAll === 'function') {
+                        TransferManager.pauseAll();
+                    }
+                } else if (action === 'resume_all_transfers') {
+                    if (typeof TransferManager !== 'undefined' && typeof TransferManager.resumeAll === 'function') {
+                        TransferManager.resumeAll();
+                    }
+                } else if (action === 'audio_toggle') {
+                    if (typeof AudioPlayerHandler !== 'undefined') {
+                        if (AudioPlayerHandler._currentTrack) {
+                            AudioPlayerHandler.togglePlay();
+                        } else {
+                            AudioPlayerHandler.setMode('window');
+                        }
+                    }
+                } else if (action === 'audio_prev') {
+                    if (typeof AudioPlayerHandler !== 'undefined') AudioPlayerHandler.playPrev();
+                } else if (action === 'audio_next') {
+                    if (typeof AudioPlayerHandler !== 'undefined') AudioPlayerHandler.playNext(false);
+                } else if (action === 'audio_open_studio') {
+                    if (typeof AudioPlayerHandler !== 'undefined') AudioPlayerHandler.setMode('window');
+                }
+            });
         }
         // Removed folderContentsReady and searchResultsReady listeners
         if (window.tdrive_bridge.folder_content_refresh_required) {

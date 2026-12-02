@@ -43,19 +43,239 @@
 }
 
 select {
-    height: 32px;
-    padding: 0 10px;
+    height: 34px;
+    padding: 0 28px 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background-color: var(--surface-canvas);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2364748B' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 9px center;
+    background-size: 12px 12px;
+    -webkit-appearance: none;
+    appearance: none;
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+    cursor: pointer;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+select:hover {
+    border-color: var(--accent-border);
+}
+
+select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Custom Theme-Aware Dropdown (.tdrive-select) */
+.tdrive-select {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+}
+
+.tdrive-select-native {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+    width: 0;
+    height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.tdrive-select-trigger {
+    width: 100%;
+    height: 34px;
+    padding: 0 10px 0 12px;
     border-radius: 8px;
     border: 1px solid var(--border-strong);
     background-color: var(--surface-canvas);
     color: var(--text-primary);
     font-size: 13px;
-    outline: none;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     cursor: pointer;
+    outline: none;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
 
-select:focus {
+.tdrive-select-trigger:hover {
+    border-color: var(--accent-border);
+    background-color: var(--surface-hover);
+}
+
+.tdrive-select-trigger:focus-visible,
+.tdrive-select.is-open .tdrive-select-trigger {
     border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.tdrive-select-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: left;
+}
+
+.tdrive-select-caret {
+    font-size: 11px;
+    color: var(--text-tertiary);
+    flex-shrink: 0;
+    transition: transform 0.16s var(--ease-out), color 0.16s ease;
+}
+
+.tdrive-select.is-open .tdrive-select-caret {
+    transform: rotate(180deg);
+    color: var(--accent);
+}
+
+.tdrive-select-menu {
+    position: fixed;
+    z-index: 10090;
+    padding: 5px;
+    border-radius: 10px;
+    background-color: var(--surface-canvas);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-elevated);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    transform: none;
+    max-height: 240px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    animation: tdrive-select-pop 0.14s var(--ease-out);
+}
+
+.tdrive-select-menu.hidden {
+    display: none !important;
+}
+
+@keyframes tdrive-select-pop {
+    from {
+        opacity: 0;
+        transform: translateY(-4px) scale(0.98);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+.tdrive-select-option {
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.tdrive-select-option:hover,
+.tdrive-select-option.is-active {
+    background-color: var(--surface-hover);
+}
+
+.tdrive-select-option.is-selected {
+    background-color: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.tdrive-select-check {
+    font-size: 11px;
+    color: var(--accent);
+    opacity: 0;
+    flex-shrink: 0;
+}
+
+.tdrive-select-option.is-selected .tdrive-select-check {
+    opacity: 1;
+}
+
+/* Unit-Annotated Numeric Input (Speed Limits) */
+.setting-speed-input {
+    width: 172px;
+    height: 34px;
+    padding: 0 10px 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background-color: var(--surface-canvas);
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.setting-speed-input:hover {
+    border-color: var(--accent-border);
+}
+
+.setting-speed-input:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.setting-speed-input input[type="number"] {
+    width: 100%;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+    padding: 0;
+    -moz-appearance: textfield;
+}
+
+.setting-speed-input input[type="number"]::-webkit-outer-spin-button,
+.setting-speed-input input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+.setting-speed-input input[type="number"]:disabled {
+    cursor: not-allowed;
+    color: var(--text-tertiary);
+}
+
+.setting-input-unit {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-tertiary);
+    flex-shrink: 0;
+    user-select: none;
+}
+
+.setting-item.is-disabled .setting-speed-input {
+    background-color: var(--surface-subtle);
+    border-color: var(--border-subtle);
+    pointer-events: none;
 }
 
 /* Toggle Switch */
@@ -101,14 +321,15 @@ select:focus {
     border-radius: 50%;
 }
 
-input:checked + .slider {
+/* Drive checked visuals via .is-checked class; QtWebEngine 6.10 / Chromium 134 can skip sibling :checked invalidation */
+.switch.is-checked .slider {
     background-color: var(--accent);
 }
 
-input:focus + .slider {
+.switch:focus-within .slider {
     box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-input:checked + .slider:before {
+.switch.is-checked .slider:before {
     transform: translateX(18px);
 }

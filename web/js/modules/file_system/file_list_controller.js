@@ -102,6 +102,9 @@ const FileListHandler = {
                 if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.savePreference === 'function') {
                     SettingsHandler.savePreference('sortKey', AppState.currentSort.key);
                     SettingsHandler.savePreference('sortOrder', AppState.currentSort.order);
+                    if (typeof SettingsHandler._syncWorkspaceSelects === 'function') {
+                        SettingsHandler._syncWorkspaceSelects();
+                    }
                 }
                 onSort();
             });

@@ -703,100 +703,403 @@
         </div>
     </div>
 
-    <!-- Centered Structured Settings Modal -->
+    <!-- Centered Tabbed Settings Modal -->
     <div id="settings-popover" class="popover settings-modal-popover hidden unselectable">
         <div class="settings-modal-header">
-            <h3 data-i18n="dialog.settings_title"></h3>
+            <div class="settings-header-title-group">
+                <span class="settings-header-badge"><i class="fas fa-sliders-h"></i></span>
+                <div>
+                    <h3 data-i18n="dialog.settings_title"></h3>
+                    <p class="settings-header-sub" data-i18n="dialog.settings_subtitle"></p>
+                </div>
+            </div>
             <button id="settings-close-btn" class="icon-ghost-btn"><i class="fas fa-times"></i></button>
         </div>
-        <div class="settings-modal-body">
-            <div>
-                <div class="settings-group-title" data-i18n="dialog.settings_appearance"></div>
-                <div class="settings-card">
-                    <div class="setting-item">
-                        <label for="language-select" data-i18n="dialog.settings_language"></label>
-                        <select id="language-select">
-                            <option value="zh-TW">繁體中文</option>
-                            <option value="en-US">English</option>
-                        </select>
-                    </div>
-                    <div class="setting-item">
-                        <label for="theme-select" data-i18n="dialog.settings_theme"></label>
-                        <select id="theme-select">
-                            <option value="light" data-i18n="dialog.theme_light"></option>
-                            <option value="dark" data-i18n="dialog.theme_dark"></option>
-                        </select>
-                    </div>
-                </div>
-            </div>
 
-            <div>
-                <div class="settings-group-title" data-i18n="dialog.settings_transfer_storage"></div>
-                <div class="settings-card">
-                    <div class="setting-item">
-                        <label for="concurrency-select" data-i18n="dialog.settings_concurrency"></label>
-                        <select id="concurrency-select">
-                            <option value="1">1</option>
-                            <option value="2">2</option>
-                            <option value="3" selected>3</option>
-                            <option value="4">4</option>
-                            <option value="5">5</option>
-                            <option value="6">6</option>
-                            <option value="7">7</option>
-                            <option value="8">8</option>
-                            <option value="9">9</option>
-                            <option value="10">10</option>
-                        </select>
-                    </div>
-                    <div class="setting-item">
-                        <label data-i18n="dialog.settings_default_dl"></label>
-                        <div class="setting-control-group">
-                            <label class="switch">
-                                <input type="checkbox" id="use-default-download-path-toggle">
-                                <span class="slider round"></span>
-                            </label>
-                            <button id="set-default-download-path-btn" class="btn btn-secondary" style="height: 28px; padding: 0 10px; font-size: 12px;" data-i18n="dialog.btn_select_path"></button>
+        <div class="settings-workspace">
+            <nav id="settings-tabs" class="settings-nav" role="tablist">
+                <button type="button" class="settings-tab-btn active" data-settings-tab="general">
+                    <i class="fas fa-palette"></i>
+                    <span data-i18n="dialog.settings_tab_general"></span>
+                </button>
+                <button type="button" class="settings-tab-btn" data-settings-tab="system">
+                    <i class="fas fa-desktop"></i>
+                    <span data-i18n="dialog.settings_tab_system"></span>
+                </button>
+                <button type="button" class="settings-tab-btn" data-settings-tab="transfers">
+                    <i class="fas fa-exchange-alt"></i>
+                    <span data-i18n="dialog.settings_tab_transfers"></span>
+                </button>
+                <button type="button" class="settings-tab-btn" data-settings-tab="components">
+                    <i class="fas fa-puzzle-piece"></i>
+                    <span data-i18n="dialog.settings_tab_components"></span>
+                </button>
+                <button type="button" class="settings-tab-btn" data-settings-tab="about">
+                    <i class="fas fa-info-circle"></i>
+                    <span data-i18n="dialog.settings_tab_about"></span>
+                    <span id="settings-tab-update-dot" class="settings-tab-dot hidden"></span>
+                </button>
+            </nav>
+
+            <div class="settings-panels">
+                <!-- Tab 1: General & Appearance -->
+                <div class="settings-tab-panel" data-settings-panel="general">
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_appearance"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="language-select" data-i18n="dialog.settings_language"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_language_desc"></span>
+                                </div>
+                                <select id="language-select">
+                                    <option value="zh-TW">繁體中文</option>
+                                    <option value="en-US">English</option>
+                                </select>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="theme-select" data-i18n="dialog.settings_theme"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_theme_desc"></span>
+                                </div>
+                                <select id="theme-select">
+                                    <option value="light" data-i18n="dialog.theme_light"></option>
+                                    <option value="dark" data-i18n="dialog.theme_dark"></option>
+                                </select>
+                            </div>
                         </div>
                     </div>
-                    <div id="default-download-path-display" class="setting-path-display"><span data-i18n="dialog.path_not_set"></span></div>
-                    <div class="setting-item">
-                        <label for="auto-detect-clipboard-share-toggle" data-i18n="dialog.settings_clipboard_share"></label>
-                        <label class="switch">
-                            <input type="checkbox" id="auto-detect-clipboard-share-toggle" checked>
-                            <span class="slider round"></span>
-                        </label>
-                    </div>
-                </div>
-            </div>
 
-            <div>
-                <div class="settings-group-title" data-i18n="dialog.settings_components"></div>
-                <div class="settings-card">
-                    <div id="settings-components-list"></div>
-                </div>
-            </div>
-
-            <div>
-                <div class="settings-group-title" data-i18n="dialog.settings_updates"></div>
-                <div class="settings-card">
-                    <div class="setting-item">
-                        <label><span data-i18n="update.current_version_label"></span>: <strong id="settings-app-version">v2.0.0</strong></label>
-                        <div class="setting-control-group">
-                            <button id="settings-open-update-btn" type="button" class="btn settings-comp-btn hidden" data-i18n="update.btn_view"></button>
-                            <button id="check-updates-btn" type="button" class="btn btn-secondary settings-comp-btn" data-i18n="update.btn_check"></button>
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_workspace_defaults"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="default-view-mode-select" data-i18n="dialog.settings_default_view"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_default_view_desc"></span>
+                                </div>
+                                <select id="default-view-mode-select">
+                                    <option value="list" data-i18n="dialog.view_list_label"></option>
+                                    <option value="grid" data-i18n="dialog.view_grid_label"></option>
+                                </select>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="default-sort-key-select" data-i18n="dialog.settings_default_sort_key"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_default_sort_key_desc"></span>
+                                </div>
+                                <select id="default-sort-key-select">
+                                    <option value="name" data-i18n="file_list.col_name"></option>
+                                    <option value="date" data-i18n="file_list.col_date"></option>
+                                    <option value="type" data-i18n="file_list.col_type"></option>
+                                    <option value="size" data-i18n="file_list.col_size"></option>
+                                </select>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="default-sort-order-select" data-i18n="dialog.settings_default_sort_order"></label>
+                                </div>
+                                <select id="default-sort-order-select">
+                                    <option value="asc" data-i18n="dialog.sort_asc"></option>
+                                    <option value="desc" data-i18n="dialog.sort_desc"></option>
+                                </select>
+                            </div>
                         </div>
                     </div>
-                    <div class="setting-item">
-                        <label for="auto-check-updates-toggle" data-i18n="dialog.settings_auto_check_updates"></label>
-                        <label class="switch">
-                            <input type="checkbox" id="auto-check-updates-toggle" checked>
-                            <span class="slider round"></span>
-                        </label>
+                </div>
+
+                <!-- Tab 2: System, Startup & Background Behavior -->
+                <div class="settings-tab-panel hidden" data-settings-panel="system">
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_window_tray"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_minimize_to_tray"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_minimize_to_tray_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="minimize-to-tray-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_tray_notify"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_tray_notify_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="tray-notify-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_confirm_exit"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_confirm_exit_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="confirm-exit-active-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                        </div>
                     </div>
-                    <div id="settings-update-status" class="settings-update-status"></div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_background_media"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_auto_pause_video"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_auto_pause_video_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="auto-pause-video-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_auto_pause_audio"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_auto_pause_audio_desc"></span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="auto-pause-audio-toggle">
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_startup_links"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_auto_start"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_auto_start_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="auto-start-on-boot-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_start_minimized_boot"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_start_minimized_boot_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="start-minimized-boot-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_clipboard_share"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_clipboard_share_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="auto-detect-clipboard-share-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tab 3: Transfers, Cache & Storage Maintenance -->
+                <div class="settings-tab-panel hidden" data-settings-panel="transfers">
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_transfer_storage"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="concurrency-select" data-i18n="dialog.settings_concurrency"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_concurrency_desc"></span>
+                                </div>
+                                <select id="concurrency-select">
+                                    <option value="1">1</option>
+                                    <option value="2">2</option>
+                                    <option value="3" selected>3</option>
+                                    <option value="4">4</option>
+                                    <option value="5">5</option>
+                                    <option value="6">6</option>
+                                    <option value="7">7</option>
+                                    <option value="8">8</option>
+                                    <option value="9">9</option>
+                                    <option value="10">10</option>
+                                </select>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_prevent_sleep"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_prevent_sleep_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="prevent-sleep-transfer-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_default_dl"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_default_dl_desc"></span>
+                                </div>
+                                <div class="setting-control-group">
+                                    <label class="switch">
+                                        <input type="checkbox" id="use-default-download-path-toggle">
+                                        <span class="slider round"></span>
+                                    </label>
+                                    <button id="set-default-download-path-btn" class="btn btn-secondary" style="height: 28px; padding: 0 10px; font-size: 12px;" data-i18n="dialog.btn_select_path"></button>
+                                </div>
+                            </div>
+                            <div id="default-download-path-display" class="setting-path-display"><span data-i18n="dialog.path_not_set"></span></div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_speed_limits"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_speed_limit_enable"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_speed_limit_enable_desc"></span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="speed-limit-enabled-toggle">
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="upload-speed-limit-input" data-i18n="dialog.settings_upload_speed_limit"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_upload_speed_limit_desc"></span>
+                                </div>
+                                <div class="setting-speed-input">
+                                    <input type="number" id="upload-speed-limit-input" min="0" max="1024" step="0.5" placeholder="0" value="0">
+                                    <span class="setting-input-unit">MB/s</span>
+                                </div>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="download-speed-limit-input" data-i18n="dialog.settings_download_speed_limit"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_download_speed_limit_desc"></span>
+                                </div>
+                                <div class="setting-speed-input">
+                                    <input type="number" id="download-speed-limit-input" min="0" max="1024" step="0.5" placeholder="0" value="0">
+                                    <span class="setting-input-unit">MB/s</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_cache_maintenance"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="preview-cache-limit-select" data-i18n="dialog.settings_cache_limit"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_cache_limit_desc"></span>
+                                </div>
+                                <select id="preview-cache-limit-select">
+                                    <option value="1">1 GB</option>
+                                    <option value="2">2 GB</option>
+                                    <option value="3" selected>3 GB</option>
+                                    <option value="5">5 GB</option>
+                                    <option value="10">10 GB</option>
+                                </select>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_cache_usage"></label>
+                                    <span class="setting-desc" id="settings-cache-size-value">--</span>
+                                </div>
+                                <button id="settings-clear-cache-btn" type="button" class="btn btn-secondary settings-comp-btn" data-i18n="help.diag_btn_clear_cache"></button>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_cloud_sync"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_cloud_sync_desc"></span>
+                                </div>
+                                <div class="setting-control-group">
+                                    <button id="settings-force-sync-btn" type="button" class="btn btn-secondary settings-comp-btn" data-i18n="help.diag_btn_sync"></button>
+                                    <button id="settings-open-logs-btn" type="button" class="btn btn-secondary settings-comp-btn" data-i18n="help.diag_btn_open_logs"></button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tab 4: Runtime Components -->
+                <div class="settings-tab-panel hidden" data-settings-panel="components">
+                    <div class="settings-info-banner">
+                        <i class="fas fa-shield-alt"></i>
+                        <span data-i18n="dialog.settings_components_hint"></span>
+                    </div>
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_components"></div>
+                        <div class="settings-card">
+                            <div id="settings-components-list"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tab 5: Updates & About -->
+                <div class="settings-tab-panel hidden" data-settings-panel="about">
+                    <div class="settings-about-hero">
+                        <img id="settings-about-logo" class="settings-about-logo" src="title.png" alt="TDrive">
+                        <div class="settings-about-badges">
+                            <span id="settings-app-version" class="settings-version-pill">v2.0.0</span>
+                            <span class="settings-license-pill">MIT License</span>
+                        </div>
+                        <p class="settings-about-tagline" data-i18n="dialog.about_tagline"></p>
+                        <div class="settings-about-links">
+                            <button type="button" class="btn btn-secondary settings-link-btn" data-external-url="https://github.com/Cyw-twntpc/TDrive">
+                                <i class="fab fa-github"></i>
+                                <span data-i18n="dialog.about_github_repo"></span>
+                            </button>
+                            <button type="button" class="btn btn-secondary settings-link-btn" data-external-url="https://github.com/Cyw-twntpc/TDrive/releases">
+                                <i class="fas fa-tag"></i>
+                                <span data-i18n="dialog.about_releases"></span>
+                            </button>
+                            <button type="button" class="btn btn-secondary settings-link-btn" data-external-url="https://github.com/Cyw-twntpc/TDrive/issues">
+                                <i class="fas fa-bug"></i>
+                                <span data-i18n="dialog.about_report_issue"></span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_updates"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="update.current_version_label"></label>
+                                    <span class="setting-desc" id="settings-update-status"></span>
+                                </div>
+                                <div class="setting-control-group">
+                                    <button id="settings-open-update-btn" type="button" class="btn settings-comp-btn hidden" data-i18n="update.btn_view"></button>
+                                    <button id="check-updates-btn" type="button" class="btn btn-secondary settings-comp-btn" data-i18n="update.btn_check"></button>
+                                </div>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_auto_check_updates"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_auto_check_updates_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="auto-check-updates-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>
+
         <div class="settings-modal-footer">
             <button id="restore-settings-btn" class="btn btn-ghost-danger" data-i18n="dialog.btn_restore_settings">恢復預設值</button>
             <span class="settings-autosave-hint"><i class="fas fa-check-circle"></i> <span data-i18n="ux.settings_autosave_hint"></span></span>

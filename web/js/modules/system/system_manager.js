@@ -463,7 +463,10 @@ const SystemManager = {
 
             if (res.update_available) {
                 const badge = document.getElementById('settings-update-badge');
-                if (badge) badge.classList.toggle('hidden', Boolean(res.is_skipped && !manual));
+                const tabDot = document.getElementById('settings-tab-update-dot');
+                const hideDot = Boolean(res.is_skipped && !manual);
+                if (badge) badge.classList.toggle('hidden', hideDot);
+                if (tabDot) tabDot.classList.toggle('hidden', hideDot);
 
                 if (manual) {
                     document.getElementById('settings-popover')?.classList.add('hidden');
@@ -481,6 +484,7 @@ const SystemManager = {
                 }
             } else {
                 document.getElementById('settings-update-badge')?.classList.add('hidden');
+                document.getElementById('settings-tab-update-dot')?.classList.add('hidden');
                 if (manual) {
                     const upToDateMsg = SystemManager._t('update.up_to_date', 'You are on the latest version (v{ver})')
                         .replace('{ver}', res.current_version);
@@ -622,6 +626,7 @@ const SystemManager = {
             await ApiService.skipUpdateVersion(ver);
         }
         document.getElementById('settings-update-badge')?.classList.add('hidden');
+        document.getElementById('settings-tab-update-dot')?.classList.add('hidden');
         SystemManager.closeUpdateModal();
         ToastManager?.info?.(SystemManager._t('update.toast_skipped', 'Skipped version v{ver}').replace('{ver}', ver || ''));
     },

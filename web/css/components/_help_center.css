@@ -4,12 +4,14 @@
 
 #help-popover.help-modal-popover {
     position: fixed;
-    top: 50%;
-    left: 50%;
-    right: auto;
-    bottom: auto;
-    transform: translate(-50%, -50%);
+    /* Use inset + margin auto without resting transform or backdrop-filter so text stays crisp on integer pixels */
+    inset: 0;
+    margin: auto;
+    transform: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     width: min(680px, 92vw);
+    height: fit-content;
     max-height: 85vh;
     padding: 0;
     gap: 0;
@@ -30,11 +32,11 @@
 @keyframes help-modal-pop {
     from {
         opacity: 0;
-        transform: translate(-50%, -48%) scale(0.96);
+        transform: translateY(8px) scale(0.98);
     }
     to {
         opacity: 1;
-        transform: translate(-50%, -50%) scale(1);
+        transform: none;
     }
 }
 

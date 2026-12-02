@@ -93,3 +93,28 @@
 .task-card-queued.drag-over-after {
     box-shadow: inset 0 -3px 0 0 var(--accent);
 }
+
+/* Custom Dropdown Dark Mode Surface Contrast */
+:root[data-theme="dark"] .tdrive-select-trigger {
+    background-color: var(--surface-canvas);
+    border-color: var(--border-strong);
+}
+
+:root[data-theme="dark"] .tdrive-select-trigger:hover {
+    background-color: var(--surface-hover);
+}
+
+:root[data-theme="dark"] .tdrive-select-menu {
+    background-color: #252B38;
+    border-color: var(--border-strong);
+}
+
+:root[data-theme="dark"] .setting-speed-input {
+    background-color: var(--surface-canvas);
+    border-color: var(--border-strong);
+}
+
+:root[data-theme="dark"] .setting-item.is-disabled .setting-speed-input {
+    background-color: var(--surface-subtle);
+    border-color: var(--border-subtle);
+}

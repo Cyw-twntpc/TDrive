@@ -1,9 +1,16 @@
 /**
- * @fileoverview Manages the application's settings panel, handling the loading,
- * saving, and application of user preferences to and from the backend bridge.
+ * @fileoverview Manages the application's tabbed settings modal, handling loading,
+ * saving, storage maintenance, and application of user preferences to the bridge.
  */
 const SettingsHandler = {
     _autosaveToastTimer: null,
+    _activeTab: 'general',
+    _lastDiagnostics: null,
+    _switchVisualListenerBound: false,
+    _selectMenuEl: null,
+    _openSelectEl: null,
+    _openTriggerEl: null,
+    _selectGlobalListenersBound: false,
 
     savePreference(key, value) {
         if (window.tdrive_bridge && typeof window.tdrive_bridge.save_setting === 'function') {
@@ -19,6 +26,378 @@ const SettingsHandler = {
         }, 250);
     },
 
+    _t(key, fallback = '') {
+        if (typeof window.t === 'function') {
+            const val = window.t(key);
+            if (val && val !== key) return val;
+        }
+        return fallback;
+    },
+
+    _boolVal(raw, fallback = false) {
+        if (raw === undefined || raw === null) return fallback;
+        return raw === true || raw === 'true';
+    },
+
+    _parseSpeedMbps(raw) {
+        const parsed = parseFloat(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+        return Math.round(Math.min(1024, parsed) * 100) / 100;
+    },
+
+    switchTab(tabId) {
+        SettingsHandler._closeSelectMenu();
+        const validTabs = ['general', 'system', 'transfers', 'components', 'about'];
+        const target = validTabs.includes(tabId) ? tabId : 'general';
+        SettingsHandler._activeTab = target;
+
+        document.querySelectorAll('#settings-tabs [data-settings-tab]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.settingsTab === target);
+        });
+        document.querySelectorAll('#settings-popover [data-settings-panel]').forEach((panel) => {
+            panel.classList.toggle('hidden', panel.dataset.settingsPanel !== target);
+        });
+
+        if (target === 'transfers') {
+            SettingsHandler.refreshCacheStats();
+        } else if (target === 'components' && typeof SystemManager !== 'undefined' && typeof SystemManager.refreshSettingsComponents === 'function') {
+            SystemManager.refreshSettingsComponents();
+        }
+    },
+
+    _syncSwitchVisuals(root = document) {
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        root.querySelectorAll('.switch input[type="checkbox"]').forEach((input) => {
+            const label = typeof input.closest === 'function' ? input.closest('.switch') : null;
+            if (label && label.classList) {
+                label.classList.toggle('is-checked', Boolean(input.checked));
+            }
+        });
+    },
+
+    _syncWorkspaceSelects() {
+        const themeSelect = document.getElementById('theme-select');
+        const activeTheme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        if (themeSelect) {
+            themeSelect.value = activeTheme;
+        }
+        if (typeof AppState === 'undefined') return;
+        const defaultViewSelect = document.getElementById('default-view-mode-select');
+        if (defaultViewSelect) {
+            defaultViewSelect.value = AppState.viewMode === 'grid' ? 'grid' : 'list';
+        }
+        const defaultSortKeySelect = document.getElementById('default-sort-key-select');
+        const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
+        if (AppState.currentSort) {
+            const validKeys = ['name', 'date', 'type', 'size'];
+            if (defaultSortKeySelect && validKeys.includes(AppState.currentSort.key)) {
+                defaultSortKeySelect.value = AppState.currentSort.key;
+            }
+            if (defaultSortOrderSelect) {
+                defaultSortOrderSelect.value = AppState.currentSort.order === 'desc' ? 'desc' : 'asc';
+            }
+        }
+        SettingsHandler._syncSelectVisuals();
+    },
+
+    _getSelectedOptionText(selectEl) {
+        if (!selectEl || !selectEl.options || selectEl.options.length === 0) return '';
+        const idx = typeof selectEl.selectedIndex === 'number' && selectEl.selectedIndex >= 0
+            ? selectEl.selectedIndex
+            : 0;
+        const opt = selectEl.options[idx] || selectEl.options[0];
+        return (opt && opt.textContent ? opt.textContent : '').trim();
+    },
+
+    _syncSelectVisuals(root = document.getElementById('settings-popover')) {
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        root.querySelectorAll('.tdrive-select').forEach((wrapper) => {
+            const selectEl = wrapper.querySelector('select');
+            const labelEl = wrapper.querySelector('.tdrive-select-label');
+            if (selectEl && labelEl) {
+                labelEl.textContent = SettingsHandler._getSelectedOptionText(selectEl);
+            }
+        });
+    },
+
+    _ensureSelectMenu() {
+        if (SettingsHandler._selectMenuEl && SettingsHandler._selectMenuEl.isConnected) {
+            return SettingsHandler._selectMenuEl;
+        }
+        const host = document.getElementById('settings-popover') || document.body;
+        if (!host || typeof document.createElement !== 'function') return null;
+        let menu = document.getElementById('tdrive-select-menu');
+        if (!menu) {
+            menu = document.createElement('div');
+            menu.id = 'tdrive-select-menu';
+            menu.className = 'tdrive-select-menu hidden';
+            menu.setAttribute('role', 'listbox');
+            host.appendChild(menu);
+        }
+        SettingsHandler._selectMenuEl = menu;
+        return menu;
+    },
+
+    _closeSelectMenu({ restoreFocus = false } = {}) {
+        const menu = SettingsHandler._selectMenuEl;
+        const prevTrigger = SettingsHandler._openTriggerEl;
+        if (menu && menu.classList) {
+            menu.classList.add('hidden');
+            menu.innerHTML = '';
+        }
+        if (prevTrigger && typeof prevTrigger.closest === 'function') {
+            prevTrigger.setAttribute('aria-expanded', 'false');
+            prevTrigger.closest('.tdrive-select')?.classList.remove('is-open');
+        }
+        SettingsHandler._openSelectEl = null;
+        SettingsHandler._openTriggerEl = null;
+        if (restoreFocus && prevTrigger && typeof prevTrigger.focus === 'function') {
+            prevTrigger.focus();
+        }
+    },
+
+    _selectOptionValue(selectEl, value) {
+        if (!selectEl) return;
+        const nextValue = String(value);
+        const changed = String(selectEl.value) !== nextValue;
+        selectEl.value = nextValue;
+        SettingsHandler._syncSelectVisuals();
+        SettingsHandler._closeSelectMenu({ restoreFocus: true });
+        if (changed && typeof selectEl.dispatchEvent === 'function') {
+            selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+    },
+
+    _openSelectMenu(selectEl, triggerEl) {
+        if (!selectEl || !triggerEl) return;
+        const menu = SettingsHandler._ensureSelectMenu();
+        if (!menu) return;
+        if (SettingsHandler._openSelectEl === selectEl && !menu.classList.contains('hidden')) {
+            SettingsHandler._closeSelectMenu({ restoreFocus: true });
+            return;
+        }
+        SettingsHandler._closeSelectMenu();
+
+        SettingsHandler._openSelectEl = selectEl;
+        SettingsHandler._openTriggerEl = triggerEl;
+        triggerEl.setAttribute('aria-expanded', 'true');
+        triggerEl.closest('.tdrive-select')?.classList.add('is-open');
+
+        menu.innerHTML = '';
+        const options = Array.from(selectEl.options || []);
+        options.forEach((opt) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'tdrive-select-option';
+            const isSelected = String(opt.value) === String(selectEl.value);
+            if (isSelected) {
+                btn.classList.add('is-selected', 'is-active');
+            }
+            btn.setAttribute('role', 'option');
+            btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+            btn.dataset.value = opt.value;
+
+            const txt = document.createElement('span');
+            txt.textContent = (opt.textContent || '').trim();
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-check tdrive-select-check';
+            btn.appendChild(txt);
+            btn.appendChild(icon);
+
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                SettingsHandler._selectOptionValue(selectEl, opt.value);
+            });
+            menu.appendChild(btn);
+        });
+
+        // Position menu at rounded viewport coords, flipping upward if clipped below
+        const rect = triggerEl.getBoundingClientRect();
+        const width = Math.max(172, Math.round(rect.width));
+        const vw = window.innerWidth || 1200;
+        const vh = window.innerHeight || 800;
+        menu.style.visibility = 'hidden';
+        menu.classList.remove('hidden');
+        menu.style.width = `${width}px`;
+        menu.style.left = `${Math.max(8, Math.min(vw - width - 8, Math.round(rect.left)))}px`;
+
+        const menuHeight = Math.min(240, menu.scrollHeight || 160);
+        const spaceBelow = vh - rect.bottom - 12;
+        const openAbove = spaceBelow < menuHeight && rect.top - 12 > spaceBelow;
+        const top = openAbove
+            ? Math.max(8, Math.round(rect.top - menuHeight - 6))
+            : Math.min(vh - menuHeight - 8, Math.round(rect.bottom + 6));
+        menu.style.top = `${top}px`;
+        menu.style.visibility = '';
+
+        const selectedOpt = menu.querySelector('.tdrive-select-option.is-selected');
+        if (selectedOpt && typeof selectedOpt.scrollIntoView === 'function') {
+            selectedOpt.scrollIntoView({ block: 'nearest' });
+        }
+    },
+
+    _moveActiveSelectOption(step) {
+        const menu = SettingsHandler._selectMenuEl;
+        if (!menu || menu.classList.contains('hidden')) return;
+        const items = Array.from(menu.querySelectorAll('.tdrive-select-option'));
+        if (items.length === 0) return;
+        let idx = items.findIndex((el) => el.classList.contains('is-active'));
+        if (idx < 0) idx = items.findIndex((el) => el.classList.contains('is-selected'));
+        const nextIdx = (idx < 0)
+            ? (step > 0 ? 0 : items.length - 1)
+            : Math.max(0, Math.min(items.length - 1, idx + step));
+        items.forEach((el, i) => el.classList.toggle('is-active', i === nextIdx));
+        items[nextIdx]?.scrollIntoView?.({ block: 'nearest' });
+    },
+
+    _enhanceSelects(root = document.getElementById('settings-popover')) {
+        if (!root || typeof root.querySelectorAll !== 'function' || typeof document.createElement !== 'function') return;
+        root.querySelectorAll('select').forEach((selectEl) => {
+            if (!selectEl.parentNode || selectEl.parentNode.classList?.contains('tdrive-select')) return;
+
+            const wrapper = document.createElement('div');
+            wrapper.className = 'tdrive-select';
+            selectEl.parentNode.insertBefore(wrapper, selectEl);
+            wrapper.appendChild(selectEl);
+            selectEl.classList.add('tdrive-select-native');
+            selectEl.tabIndex = -1;
+            selectEl.setAttribute('aria-hidden', 'true');
+
+            const trigger = document.createElement('button');
+            trigger.type = 'button';
+            trigger.className = 'tdrive-select-trigger';
+            trigger.setAttribute('aria-haspopup', 'listbox');
+            trigger.setAttribute('aria-expanded', 'false');
+
+            const labelSpan = document.createElement('span');
+            labelSpan.className = 'tdrive-select-label';
+            labelSpan.textContent = SettingsHandler._getSelectedOptionText(selectEl);
+
+            const caret = document.createElement('i');
+            caret.className = 'fas fa-chevron-down tdrive-select-caret';
+            trigger.appendChild(labelSpan);
+            trigger.appendChild(caret);
+            wrapper.appendChild(trigger);
+
+            selectEl.addEventListener('focus', () => trigger.focus());
+            trigger.addEventListener('click', (e) => {
+                e.stopPropagation();
+                SettingsHandler._openSelectMenu(selectEl, trigger);
+            });
+            trigger.addEventListener('keydown', (e) => {
+                const isOpen = SettingsHandler._openSelectEl === selectEl;
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    if (!isOpen) {
+                        SettingsHandler._openSelectMenu(selectEl, trigger);
+                    } else {
+                        SettingsHandler._moveActiveSelectOption(e.key === 'ArrowDown' ? 1 : -1);
+                    }
+                } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    if (!isOpen) {
+                        SettingsHandler._openSelectMenu(selectEl, trigger);
+                    } else {
+                        const activeOpt = SettingsHandler._selectMenuEl?.querySelector('.tdrive-select-option.is-active');
+                        if (activeOpt) {
+                            SettingsHandler._selectOptionValue(selectEl, activeOpt.dataset.value);
+                        } else {
+                            SettingsHandler._closeSelectMenu({ restoreFocus: true });
+                        }
+                    }
+                }
+            });
+        });
+    },
+
+    _syncDependentToggleStates() {
+        const trayToggle = document.getElementById('minimize-to-tray-toggle');
+        const trayNotifyToggle = document.getElementById('tray-notify-toggle');
+        if (trayNotifyToggle) {
+            const trayEnabled = trayToggle ? Boolean(trayToggle.checked) : true;
+            trayNotifyToggle.disabled = !trayEnabled;
+            trayNotifyToggle.closest('.setting-item')?.classList.toggle('is-disabled', !trayEnabled);
+        }
+
+        const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
+        const startMinToggle = document.getElementById('start-minimized-boot-toggle');
+        if (startMinToggle) {
+            const autoStartEnabled = autoStartToggle ? Boolean(autoStartToggle.checked) : true;
+            startMinToggle.disabled = !autoStartEnabled;
+            startMinToggle.closest('.setting-item')?.classList.toggle('is-disabled', !autoStartEnabled);
+        }
+
+        const speedToggle = document.getElementById('speed-limit-enabled-toggle');
+        const speedEnabled = speedToggle ? Boolean(speedToggle.checked) : false;
+        ['upload-speed-limit-input', 'download-speed-limit-input'].forEach((inputId) => {
+            const inputEl = document.getElementById(inputId);
+            if (inputEl) {
+                inputEl.disabled = !speedEnabled;
+                inputEl.closest('.setting-item')?.classList.toggle('is-disabled', !speedEnabled);
+            }
+        });
+    },
+
+    async refreshCacheStats() {
+        const valEl = document.getElementById('settings-cache-size-value');
+        if (!valEl || typeof ApiService === 'undefined' || typeof ApiService.getSystemDiagnostics !== 'function') return;
+        try {
+            const res = await ApiService.getSystemDiagnostics();
+            if (res && res.success) {
+                SettingsHandler._lastDiagnostics = res;
+                const fmt = (n) => (typeof UIManager !== 'undefined' && typeof UIManager.formatBytes === 'function')
+                    ? UIManager.formatBytes(Number(n || 0))
+                    : `${Number(n || 0)} B`;
+                const tpl = SettingsHandler._t('help.diag_cache_sub', 'Previews {preview} · Thumbs {thumb}');
+                valEl.textContent = tpl
+                    .replace('{preview}', fmt(res.preview_cache_bytes))
+                    .replace('{thumb}', fmt(res.thumb_cache_bytes));
+            }
+        } catch (err) {
+            console.debug('Failed refreshing cache stats:', err);
+        }
+    },
+
+    _applyViewToggleButton(viewMode) {
+        const viewToggleBtn = document.getElementById('view-toggle-btn');
+        const viewIcon = viewToggleBtn?.querySelector('i');
+        if (!viewToggleBtn || !viewIcon) return;
+        if (viewMode === 'grid') {
+            viewIcon.className = 'fas fa-list';
+            viewToggleBtn.setAttribute('data-i18n-tooltip', 'main.view_list');
+            viewToggleBtn.setAttribute('data-tooltip', window.t('main.view_list'));
+        } else {
+            viewIcon.className = 'fas fa-th-large';
+            viewToggleBtn.setAttribute('data-i18n-tooltip', 'main.view_grid');
+            viewToggleBtn.setAttribute('data-tooltip', window.t('main.view_grid'));
+        }
+        viewToggleBtn.removeAttribute('title');
+    },
+
+    _rerenderActiveFileList() {
+        if (typeof AppState === 'undefined') return;
+        const fileListBodyEl = document.getElementById('file-list-body');
+        if (fileListBodyEl && fileListBodyEl.classList) {
+            fileListBodyEl.classList.toggle('grid-view', AppState.viewMode === 'grid');
+        }
+        if (AppState.currentSort && typeof document.querySelectorAll === 'function') {
+            const { key, order } = AppState.currentSort;
+            document.querySelectorAll('.file-list-header .sortable').forEach((th) => {
+                th.classList.remove('asc', 'desc');
+                if (th.dataset && th.dataset.sort === key) {
+                    th.classList.add(order === 'desc' ? 'desc' : 'asc');
+                }
+            });
+        }
+        const hasContents = Boolean(
+            AppState.currentFolderContents &&
+            ((AppState.currentFolderContents.folders?.length || 0) > 0 || (AppState.currentFolderContents.files?.length || 0) > 0)
+        );
+        if (hasContents && typeof FileListHandler !== 'undefined' && typeof FileListHandler.sortAndRender === 'function') {
+            FileListHandler.sortAndRender(AppState);
+        }
+    },
+
     /**
      * Applies the selected visual theme to the document root.
      */
@@ -31,9 +410,14 @@ const SettingsHandler = {
         if (document.body) {
             document.body.dataset.theme = normalizedTheme;
         }
+        const logoSrc = normalizedTheme === 'dark' ? 'title_dark.png' : 'title.png';
         const logoImg = document.querySelector('.logo img');
         if (logoImg) {
-            logoImg.setAttribute('src', normalizedTheme === 'dark' ? 'title_dark.png' : 'title.png');
+            logoImg.setAttribute('src', logoSrc);
+        }
+        const aboutLogo = document.getElementById('settings-about-logo');
+        if (aboutLogo) {
+            aboutLogo.setAttribute('src', logoSrc);
         }
         const quickThemeIcon = document.querySelector('#theme-quick-toggle-btn i');
         if (quickThemeIcon) {
@@ -60,92 +444,133 @@ const SettingsHandler = {
             console.error('Bridge not ready for SettingsHandler');
             return;
         }
-        
+
         try {
             const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
             const settings = JSON.parse(settingsStr);
 
             SettingsHandler.applyTheme(settings.theme || 'light');
-            
+
             const pathDisplay = document.getElementById('default-download-path-display');
             const setPathBtn = document.getElementById('set-default-download-path-btn');
             const useDefaultToggle = document.getElementById('use-default-download-path-toggle');
             const langSelect = document.getElementById('language-select');
             const themeSelect = document.getElementById('theme-select');
+            const defaultViewSelect = document.getElementById('default-view-mode-select');
+            const defaultSortKeySelect = document.getElementById('default-sort-key-select');
+            const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
             const concurrencySelect = document.getElementById('concurrency-select');
+            const cacheLimitSelect = document.getElementById('preview-cache-limit-select');
             const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
             const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
+            const minimizeToTrayToggle = document.getElementById('minimize-to-tray-toggle');
+            const trayNotifyToggle = document.getElementById('tray-notify-toggle');
+            const confirmExitToggle = document.getElementById('confirm-exit-active-toggle');
+            const autoPauseVideoToggle = document.getElementById('auto-pause-video-toggle');
+            const autoPauseAudioToggle = document.getElementById('auto-pause-audio-toggle');
+            const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
+            const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
+            const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
+            const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
+            const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
+            const downloadSpeedInput = document.getElementById('download-speed-limit-input');
 
-            // Apply language state
             if (langSelect && window.i18n) {
                 langSelect.value = settings.language || 'zh-TW';
             }
-
             if (themeSelect) {
                 themeSelect.value = settings.theme === 'dark' ? 'dark' : 'light';
             }
+
+            const viewMode = settings.viewMode === 'grid' ? 'grid' : 'list';
+            const validSortKeys = ['name', 'date', 'type', 'size'];
+            const sortKey = validSortKeys.includes(settings.sortKey) ? settings.sortKey : 'name';
+            const sortOrder = settings.sortOrder === 'desc' ? 'desc' : 'asc';
+
+            if (defaultViewSelect) defaultViewSelect.value = viewMode;
+            if (defaultSortKeySelect) defaultSortKeySelect.value = sortKey;
+            if (defaultSortOrderSelect) defaultSortOrderSelect.value = sortOrder;
 
             if (concurrencySelect) {
                 const limit = Math.max(1, Math.min(10, parseInt(settings.maxConcurrentTransfers, 10) || 3));
                 concurrencySelect.value = String(limit);
             }
+            if (cacheLimitSelect) {
+                const cacheGb = [1, 2, 3, 5, 10].includes(Number(settings.previewCacheLimitGb))
+                    ? Number(settings.previewCacheLimitGb)
+                    : 3;
+                cacheLimitSelect.value = String(cacheGb);
+            }
 
             if (clipboardShareToggle) {
-                const autoDetect = settings.autoDetectClipboardShare !== false && settings.autoDetectClipboardShare !== 'false';
-                clipboardShareToggle.checked = autoDetect;
+                clipboardShareToggle.checked = SettingsHandler._boolVal(settings.autoDetectClipboardShare, true);
             }
-
             if (autoUpdateToggle) {
-                const autoCheck = settings.autoCheckUpdates !== false && settings.autoCheckUpdates !== 'false';
-                autoUpdateToggle.checked = autoCheck;
+                autoUpdateToggle.checked = SettingsHandler._boolVal(settings.autoCheckUpdates, true);
             }
+            if (minimizeToTrayToggle) {
+                minimizeToTrayToggle.checked = SettingsHandler._boolVal(settings.minimizeToTrayOnClose, true);
+            }
+            if (trayNotifyToggle) {
+                trayNotifyToggle.checked = SettingsHandler._boolVal(settings.showTrayMinimizeNotification, true);
+            }
+            if (confirmExitToggle) {
+                confirmExitToggle.checked = SettingsHandler._boolVal(settings.confirmExitOnActiveTransfer, true);
+            }
+            if (autoPauseVideoToggle) {
+                autoPauseVideoToggle.checked = SettingsHandler._boolVal(settings.autoPauseVideoInBackground, true);
+            }
+            if (autoPauseAudioToggle) {
+                autoPauseAudioToggle.checked = SettingsHandler._boolVal(settings.autoPauseAudioInBackground, false);
+            }
+            if (autoStartToggle) {
+                autoStartToggle.checked = SettingsHandler._boolVal(settings.autoStartOnBoot, true);
+            }
+            if (startMinBootToggle) {
+                startMinBootToggle.checked = SettingsHandler._boolVal(settings.startMinimizedOnBoot, true);
+            }
+            if (preventSleepToggle) {
+                preventSleepToggle.checked = SettingsHandler._boolVal(settings.preventSleepDuringTransfer, true);
+            }
+            if (speedLimitEnabledToggle) {
+                speedLimitEnabledToggle.checked = SettingsHandler._boolVal(settings.transferSpeedLimitEnabled, false);
+            }
+            if (uploadSpeedInput) {
+                uploadSpeedInput.value = String(SettingsHandler._parseSpeedMbps(settings.uploadSpeedLimitMbps));
+            }
+            if (downloadSpeedInput) {
+                downloadSpeedInput.value = String(SettingsHandler._parseSpeedMbps(settings.downloadSpeedLimitMbps));
+            }
+            SettingsHandler._syncDependentToggleStates();
 
-            // Apply default download path state
-            const useDefault = settings.useDefaultDownloadPath === true || settings.useDefaultDownloadPath === 'true';
-            useDefaultToggle.checked = useDefault;
-            
+            const useDefault = SettingsHandler._boolVal(settings.useDefaultDownloadPath, false);
+            if (useDefaultToggle) useDefaultToggle.checked = useDefault;
+            SettingsHandler._syncSwitchVisuals();
+            SettingsHandler._syncSelectVisuals();
+
             const savedPath = settings.defaultDownloadPath;
-            if (savedPath) {
-                pathDisplay.textContent = savedPath;
-                pathDisplay.setAttribute('data-tooltip', savedPath);
-                pathDisplay.setAttribute('data-tooltip-truncated', 'true');
-            } else {
-                pathDisplay.textContent = window.t('dialog.path_not_set_val');
-                pathDisplay.removeAttribute('data-tooltip');
-                pathDisplay.removeAttribute('data-tooltip-truncated');
+            if (pathDisplay) {
+                if (savedPath) {
+                    pathDisplay.textContent = savedPath;
+                    pathDisplay.setAttribute('data-tooltip', savedPath);
+                    pathDisplay.setAttribute('data-tooltip-truncated', 'true');
+                } else {
+                    pathDisplay.textContent = window.t('dialog.path_not_set_val');
+                    pathDisplay.removeAttribute('data-tooltip');
+                    pathDisplay.removeAttribute('data-tooltip-truncated');
+                }
+                pathDisplay.removeAttribute('title');
+                pathDisplay.style.opacity = useDefault ? '1' : '0.5';
             }
-            pathDisplay.removeAttribute('title');
-            
-            // Enable or disable the "Set Path" button based on the toggle.
-            setPathBtn.disabled = !useDefault;
-            pathDisplay.style.opacity = useDefault ? '1' : '0.5';
+            if (setPathBtn) setPathBtn.disabled = !useDefault;
 
-            // Apply persisted workspace preferences (viewMode, sorting, sidebar state)
             if (typeof AppState !== 'undefined') {
-                const viewMode = settings.viewMode === 'grid' ? 'grid' : 'list';
-                const validSortKeys = ['name', 'date', 'type', 'size'];
-                const sortKey = validSortKeys.includes(settings.sortKey) ? settings.sortKey : 'name';
-                const sortOrder = settings.sortOrder === 'desc' ? 'desc' : 'asc';
-                const sidebarCollapsed = settings.sidebarCollapsed === true || settings.sidebarCollapsed === 'true';
-
+                const sidebarCollapsed = SettingsHandler._boolVal(settings.sidebarCollapsed, false);
                 AppState.viewMode = viewMode;
                 AppState.currentSort = { key: sortKey, order: sortOrder };
                 AppState.sidebarCollapsed = sidebarCollapsed;
 
-                const viewToggleBtn = document.getElementById('view-toggle-btn');
-                const viewIcon = viewToggleBtn?.querySelector('i');
-                if (viewToggleBtn && viewIcon) {
-                    if (viewMode === 'grid') {
-                        viewIcon.className = 'fas fa-list';
-                        viewToggleBtn.setAttribute('data-i18n-tooltip', 'main.view_list');
-                        viewToggleBtn.setAttribute('data-tooltip', window.t('main.view_list'));
-                    } else {
-                        viewIcon.className = 'fas fa-th-large';
-                        viewToggleBtn.setAttribute('data-i18n-tooltip', 'main.view_grid');
-                        viewToggleBtn.setAttribute('data-tooltip', window.t('main.view_grid'));
-                    }
-                    viewToggleBtn.removeAttribute('title');
-                }
+                SettingsHandler._applyViewToggleButton(viewMode);
 
                 const contextSidebar = document.getElementById('context-sidebar');
                 const sidebarExpandBtn = document.getElementById('sidebar-expand-btn');
@@ -154,13 +579,7 @@ const SettingsHandler = {
                     sidebarExpandBtn?.classList.toggle('hidden', !sidebarCollapsed);
                 }
 
-                const hasContents = Boolean(
-                    AppState.currentFolderContents &&
-                    ((AppState.currentFolderContents.folders?.length || 0) > 0 || (AppState.currentFolderContents.files?.length || 0) > 0)
-                );
-                if (hasContents && typeof FileListHandler !== 'undefined' && typeof FileListHandler.sortAndRender === 'function') {
-                    FileListHandler.sortAndRender(AppState);
-                }
+                SettingsHandler._rerenderActiveFileList();
             }
         } catch (e) {
             console.error('Failed to load settings', e);
@@ -173,28 +592,95 @@ const SettingsHandler = {
     save() {
         const useDefaultToggle = document.getElementById('use-default-download-path-toggle');
         const themeSelect = document.getElementById('theme-select');
+        const defaultViewSelect = document.getElementById('default-view-mode-select');
+        const defaultSortKeySelect = document.getElementById('default-sort-key-select');
+        const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
         const concurrencySelect = document.getElementById('concurrency-select');
+        const cacheLimitSelect = document.getElementById('preview-cache-limit-select');
         const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
         const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
+        const minimizeToTrayToggle = document.getElementById('minimize-to-tray-toggle');
+        const trayNotifyToggle = document.getElementById('tray-notify-toggle');
+        const confirmExitToggle = document.getElementById('confirm-exit-active-toggle');
+        const autoPauseVideoToggle = document.getElementById('auto-pause-video-toggle');
+        const autoPauseAudioToggle = document.getElementById('auto-pause-audio-toggle');
+        const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
+        const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
+        const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
+        const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
+        const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
+        const downloadSpeedInput = document.getElementById('download-speed-limit-input');
+
         const selectedTheme = themeSelect && themeSelect.value === 'dark' ? 'dark' : 'light';
         const concurrencyLimit = concurrencySelect
             ? Math.max(1, Math.min(10, parseInt(concurrencySelect.value, 10) || 3))
             : 3;
 
-        // Save user settings to the backend bridge
         if (window.tdrive_bridge) {
-            window.tdrive_bridge.save_setting('useDefaultDownloadPath', useDefaultToggle.checked.toString());
+            if (useDefaultToggle) {
+                window.tdrive_bridge.save_setting('useDefaultDownloadPath', useDefaultToggle.checked.toString());
+            }
             if (themeSelect) {
                 window.tdrive_bridge.save_setting('theme', JSON.stringify(selectedTheme));
             }
+            if (defaultViewSelect) {
+                window.tdrive_bridge.save_setting('viewMode', JSON.stringify(defaultViewSelect.value === 'grid' ? 'grid' : 'list'));
+            }
+            if (defaultSortKeySelect) {
+                window.tdrive_bridge.save_setting('sortKey', JSON.stringify(defaultSortKeySelect.value));
+            }
+            if (defaultSortOrderSelect) {
+                window.tdrive_bridge.save_setting('sortOrder', JSON.stringify(defaultSortOrderSelect.value === 'desc' ? 'desc' : 'asc'));
+            }
             if (concurrencySelect) {
                 window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(concurrencyLimit));
+            }
+            if (cacheLimitSelect) {
+                const cacheGb = Math.max(1, Math.min(10, parseInt(cacheLimitSelect.value, 10) || 3));
+                window.tdrive_bridge.save_setting('previewCacheLimitGb', JSON.stringify(cacheGb));
             }
             if (clipboardShareToggle) {
                 window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(clipboardShareToggle.checked)));
             }
             if (autoUpdateToggle) {
                 window.tdrive_bridge.save_setting('autoCheckUpdates', JSON.stringify(Boolean(autoUpdateToggle.checked)));
+            }
+            if (minimizeToTrayToggle) {
+                window.tdrive_bridge.save_setting('minimizeToTrayOnClose', JSON.stringify(Boolean(minimizeToTrayToggle.checked)));
+            }
+            if (trayNotifyToggle) {
+                window.tdrive_bridge.save_setting('showTrayMinimizeNotification', JSON.stringify(Boolean(trayNotifyToggle.checked)));
+            }
+            if (confirmExitToggle) {
+                window.tdrive_bridge.save_setting('confirmExitOnActiveTransfer', JSON.stringify(Boolean(confirmExitToggle.checked)));
+            }
+            if (autoPauseVideoToggle) {
+                window.tdrive_bridge.save_setting('autoPauseVideoInBackground', JSON.stringify(Boolean(autoPauseVideoToggle.checked)));
+            }
+            if (autoPauseAudioToggle) {
+                window.tdrive_bridge.save_setting('autoPauseAudioInBackground', JSON.stringify(Boolean(autoPauseAudioToggle.checked)));
+            }
+            if (autoStartToggle) {
+                window.tdrive_bridge.save_setting('autoStartOnBoot', JSON.stringify(Boolean(autoStartToggle.checked)));
+            }
+            if (startMinBootToggle) {
+                window.tdrive_bridge.save_setting('startMinimizedOnBoot', JSON.stringify(Boolean(startMinBootToggle.checked)));
+            }
+            if (preventSleepToggle) {
+                window.tdrive_bridge.save_setting('preventSleepDuringTransfer', JSON.stringify(Boolean(preventSleepToggle.checked)));
+            }
+            if (speedLimitEnabledToggle) {
+                window.tdrive_bridge.save_setting('transferSpeedLimitEnabled', JSON.stringify(Boolean(speedLimitEnabledToggle.checked)));
+            }
+            if (uploadSpeedInput) {
+                const val = SettingsHandler._parseSpeedMbps(uploadSpeedInput.value);
+                uploadSpeedInput.value = String(val);
+                window.tdrive_bridge.save_setting('uploadSpeedLimitMbps', JSON.stringify(val));
+            }
+            if (downloadSpeedInput) {
+                const val = SettingsHandler._parseSpeedMbps(downloadSpeedInput.value);
+                downloadSpeedInput.value = String(val);
+                window.tdrive_bridge.save_setting('downloadSpeedLimitMbps', JSON.stringify(val));
             }
         }
 
@@ -204,7 +690,33 @@ const SettingsHandler = {
         } else {
             UIModals.showAlert(window.t('dialog.settings_saved'), window.t('dialog.settings_saved_msg'), 'btn-primary');
         }
+        SettingsHandler._closeSelectMenu();
         document.getElementById('settings-popover')?.classList.add('hidden');
+    },
+
+    _bindSwitchSetting(elementId, settingKey, onAfterChange = null) {
+        const el = document.getElementById(elementId);
+        if (!el) return;
+        el.addEventListener('change', (e) => {
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting(settingKey, JSON.stringify(Boolean(e.target.checked)));
+            }
+            if (typeof onAfterChange === 'function') {
+                onAfterChange(Boolean(e.target.checked));
+            }
+            SettingsHandler._notifyAutosaved();
+        });
+    },
+
+    _bindSpeedLimitInput(elementId, settingKey) {
+        const el = document.getElementById(elementId);
+        if (!el) return;
+        el.addEventListener('change', (e) => {
+            const val = SettingsHandler._parseSpeedMbps(e.target.value);
+            e.target.value = String(val);
+            SettingsHandler.savePreference(settingKey, val);
+            SettingsHandler._notifyAutosaved();
+        });
     },
 
     /**
@@ -213,39 +725,54 @@ const SettingsHandler = {
     setupEventListeners(options = {}) {
         document.getElementById('save-settings-btn')?.addEventListener('click', () => this.save());
 
-        document.getElementById('set-default-download-path-btn').addEventListener('click', async () => {
+        document.getElementById('settings-tabs')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-settings-tab]');
+            if (!btn) return;
+            SettingsHandler.switchTab(btn.dataset.settingsTab);
+        });
+
+        document.getElementById('settings-popover')?.addEventListener('click', (e) => {
+            const linkBtn = e.target.closest('[data-external-url]');
+            if (!linkBtn) return;
+            const url = linkBtn.dataset.externalUrl;
+            if (url && typeof ApiService !== 'undefined' && typeof ApiService.openExternalUrl === 'function') {
+                ApiService.openExternalUrl(url);
+            }
+        });
+
+        document.getElementById('set-default-download-path-btn')?.addEventListener('click', async () => {
             UIManager.toggleModal('blocking-overlay', true);
             try {
                 const path = await ApiService.selectDirectory(window.t('dialog.select_default_dl'));
                 if (path && window.tdrive_bridge) {
                     window.tdrive_bridge.save_setting('defaultDownloadPath', JSON.stringify(path));
-                    await this.loadAndApply(); // Reload and display the new path
+                    await this.loadAndApply();
                     SettingsHandler._notifyAutosaved();
                 }
             } finally {
                 UIManager.toggleModal('blocking-overlay', false);
             }
         });
-        
-        document.getElementById('use-default-download-path-toggle').addEventListener('change', (e) => {
+
+        document.getElementById('use-default-download-path-toggle')?.addEventListener('change', (e) => {
             const isUsingDefault = e.target.checked;
-            document.getElementById('set-default-download-path-btn').disabled = !isUsingDefault;
-            document.getElementById('default-download-path-display').style.opacity = isUsingDefault ? '1' : '0.5';
+            const pathBtn = document.getElementById('set-default-download-path-btn');
+            const pathDisp = document.getElementById('default-download-path-display');
+            if (pathBtn) pathBtn.disabled = !isUsingDefault;
+            if (pathDisp) pathDisp.style.opacity = isUsingDefault ? '1' : '0.5';
             if (window.tdrive_bridge) {
                 window.tdrive_bridge.save_setting('useDefaultDownloadPath', isUsingDefault.toString());
             }
             SettingsHandler._notifyAutosaved();
         });
 
-        const langSelect = document.getElementById('language-select');
-        if (langSelect) {
-            langSelect.addEventListener('change', async (e) => {
-                if (window.i18n) {
-                    await window.i18n.changeLanguage(e.target.value);
-                    SettingsHandler._notifyAutosaved();
-                }
-            });
-        }
+        document.getElementById('language-select')?.addEventListener('change', async (e) => {
+            if (window.i18n) {
+                await window.i18n.changeLanguage(e.target.value);
+                SettingsHandler.refreshCacheStats();
+                SettingsHandler._notifyAutosaved();
+            }
+        });
 
         const themeSelect = document.getElementById('theme-select');
         if (themeSelect) {
@@ -259,80 +786,225 @@ const SettingsHandler = {
             });
         }
 
-        const quickThemeBtn = document.getElementById('theme-quick-toggle-btn');
-        if (quickThemeBtn) {
-            quickThemeBtn.addEventListener('click', () => {
-                const currentTheme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-                const nextTheme = currentTheme === 'dark' ? 'light' : 'dark';
-                if (window.tdrive_bridge) {
-                    window.tdrive_bridge.save_setting('theme', JSON.stringify(nextTheme));
+        document.getElementById('theme-quick-toggle-btn')?.addEventListener('click', () => {
+            const currentTheme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+            const nextTheme = currentTheme === 'dark' ? 'light' : 'dark';
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('theme', JSON.stringify(nextTheme));
+            }
+            SettingsHandler.applyTheme(nextTheme);
+            if (themeSelect) themeSelect.value = nextTheme;
+            SettingsHandler._syncSelectVisuals();
+        });
+
+        document.getElementById('default-view-mode-select')?.addEventListener('change', (e) => {
+            const mode = e.target.value === 'grid' ? 'grid' : 'list';
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('viewMode', JSON.stringify(mode));
+            }
+            if (typeof AppState !== 'undefined') AppState.viewMode = mode;
+            SettingsHandler._applyViewToggleButton(mode);
+            SettingsHandler._rerenderActiveFileList();
+            SettingsHandler._notifyAutosaved();
+        });
+
+        document.getElementById('default-sort-key-select')?.addEventListener('change', (e) => {
+            const validKeys = ['name', 'date', 'type', 'size'];
+            const key = validKeys.includes(e.target.value) ? e.target.value : 'name';
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('sortKey', JSON.stringify(key));
+            }
+            if (typeof AppState !== 'undefined') {
+                AppState.currentSort = { ...(AppState.currentSort || { order: 'asc' }), key };
+            }
+            SettingsHandler._rerenderActiveFileList();
+            SettingsHandler._notifyAutosaved();
+        });
+
+        document.getElementById('default-sort-order-select')?.addEventListener('change', (e) => {
+            const order = e.target.value === 'desc' ? 'desc' : 'asc';
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('sortOrder', JSON.stringify(order));
+            }
+            if (typeof AppState !== 'undefined') {
+                AppState.currentSort = { ...(AppState.currentSort || { key: 'name' }), order };
+            }
+            SettingsHandler._rerenderActiveFileList();
+            SettingsHandler._notifyAutosaved();
+        });
+
+        document.getElementById('concurrency-select')?.addEventListener('change', (e) => {
+            const limit = Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 3));
+            e.target.value = String(limit);
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(limit));
+            }
+            SettingsHandler._notifyAutosaved();
+        });
+
+        document.getElementById('preview-cache-limit-select')?.addEventListener('change', (e) => {
+            const limitGb = Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 3));
+            e.target.value = String(limitGb);
+            if (window.tdrive_bridge) {
+                window.tdrive_bridge.save_setting('previewCacheLimitGb', JSON.stringify(limitGb));
+            }
+            SettingsHandler._notifyAutosaved();
+            setTimeout(() => SettingsHandler.refreshCacheStats(), 150);
+        });
+
+        SettingsHandler._bindSwitchSetting('auto-detect-clipboard-share-toggle', 'autoDetectClipboardShare');
+        SettingsHandler._bindSwitchSetting('auto-check-updates-toggle', 'autoCheckUpdates');
+        SettingsHandler._bindSwitchSetting('minimize-to-tray-toggle', 'minimizeToTrayOnClose', () => {
+            SettingsHandler._syncDependentToggleStates();
+        });
+        SettingsHandler._bindSwitchSetting('tray-notify-toggle', 'showTrayMinimizeNotification');
+        SettingsHandler._bindSwitchSetting('confirm-exit-active-toggle', 'confirmExitOnActiveTransfer');
+        SettingsHandler._bindSwitchSetting('auto-pause-video-toggle', 'autoPauseVideoInBackground');
+        SettingsHandler._bindSwitchSetting('auto-pause-audio-toggle', 'autoPauseAudioInBackground');
+        SettingsHandler._bindSwitchSetting('auto-start-on-boot-toggle', 'autoStartOnBoot', () => {
+            SettingsHandler._syncDependentToggleStates();
+        });
+        SettingsHandler._bindSwitchSetting('start-minimized-boot-toggle', 'startMinimizedOnBoot');
+        SettingsHandler._bindSwitchSetting('prevent-sleep-transfer-toggle', 'preventSleepDuringTransfer');
+        SettingsHandler._bindSwitchSetting('speed-limit-enabled-toggle', 'transferSpeedLimitEnabled', () => {
+            SettingsHandler._syncDependentToggleStates();
+        });
+        SettingsHandler._bindSpeedLimitInput('upload-speed-limit-input', 'uploadSpeedLimitMbps');
+        SettingsHandler._bindSpeedLimitInput('download-speed-limit-input', 'downloadSpeedLimitMbps');
+
+        document.getElementById('settings-clear-cache-btn')?.addEventListener('click', async () => {
+            if (typeof ApiService === 'undefined' || typeof ApiService.clearPreviewCache !== 'function') return;
+            const btn = document.getElementById('settings-clear-cache-btn');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await ApiService.clearPreviewCache();
+                if (res && res.success) {
+                    const fmt = (n) => (typeof UIManager !== 'undefined' && typeof UIManager.formatBytes === 'function')
+                        ? UIManager.formatBytes(Number(n || 0))
+                        : `${Number(n || 0)} B`;
+                    const msg = SettingsHandler._t('help.diag_cache_cleared_toast', 'Cleared {count} cached entries ({size})')
+                        .replace('{count}', String(res.cleared_entries || 0))
+                        .replace('{size}', fmt(res.freed_bytes || 0));
+                    ToastManager?.success?.(msg);
+                    await SettingsHandler.refreshCacheStats();
+                } else {
+                    UIManager?.handleBackendError?.(res);
                 }
-                SettingsHandler.applyTheme(nextTheme);
-                if (themeSelect) themeSelect.value = nextTheme;
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        });
+
+        document.getElementById('settings-force-sync-btn')?.addEventListener('click', async () => {
+            if (typeof ApiService === 'undefined' || typeof ApiService.forceCloudSync !== 'function') return;
+            const btn = document.getElementById('settings-force-sync-btn');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await ApiService.forceCloudSync();
+                if (res && res.success) {
+                    ToastManager?.success?.(SettingsHandler._t('help.diag_sync_ok_toast', 'Cloud database synced'));
+                } else {
+                    UIManager?.handleBackendError?.(res);
+                }
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        });
+
+        document.getElementById('settings-open-logs-btn')?.addEventListener('click', () => {
+            if (typeof ApiService !== 'undefined' && typeof ApiService.openLogsFolder === 'function') {
+                ApiService.openLogsFolder();
+            }
+        });
+
+        if (!SettingsHandler._switchVisualListenerBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            SettingsHandler._switchVisualListenerBound = true;
+            // Sync .is-checked class on every checkbox change to work around Blink :checked sibling invalidation bug
+            document.addEventListener('change', (e) => {
+                const input = e && e.target;
+                if (input && typeof input.matches === 'function' && input.matches('.switch input[type="checkbox"]')) {
+                    const label = typeof input.closest === 'function' ? input.closest('.switch') : null;
+                    if (label && label.classList) {
+                        label.classList.toggle('is-checked', Boolean(input.checked));
+                    }
+                }
             });
         }
+        SettingsHandler._syncSwitchVisuals();
+        SettingsHandler._enhanceSelects();
+        SettingsHandler._syncSelectVisuals();
 
-        const concurrencySelect = document.getElementById('concurrency-select');
-        if (concurrencySelect) {
-            concurrencySelect.addEventListener('change', (e) => {
-                const limit = Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 3));
-                e.target.value = String(limit);
-                if (window.tdrive_bridge) {
-                    window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(limit));
+        if (!SettingsHandler._selectGlobalListenersBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            SettingsHandler._selectGlobalListenersBound = true;
+            document.addEventListener('click', (e) => {
+                if (!SettingsHandler._openSelectEl) return;
+                const target = e && e.target;
+                if (target && typeof target.closest === 'function') {
+                    if (target.closest('.tdrive-select') || target.closest('#tdrive-select-menu')) return;
                 }
-                SettingsHandler._notifyAutosaved();
+                SettingsHandler._closeSelectMenu();
             });
-        }
-
-        const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
-        if (clipboardShareToggle) {
-            clipboardShareToggle.addEventListener('change', (e) => {
-                if (window.tdrive_bridge) {
-                    window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(e.target.checked)));
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && SettingsHandler._openSelectEl) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    SettingsHandler._closeSelectMenu({ restoreFocus: true });
                 }
-                SettingsHandler._notifyAutosaved();
-            });
-        }
-
-        const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
-        if (autoUpdateToggle) {
-            autoUpdateToggle.addEventListener('change', (e) => {
-                if (window.tdrive_bridge) {
-                    window.tdrive_bridge.save_setting('autoCheckUpdates', JSON.stringify(Boolean(e.target.checked)));
+            }, true);
+            document.addEventListener('change', (e) => {
+                const el = e && e.target;
+                if (el && typeof el.matches === 'function' && el.matches('select.tdrive-select-native')) {
+                    SettingsHandler._syncSelectVisuals();
                 }
-                SettingsHandler._notifyAutosaved();
             });
+            document.addEventListener('i18nChanged', () => SettingsHandler._syncSelectVisuals());
+            document.querySelector('#settings-popover .settings-panels')?.addEventListener('scroll', () => {
+                if (SettingsHandler._openSelectEl) SettingsHandler._closeSelectMenu();
+            }, { passive: true });
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('resize', () => {
+                    if (SettingsHandler._openSelectEl) SettingsHandler._closeSelectMenu();
+                });
+            }
         }
 
         document.getElementById('settings-btn')?.addEventListener('click', () => {
+            SettingsHandler._closeSelectMenu();
+            SettingsHandler._enhanceSelects();
+            SettingsHandler._syncWorkspaceSelects();
+            SettingsHandler._syncSwitchVisuals();
+            SettingsHandler._syncSelectVisuals();
             if (typeof SystemManager !== 'undefined' && typeof SystemManager.refreshSettingsComponents === 'function') {
                 SystemManager.refreshSettingsComponents();
             }
+            SettingsHandler.refreshCacheStats();
         });
-        
-        const restoreBtn = document.getElementById('restore-settings-btn');
-        if (restoreBtn) {
-            restoreBtn.addEventListener('click', () => {
-                if (window.tdrive_bridge) {
-                    window.tdrive_bridge.restore_default_settings();
-                    SettingsHandler.applyTheme('light');
-                    this.loadAndApply();
-                    if (window.i18n) {
-                        window.i18n.init().then(() => {
-                            const langSelect = document.getElementById('language-select');
-                            if (langSelect) langSelect.value = window.i18n.locale;
-                        });
-                    }
-                    if (typeof ToastManager !== 'undefined' && typeof ToastManager.info === 'function') {
-                        ToastManager.info(window.t('dialog.settings_restored_msg'));
-                    } else {
-                        UIModals.showAlert(window.t('dialog.settings_restored'), window.t('dialog.settings_restored_msg'), 'btn-primary');
-                    }
-                    document.getElementById('settings-popover')?.classList.add('hidden');
-                }
-            });
-        }
-        
+
+        document.getElementById('settings-close-btn')?.addEventListener('click', () => {
+            SettingsHandler._closeSelectMenu();
+        });
+
+        document.getElementById('restore-settings-btn')?.addEventListener('click', () => {
+            SettingsHandler._closeSelectMenu();
+            if (!window.tdrive_bridge) return;
+            window.tdrive_bridge.restore_default_settings();
+            SettingsHandler.applyTheme('light');
+            this.loadAndApply();
+            if (window.i18n) {
+                window.i18n.init().then(() => {
+                    const langSelect = document.getElementById('language-select');
+                    if (langSelect) langSelect.value = window.i18n.locale;
+                    SettingsHandler._syncSelectVisuals();
+                });
+            }
+            if (typeof ToastManager !== 'undefined' && typeof ToastManager.info === 'function') {
+                ToastManager.info(window.t('dialog.settings_restored_msg'));
+            } else {
+                UIModals.showAlert(window.t('dialog.settings_restored'), window.t('dialog.settings_restored_msg'), 'btn-primary');
+            }
+            document.getElementById('settings-popover')?.classList.add('hidden');
+        });
+
         // Load initially if bridge is already ready unless caller handles initial load explicitly
         if (!options || !options.skipInitialLoad) {
             if (window.tdrive_bridge) {
