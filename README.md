@@ -46,23 +46,13 @@
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/images/ui-main-light.png" alt="TDrive Light Theme" width="100%"><br>
-      <sub><b>Cool Porcelain (Light Theme)</b> — Clean workspace with sidebar folder tree & mini music card</sub>
+    <td width="72%" align="center" valign="top">
+      <img src="docs/images/ui-main-light.png" alt="TDrive Desktop Workspace" width="100%"><br>
+      <sub><b>Clean Desktop Workspace</b> — Folder tree, instant search &amp; Light / Dark themes</sub>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/images/ui-main-dark.png" alt="TDrive Dark Theme" width="100%"><br>
-      <sub><b>Matte Charcoal Slate (Dark Theme)</b> — Easy on the eyes with instant theme switching</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="64%" align="center">
-      <img src="docs/images/ui-audio-studio.png" alt="TDrive Audio Studio" width="100%"><br>
-      <sub><b>Audio Studio</b> — Cloud music library, custom playlists, 4-mode loop control & symmetric transport deck</sub>
-    </td>
-    <td width="36%" align="center">
+    <td width="28%" align="center" valign="top">
       <img src="docs/images/ui-login.png" alt="TDrive Login Window" width="100%"><br>
-      <sub><b>Aurora Slate Glass Sign-In</b> — Quick setup with QR Code or Phone login</sub>
+      <sub><b>Aurora Slate Sign-In</b> — QR &amp; Phone</sub>
     </td>
   </tr>
 </table>
