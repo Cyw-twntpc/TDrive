@@ -1,0 +1,115 @@
+# Development, Packaging & Testing Guide
+
+This guide covers setting up a local development environment, understanding source vs. packaged runtime paths, building the Windows installer, running the test suite, and adding localizations.
+
+---
+
+## Development Setup
+
+### Prerequisites
+* **OS:** Windows 10 / 11 (x64)
+* **Python:** **3.10+** (repo `.venv` / `venv` uses Python 3.12)
+* **Optional Build Tool:** Inno Setup 6 (`ISCC.exe`) for compiling the Windows installer
+
+### Environment Setup
+
+```powershell
+# 1. Create and activate the virtual environment
+python -m venv venv
+venv\Scripts\activate
+
+# 2. Install pinned dependencies
+venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 3. Run TDrive from source
+venv\Scripts\python.exe main.py
+```
+
+> **Note:** Always run checks, tests, and build scripts using `venv\Scripts\python.exe` rather than global system Python.
+
+---
+
+## Runtime Paths: Source vs. Frozen Builds
+
+`core_app/core/utils.py` separates writable runtime directories depending on `sys.frozen`:
+
+| Artifact / Directory | Source Run (`python main.py`) | Frozen / Installed (`TDrive.exe`) |
+| :--- | :--- | :--- |
+| **App Data Root** (`get_app_data_dir()`) | Repository root (`./`) | `%LOCALAPPDATA%\TDrive\` |
+| **User Data, DBs, WAL, Logs** | `./file/user_data/`, `./file/logs/` | `%LOCALAPPDATA%\TDrive\user_data\`, `logs\` |
+| **Downloaded Updates** (`UpdateManager.updates_dir`) | `./updates/` | `%LOCALAPPDATA%\TDrive\updates\` |
+| **Writable Vendor Engines** (`get_writable_vendor_dir()`) | `./core_app/vendor/` (`vlc/`, `LibreOffice/`) | `%LOCALAPPDATA%\TDrive\vendor\` |
+| **Vendor Search Order** (`get_vendor_search_dirs()`) | Writable vendor dir → `_MEIPASS/core_app/vendor` | `%LOCALAPPDATA%\TDrive\vendor` → `<exe_dir>\vendor` → `_MEIPASS/core_app/vendor` |
+
+---
+
+## Packaging & Release Pipeline
+
+TDrive `v2.0.0` uses a two-stage Windows build pipeline managed by **`scripts/build_installer.py`**, **`TDrive.spec`**, and **`installer/TDrive.iss`**.
+
+### 1. PyInstaller Onedir Bundle (`TDrive.spec`)
+* Bundles `main.py`, `core_app` submodules, and `web/` into `dist/TDrive/`.
+* **Bundle Slimming (`_should_keep_bundle_entry`):** Prunes unused Qt6 DLLs (retaining only `_REQUIRED_QT6_DLLS`), QML trees (`pyside6/qml/`), `*.debug.pak` / `qtwebengine_devtools_resources.pak`, unused Qt plugin directories (`_DROP_PLUGIN_DIRS`), and non-target QtWebEngine/PDF.js locales (keeping `en-us`, `zh-tw`, `zh-cn`).
+* **Externalized Heavy Runtimes:** `core_app/vendor/` (`vlc`, `LibreOffice`) is intentionally excluded from `dist/TDrive/` (`build_installer.py` asserts `_internal/core_app/vendor` has no leaked payloads).
+
+### 2. Inno Setup 6 Installer (`installer/TDrive.iss`)
+* Compiles `dist/TDrive/` into `dist/installer/TDrive-Setup-<APP_VERSION>.exe` using `lzma2/ultra64` solid compression.
+* **Installation Modes:**
+  * `full` (Recommended): Core app + optional **VLC Media Engine** (`~51 MB`) + **LibreOffice Document Engine** (`~178 MB`).
+  * `compact`: Core app only (engines download on demand inside TDrive when needed).
+  * `custom`: User-selectable components.
+* **Verified Downloads:** Downloads `vlc.zip` and `LibreOffice.zip` from the GitHub `runtime-assets` release tag, verifies SHA-256 checksums, and extracts them atomically into `%LOCALAPPDATA%\TDrive\vendor\`.
+* **Protocol & Silent Upgrade:** Registers `HKCU\Software\Classes\tdrive` and supports silent in-app upgrades via `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER`.
+
+### 3. Running the Build Script
+
+```powershell
+# Full build: PyInstaller Onedir + Inno Setup installer + SHA256SUMS.txt
+venv\Scripts\python.exe scripts\build_installer.py
+
+# Also generate runtime-assets-SHA256SUMS.txt from local core_app/vendor/*.zip
+venv\Scripts\python.exe scripts\build_installer.py --generate-vendor-checksums
+
+# Skip PyInstaller and compile Inno Setup only (specify ISCC.exe if not in PATH)
+venv\Scripts\python.exe scripts\build_installer.py --skip-pyinstaller --iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+
+# Run PyInstaller Onedir build only
+venv\Scripts\python.exe scripts\build_installer.py --skip-inno
+```
+
+### 4. Environment Overrides (Testing Releases & Mirrors)
+Defined in `core_app/core/app_info.py`:
+* `TDRIVE_UPDATE_API_URL`: Override the GitHub Releases API endpoint queried by `UpdateManager`.
+* `TDRIVE_VENDOR_BASE_URL`: Override the base URL used by `VendorComponentManager` to fetch `vlc.zip`, `LibreOffice.zip`, and `SHA256SUMS.txt`.
+
+---
+
+## Automated Testing
+
+The test suite lives under `tests/` (currently **55 test files / 810 tests** documented in `tests/TESTING.md`).
+
+```powershell
+# Run full test suite
+venv\Scripts\python.exe -m pytest tests/ -v --tb=short
+
+# Run by category
+venv\Scripts\python.exe -m pytest tests/unit/ -v          # Unit tests (33 files, 497 tests)
+venv\Scripts\python.exe -m pytest tests/integration/ -v   # Integration E2E flows (13 files, 107 tests)
+venv\Scripts\python.exe -m pytest tests/frontend/ -v      # QWebEnginePage JS tests (5 files, 142 tests)
+venv\Scripts\python.exe -m pytest tests/property/ -v      # Hypothesis property tests (1 file, 27 tests)
+```
+
+### Key Test Isolation Guards (`tests/conftest.py`)
+* `isolated_user_data_paths` (session autouse): Redirects all runtime data/settings paths to temporary directories so `file/user_data/` is never touched.
+* `backup_and_restore_guard` (session autouse): Snapshots `file/` via SHA-256 + ZIP and auto-restores if altered.
+* `strict_network_guard` (session autouse): Blocks outbound network I/O; Telethon, `aiohttp`, and sockets are mocked.
+* `in_memory_db` & `web_bridge`: Provide isolated `:memory:` databases (resetting `DatabaseConnection._instance = None` and `ShareDatabaseConnection._instance = None`) and a full mocked `TDriveService` + `Bridge`.
+
+---
+
+## Localization (i18n)
+
+* **Supported Locales:** `zh-TW` (`web/locales/zh-TW.json`, default) and `en-US` (`web/locales/en-US.json`).
+* **DOM Binding:** Static HTML elements use `data-i18n`, `data-i18n-placeholder`, and `data-i18n-tooltip` attributes translated by `I18nManager` (`web/js/i18n.js`).
+* **Dynamic Updates:** Changing language persists via `SettingsManager` (`language` key) and dispatches the `i18nChanged` `CustomEvent` so controllers (`FileTreeHandler`, `FileListHandler`, `TrashHandler`, `ShareController`, `AudioPlayerHandler`, `HelpCenter`, `SystemManager`) re-render localized strings without reloading.
+* **Adding a New Locale:** Create `web/locales/<locale>.json` matching the key hierarchy of `zh-TW.json` and register it in the Settings language selector (`web/index.html`).

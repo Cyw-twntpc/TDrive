@@ -1,153 +1,235 @@
-# 🚀 TDrive: Telegram-Powered Unlimited Cloud Storage
+<div align="center">
 
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Framework](https://img.shields.io/badge/framework-PySide6-green.svg)](https://www.qt.io/qt-for-python)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="web/title_dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="web/title.png">
+  <img src="web/title.png" alt="TDrive" width="320">
+</picture>
 
-**TDrive** is a desktop cloud drive client built on Telegram's unlimited message storage. It turns Telegram private groups and worker bots into a **theoretically infinite, end-to-end encrypted, and free** private cloud file system with desktop-native media streaming and previews.
+<h3>Your Private, Unlimited Desktop Cloud Drive — Powered by Telegram</h3>
 
----
+[![Version](https://img.shields.io/badge/version-v2.0.0-2563eb?style=for-the-badge)](https://github.com/Cyw-twntpc/TDrive/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Cyw-twntpc/TDrive/releases)
+[![License](https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-Architecture%20%26%20Specs-6366f1?style=for-the-badge)](docs/README.md)
 
-## ✨ Key Features
+<p>
+  <a href="#why-tdrive">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#privacy--security">Privacy</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="docs/README.md">Technical Docs</a>
+</p>
 
-### 📂 Unlimited Storage, High-Speed Transfers & Smart Sync
-*   **Infinite Capacity**: Powered by the Telegram MTProto protocol (Telethon), utilizing private Telegram groups for file storage without capacity limits.
-*   **Intelligent Chunking, Deduplication & Safe Staging**: Automatically splits large files into encrypted 8 MB chunks, deduplicates identical uploads via cryptographic hashes, stages downloads via `.tdrive.part` files, and supports 0-byte files.
-*   **Multi-Group Storage Rotation & Worker Bot Pool**: Automatically rotates storage groups with 64-bit bit-packed global message IDs (`encode_global_msg_id` / `decode_global_msg_id`) and distributes transfers across a pool of Telegram worker bots (`BotManager` + `TransferDispatcher`) for parallel throughput and rate-limit resilience.
-*   **Crash-Safe WAL & Background Defragmentation**: `TransactionLogger` persists write operations to `pending_ops.bin` for crash recovery, while `DefragWorker` periodically consolidates fragmented folder metadata in the background.
+<img src="docs/images/hero-banner.png" alt="TDrive Hero Banner" width="100%">
 
-### 🔐 Bank-Grade Security
-*   **End-to-End Encryption (E2EE)**: All file chunks, folder maps, and database snapshots are AES-256 encrypted locally before leaving your device. Keys remain exclusively on your machine; Telegram cannot read your data.
-*   **Hardware-Bound Keys**: Session data and sensitive credentials are protected using `keyring` and your unique hardware ID (`py-machineid`) to prevent unauthorized access across devices.
-
-### 🔗 Encrypted TDrive-to-TDrive Sharing & Link Capture
-*   **End-to-End Encrypted Share Packages (`ShareService` & `share_crypto`)**: Generate compact `tdrive://s/...` links backed by Telegram relay channels with automatic relay deduplication and independent share metadata tracking (`ShareDatabaseConnection` + `ShareMetadataManager`).
-*   **Interactive Import Preview & Cancellation**: Inspect shared folder hierarchies in a filterable tree modal before importing, and cancel in-flight share creation, preview, or import operations cleanly.
-*   **System-Wide Link Capture (`link_handler`)**: Automatic Windows HKCU `tdrive://` URL protocol registration, single-instance IPC forwarding (`SingleInstanceBridge`), and optional clipboard share-link auto-detection (`ClipboardLinkMonitor`).
-
-### 📺 Multimedia Streaming & Multi-Format Previews
-*   **Instant Video Streaming**: Built-in `aiohttp` HTTP Range proxy (`VideoStreamer` + `StreamBuffer`) streams and decrypts video chunks on demand into a native bundled VLC widget (`VideoPlayerWidget`) with instant seeking.
-*   **Audio Streaming & Music Studio**: Headless VLC-backed audio streaming (`AudioPlayerManager`) paired with a redesigned 2-tier symmetric transport deck Audio Studio UI, sidebar mini music card, 4-mode loop control, `.opus` playback, pre-buffering, and local playlist management (`PlaylistManager`).
-*   **Document, Image & Code Previews**:
-    *   **Documents (`DocumentPreviewer`)**: Built-in PDF and Office document viewer powered by PyMuPDF and bundled headless LibreOffice.
-    *   **Text & Code (`TextPreviewer`)**: Paginated, windowed text viewer with automatic encoding detection (`chardet`) and syntax highlighting (`highlight.js`).
-    *   **Images, Gallery & Encrypted Cache (`ImagePreviewer`, `ThumbnailManager`, `PreviewCacheManager`)**: Memory-optimized gallery thumbnails synced to the cloud, LRU-cached progressive 1080p image previews, and encrypted disk preview caching.
-
-### 🖥️ Modern Desktop UX
-*   **Native Frameless Chrome & Design System**: Win32 DWM frameless window with theme-synced chrome, Cool Porcelain (light) and Matte Charcoal Slate (dark) themes, and an Aurora Slate Glass login window.
-*   **Desktop UX Suite**: Right-click context menus, keyboard shortcuts, fade toasts, custom themed tooltips, and external OS drag-and-drop uploads directly from your file explorer.
-*   **Interactive Help & Diagnostics Center**: 4-tab modal (`Guides`, `Shortcuts`, `FAQ`, `Diagnostics`) accessible via `F1` / `?` with cross-tab search, sanitized live runtime health metrics (connection, relay, storage groups, worker bot pool, cache sizes), one-click cloud sync, preview cache clearing, and log folder access.
-*   **Localization & Advanced Transfer Queue**: Built-in `zh-TW` (default) and `en-US` internationalization alongside global pause/resume controls, configurable transfer concurrency (1–10 concurrent tasks), and drag-and-drop task reordering (`PrioritySemaphore`).
+</div>
 
 ---
 
-## 🚀 Quick Start
+**TDrive** turns your own private Telegram groups into an **unlimited, end-to-end encrypted desktop cloud drive**. Upload files of any size, organize folders just like a native file explorer, stream HD videos and lossless music on demand, preview documents instantly, and share encrypted folders with friends — all without subscription fees or third-party servers.
 
-### Standalone Executable
-TDrive can be packaged and distributed as a standalone executable (`TDrive.exe`) with no Python setup required.
+## Why TDrive?
 
-1. Download the latest `TDrive.exe` package from the Releases page.
-2. Obtain your own Telegram API credentials at [**my.telegram.org**](https://my.telegram.org):
-   1. Log in with your Telegram account and open **"API development tools"**.
-   2. Create a new application (any title/short name, e.g., `MyTDrive`) to obtain your **`App api_id`** and **`App api_hash`**.
-3. Launch `TDrive.exe`, enter your API credentials, and sign in via QR Code or Phone Number.
-
-### Running from Source & Building
-1. Ensure Python **3.10+** is installed and create/activate a virtual environment:
-   ```bash
-   python -m venv venv
-   venv\Scripts\activate
-   ```
-2. Install pinned dependencies from [requirements.txt](requirements.txt):
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Run the application:
-   ```bash
-   python main.py
-   ```
-4. (Optional) Build a standalone package with PyInstaller using [TDrive.spec](TDrive.spec):
-   ```bash
-   pyinstaller TDrive.spec
-   ```
+| | Highlight | What It Means for You |
+| :---: | :--- | :--- |
+| ☁️ | **No Storage Caps** | Store photos, videos, archives, and backups across your private Telegram storage groups with no monthly quota. |
+| 🔐 | **Private by Design** | Every file is encrypted locally on your computer with AES-256 before it is uploaded. Only you hold the keys. |
+| 🎬 | **Stream & Preview Instantly** | Watch HD videos, play lossless music, and read PDFs, Word, Excel, PowerPoint, or code files without downloading first. |
+| 🖥️ | **Built for Desktop** | Drag-and-drop uploads from Windows Explorer, Light & Dark themes, 30-day Trash with Undo, and keyboard shortcuts. |
 
 ---
 
-## 🏗️ Technical Architecture
+## Screenshots
 
-TDrive combines a PySide6 (`QtWebEngineWidgets`) desktop shell, a Python `asyncio` + `qasync` backend, and an HTML/JS/CSS frontend connected over `QWebChannel`.
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/ui-main-light.png" alt="TDrive Light Theme" width="100%"><br>
+      <sub><b>Cool Porcelain (Light Theme)</b> — Clean workspace with sidebar folder tree & mini music card</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/ui-main-dark.png" alt="TDrive Dark Theme" width="100%"><br>
+      <sub><b>Matte Charcoal Slate (Dark Theme)</b> — Easy on the eyes with instant theme switching</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="64%" align="center">
+      <img src="docs/images/ui-audio-studio.png" alt="TDrive Audio Studio" width="100%"><br>
+      <sub><b>Audio Studio</b> — Cloud music library, custom playlists, 4-mode loop control & symmetric transport deck</sub>
+    </td>
+    <td width="36%" align="center">
+      <img src="docs/images/ui-login.png" alt="TDrive Login Window" width="100%"><br>
+      <sub><b>Aurora Slate Glass Sign-In</b> — Quick setup with QR Code or Phone login</sub>
+    </td>
+  </tr>
+</table>
 
-### 1. The "Cloud-as-Database" Model
-*   **In-Memory DB (`DatabaseConnection`)**: Folder hierarchies, file mappings, trash records, and FTS5 full-text search indexes live in a thread-safe (`RLock`) `:memory:` SQLite singleton. Bulk mutations use the `batch_write()` context manager to coalesce WAL fsyncs and sync notifications.
-*   **Independent Share Database (`ShareDatabaseConnection` & `ShareMetadataManager`)**: A separate `:memory:` SQLite singleton with `RLock`, `file/user_data/share_pending_ops.bin` WAL logging, and encrypted Telegram snapshots (`#tdrive_share_db_snapshot`) for share records and relay deduplication.
-*   **Adaptive Sync & Crash Recovery (`SyncManager` & `TransactionLogger`)**: `SyncManager` applies an adaptive score-based debounce before scheduling cloud snapshots, while `TransactionLogger` appends writes to `file/user_data/pending_ops.bin` so un-synced edits replay cleanly after unexpected exits.
-*   **Cloud Snapshots & Multi-Group Indexing (`MetadataManager`)**: Periodically, on shutdown, and after mutations, the database state and folder map files are compressed, AES-GCM encrypted, and saved across rotated Telegram storage groups using bit-packed global message IDs.
-*   **Instant Recovery**: On login, TDrive retrieves and decrypts the latest cloud snapshot to restore the entire virtual drive directory in milliseconds.
+---
 
-### 2. Frontend-Backend Bridge Layer
-The web UI (`web/`) communicates with Python via `QWebChannel` (`window.tdrive_bridge` ↔ `api_bridge.py` `Bridge` `@Slot`s → `app_service.py` `TDriveService`):
-*   **`_callBridge`** → `_async_call` / `_wait_for_async`: Blocks on a local `QtEventLoop` for quick reads/sync operations, guarded by an `_is_busy` mutex to prevent re-entrant deadlocks (with automatic `ErrorCode.BUSY` retry up to 2 times with 80 ms backoff).
-*   **`_callBridgePreferSignal`** → Prefers non-blocking `*_async` slots via `queryResultReady`, automatically falling back to `_callBridge` on sync slots when needed.
-*   **`_callBridgeSignal`** → `_run_background_task`: Dispatches long-running transfers, shares, and preview fetches asynchronously and delivers results via Qt signals.
-*   **`_fireAndForget`** → `_fire_and_forget`: Triggers backend actions that require no return payload.
+## Key Features
 
-### 3. Media Streaming, Previews & Transfer Engine
-*   **Local HTTP Range Proxy (`VideoStreamer` & `StreamBuffer`)**: An `aiohttp` loopback server handles HTTP `Range` requests with session-token validation. `StreamBuffer` fetches, decrypts, and LRU-caches 8 MB MTProto chunks with dynamic readahead for both `VideoPlayerWidget` and `AudioPlayerManager`.
-*   **Multi-Format Preview Pipeline**: `DocumentPreviewer` (PyMuPDF + bundled headless LibreOffice), `TextPreviewer` (256 KB windowed decoding via `chardet`, two-tier memory/SQLite `PreviewCacheManager`, and vendored `highlight.js`), and `ImagePreviewer` (200 MB LRU cache + 1080p previews).
-*   **Transfer Engine & UI Progress Throttling**: `TransferService` (`PrioritySemaphore`, `UploadStrategy`, `DownloadStrategy`) coordinates with `TransferDispatcher` and `BotManager` for parallel chunk transfers. `_create_progress_adapter` in `TDriveService` throttles progress signals to at most once every 0.03 seconds while always emitting critical status transitions (`completed`, `failed`, `cancelled`, `paused`, `queued`, `transferring`).
+### 📂 Unlimited Storage & Effortless File Management
+* **Store Any File Size:** Large files are automatically split into encrypted parts during upload and reassembled seamlessly when you download them. Even empty (0-byte) files and deep folder structures are preserved faithfully.
+* **Instant Deduplication:** Uploading a file that already exists in your drive links immediately without wasting time or bandwidth re-uploading it.
+* **Resilient Transfer Queue:** Pause, resume, cancel, or drag-and-drop to reorder uploads and downloads. Adjust how many transfers run at once (`1–10` concurrent tasks) and add optional helper bots to accelerate large batches.
+* **Drag-and-Drop & Fast Search:** Drop files or entire folders straight from Windows Explorer into TDrive, navigate with browser-style Back/Forward history (`Alt+←` / `Alt+→`), and search across the current folder or your entire drive (`Ctrl+F`).
 
-### System Flow Diagram
-```mermaid
-graph TD
-    subgraph Frontend_WebUI ["Web-Based Interface"]
-        UI["Web UI, Audio Studio & Help Center"] --> State["AppState JS"]
-        UI --> API_JS["ApiService JS"]
-    end
+### 🎬 Instant Media Streaming & Built-in Previews
+* **On-Demand Video Streaming:** Double-click any video (`.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, and more) to stream it directly in the built-in player with instant timeline seeking — no need to wait for the whole file to download.
+* **Audio Studio & Sidebar Mini Player:** Listen to `.flac`, `.opus`, `.mp3`, `.wav`, `.m4a`, `.ogg`, `.aac`, or `.wma` tracks from the sidebar mini music card, expand into the floating playback bar, or open the full **Audio Studio** to organize local playlists and choose between off, loop-all, loop-one, and shuffle modes.
+* **Documents, Images & Code:**
+  * **Documents:** View PDFs and Office files (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`) directly inside TDrive.
+  * **Photos & Gallery:** Browse image thumbnails smoothly with full-resolution preview preloading.
+  * **Text & Source Code:** Read logs, Markdown, JSON, and 35+ programming languages with automatic encoding detection and syntax highlighting.
 
-    subgraph Python_Bridge ["PySide6 Bridge Layer"]
-        API_JS -- QWebChannel --> Bridge["api_bridge.py Bridge"]
-        Bridge -- Orchestrator --> MS["app_service.py TDriveService"]
-    end
+### 🔗 Encrypted TDrive-to-TDrive Sharing
+* **One-Click Share Links:** Share files or entire folders as compact `tdrive://s/...` links. Everything inside a share remains end-to-end encrypted.
+* **Preview Before Importing:** Inspect a shared folder tree and pick what you are receiving before adding it to your drive.
+* **Smart Link Capture:** Clicking a `tdrive://s/` link launches TDrive automatically. Even if a chat app like Discord or LINE displays it as plain text, copying the link lets TDrive detect it from your clipboard (configurable in Settings).
+* **Protected Imported Zone:** Received bundles live in a dedicated **Imported Shares** section so accidental edits don't break shared sources; move items into any normal folder whenever you want to edit or re-share them.
 
-    subgraph Core_Services ["Application Services"]
-        MS --> AS["AuthService"]
-        MS --> FS["FileService & DefragWorker"]
-        MS --> TS["TransferService & TransferDispatcher"]
-        MS --> SS["ShareService"]
-        MS --> PS["Preview & Streaming"]
-    end
+### ✨ Thoughtful Desktop Experience
+* **30-Day Trash & Undo Toast:** Accidentally deleted something? Click **Undo** in the toast notification within 5.5 seconds, or restore it later from Trash.
+* **Bilingual & Theme-Aware:** Switch cleanly between **English** and **Traditional Chinese (繁體中文)**, and toggle **Light** or **Dark** mode in one click.
+* **Interactive Help & Diagnostics (`F1` / `?`):** Built-in Help Center with searchable guides, keyboard shortcuts, FAQ, one-click cloud sync, preview cache cleanup, and sanitized health diagnostics.
+* **Safe, User-Controlled Updates:** TDrive checks for new releases in the background and lets you review release notes before choosing whether to download and install.
 
-    subgraph Persistence_Layer ["Data, Sync & Security"]
-        FS & TS --> DB[("In-Memory SQLite + FTS5")]
-        DB --> WAL["TransactionLogger + SyncManager"]
-        WAL -- AES-GCM Snapshot --> MM["MetadataManager"]
-        SS --> SDB[("Share SQLite + WAL")]
-        SDB -- AES-GCM Snapshot --> SMM["ShareMetadataManager"]
-        TS --> BM["BotManager Worker Pool"]
-    end
+---
 
-    subgraph Telegram_Cloud ["Telegram MTProto Storage"]
-        MM & SMM & BM -- MTProto --> Telegram["Telegram Servers"]
-        Telegram -- Snapshots & Maps --> DB_Snap["Rotated Storage Groups"]
-        Telegram -- Document Chunks --> File_Chunks["Encrypted 8MB Chunks"]
-    end
+## Privacy & Security
 
-    PS -- HTTP Range Proxy --> Player["VideoPlayerWidget / AudioPlayerManager"]
-    PS -- Rendered Previews --> UI
-    File_Chunks -- On-Demand Decrypt --> PS
+<div align="center">
+  <img src="docs/images/security-overview.png" alt="End-to-End Encrypted Storage Flow" width="92%">
+</div>
+
+Your files belong exclusively to you:
+
+* **Zero TDrive Servers:** TDrive runs 100% locally on your Windows PC. All transfers go directly between your computer and official Telegram servers.
+* **Encrypted Before Leaving Your Device:** File contents, folder structures, and drive indexes are encrypted on your machine using **AES-256** before upload. Telegram only sees encrypted data chunks.
+* **Device-Bound Local Credentials:** Your Telegram login session and API credentials are protected locally using Windows Credential Manager (`keyring`) paired with your hardware ID.
+
+---
+
+## Quick Start
+
+### 1. Install TDrive on Windows
+1. Download the latest **`TDrive-Setup-2.0.0.exe`** installer from the [**Releases**](https://github.com/Cyw-twntpc/TDrive/releases) page.
+2. Run the installer and choose an installation mode:
+   * **Full Installation (Recommended):** Installs TDrive along with the optional **VLC Media Engine** (~51 MB) for video/audio playback and **LibreOffice Document Engine** (~178 MB) for Word/Excel/PowerPoint previews.
+   * **Compact Installation:** Installs only the lightweight core app. If you preview an Office document or play media later, TDrive will offer to download the needed engine automatically on demand (with pause/resume and SHA-256 integrity checks).
+
+### 2. Get Your Free Telegram API Credentials
+TDrive connects directly to Telegram on your behalf using your own official API keys:
+1. Visit [**my.telegram.org**](https://my.telegram.org) and sign in with your Telegram phone number.
+2. Click **API development tools**.
+3. Fill in an **App title** and **Short name** (e.g., `MyTDrive`) — you can leave URL/Platform at defaults — and submit.
+4. Copy your **`App api_id`** (numbers) and **`App api_hash`** (32-character code).
+
+### 3. Sign In & Start Using TDrive
+1. Launch **TDrive**, paste your **API ID** and **API Hash**, and click **Connect to Telegram**.
+2. Sign in by scanning the **QR Code** with your Telegram mobile app or entering your **Phone Number** (with built-in country code search) and 2FA password if enabled.
+3. Drag and drop any file or folder straight into the TDrive window to start uploading!
+
+---
+
+## Keyboard Shortcuts
+
+<details>
+<summary><b>Click to expand all keyboard shortcuts (also accessible anytime via <code>F1</code> or <code>?</code> in TDrive)</b></summary>
+
+| Category | Action | Shortcut |
+| :--- | :--- | :--- |
+| **Selection** | Select all items in current folder | `Ctrl` + `A` |
+| | Toggle single item selection | `Ctrl` + `Click` |
+| | Select contiguous range | `Shift` + `Click` |
+| | Clear selection | `Esc` |
+| **Files & Navigation** | Open folder / Preview file | `Enter` |
+| | Rename selected item | `F2` |
+| | Move selected items to Trash (with Undo) | `Del` |
+| | Navigate Back / Forward | `Alt` + `←` / `→` (or mouse side buttons) |
+| | Go to parent folder | `Backspace` |
+| **Search & Help** | Focus search bar | `Ctrl` + `F` |
+| | Toggle Help & Diagnostics Center | `F1` or `?` |
+| **Audio Playback** | Play / Pause (when bar or Studio is open) | `Space` |
+| | Seek backward / forward 5 seconds | `←` / `→` |
+| | Collapse Audio Studio / floating bar | `Esc` |
+
+</details>
+
+---
+
+## FAQ
+
+<details>
+<summary><b>Is TDrive really free and unlimited?</b></summary>
+
+Yes. TDrive is open-source software (MIT License) with no subscription fees or storage tiers. It uses your own private Telegram groups via the official Telegram API, so there is no artificial cap imposed by TDrive. Keep in mind that Telegram's standard fair-use rate limits (such as temporary `FloodWait` pauses during heavy bulk transfers) still apply.
+
+</details>
+
+<details>
+<summary><b>Can anyone else (including Telegram or TDrive's author) see my files?</b></summary>
+
+No. All files, filenames, folder maps, and database snapshots are encrypted locally with AES-256 before leaving your PC. TDrive has no backend servers of its own.
+
+</details>
+
+<details>
+<summary><b>What happens if I skip VLC or LibreOffice during installation?</b></summary>
+
+TDrive still works normally for uploading, downloading, organizing files, viewing images, reading PDFs, and viewing text/code. Whenever you want video/audio streaming or Word/Excel/PowerPoint conversion, you can download those verified engines in one click from **Settings** or directly from the preview prompt.
+
+</details>
+
+<details>
+<summary><b>How do I speed up large uploads and downloads?</b></summary>
+
+Open **Settings** to raise **Max Concurrent Transfers** (3–6 is recommended for most connections) and configure **Worker Bots** so TDrive can spread file chunks across multiple helper bots in parallel.
+
+</details>
+
+<details>
+<summary><b>How do I open a <code>tdrive://s/</code> link sent over Discord or LINE?</b></summary>
+
+If the app makes the link clickable, clicking it launches TDrive directly. If it appears as plain text, simply copy the link — TDrive's optional clipboard monitor detects valid `tdrive://s/` links automatically and opens the import preview dialog.
+
+</details>
+
+<details>
+<summary><b>What if a large transfer or component download gets interrupted?</b></summary>
+
+TDrive saves partial progress cleanly on disk (`.tdrive.part` for file downloads and resumable HTTP Range staging for runtime engines & app updates) so you can resume right where you left off.
+
+</details>
+
+---
+
+## For Developers & Technical Documentation
+
+Looking to understand TDrive's internals, security model, or build it from source? All technical documentation lives in [`docs/`](docs/README.md):
+
+| Document | Contents |
+| :--- | :--- |
+| [**Technical Index**](docs/README.md) | Tech stack matrix, repository layout, and documentation map |
+| [**System Architecture**](docs/ARCHITECTURE.md) | Hybrid PySide6 + Qt WebEngine shell, `QWebChannel` bridge patterns, streaming proxy, and preview pipelines |
+| [**Storage & Transfer Engine**](docs/STORAGE_AND_TRANSFER.md) | Cloud-as-Database SQLite model, WAL recovery, adaptive sync, 64-bit multi-group rotation, and bot-pool transfers |
+| [**Security & Cryptography**](docs/SECURITY.md) | Threat model, PBKDF2 + AES-256-GCM encryption, `tdrive://s/` share cryptography, and SHA-256 supply-chain checks |
+| [**Development & Release**](docs/DEVELOPMENT.md) | Source setup, PyInstaller + Inno Setup packaging, `runtime-assets`, pytest suite, and localization guide |
+
+Quick source launch (Python 3.10+ on Windows):
+
+```powershell
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
 ```
 
 ---
 
-## 🛡️ Privacy Statement
+## License
 
-Your data privacy is our absolute priority:
-*   TDrive **does not** collect or store any user data on its own servers.
-*   All data transfers happen directly between your device and official Telegram servers.
-*   Encryption keys are generated locally and are never shared with third parties.
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+This project is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.

@@ -7,7 +7,6 @@ file/
 *.pdf
 AGENTS.md
 core_app/vendor/
-docs/
 .ignore
 .agents/
 tests/
@@ -15,5 +14,3 @@ tests/
 .pytest_cache/
 build/
 dist/
-dist/
-build/

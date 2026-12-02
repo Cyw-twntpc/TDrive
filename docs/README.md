@@ -1,0 +1,71 @@
+# TDrive Technical Documentation
+
+Welcome to the developer and architecture documentation for **TDrive** (`v2.0.0`) — a desktop cloud drive client built on Telegram MTProto storage with local AES-256-GCM encryption, in-memory SQLite indexing, and native media streaming.
+
+> Looking for the end-user guide and Windows installer instructions? See the main [README](../README.md).
+
+---
+
+## Documentation Map
+
+| Document | Scope |
+| :--- | :--- |
+| [**System Architecture**](ARCHITECTURE.md) | PySide6 + Qt WebEngine shell, `QWebChannel` bridge patterns, `SharedState`, `VideoStreamer` HTTP proxy, preview pipelines, and frontend performance design |
+| [**Storage & Transfer Engine**](STORAGE_AND_TRANSFER.md) | Cloud-as-Database (`main_db`, `share_db`, `transfer_db`), WAL crash recovery, adaptive sync, 64-bit multi-group rotation, `TransferDispatcher`, and Worker Bot pooling |
+| [**Security & Cryptography**](SECURITY.md) | Zero-server threat model, PBKDF2 + AES-256-GCM key hierarchy, `tdrive://s/` binary share encryption, supply-chain SHA-256 verification, and UI hardening |
+| [**Development & Release**](DEVELOPMENT.md) | Source setup, frozen vs dev data paths, PyInstaller Onedir + Inno Setup 6 packaging, `runtime-assets`, pytest test suite, and localization |
+
+---
+
+## Technology Stack
+
+| Layer | Technology / Pinned Dependency | Purpose |
+| :--- | :--- | :--- |
+| **Desktop Shell & UI** | `PySide6==6.10.1`, `qasync==0.28.0` | Frameless Win32 DWM shell, `QtWebEngineWidgets` view, integrated Qt/asyncio event loop |
+| **Web Frontend** | Vanilla ES6+, HTML5, CSS3, `FontAwesome`, `highlight.js`, `PDF.js` | File explorer, Audio Studio, Transfer Queue, Share tree modal, Help & Diagnostics Center |
+| **IPC Bridge** | `QWebChannel` (`window.tdrive_bridge`) | Bidirectional signal/slot bridge between JS `ApiService` and Python `Bridge` |
+| **Telegram Transport** | `Telethon==1.42.0` | User client and worker bot pool communication over MTProto |
+| **Cryptography & Auth** | `cryptography==46.0.3`, `keyring==25.7.0`, `py-machineid==1.0.0` | PBKDF2-HMAC-SHA256, AES-256-GCM / AES-256-CTR, HMAC-SHA256, OS credential storage |
+| **Streaming Proxy** | `aiohttp==3.13.3` | Loopback HTTP Range server for decrypted video/audio streaming and media serving |
+| **Media & Previews** | `python-vlc==3.0.21203`, `PyMuPDF==1.27.2.3`, `Pillow==12.0.0`, `opencv-python==4.13.0.92`, `pydub==0.25.1`, `chardet==7.4.3`, `pypdf==6.13.2`, `olefile==0.47`, `python-docx==1.2.0`, `openpyxl==3.1.5`, `python-pptx==1.0.2` | Bundled VLC playback, PDF rendering, thumbnails, headless LibreOffice Office conversion, encoding detection |
+| **Packaging** | `pyinstaller==6.17.0`, `py7zr==1.1.3`, Inno Setup 6 | Onedir standalone bundle (`TDrive.spec`), installer (`installer/TDrive.iss`), runtime archive extraction |
+
+---
+
+## Repository Layout
+
+```text
+TDrive/
+├── main.py                              # Entry point -> AppController -> LoginWindow / MainWindow
+├── requirements.txt                     # Pinned Python dependencies
+├── TDrive.spec                          # PyInstaller Onedir build specification & Qt6 pruning rules
+├── LICENSE                              # MIT License
+├── core_app/
+│   ├── core/                            # app_info, crypto_handler, share_crypto, errors, settings_manager, shared_state, utils
+│   ├── application/
+│   │   ├── auth/                        # AuthService, SessionManager
+│   │   ├── file_system/                 # FileService, TrashService, PreviewService, PreviewCacheManager, DefragWorker, thumbnail/
+│   │   ├── preview/                     # StreamBuffer, audio/, document/, image/, text/, video/
+│   │   ├── share/                       # ShareService, share_packager
+│   │   ├── sync/                        # SyncManager, FileStatusWatcher
+│   │   ├── system/                      # VendorComponentManager, UpdateManager, resumable_download
+│   │   └── transfer/                    # TransferService, TransferController, TransferDispatcher, MetadataExtractor, strategies/
+│   ├── infrastructure/
+│   │   ├── database/                    # main_db/, share_db/, transfer_db/
+│   │   ├── local_fs/                    # file_processor (8 MB chunking, NTFS sparse I/O)
+│   │   └── telegram/                    # BotManager, BotRepository, BotFatherClient, MetadataManager, ShareMetadataManager, telegram_comms
+│   └── presentation/
+│       ├── native_ui/                   # link_handler, gui_utils, widgets/, windows/
+│       └── web_bridge/                  # app_service.py (TDriveService), api_bridge.py (Bridge)
+├── web/
+│   ├── index.html, login.html           # Main workspace & Aurora Slate Glass login views
+│   ├── css/                             # base/, components/, layout/, pages/, themes/_dark.css
+│   ├── js/                              # core/ (api_service, state, ui_manager), components/, modules/, i18n.js, main.js, login.js
+│   ├── locales/                         # zh-TW.json (default), en-US.json
+│   └── vendor/                          # FontAwesome, highlight.js, PDF.js
+├── installer/
+│   └── TDrive.iss                       # Inno Setup 6 installer script (core + optional verified VLC/LibreOffice downloads)
+├── scripts/
+│   └── build_installer.py               # End-to-end Onedir + checksum + Inno Setup build script
+└── docs/                                # Technical documentation & README visual assets
+```
