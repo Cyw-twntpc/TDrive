@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 
 from core_app.application.transfer.transfer_controller import TransferController
+from core_app.application.transfer.rate_limiter import AsyncRateLimiter, clamp_speed_limit_mbps
+from core_app.application.system.power_manager import SleepInhibitor
 from core_app.application.sync.file_status_watcher import FileStatusWatcher
 from core_app.core import utils
 from core_app.core.errors import ErrorCode
@@ -101,10 +103,25 @@ class TransferService:
         self.watcher = FileStatusWatcher(self.shared_state.loop, self.folder_repo, status_change_callback=lambda x: None)
         self.thumb_manager = thumb_manager
         
+        settings = SettingsManager()
         self.concurrency_limit = _clamp_concurrency_limit(
-            SettingsManager().get("maxConcurrentTransfers", DEFAULT_CONCURRENCY)
+            settings.get("maxConcurrentTransfers", DEFAULT_CONCURRENCY)
         )
         self._semaphore = PrioritySemaphore(self.concurrency_limit)
+        self._speed_limit_enabled = bool(settings.get("transferSpeedLimitEnabled", False))
+        self._upload_limit_mbps = clamp_speed_limit_mbps(settings.get("uploadSpeedLimitMbps", 0.0))
+        self._download_limit_mbps = clamp_speed_limit_mbps(settings.get("downloadSpeedLimitMbps", 0.0))
+        self.upload_rate_limiter = AsyncRateLimiter(
+            self._upload_limit_mbps if self._speed_limit_enabled else 0.0
+        )
+        self.download_rate_limiter = AsyncRateLimiter(
+            self._download_limit_mbps if self._speed_limit_enabled else 0.0
+        )
+        self.shared_state.upload_rate_limiter = self.upload_rate_limiter
+        self.shared_state.download_rate_limiter = self.download_rate_limiter
+        self.sleep_inhibitor = SleepInhibitor(
+            enabled=bool(settings.get("preventSleepDuringTransfer", True))
+        )
         # Tracking active sub-tasks for cancellation
         self._active_sub_tasks: Dict[str, set] = defaultdict(set)
         
@@ -124,6 +141,7 @@ class TransferService:
     def shutdown(self):
         """Stops the watcher and cancels all active tasks during shutdown."""
         logger.info("Shutting down TransferService...")
+        self.sleep_inhibitor.release()
         self.watcher.stop()
         
         if self._refresh_timer_task:
@@ -150,6 +168,39 @@ class TransferService:
 
         logger.info("TransferService shutdown complete.")
 
+    def apply_speed_limits(
+        self,
+        enabled: Optional[bool] = None,
+        upload_mbps: Optional[float] = None,
+        download_mbps: Optional[float] = None,
+    ) -> None:
+        """Apply global upload/download MB/s rate limits immediately to active limiters."""
+        if enabled is not None:
+            self._speed_limit_enabled = bool(enabled)
+        if upload_mbps is not None:
+            self._upload_limit_mbps = clamp_speed_limit_mbps(upload_mbps)
+        if download_mbps is not None:
+            self._download_limit_mbps = clamp_speed_limit_mbps(download_mbps)
+
+        eff_upload = self._upload_limit_mbps if self._speed_limit_enabled else 0.0
+        eff_download = self._download_limit_mbps if self._speed_limit_enabled else 0.0
+        self.upload_rate_limiter.set_limit_mbps(eff_upload)
+        self.download_rate_limiter.set_limit_mbps(eff_download)
+        logger.debug(
+            "Updated transfer speed limits (enabled=%s, upload=%.2f MB/s, download=%.2f MB/s)",
+            self._speed_limit_enabled,
+            self._upload_limit_mbps,
+            self._download_limit_mbps,
+        )
+
+    def sync_sleep_inhibition(self) -> bool:
+        """Synchronize OS sleep inhibition with whether any transfer tasks are currently running."""
+        return self.sleep_inhibitor.update(self.has_active_transfers())
+
+    def set_prevent_sleep(self, enabled: bool) -> None:
+        """Toggle prevent-sleep-during-transfer behavior and sync OS power state immediately."""
+        self.sleep_inhibitor.set_enabled(bool(enabled), is_active=self.has_active_transfers())
+
     def has_active_transfers(self) -> bool:
         """Returns True if any upload or download transfer task is currently active."""
         if any(bool(sub_ids) for sub_ids in self._active_sub_tasks.values()):
@@ -159,6 +210,24 @@ class TransferService:
                 if not str(task_id).startswith("bg_task_") and task and not task.done():
                     return True
         return False
+
+    def get_tray_transfer_summary(self) -> Dict[str, int]:
+        """Return active and paused transfer counts from local queue state for tray menu display."""
+        try:
+            tasks = self.controller.get_incomplete_transfers() or {}
+        except Exception as exc:
+            logger.debug("Failed reading tray transfer summary: %s", exc)
+            return {"active": 0, "paused": 0, "total": 0}
+
+        active = 0
+        paused = 0
+        for info in tasks.values():
+            status = str((info or {}).get("status") or "").lower()
+            if status in ("transferring", "queued"):
+                active += 1
+            elif status in ("paused", "failed"):
+                paused += 1
+        return {"active": active, "paused": paused, "total": active + paused}
 
     # --- Common Helper Methods for Strategies ->
     
@@ -234,6 +303,7 @@ class TransferService:
         
         if task_id in self._active_sub_tasks:
             del self._active_sub_tasks[task_id]
+        self.sync_sleep_inhibition()
         
         task_info = self.controller.get_task(task_id)
         if task_info:
@@ -276,6 +346,7 @@ class TransferService:
         
         if task_id in self._active_sub_tasks:
             self._active_sub_tasks[task_id].clear()
+        self.sync_sleep_inhibition()
         # Background task for pausing sub-tasks, protected against GC
         self.shared_state.create_background_task(self.controller.pause_all_sub_tasks(task_id))
         
@@ -358,6 +429,7 @@ class TransferService:
     async def resume_transfer(self, task_id: str, progress_callback: Callable):
         """Resume a paused or interrupted single-file or folder transfer task."""
         self.shared_state.active_tasks[task_id] = asyncio.current_task()
+        self.sync_sleep_inhibition()
         try:
             task_info = await self.controller.get_task_async(task_id)
             if not task_info:
@@ -407,6 +479,7 @@ class TransferService:
             if task_id in self.shared_state.active_tasks:
                 del self.shared_state.active_tasks[task_id]
             self._active_sub_tasks.pop(task_id, None)
+            self.sync_sleep_inhibition()
 
     # --- Other Methods ---
 

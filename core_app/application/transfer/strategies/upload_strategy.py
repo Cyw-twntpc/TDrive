@@ -243,6 +243,7 @@ class UploadStrategy(TransferStrategy):
         base_folder_name = os.path.basename(local_folder_path)
         logger.info(f"Starting folder upload: '{local_folder_path}' (Task: {main_task_id})")
         self.context.shared_state.active_tasks[main_task_id] = asyncio.current_task()
+        self._sync_sleep_inhibition()
         self.context.db.sync_manager.set_busy(True)
 
         try:
@@ -304,6 +305,7 @@ class UploadStrategy(TransferStrategy):
             if main_task_id in self.context.shared_state.active_tasks:
                 del self.context.shared_state.active_tasks[main_task_id]
             self.context._active_sub_tasks.pop(main_task_id, None)
+            self._sync_sleep_inhibition()
             # Release sync_manager only after the folder upload completes to avoid mid-upload DB snapshots
             self.context.db.sync_manager.set_busy(False)
 
@@ -601,6 +603,7 @@ class UploadStrategy(TransferStrategy):
             try:
                 self.context.shared_state.active_tasks[sub_task_id] = asyncio.current_task()
                 self.context._active_sub_tasks[main_task_id].add(sub_task_id)
+                self._sync_sleep_inhibition()
 
                 if not await loop.run_in_executor(None, os.path.exists, file_path):
                     raise FileNotFoundError(f"File not found: {file_path}")
@@ -698,6 +701,7 @@ class UploadStrategy(TransferStrategy):
                 self.context._active_sub_tasks[main_task_id].discard(sub_task_id)
                 if main_task_id == sub_task_id:
                     self.context._active_sub_tasks.pop(main_task_id, None)
+                self._sync_sleep_inhibition()
 
     async def _finalize_thumbnails(self, client, main_task_id: str):
         try:

@@ -89,6 +89,7 @@ class DownloadStrategy(TransferStrategy):
 
     async def _download_folder(self, client, main_task_id: str, folder_item: Dict, dest_path: str, progress_callback: Callable):
         self.context.shared_state.active_tasks[main_task_id] = asyncio.current_task()
+        self._sync_sleep_inhibition()
 
         try:
             loop = asyncio.get_running_loop()
@@ -200,6 +201,7 @@ class DownloadStrategy(TransferStrategy):
             if main_task_id in self.context.shared_state.active_tasks:
                 del self.context.shared_state.active_tasks[main_task_id]
             self.context._active_sub_tasks.pop(main_task_id, None)
+            self._sync_sleep_inhibition()
 
     async def _resolve_initial_downloaded_bytes(
         self, main_task_id: str, sub_task_id: str, file_details: Dict, resume_parts: set = None, is_new_task: bool = False
@@ -290,6 +292,7 @@ class DownloadStrategy(TransferStrategy):
             try:
                 self.context.shared_state.active_tasks[sub_task_id] = asyncio.current_task()
                 self.context._active_sub_tasks[main_task_id].add(sub_task_id)
+                self._sync_sleep_inhibition()
 
                 # JIT Chunk Fetching
                 if not file_details.get('chunks') and file_details.get('file_id'):
@@ -342,6 +345,7 @@ class DownloadStrategy(TransferStrategy):
                 # Clean up tracking set for standalone tasks
                 if main_task_id == sub_task_id:
                     self.context._active_sub_tasks.pop(main_task_id, None)
+                self._sync_sleep_inhibition()
 
     async def cleanup(self, task_info: Dict[str, Any]):
         paths_to_delete = []

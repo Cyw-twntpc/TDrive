@@ -9,6 +9,12 @@ class TransferStrategy(ABC):
         """
         self.context = service_context
 
+    def _sync_sleep_inhibition(self) -> None:
+        """Notify TransferService (if present on context) to refresh OS sleep inhibition."""
+        sync_fn = getattr(self.context, "sync_sleep_inhibition", None)
+        if callable(sync_fn):
+            sync_fn()
+
     @abstractmethod
     async def start(self, *args, **kwargs):
         pass

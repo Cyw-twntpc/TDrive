@@ -112,6 +112,37 @@ class TransferDispatcher:
         return get_progress_callback
 
     @staticmethod
+    def _make_throttled_progress_cb(
+        base_progress_cb: Callable | None,
+        rate_limiter,
+    ) -> tuple[Callable | None, list[int] | None]:
+        """Return (callback, accounted_bytes_ref) throttling via async callback only when rate limiting is active."""
+        if rate_limiter is None or not rate_limiter.is_enabled():
+            return base_progress_cb, None
+
+        accounted_ref = [0]
+
+        async def throttled_cb(current: int, total: int) -> None:
+            if base_progress_cb is not None:
+                base_progress_cb(current, total)
+            if current > accounted_ref[0]:
+                delta = current - accounted_ref[0]
+                accounted_ref[0] = current
+                await rate_limiter.consume(delta)
+
+        return throttled_cb, accounted_ref
+
+    @staticmethod
+    async def _consume_remaining_throttled_bytes(rate_limiter, total_bytes: int, accounted_ref: list[int] | None) -> None:
+        """Charge any remaining un-accounted payload bytes when chunk RPC finishes."""
+        if rate_limiter is None or not rate_limiter.is_enabled():
+            return
+        accounted = accounted_ref[0] if accounted_ref is not None else 0
+        remaining = int(total_bytes) - int(accounted)
+        if remaining > 0:
+            await rate_limiter.consume(remaining)
+
+    @staticmethod
     async def _upload_chunk_with_failover(
         shared_state: 'SharedState',
         group_id: int,
@@ -138,8 +169,15 @@ class TransferDispatcher:
                 (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
             )
             try:
+                upload_limiter = getattr(shared_state, 'upload_rate_limiter', None)
+                throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
+                    progress_cb, upload_limiter
+                )
                 message = await telegram_comms.upload_single_chunk(
-                    client, target_upload_group_id, part_bytes, progress_cb
+                    client, target_upload_group_id, part_bytes, throttled_cb
+                )
+                await TransferDispatcher._consume_remaining_throttled_bytes(
+                    upload_limiter, len(part_bytes), accounted_ref
                 )
                 global_msg_id = utils.encode_global_msg_id(target_idx, message.id)
                 logger.debug(f"Upload chunk {part_num} ({client_name}): target_group={target_upload_group_id} (idx={target_idx}), global_id={global_msg_id}")
@@ -214,13 +252,20 @@ class TransferDispatcher:
                     (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
                 )
                 try:
+                    download_limiter = getattr(shared_state, 'download_rate_limiter', None)
+                    throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
+                        progress_cb, download_limiter
+                    )
                     encrypted_bytes = await telegram_comms.download_single_chunk(
-                        client, worker_message, progress_cb
+                        client, worker_message, throttled_cb
                     )
                 finally:
                     telegram_comms._CHUNK_RETRY_POLICY.reset(policy_token)
                 if not encrypted_bytes:
                     raise ValueError(f"Download failed for chunk {part_num}")
+                await TransferDispatcher._consume_remaining_throttled_bytes(
+                    download_limiter, len(encrypted_bytes), accounted_ref
+                )
 
                 actual_hash = await loop.run_in_executor(None, cr.hash_bytes, encrypted_bytes)
                 if actual_hash != part_hash:
