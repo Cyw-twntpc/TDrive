@@ -8,14 +8,14 @@
     <!-- FontAwesome -->
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css">
     <!-- Custom CSS -->
-    <link rel="stylesheet" href="css/login.css?v=5">
+    <link rel="stylesheet" href="css/login.css?v=6">
     <!-- QWebChannel -->
     <script type="text/javascript" src="js/qwebchannel.js"></script>
     <!-- Custom JS -->
     <script type="text/javascript" src="js/i18n.js"></script>
     <script type="text/javascript" src="js/components/tooltip_manager.js?v=1"></script>
     <script type="text/javascript" src="js/country_codes.js?v=1" defer></script>
-    <script type="text/javascript" src="js/login.js?v=8" defer></script>
+    <script type="text/javascript" src="js/login.js?v=9" defer></script>
 </head>
 <body oncontextmenu="return false;">
     
@@ -29,6 +29,11 @@
         </div>
 
         <div class="window-drag-area"></div>
+
+        <div class="login-lang-switcher" id="loginLangSwitcher" role="group" aria-label="Language">
+            <button type="button" class="login-lang-btn active" data-login-lang="zh-TW" aria-pressed="true">繁中</button>
+            <button type="button" class="login-lang-btn" data-login-lang="en-US" aria-pressed="false">EN</button>
+        </div>
 
         <div class="window-controls">
             <div class="control-btn minimize" id="btn-minimize">
@@ -58,6 +63,13 @@
                     <div class="info-box">
                         <p data-i18n="login.api_info_html"></p>
                     </div>
+                    <button type="button" class="api-guide-trigger-btn" id="openApiGuideBtn">
+                        <span class="api-guide-trigger-left">
+                            <i class="fas fa-compass"></i>
+                            <span data-i18n="login.api_guide_trigger"></span>
+                        </span>
+                        <span id="apiGuideNewBadge" class="api-guide-badge" data-i18n="login.api_guide_badge"></span>
+                    </button>
                     <div class="form-group">
                         <label class="form-label" data-i18n="login.api_id_label"></label>
                         <input type="text" id="apiId" class="form-input" data-i18n-placeholder="login.api_id_placeholder" spellcheck="false" autocomplete="off">
@@ -71,6 +83,140 @@
                     <button class="btn" id="submitApiBtn">
                         <span class="btn-text" data-i18n="login.btn_connect"></span><span class="spinner"></span>
                     </button>
+                </div>
+
+                <div class="screen" id="apiGuideScreen" aria-label="Telegram API Setup Guide">
+                    <div class="api-guide-header">
+                        <button type="button" class="btn-link api-guide-back-btn" id="apiGuideBackBtn">
+                            <i class="fas fa-arrow-left"></i>
+                            <span data-i18n="login.api_guide_back"></span>
+                        </button>
+                        <div class="api-guide-progress">
+                            <span id="apiGuideStepCounter" class="api-guide-counter">1 / 4</span>
+                            <div class="api-guide-dots" role="tablist">
+                                <button type="button" class="api-guide-dot active" data-guide-step="0" aria-label="Step 1"></button>
+                                <button type="button" class="api-guide-dot" data-guide-step="1" aria-label="Step 2"></button>
+                                <button type="button" class="api-guide-dot" data-guide-step="2" aria-label="Step 3"></button>
+                                <button type="button" class="api-guide-dot" data-guide-step="3" aria-label="Step 4"></button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="api-guide-steps">
+                        <!-- Step 1: Why API Keys -->
+                        <div class="api-guide-step active" data-step="0">
+                            <h3 class="api-guide-step-title" data-i18n="login.api_guide_step1_title"></h3>
+                            <p class="api-guide-step-desc" data-i18n="login.api_guide_step1_desc"></p>
+                            <div class="api-guide-diagram">
+                                <div class="api-guide-node">
+                                    <i class="fas fa-laptop"></i>
+                                    <span data-i18n="login.api_guide_diag_pc"></span>
+                                </div>
+                                <div class="api-guide-link-badge">
+                                    <i class="fas fa-lock"></i>
+                                    <span data-i18n="login.api_guide_diag_enc"></span>
+                                </div>
+                                <div class="api-guide-node">
+                                    <i class="fab fa-telegram-plane"></i>
+                                    <span data-i18n="login.api_guide_diag_tg"></span>
+                                </div>
+                            </div>
+                            <div class="api-guide-zero-pill">
+                                <i class="fas fa-shield-alt"></i>
+                                <span data-i18n="login.api_guide_diag_zero"></span>
+                            </div>
+                            <div class="api-guide-tip is-info">
+                                <i class="fas fa-check-circle"></i>
+                                <span data-i18n="login.api_guide_step1_note"></span>
+                            </div>
+                        </div>
+
+                        <!-- Step 2: Sign in to my.telegram.org -->
+                        <div class="api-guide-step" data-step="1">
+                            <h3 class="api-guide-step-title" data-i18n="login.api_guide_step2_title"></h3>
+                            <div class="api-guide-list" data-i18n="login.api_guide_step2_list_html"></div>
+                            <a id="apiGuideOpenPortalLink" class="api-guide-portal-btn" href="https://my.telegram.org">
+                                <i class="fas fa-external-link-alt"></i>
+                                <span data-i18n="login.api_guide_open_portal"></span>
+                            </a>
+                            <div class="api-guide-tip is-warn">
+                                <i class="fas fa-lightbulb"></i>
+                                <span data-i18n="login.api_guide_step2_tip"></span>
+                            </div>
+                        </div>
+
+                        <!-- Step 3: Create App -->
+                        <div class="api-guide-step" data-step="2">
+                            <h3 class="api-guide-step-title" data-i18n="login.api_guide_step3_title"></h3>
+                            <div class="api-guide-list" data-i18n="login.api_guide_step3_list_html"></div>
+                            <div class="api-guide-form-preview">
+                                <div class="api-guide-field-row">
+                                    <span class="api-guide-field-label" data-i18n="login.api_guide_field_title"></span>
+                                    <div class="api-guide-field-val">
+                                        <code>MyTDrive</code>
+                                        <button type="button" class="api-guide-copy-btn" data-copy-value="MyTDrive">
+                                            <i class="fas fa-copy"></i> <span data-i18n="login.api_guide_btn_copy"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="api-guide-field-row">
+                                    <span class="api-guide-field-label" data-i18n="login.api_guide_field_short"></span>
+                                    <div class="api-guide-field-val">
+                                        <code>mytdrive</code>
+                                        <button type="button" class="api-guide-copy-btn" data-copy-value="mytdrive">
+                                            <i class="fas fa-copy"></i> <span data-i18n="login.api_guide_btn_copy"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="api-guide-field-row">
+                                    <span class="api-guide-field-label" data-i18n="login.api_guide_field_platform"></span>
+                                    <div class="api-guide-field-val">
+                                        <code>Desktop</code>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="api-guide-tip is-warn">
+                                <i class="fas fa-exclamation-circle"></i>
+                                <span data-i18n="login.api_guide_step3_tip"></span>
+                            </div>
+                        </div>
+
+                        <!-- Step 4: Copy Keys Back -->
+                        <div class="api-guide-step" data-step="3">
+                            <h3 class="api-guide-step-title" data-i18n="login.api_guide_step4_title"></h3>
+                            <p class="api-guide-step-desc" data-i18n="login.api_guide_step4_desc"></p>
+                            <div class="api-guide-key-cards">
+                                <div class="api-guide-key-card">
+                                    <div class="api-guide-key-head">
+                                        <span class="api-guide-key-name">App api_id</span>
+                                        <code class="api-guide-key-sample">12345678</code>
+                                    </div>
+                                    <p class="api-guide-key-desc" data-i18n="login.api_guide_format_id_desc"></p>
+                                </div>
+                                <div class="api-guide-key-card">
+                                    <div class="api-guide-key-head">
+                                        <span class="api-guide-key-name">App api_hash</span>
+                                        <code class="api-guide-key-sample">a1b2c3d4...</code>
+                                    </div>
+                                    <p class="api-guide-key-desc" data-i18n="login.api_guide_format_hash_desc"></p>
+                                </div>
+                            </div>
+                            <div class="api-guide-tip is-info">
+                                <i class="fas fa-shield-alt"></i>
+                                <span data-i18n="login.api_guide_step4_tip"></span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="api-guide-footer">
+                        <button type="button" class="api-guide-btn-secondary hidden" id="apiGuidePrevBtn" data-i18n="login.api_guide_btn_prev"></button>
+                        <button type="button" class="btn api-guide-btn-primary" id="apiGuideNextBtn">
+                            <span class="btn-text" data-i18n="login.api_guide_btn_next"></span>
+                        </button>
+                        <button type="button" class="btn api-guide-btn-primary hidden" id="apiGuideDoneBtn">
+                            <span class="btn-text" data-i18n="login.api_guide_btn_done"></span>
+                        </button>
+                    </div>
                 </div>
 
                 <div class="screen" id="methodScreen">

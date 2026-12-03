@@ -125,6 +125,44 @@ body {
     z-index: 900;
 }
 
+.login-lang-switcher {
+    position: absolute;
+    top: 12px;
+    left: 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    background: rgba(15, 23, 42, 0.08);
+    border: 1px solid rgba(15, 23, 42, 0.14);
+    z-index: 1000;
+    -webkit-app-region: no-drag;
+}
+
+.login-lang-btn {
+    border: none;
+    background: transparent;
+    color: #334155;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.login-lang-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.55);
+}
+
+.login-lang-btn.active {
+    background: var(--accent);
+    color: #FFFFFF;
+}
+
 .window-controls {
     position: absolute;
     top: 12px;
@@ -855,4 +893,391 @@ body {
 @keyframes spin {
     0% { transform: rotate(0deg); }
     100% { transform: rotate(360deg); }
+}
+
+/* ==========================================================================
+   Stage 1: Telegram API Setup Guide (#apiGuideScreen)
+   ========================================================================== */
+
+.hidden {
+    display: none !important;
+}
+
+.api-guide-trigger-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    margin-top: -8px;
+    margin-bottom: 16px;
+    border-radius: 9px;
+    background: rgba(37, 99, 235, 0.08);
+    border: 1px dashed rgba(37, 99, 235, 0.35);
+    color: var(--accent-hover);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.api-guide-trigger-btn:hover {
+    background: rgba(37, 99, 235, 0.14);
+    border-color: var(--accent);
+}
+
+.api-guide-trigger-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+
+.api-guide-badge {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #FFFFFF;
+}
+
+.api-guide-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.api-guide-back-btn {
+    padding: 5px 9px;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.api-guide-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.api-guide-counter {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.api-guide-dots {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.api-guide-dot {
+    width: 8px;
+    height: 8px;
+    padding: 0;
+    border-radius: 999px;
+    border: none;
+    background: rgba(100, 116, 139, 0.32);
+    cursor: pointer;
+    transition: width 0.18s ease, background-color 0.18s ease;
+}
+
+.api-guide-dot.active {
+    width: 20px;
+    background: var(--accent);
+}
+
+.api-guide-steps {
+    min-height: 280px;
+    display: flex;
+    flex-direction: column;
+}
+
+.api-guide-step {
+    display: none;
+    flex-direction: column;
+    gap: 11px;
+    animation: fadeIn 0.2s var(--ease-out);
+}
+
+.api-guide-step.active {
+    display: flex;
+}
+
+.api-guide-step-title {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.api-guide-step-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+}
+
+.api-guide-diagram {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 12px 10px;
+    border-radius: 10px;
+    background: rgba(248, 250, 252, 0.9);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+.api-guide-node {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    min-width: 78px;
+    text-align: center;
+}
+
+.api-guide-node i {
+    font-size: 20px;
+    color: var(--accent);
+}
+
+.api-guide-link-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    color: #047857;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.api-guide-zero-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(37, 99, 235, 0.08);
+    color: var(--accent-hover);
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.api-guide-list {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+}
+
+.api-guide-list ol {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.api-guide-list strong {
+    color: var(--text-primary);
+}
+
+.api-guide-portal-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(37, 99, 235, 0.12);
+    border: 1px solid rgba(37, 99, 235, 0.35);
+    color: var(--accent-hover);
+    font-size: 13px;
+    font-weight: 700;
+    text-decoration: none;
+    transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.api-guide-portal-btn:hover {
+    background: rgba(37, 99, 235, 0.2);
+    border-color: var(--accent);
+}
+
+.api-guide-form-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(248, 250, 252, 0.92);
+    border: 1px solid rgba(15, 23, 42, 0.12);
+}
+
+.api-guide-field-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+}
+
+.api-guide-field-label {
+    color: var(--text-secondary);
+    font-weight: 600;
+}
+
+.api-guide-field-val {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.api-guide-field-val code {
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(15, 23, 42, 0.06);
+    color: var(--text-primary);
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.api-guide-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(37, 99, 235, 0.28);
+    background: #FFFFFF;
+    color: var(--accent-hover);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.api-guide-copy-btn:hover {
+    background: rgba(37, 99, 235, 0.10);
+}
+
+.api-guide-copy-btn.is-copied {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.45);
+    color: #047857;
+}
+
+.api-guide-key-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.api-guide-key-card {
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: rgba(248, 250, 252, 0.92);
+    border: 1px solid rgba(15, 23, 42, 0.12);
+}
+
+.api-guide-key-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 3px;
+}
+
+.api-guide-key-name {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.api-guide-key-sample {
+    font-size: 11.5px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(37, 99, 235, 0.10);
+    color: var(--accent-hover);
+    font-family: Consolas, monospace;
+}
+
+.api-guide-key-desc {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+}
+
+.api-guide-tip {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.45;
+}
+
+.api-guide-tip i {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+.api-guide-tip.is-info {
+    background: rgba(37, 99, 235, 0.10);
+    color: #1E40AF;
+}
+
+.api-guide-tip.is-warn {
+    background: rgba(245, 158, 11, 0.14);
+    color: #92400E;
+}
+
+.api-guide-footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.api-guide-btn-secondary {
+    flex: 0 0 auto;
+    padding: 12px 16px;
+    border-radius: 10px;
+    border: 1px solid rgba(15, 23, 42, 0.16);
+    background: rgba(255, 255, 255, 0.85);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+
+.api-guide-btn-secondary:hover {
+    background: #FFFFFF;
+}
+
+.api-guide-btn-primary {
+    flex: 1;
 }

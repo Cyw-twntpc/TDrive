@@ -301,21 +301,43 @@ function onQueryResultReady(payload) {
     }
 }
 
+function syncLoginLangButtons() {
+    const current = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'zh-TW';
+    document.querySelectorAll('#loginLangSwitcher [data-login-lang]').forEach((btn) => {
+        const isMatch = btn.dataset.loginLang === current;
+        btn.classList.toggle('active', isMatch);
+        btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+    });
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     setSelectedCountry(selectedCountry, false);
+    syncLoginLangButtons();
     initWebChannel();
     setupEventListeners();
 });
 
 document.addEventListener('TDriveBridgeReady', () => {
     requestIpCountryDetection();
+    syncLoginLangButtons();
+});
+
+document.addEventListener('i18nInitialized', () => {
+    syncLoginLangButtons();
+    if (typeof ApiGuide !== 'undefined') {
+        ApiGuide.updateCounter();
+    }
 });
 
 document.addEventListener('i18nChanged', () => {
+    syncLoginLangButtons();
     const menu = document.getElementById('countryDropdownMenu');
     if (menu && menu.classList.contains('open')) {
         const searchInput = document.getElementById('countrySearchInput');
         renderCountryOptions(searchInput ? searchInput.value : '');
+    }
+    if (typeof ApiGuide !== 'undefined') {
+        ApiGuide.updateCounter();
     }
 });
 
@@ -441,9 +463,71 @@ function setupEventListeners() {
     });
 
     document.addEventListener('keydown', (e) => {
+        const guideActive = document.getElementById('apiGuideScreen')?.classList.contains('active');
+        if (guideActive) {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                ApiGuide.close();
+                return;
+            }
+            if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                ApiGuide.next();
+                return;
+            }
+            if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                ApiGuide.prev();
+                return;
+            }
+        }
         if (e.key === 'Escape') {
             closeCountryDropdown();
         }
+    });
+
+    // Stage 1 Language Switcher & API Setup Guide listeners
+    document.querySelectorAll('#loginLangSwitcher [data-login-lang]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+            const locale = btn.dataset.loginLang;
+            if (!locale || !window.i18n || typeof window.i18n.changeLanguage !== 'function') return;
+            await window.i18n.changeLanguage(locale);
+            syncLoginLangButtons();
+        });
+    });
+    document.getElementById('openApiGuideBtn')?.addEventListener('click', () => ApiGuide.open(0));
+    document.getElementById('apiGuideBackBtn')?.addEventListener('click', () => ApiGuide.close());
+    document.getElementById('apiGuidePrevBtn')?.addEventListener('click', () => ApiGuide.prev());
+    document.getElementById('apiGuideNextBtn')?.addEventListener('click', () => ApiGuide.next());
+    document.getElementById('apiGuideDoneBtn')?.addEventListener('click', () => ApiGuide.close({ focusApiId: true }));
+    document.querySelectorAll('.api-guide-dot').forEach(dot => {
+        dot.addEventListener('click', () => {
+            const idx = Number(dot.dataset.guideStep);
+            if (!Number.isNaN(idx)) ApiGuide.goToStep(idx);
+        });
+    });
+    document.querySelectorAll('[data-copy-value]').forEach(btn => {
+        btn.addEventListener('click', () => ApiGuide._copyValue(btn));
+    });
+
+    // Auto-trim accidental whitespace when pasting API credentials
+    ['apiId', 'apiHash'].forEach(id => {
+        const input = document.getElementById(id);
+        if (!input) return;
+        input.addEventListener('paste', (e) => {
+            const pasted = e.clipboardData?.getData('text');
+            if (typeof pasted === 'string') {
+                const trimmed = pasted.trim();
+                if (trimmed !== pasted) {
+                    e.preventDefault();
+                    input.value = trimmed;
+                }
+            }
+        });
+        input.addEventListener('blur', () => {
+            const trimmed = input.value.trim();
+            if (trimmed !== input.value) input.value = trimmed;
+        });
     });
 
     let isDragging = false;
@@ -525,9 +609,113 @@ function showErrorScreen(title, message) {
     showScreen('errorScreen');
 }
 
+const ApiGuide = {
+    currentStep: 0,
+    totalSteps: 4,
+
+    /** Open the API setup wizard at the requested 0-based step. */
+    open(stepIndex = 0) {
+        this.goToStep(stepIndex);
+        showScreen('apiGuideScreen');
+    },
+
+    /** Navigate to a clamped step index and sync dots, counter, and footer buttons. */
+    goToStep(index) {
+        const clamped = Math.max(0, Math.min(this.totalSteps - 1, Number(index) || 0));
+        this.currentStep = clamped;
+
+        document.querySelectorAll('#apiGuideScreen .api-guide-step').forEach(pane => {
+            pane.classList.toggle('active', Number(pane.dataset.step) === clamped);
+        });
+        document.querySelectorAll('#apiGuideScreen .api-guide-dot').forEach(dot => {
+            dot.classList.toggle('active', Number(dot.dataset.guideStep) === clamped);
+        });
+
+        const prevBtn = document.getElementById('apiGuidePrevBtn');
+        const nextBtn = document.getElementById('apiGuideNextBtn');
+        const doneBtn = document.getElementById('apiGuideDoneBtn');
+        const isFirst = clamped === 0;
+        const isLast = clamped === this.totalSteps - 1;
+
+        prevBtn?.classList.toggle('hidden', isFirst);
+        nextBtn?.classList.toggle('hidden', isLast);
+        doneBtn?.classList.toggle('hidden', !isLast);
+
+        this.updateCounter();
+    },
+
+    next() {
+        if (this.currentStep < this.totalSteps - 1) {
+            this.goToStep(this.currentStep + 1);
+        }
+    },
+
+    prev() {
+        if (this.currentStep > 0) {
+            this.goToStep(this.currentStep - 1);
+        }
+    },
+
+    /** Close the wizard back to #apiScreen and optionally focus #apiId. */
+    close({ focusApiId = false } = {}) {
+        showScreen('apiScreen');
+        if (focusApiId) {
+            document.getElementById('apiId')?.focus();
+        }
+    },
+
+    updateCounter() {
+        const counterEl = document.getElementById('apiGuideStepCounter');
+        if (!counterEl) return;
+        const tpl = typeof window.t === 'function' ? window.t('login.api_guide_counter') : '';
+        const text = tpl && tpl !== 'login.api_guide_counter'
+            ? tpl.replace('{current}', String(this.currentStep + 1)).replace('{total}', String(this.totalSteps))
+            : `${this.currentStep + 1} / ${this.totalSteps}`;
+        counterEl.textContent = text;
+    },
+
+    async _copyValue(btn) {
+        const val = btn?.dataset?.copyValue || '';
+        if (!val) return;
+        let copied = false;
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(val);
+                copied = true;
+            }
+        } catch (err) {
+            console.debug('Clipboard API fallback triggered:', err);
+        }
+        if (!copied) {
+            const ta = document.createElement('textarea');
+            ta.value = val;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try { copied = document.execCommand('copy'); } catch (_) { copied = false; }
+            document.body.removeChild(ta);
+        }
+        const labelEl = btn.querySelector('span');
+        if (copied && labelEl) {
+            const copiedText = typeof window.t === 'function' ? window.t('login.api_guide_btn_copied') : 'Copied';
+            const copyText = typeof window.t === 'function' ? window.t('login.api_guide_btn_copy') : 'Copy';
+            btn.classList.add('is-copied');
+            labelEl.textContent = copiedText !== 'login.api_guide_btn_copied' ? copiedText : 'Copied';
+            clearTimeout(btn._copyResetTimer);
+            btn._copyResetTimer = setTimeout(() => {
+                btn.classList.remove('is-copied');
+                labelEl.textContent = copyText !== 'login.api_guide_btn_copy' ? copyText : 'Copy';
+            }, 1400);
+        }
+    }
+};
+window.ApiGuide = ApiGuide;
+
 window.prefill_api_credentials = (apiId, apiHash) => {
     const apiIdInput = document.getElementById('apiId');
     const apiHashInput = document.getElementById('apiHash');
+    document.getElementById('apiGuideNewBadge')?.classList.add('hidden');
     
     if (apiIdInput && apiHashInput) {
         apiIdInput.value = apiId;
