@@ -38,6 +38,7 @@ class SettingsManager:
         "startMinimizedOnBoot": True,
         "previewCacheLimitGb": 3,
         "skippedUpdateVersion": "",
+        "onboardingCompleted": False,
         "viewMode": "list",
         "sortKey": "name",
         "sortOrder": "asc",

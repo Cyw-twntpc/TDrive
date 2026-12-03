@@ -20,6 +20,7 @@ class I18nManager {
         await this.loadTranslations(this.locale);
         this.translateDOM();
         this.loaded = true;
+        document.dispatchEvent(new CustomEvent('i18nInitialized', { detail: { locale: this.locale } }));
     }
     
     async changeLanguage(newLocale) {
