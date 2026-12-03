@@ -114,6 +114,15 @@ const SystemManager = {
                 ApiService.openExternalUrl(url);
             }
         });
+        document.getElementById('update-release-notes')?.addEventListener('click', (e) => {
+            const link = e.target?.closest?.('a[data-external-url]');
+            if (!link) return;
+            e.preventDefault();
+            const url = link.getAttribute('data-external-url');
+            if (url && typeof ApiService?.openExternalUrl === 'function') {
+                ApiService.openExternalUrl(url);
+            }
+        });
     },
 
     async _runStartupUpdateCheck() {
@@ -520,42 +529,140 @@ const SystemManager = {
         }
     },
 
+    _formatInlineMarkdown(escapedText) {
+        const stashed = [];
+        const stashToken = (html) => {
+            const token = `\x00MD${stashed.length}\x00`;
+            stashed.push(html);
+            return token;
+        };
+
+        // 1. Stash inline code spans first so inner symbols/URLs are preserved verbatim
+        let text = escapedText.replace(/`([^`\n]+)`/g, (_m, code) =>
+            stashToken(`<code class="update-md-code">${code}</code>`)
+        );
+
+        // 2. Stash explicit Markdown links [label](https?://...)
+        text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
+            stashToken(`<a class="update-md-link" href="${url}" data-external-url="${url}">${label}</a>`)
+        );
+
+        // 3. Stash remaining bare https?:// URLs, trimming trailing punctuation
+        text = text.replace(/(https?:\/\/[^\s<]+)/g, (match) => {
+            let url = match;
+            let suffix = '';
+            while (/[.,;:!?)\]]$/.test(url)) {
+                suffix = url.slice(-1) + suffix;
+                url = url.slice(0, -1);
+            }
+            if (!url) return match;
+            return `${stashToken(`<a class="update-md-link" href="${url}" data-external-url="${url}">${url}</a>`)}${suffix}`;
+        });
+
+        // 4. Inline emphasis & strikethrough (protect snake_case identifiers from _..._)
+        text = text
+            .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+            .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+            .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+            .replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+            .replace(/(^|[^a-zA-Z0-9_])_([^_\n]+)_(?=[^a-zA-Z0-9_]|$)/g, '$1<em>$2</em>');
+
+        // 5. Restore stashed inline code & link HTML
+        return text.replace(/\x00MD(\d+)\x00/g, (_m, idx) => stashed[Number(idx)] ?? '');
+    },
+
     _formatReleaseNotesHtml(rawNotes) {
         const escaped = SystemManager._esc(rawNotes || SystemManager._t('update.no_release_notes', 'Bug fixes and improvements.'));
         const lines = escaped.split(/\r?\n/);
         const htmlParts = [];
-        let inList = false;
+        let listTag = '';
+        let inCodeBlock = false;
+        let codeLines = [];
+
+        const closeList = () => {
+            if (listTag) {
+                htmlParts.push(`</${listTag}>`);
+                listTag = '';
+            }
+        };
 
         for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line) {
-                if (inList) {
-                    htmlParts.push('</ul>');
-                    inList = false;
+            const trimmed = rawLine.trim();
+
+            if (trimmed.startsWith('```')) {
+                closeList();
+                if (!inCodeBlock) {
+                    inCodeBlock = true;
+                    codeLines = [];
+                } else {
+                    htmlParts.push(`<pre class="update-md-pre"><code>${codeLines.join('\n')}</code></pre>`);
+                    inCodeBlock = false;
+                    codeLines = [];
                 }
                 continue;
             }
-            if (/^#{1,3}\s+/.test(line)) {
-                if (inList) {
-                    htmlParts.push('</ul>');
-                    inList = false;
-                }
-                htmlParts.push(`<h4>${line.replace(/^#{1,3}\s+/, '')}</h4>`);
-            } else if (/^[-*]\s+/.test(line)) {
-                if (!inList) {
-                    htmlParts.push('<ul>');
-                    inList = true;
-                }
-                htmlParts.push(`<li>${line.replace(/^[-*]\s+/, '')}</li>`);
-            } else {
-                if (inList) {
-                    htmlParts.push('</ul>');
-                    inList = false;
-                }
-                htmlParts.push(`<p>${line}</p>`);
+
+            if (inCodeBlock) {
+                codeLines.push(rawLine);
+                continue;
             }
+
+            if (!trimmed) {
+                closeList();
+                continue;
+            }
+
+            if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+                closeList();
+                htmlParts.push('<hr class="update-md-hr">');
+                continue;
+            }
+
+            const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
+            if (headingMatch) {
+                closeList();
+                const level = headingMatch[1].length <= 2 ? 'h3' : 'h4';
+                const cls = level === 'h3' ? 'update-md-h2' : 'update-md-h3';
+                htmlParts.push(`<${level} class="${cls}">${SystemManager._formatInlineMarkdown(headingMatch[2])}</${level}>`);
+                continue;
+            }
+
+            if (trimmed.startsWith('&gt;')) {
+                closeList();
+                const quoteBody = trimmed.replace(/^&gt;\s?/, '');
+                htmlParts.push(`<blockquote class="update-md-quote">${SystemManager._formatInlineMarkdown(quoteBody)}</blockquote>`);
+                continue;
+            }
+
+            if (/^[-*+]\s+/.test(trimmed)) {
+                if (listTag && listTag !== 'ul') closeList();
+                if (!listTag) {
+                    htmlParts.push('<ul>');
+                    listTag = 'ul';
+                }
+                htmlParts.push(`<li>${SystemManager._formatInlineMarkdown(trimmed.replace(/^[-*+]\s+/, ''))}</li>`);
+                continue;
+            }
+
+            if (/^\d+\.\s+/.test(trimmed)) {
+                if (listTag && listTag !== 'ol') closeList();
+                if (!listTag) {
+                    htmlParts.push('<ol>');
+                    listTag = 'ol';
+                }
+                htmlParts.push(`<li>${SystemManager._formatInlineMarkdown(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
+                continue;
+            }
+
+            closeList();
+            htmlParts.push(`<p>${SystemManager._formatInlineMarkdown(trimmed)}</p>`);
         }
-        if (inList) htmlParts.push('</ul>');
+
+        if (inCodeBlock && codeLines.length) {
+            htmlParts.push(`<pre class="update-md-pre"><code>${codeLines.join('\n')}</code></pre>`);
+        }
+        closeList();
         return htmlParts.join('');
     },
 
