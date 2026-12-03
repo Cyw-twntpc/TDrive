@@ -473,6 +473,19 @@
                 <div class="help-guides-grid">
                     <div class="help-guide-card" data-help-searchable>
                         <div class="help-guide-top">
+                            <div class="help-guide-icon"><i class="fas fa-route"></i></div>
+                            <div>
+                                <h4 data-i18n="help.guide_onboarding_title"></h4>
+                                <p data-i18n="help.guide_onboarding_desc"></p>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-secondary help-guide-cta" data-help-action="start-onboarding">
+                            <i class="fas fa-play-circle"></i> <span data-i18n="help.guide_onboarding_cta"></span>
+                        </button>
+                    </div>
+
+                    <div class="help-guide-card" data-help-searchable>
+                        <div class="help-guide-top">
                             <div class="help-guide-icon"><i class="fas fa-share-nodes"></i></div>
                             <div>
                                 <h4 data-i18n="help.guide_share_title"></h4>
@@ -1679,6 +1692,60 @@
         </div>
     </div>
 
+    <!-- Stage 2: Interactive Spotlight Onboarding Tour -->
+    <div id="onboarding-overlay" class="onboarding-overlay hidden unselectable" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+        <svg class="onboarding-mask-svg" width="100%" height="100%" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+                <mask id="onboarding-spotlight-mask">
+                    <rect x="0" y="0" width="100%" height="100%" fill="white" />
+                    <rect id="onboarding-cutout" x="0" y="0" width="0" height="0" rx="12" ry="12" fill="black" />
+                </mask>
+            </defs>
+            <rect class="onboarding-scrim-rect" x="0" y="0" width="100%" height="100%" mask="url(#onboarding-spotlight-mask)" />
+        </svg>
+        <div id="onboarding-highlight-ring" class="onboarding-highlight-ring hidden" aria-hidden="true"></div>
+        <div id="onboarding-card" class="onboarding-card">
+            <div class="onboarding-card-top">
+                <div class="onboarding-badge-wrap">
+                    <span class="onboarding-icon-badge"><i id="onboarding-step-icon" class="fas fa-rocket"></i></span>
+                    <span id="onboarding-step-badge" class="onboarding-step-badge"></span>
+                </div>
+                <button id="onboarding-close-btn" class="icon-ghost-btn" type="button" aria-label="Close">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+            <div class="onboarding-body">
+                <h3 id="onboarding-title"></h3>
+                <p id="onboarding-desc"></p>
+            </div>
+            <div id="onboarding-lang-row" class="onboarding-lang-row">
+                <span class="onboarding-lang-label">
+                    <i class="fas fa-globe"></i>
+                    <span data-i18n="onboarding.lang_label"></span>
+                </span>
+                <div id="onboarding-lang-switcher" class="onboarding-lang-switcher" role="group" aria-label="Language">
+                    <button type="button" class="onboarding-lang-btn" data-onboarding-lang="zh-TW" aria-pressed="true">繁體中文</button>
+                    <button type="button" class="onboarding-lang-btn" data-onboarding-lang="en-US" aria-pressed="false">English</button>
+                </div>
+            </div>
+            <div id="onboarding-tip-box" class="onboarding-tip-box hidden">
+                <i class="fas fa-lightbulb"></i>
+                <span id="onboarding-tip-text"></span>
+            </div>
+            <div class="onboarding-footer">
+                <div id="onboarding-progress-dots" class="onboarding-progress-dots"></div>
+                <div class="onboarding-actions">
+                    <button id="onboarding-skip-btn" type="button" class="btn btn-secondary" data-i18n="onboarding.btn_skip"></button>
+                    <button id="onboarding-prev-btn" type="button" class="btn btn-secondary hidden" data-i18n="onboarding.btn_prev"></button>
+                    <button id="onboarding-start-btn" type="button" class="btn" data-i18n="onboarding.btn_start"></button>
+                    <button id="onboarding-next-btn" type="button" class="btn hidden" data-i18n="onboarding.btn_next"></button>
+                    <button id="onboarding-open-settings-btn" type="button" class="btn btn-secondary hidden" data-i18n="onboarding.btn_open_settings"></button>
+                    <button id="onboarding-finish-btn" type="button" class="btn hidden" data-i18n="onboarding.btn_finish"></button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script type="text/javascript" src="js/i18n.js?v=8"></script>
     <script type="text/javascript" src="js/components/tooltip_manager.js?v=2"></script>
     <script type="text/javascript" src="js/components/selection_manager.js?v=1"></script>
@@ -1710,7 +1777,8 @@
     <script type="text/javascript" src="js/modules/share/share_view.js?v=1"></script>
     <script type="text/javascript" src="js/modules/share/share_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/help/help_center.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/onboarding/onboarding_tour.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/system_manager.js?v=1"></script>
-    <script type="text/javascript" src="js/main.js?v=9"></script>
+    <script type="text/javascript" src="js/main.js?v=10"></script>
 </body>
 </html>

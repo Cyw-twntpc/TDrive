@@ -572,6 +572,7 @@ const SettingsHandler = {
 
             if (typeof AppState !== 'undefined') {
                 const sidebarCollapsed = SettingsHandler._boolVal(settings.sidebarCollapsed, false);
+                AppState.onboardingCompleted = SettingsHandler._boolVal(settings.onboardingCompleted, false);
                 AppState.viewMode = viewMode;
                 AppState.currentSort = { key: sortKey, order: sortOrder };
                 AppState.sidebarCollapsed = sidebarCollapsed;
@@ -777,6 +778,14 @@ const SettingsHandler = {
                 await window.i18n.changeLanguage(e.target.value);
                 SettingsHandler.refreshCacheStats();
                 SettingsHandler._notifyAutosaved();
+            }
+        });
+
+        document.addEventListener('i18nChanged', () => {
+            const langSelect = document.getElementById('language-select');
+            if (langSelect && window.i18n && window.i18n.locale) {
+                langSelect.value = window.i18n.locale;
+                SettingsHandler._syncSelectVisuals();
             }
         });
 

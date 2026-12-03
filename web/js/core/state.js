@@ -9,6 +9,7 @@ const AppState = {
     navHistory: [],
     navHistoryIndex: -1,
     sidebarCollapsed: false,
+    onboardingCompleted: false,
     currentSort: { key: 'name', order: 'asc' },
     isSearching: false,
     searchTerm: '',

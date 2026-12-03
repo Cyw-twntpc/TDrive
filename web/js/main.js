@@ -718,11 +718,15 @@ document.addEventListener('DOMContentLoaded', () => {
             window.tdrive_bridge.logout_completed.connect(() => {
                 if (typeof AudioPlayerHandler !== 'undefined') AudioPlayerHandler.reset();
                 if (typeof ShareController !== 'undefined') ShareController.reset();
+                if (typeof OnboardingTour !== 'undefined') OnboardingTour.reset();
             });
         }
         UIManager.setupPopovers();
         if (typeof HelpCenter !== 'undefined') {
             HelpCenter.init();
+        }
+        if (typeof OnboardingTour !== 'undefined') {
+            OnboardingTour.init();
         }
         SettingsHandler.setupEventListeners({ skipInitialLoad: true });
         
@@ -735,9 +739,11 @@ document.addEventListener('DOMContentLoaded', () => {
             SystemManager.init();
         }
         await refreshAll();
+        let consumedShareLink = false;
         if (typeof ShareController !== 'undefined' && typeof ApiService.consumePendingShareLink === 'function') {
             const pendingLink = await ApiService.consumePendingShareLink();
             if (pendingLink) {
+                consumedShareLink = true;
                 ShareController.handleIncomingShareLink(pendingLink);
             }
         }
@@ -747,6 +753,9 @@ document.addEventListener('DOMContentLoaded', () => {
         syncMainContentMetrics();
         
         setupGlobalDragAndDrop();
+        if (typeof OnboardingTour !== 'undefined') {
+            OnboardingTour.maybeAutoStart({ hasPendingShareLink: consumedShareLink });
+        }
     }
 
     initialize();

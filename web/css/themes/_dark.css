@@ -118,3 +118,13 @@
     background-color: var(--surface-subtle);
     border-color: var(--border-subtle);
 }
+
+/* Onboarding Spotlight Tour Dark Theme */
+:root[data-theme="dark"] .onboarding-scrim-rect {
+    fill: rgba(2, 6, 23, 0.72);
+}
+
+:root[data-theme="dark"] .onboarding-card {
+    background-color: var(--surface-canvas);
+    border-color: var(--border-strong);
+}

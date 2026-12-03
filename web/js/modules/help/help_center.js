@@ -210,6 +210,12 @@ const HelpCenter = {
             case 'switch-diagnostics':
                 HelpCenter.switchTab('diagnostics');
                 break;
+            case 'start-onboarding':
+                HelpCenter.close();
+                if (typeof OnboardingTour !== 'undefined' && typeof OnboardingTour.start === 'function') {
+                    OnboardingTour.start({ skipWelcome: true });
+                }
+                break;
             default:
                 break;
         }
