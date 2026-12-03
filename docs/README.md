@@ -15,6 +15,12 @@ Welcome to the developer and architecture documentation for **TDrive** — a des
 | [**Security & Cryptography**](SECURITY.md) | Zero-server threat model, PBKDF2 + AES-256-GCM key hierarchy, `tdrive://s/` binary share encryption, supply-chain SHA-256 verification, and UI hardening |
 | [**Development & Release**](DEVELOPMENT.md) | Source setup, frozen vs dev data paths, PyInstaller Onedir + Inno Setup 6 packaging, `runtime-assets`, pytest test suite, and localization |
 
+### Planned Design Specifications
+
+| Document | Scope |
+| :--- | :--- |
+| [**VCS, Folder Sync & CLI Design**](VCS_AND_SYNC_DESIGN.md) | Git-like project versioning, 3-mode folder sync, basic file version history, `.tdrive/` workspaces, CLI over local IPC, and Control-Plane/Data-Plane Telegram Collab Hub |
+
 ---
 
 ## Technology Stack
