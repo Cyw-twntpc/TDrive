@@ -20,6 +20,7 @@ Welcome to the developer and architecture documentation for **TDrive** — a des
 | Document | Scope |
 | :--- | :--- |
 | [**VCS, Folder Sync & CLI Design**](VCS_AND_SYNC_DESIGN.md) | Git-like project versioning, 3-mode folder sync, basic file version history, `.tdrive/` workspaces, CLI over local IPC, and Control-Plane/Data-Plane Telegram Collab Hub |
+| [**Web Media Ingest & Resource Browser Design**](MEDIA_INGEST_AND_BROWSER_DESIGN.md) | Multi-tab `QWebEngineView` Resource Browser Workspace, smart URL routing, `yt-dlp` + `FFmpeg` lossless muxing, virtual-hash memory streaming, isolated stream sniffing, pinned Telegram Special Tab, dedicated `forward_db` + unencrypted forward channel, and P1–P3 roadmap |
 
 ---
 
