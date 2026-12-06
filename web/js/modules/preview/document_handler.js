@@ -157,6 +157,11 @@ const DocumentHandler = {
                             });
                         }
                     });
+                    subscribe('documenterror', (evt) => {
+                        if (reqSeq !== this._loadReqSeq || !iframe.isConnected) return;
+                        const detail = (evt && (evt.reason || evt.message)) ? `: ${evt.reason || evt.message}` : '';
+                        this._showError(window.t('preview.err_doc_load_failed') + detail);
+                    });
                 }
 
                 [150, 450, 1000].forEach((delayMs) => {
@@ -185,6 +190,18 @@ const DocumentHandler = {
                 wireViewer();
             }
         }, { once: true });
+    },
+
+    /** Translate a structured backend error_code into a localized message with fallback. */
+    _resolveErrorMessage(response, fallbackMsg) {
+        if (response && response.error_code && typeof window.t === 'function') {
+            const key = `errors.${response.error_code}`;
+            const translated = window.t(key);
+            if (translated && translated !== key) {
+                return translated;
+            }
+        }
+        return fallbackMsg;
     },
 
     openDocument(fileId) {
@@ -219,7 +236,7 @@ const DocumentHandler = {
                 return;
             }
             if (!response || (!response.media_url && !response.base64_data)) {
-                this._showError(window.t('preview.err_doc_load_failed'));
+                this._showError(this._resolveErrorMessage(response, window.t('preview.err_doc_load_failed')));
                 return;
             }
             filenameEl.textContent = response.file_name || window.t('preview.unknown');
@@ -245,8 +262,11 @@ const DocumentHandler = {
         }
         const modal = document.getElementById('document-modal');
         const embed = document.getElementById('doc-embed');
-        if (embed) embed.src = '';
-        modal.classList.add('hidden');
+        if (embed) {
+            embed.src = 'about:blank';
+            embed.remove();
+        }
+        if (modal) modal.classList.add('hidden');
         this.fileId = null;
 
         const filenameEl = document.getElementById('doc-filename');
@@ -320,7 +340,7 @@ const DocumentHandler = {
                 return;
             }
             if (!response || (!response.media_url && !response.base64_data)) {
-                this._showError(window.t('preview.err_doc_load_failed'));
+                this._showError(this._resolveErrorMessage(response, window.t('preview.err_doc_load_failed')));
                 return;
             }
             this.isFull = response.is_full;

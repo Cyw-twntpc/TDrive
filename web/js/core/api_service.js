@@ -46,18 +46,23 @@ const ApiService = {
     },
 
     _callBridgeSignal(functionName, signalName, ...args) {
+        return ApiService._callBridgeSignalWithTimeout(functionName, signalName, 30000, ...args);
+    },
+
+    /** Call a background signal-based bridge slot with an explicit JS-side timeout in milliseconds. */
+    _callBridgeSignalWithTimeout(functionName, signalName, timeoutMs, ...args) {
         return new Promise((resolve, reject) => {
             if (window.tdrive_bridge && window.tdrive_bridge[functionName] && window.tdrive_bridge[signalName]) {
                 const requestId = Date.now().toString(36) + Math.random().toString(36).substr(2);
-                const TIMEOUT_MS = 30000;
+                const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30000;
                 let settled = false;
                 const timeout = setTimeout(() => {
                     if (settled) return;
                     settled = true;
                     try { window.tdrive_bridge[signalName].disconnect(handler); } catch (e) { /* ignore */ }
-                    console.warn(`Bridge call '${functionName}' timed out after ${TIMEOUT_MS}ms`);
+                    console.warn(`Bridge call '${functionName}' timed out after ${effectiveTimeout}ms`);
                     resolve({ success: false, error_code: 'TIMEOUT' });
-                }, TIMEOUT_MS);
+                }, effectiveTimeout);
                 const handler = (result) => {
                     if (result && result.request_id === requestId) {
                         if (settled) return;
@@ -249,9 +254,9 @@ const ApiService = {
 
     // --- Preview API ---
     getPreviewFile: (fileId) =>
-        ApiService._callBridgeSignal('get_preview_file', 'queryResultReady', fileId),
+        ApiService._callBridgeSignalWithTimeout('get_preview_file', 'queryResultReady', 120000, fileId),
     loadFullDocument: (fileId) =>
-        ApiService._callBridgeSignal('load_full_document', 'queryResultReady', fileId),
+        ApiService._callBridgeSignalWithTimeout('load_full_document', 'queryResultReady', 120000, fileId),
     getPreviewText: (fileId) =>
         ApiService._callBridgeSignal('get_preview_text', 'queryResultReady', fileId),
     getTextPage: (fileId, pageIndex) =>

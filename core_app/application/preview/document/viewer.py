@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 EXTENSIONS = {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp'}
 _SOFFICE_SEM = threading.Semaphore(2)
+SOFFICE_TIMEOUT_SECONDS = 90
 
 
 def generate_pdf_preview(file_path: str, ext: str, include_source_hash: bool = True) -> tuple:
@@ -28,6 +29,11 @@ def generate_pdf_preview(file_path: str, ext: str, include_source_hash: bool = T
         is_small = os.path.getsize(file_path) < 8 * 1024 * 1024
         
         doc = fitz.open(file_path)
+        needs_pass = getattr(doc, "needs_pass", False)
+        if isinstance(needs_pass, (bool, int)) and bool(needs_pass):
+            raise ValueError("PDF is password-protected.")
+        if len(doc) == 0:
+            raise ValueError("PDF document has no pages.")
 
         preview_bytes = None
         if not is_small:
@@ -36,7 +42,10 @@ def generate_pdf_preview(file_path: str, ext: str, include_source_hash: bool = T
             preview_bytes = doc.tobytes(garbage=3, clean=True, deflate=True)
 
         page = doc.load_page(0)
-        mat = fitz.Matrix(400 / page.rect.width, 400 / page.rect.width)
+        raw_width = getattr(page.rect, "width", 0)
+        page_width = raw_width if isinstance(raw_width, (int, float)) and raw_width > 0 else 400.0
+        scale = 400.0 / page_width
+        mat = fitz.Matrix(scale, scale)
         pix = page.get_pixmap(matrix=mat)
         thumb_bytes = pix.tobytes('jpeg')
         
@@ -125,14 +134,29 @@ class DocumentPreviewer:
             soffice_exe = os.path.join(soffice, 'App', 'libreoffice', 'program', 'soffice.exe')
             outdir = os.path.dirname(tmp_path)
             user_install_arg = f"-env:UserInstallation={Path(profile_dir).as_uri()}"
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             with _SOFFICE_SEM:
-                subprocess.run(
-                    [soffice_exe, user_install_arg, '--headless', '--convert-to', 'pdf',
-                     '--outdir', outdir, tmp_path],
-                    check=True
-                )
+                try:
+                    subprocess.run(
+                        [soffice_exe, user_install_arg, '--headless', '--convert-to', 'pdf',
+                         '--outdir', outdir, tmp_path],
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=SOFFICE_TIMEOUT_SECONDS,
+                        creationflags=creationflags,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    logger.warning("LibreOffice conversion timed out after %ss for %s", SOFFICE_TIMEOUT_SECONDS, ext)
+                    raise TimeoutError(f"LibreOffice conversion timed out after {SOFFICE_TIMEOUT_SECONDS}s") from exc
+                except subprocess.CalledProcessError as exc:
+                    err_detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+                    logger.error("LibreOffice conversion failed (%s): %s", ext, err_detail or exc)
+                    raise RuntimeError(f"LibreOffice conversion failed: {err_detail or exc}") from exc
             base_name = os.path.splitext(os.path.basename(tmp_path))[0]
             pdf_path = os.path.join(outdir, f"{base_name}.pdf")
+            if not os.path.isfile(pdf_path) or os.path.getsize(pdf_path) <= 0:
+                raise RuntimeError("LibreOffice did not produce a valid PDF output.")
             with open(pdf_path, 'rb') as f:
                 return f.read()
         finally:
@@ -206,6 +230,7 @@ class DocumentPreviewer:
             row = await asyncio.to_thread(DocumentPreviewer._get_preview_msg_id, map_id)
             preview_existed = row and row[0] is not None
 
+            pdf_bytes = None
             if preview_existed:
                 g_idx, raw_id = utils.decode_global_msg_id(row[0])
                 logger.debug(f"DocumentPreviewer.get_preview: decoded existing preview -> group_index={g_idx}, raw_msg_id={raw_id}")
@@ -214,8 +239,12 @@ class DocumentPreviewer:
                     client, target_gid,
                     [raw_id], row[1]
                 )
-            else:
-                logger.debug(f"DocumentPreviewer.get_preview: no preview exists, generating from original file")
+                if not pdf_bytes:
+                    logger.warning(f"DocumentPreviewer.get_preview: stored preview download empty for map_id={map_id}, falling back to original")
+                    preview_existed = False
+
+            if not preview_existed:
+                logger.debug("DocumentPreviewer.get_preview: no preview exists, generating from original file")
                 original_bytes = await file_service._download_full_file(
                     file_info['content_id'], file_info['size'], file_info['file_hash']
                 )
@@ -223,12 +252,12 @@ class DocumentPreviewer:
                     logger.error(f"DocumentPreviewer.get_preview: downloaded file is empty for map_id={map_id}")
                     raise ValueError("Downloaded file is empty or missing.")
                 ext = os.path.splitext(file_info['name'])[1]
-                pdf_bytes, thumb_bytes, _source_hash = await asyncio.to_thread(DocumentPreviewer._process_pdf_preview, original_bytes, ext)
+                preview_10p_bytes, thumb_bytes, _source_hash = await asyncio.to_thread(DocumentPreviewer._process_pdf_preview, original_bytes, ext)
 
                 async def _persist_generated_assets() -> None:
                     try:
-                        if pdf_bytes:
-                            preview_hash = await asyncio.to_thread(crypto_handler.hash_bytes, pdf_bytes)
+                        if preview_10p_bytes:
+                            preview_hash = await asyncio.to_thread(crypto_handler.hash_bytes, preview_10p_bytes)
                             upload_group_index, active_gid = utils.get_upload_target(
                                 file_service.shared_state, file_service.shared_state.group_id
                             )
@@ -236,7 +265,7 @@ class DocumentPreviewer:
                                 f"DocumentPreviewer.get_preview: uploading generated preview to active group {upload_group_index}"
                             )
                             preview_upload_info = await upload_data_as_file(
-                                client, active_gid, pdf_bytes, preview_hash
+                                client, active_gid, preview_10p_bytes, preview_hash
                             )
                             if preview_upload_info:
                                 raw_preview_msg_id = preview_upload_info[0][1]
@@ -263,6 +292,22 @@ class DocumentPreviewer:
                     shared_state.create_background_task(_persist_generated_assets())
                 else:
                     await _persist_generated_assets()
+
+                # Since full original bytes were already downloaded, cache and return them directly
+                # to prevent re-downloading on "Load Full Document" and false 10-page banners.
+                if getattr(file_service, 'preview_cache', None):
+                    logger.debug(f"DocumentPreviewer.get_preview: saving full document to cache for content_id={file_info['content_id']}")
+                    await asyncio.to_thread(
+                        file_service.preview_cache.put,
+                        file_info['content_id'], original_bytes, 'document_full',
+                        file_info['file_hash'], len(original_bytes), None, False
+                    )
+
+                base64_data = await asyncio.to_thread(lambda b: __import__('base64').b64encode(b).decode('utf-8'), original_bytes)
+                result = {'base64_data': base64_data, 'is_full': True, 'file_name': file_info['name']}
+                if download_future is not None and not download_future.done():
+                    download_future.set_result(result)
+                return result
 
             if getattr(file_service, 'preview_cache', None):
                 logger.debug(f"DocumentPreviewer.get_preview: saving to cache for content_id={file_info['content_id']}")

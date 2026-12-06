@@ -1,8 +1,9 @@
-import os
-import logging
 import asyncio
-import secrets
+from collections import OrderedDict
+import logging
 import mimetypes
+import os
+import secrets
 import time
 from aiohttp import web
 from typing import TYPE_CHECKING
@@ -38,11 +39,59 @@ class VideoStreamer:
         self.app.router.add_get('/thumb/{file_id}', self.handle_thumb)
         self.app.router.add_get('/preview/img/{map_id}', self.handle_preview_image)
         self.app.router.add_get('/preview/doc/{map_id}', self.handle_preview_document)
+        self.app.router.add_options('/preview/doc/{map_id}', self.handle_preview_document_options)
         self.runner = None
         self.site = None
         self.port = None
         self.session_token = secrets.token_urlsafe(16)
         self._file_info_cache: dict[int, tuple[float, object]] = {}
+        self._doc_bytes_cache: OrderedDict[tuple[int, bool], tuple[float, bytes]] = OrderedDict()
+        self._doc_bytes_cache_bytes = 0
+        self._DOC_CACHE_MAX_ENTRIES = 4
+        self._DOC_CACHE_MAX_BYTES = 64 * 1024 * 1024
+        self._DOC_CACHE_TTL_SEC = 60.0
+
+    def cache_doc_bytes(self, map_id: int, full: bool, data: bytes) -> None:
+        """Store PDF bytes in short-lived RAM LRU cache to serve rapid PDF.js Range requests."""
+        if not data or len(data) > self._DOC_CACHE_MAX_BYTES:
+            return
+        key = (int(map_id), bool(full))
+        existing = self._doc_bytes_cache.pop(key, None)
+        if existing is not None:
+            self._doc_bytes_cache_bytes -= len(existing[1])
+        while self._doc_bytes_cache and (
+            len(self._doc_bytes_cache) >= self._DOC_CACHE_MAX_ENTRIES
+            or self._doc_bytes_cache_bytes + len(data) > self._DOC_CACHE_MAX_BYTES
+        ):
+            _old_key, (_ts, old_data) = self._doc_bytes_cache.popitem(last=False)
+            self._doc_bytes_cache_bytes -= len(old_data)
+        self._doc_bytes_cache[key] = (time.monotonic(), data)
+        self._doc_bytes_cache_bytes += len(data)
+
+    def _get_cached_doc_bytes(self, map_id: int, full: bool) -> bytes | None:
+        """Return unexpired cached PDF bytes for Range serving and refresh LRU order."""
+        key = (int(map_id), bool(full))
+        entry = self._doc_bytes_cache.get(key)
+        if entry is None:
+            return None
+        ts, data = entry
+        if (time.monotonic() - ts) > self._DOC_CACHE_TTL_SEC:
+            self._doc_bytes_cache.pop(key, None)
+            self._doc_bytes_cache_bytes = max(0, self._doc_bytes_cache_bytes - len(data))
+            return None
+        self._doc_bytes_cache.move_to_end(key)
+        return data
+
+    def invalidate_doc_cache(self, map_id: int | None = None) -> None:
+        """Evict cached document bytes for a specific map_id or clear the entire cache."""
+        if map_id is None:
+            self._doc_bytes_cache.clear()
+            self._doc_bytes_cache_bytes = 0
+            return
+        target_id = int(map_id)
+        for key in [k for k in self._doc_bytes_cache if k[0] == target_id]:
+            _ts, old_data = self._doc_bytes_cache.pop(key)
+            self._doc_bytes_cache_bytes = max(0, self._doc_bytes_cache_bytes - len(old_data))
 
     def attach_file_service(self, file_service) -> None:
         """Attach FileService so local HTTP routes can serve cached thumbnails, images, and PDFs."""
@@ -61,6 +110,7 @@ class VideoStreamer:
             logger.error("Failed to retrieve bound port for Streaming Proxy.")
 
     async def stop(self):
+        self.invalidate_doc_cache()
         if self.runner:
             await self.runner.cleanup()
             logger.info("Streaming Proxy stopped.")
@@ -279,6 +329,19 @@ class VideoStreamer:
             logger.error(f"HTTP image preview error: {e}", exc_info=True)
             return web.Response(status=500)
 
+    async def handle_preview_document_options(self, request: web.Request):
+        """Respond to CORS preflight requests emitted by PDF.js when sending Range headers."""
+        del request
+        return web.Response(
+            status=204,
+            headers={
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, OPTIONS',
+                'Access-Control-Allow-Headers': 'Range',
+                'Access-Control-Max-Age': '600',
+            },
+        )
+
     async def handle_preview_document(self, request: web.Request):
         """Serve raw PDF preview/full document bytes with HTTP Range support for PDF.js."""
         if request.query.get('token') != self.session_token:
@@ -289,12 +352,19 @@ class VideoStreamer:
         try:
             map_id = int(request.match_info['map_id'])
             full = request.query.get('full') == '1'
-            from core_app.application.preview.document.viewer import DocumentPreviewer
-            pdf_bytes, _is_full, _fname = await DocumentPreviewer.get_preview_bytes(map_id, fs, full=full)
+            pdf_bytes = self._get_cached_doc_bytes(map_id, full)
+            if pdf_bytes is None:
+                from core_app.application.preview.document.viewer import DocumentPreviewer
+                pdf_bytes, actual_full, _fname = await DocumentPreviewer.get_preview_bytes(map_id, fs, full=full)
+                self.cache_doc_bytes(map_id, full, pdf_bytes)
+                if actual_full and not full:
+                    self.cache_doc_bytes(map_id, True, pdf_bytes)
             total = len(pdf_bytes)
             range_header = request.headers.get('Range')
             cors_headers = {
                 'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, OPTIONS',
+                'Access-Control-Allow-Headers': 'Range',
                 'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
                 'Cache-Control': 'private, max-age=3600',
                 'Accept-Ranges': 'bytes',

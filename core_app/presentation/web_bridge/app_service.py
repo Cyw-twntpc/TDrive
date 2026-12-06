@@ -689,15 +689,26 @@ class TDriveService:
             }
         return None
 
+    async def _ensure_doc_proxy_ready(self) -> bool:
+        """Start the localhost media proxy if needed and return True when its HTTP port is active."""
+        vp = getattr(self, "video_player", None)
+        if not vp:
+            return False
+        if not getattr(vp, "runner", None) and not getattr(vp, "port", None):
+            await vp.start()
+        return bool(getattr(vp, "port", None))
+
     async def get_preview_file(self, map_id: int) -> dict:
         missing = await self._check_document_runtime_ready(map_id)
         if missing is not None:
             return missing
-        if getattr(self, "video_player", None) and getattr(self.video_player, "port", None):
+        if await self._ensure_doc_proxy_ready():
             from core_app.application.preview.document.viewer import DocumentPreviewer
-            _pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
+            pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
                 map_id, self._file_service, full=False
             )
+            if hasattr(self.video_player, "cache_doc_bytes"):
+                self.video_player.cache_doc_bytes(map_id, is_full, pdf_bytes)
             return {
                 "media_url": self.video_player.get_doc_preview_url(map_id, full=is_full),
                 "is_full": is_full,
@@ -709,11 +720,13 @@ class TDriveService:
         missing = await self._check_document_runtime_ready(map_id)
         if missing is not None:
             return missing
-        if getattr(self, "video_player", None) and getattr(self.video_player, "port", None):
+        if await self._ensure_doc_proxy_ready():
             from core_app.application.preview.document.viewer import DocumentPreviewer
-            _pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
+            pdf_bytes, is_full, file_name = await DocumentPreviewer.get_preview_bytes(
                 map_id, self._file_service, full=True
             )
+            if hasattr(self.video_player, "cache_doc_bytes"):
+                self.video_player.cache_doc_bytes(map_id, True, pdf_bytes)
             return {
                 "media_url": self.video_player.get_doc_preview_url(map_id, full=True),
                 "is_full": is_full,

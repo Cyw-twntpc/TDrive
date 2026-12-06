@@ -13576,7 +13576,17 @@ initCom(PDFViewerApplication);
       if (HOSTED_VIEWER_ORIGINS.includes(viewerOrigin)) {
         return;
       }
-      const fileOrigin = new URL(file, window.location.href).origin;
+      const parsedFileUrl = new URL(file, window.location.href);
+      // Allow TDrive's authenticated localhost HTTP proxy when running from file://.
+      if (
+        viewerOrigin === "file://" &&
+        parsedFileUrl.protocol === "http:" &&
+        parsedFileUrl.hostname === "127.0.0.1" &&
+        parsedFileUrl.pathname.startsWith("/preview/doc/")
+      ) {
+        return;
+      }
+      const fileOrigin = parsedFileUrl.origin;
       if (fileOrigin !== viewerOrigin) {
         throw new Error("file origin does not match viewer's");
       }

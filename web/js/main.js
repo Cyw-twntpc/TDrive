@@ -527,6 +527,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     openPopovers.forEach(p => p.classList.add('hidden'));
                     return;
                 }
+                const docModal = document.getElementById('document-modal');
+                if (docModal && !docModal.classList.contains('hidden') && typeof DocumentHandler !== 'undefined') {
+                    DocumentHandler.closeDocument();
+                    return;
+                }
+                const textModal = document.getElementById('text-modal');
+                if (textModal && !textModal.classList.contains('hidden') && typeof TextHandler !== 'undefined') {
+                    TextHandler.closePreview();
+                    return;
+                }
                 if (_hasOpenModal()) return;
                 if (isTyping && document.activeElement === searchInput && AppState.isSearching) {
                     ActionController.exitSearchMode();
