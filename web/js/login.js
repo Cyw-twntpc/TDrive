@@ -1,6 +1,8 @@
 let tdrive_bridge;
 let selectedMethod = 'qr';
 let hasQrBeenGeneratedSuccessfullyOnce = false;
+let activeQrRequestSeq = 0;
+let pendingClientResetPromise = null;
 let selectedCountry = { iso: 'TW', dial: '+886', zh: '台灣', en: 'Taiwan' };
 let userSelectedCountryManually = false;
 let pendingIpCountryRequestId = null;
@@ -401,9 +403,28 @@ function setupEventListeners() {
             showScreen(targetScreen);
 
             if (targetScreen === 'methodScreen' && window.tdrive_bridge) {
-                callLoginBridge('reset_client_for_new_login_method_async', 'reset_client_for_new_login_method', [], result => {
-                    if (!result || !result.success) console.error("Failed to reset client on backend.");
-                });
+                const hasResetSlot = typeof window.tdrive_bridge.reset_client_for_new_login_method_async === 'function'
+                    || typeof window.tdrive_bridge.reset_client_for_new_login_method === 'function';
+                if (hasResetSlot) {
+                    let isResetSettled = false;
+                    const resetPromise = new Promise(resolve => {
+                        callLoginBridge('reset_client_for_new_login_method_async', 'reset_client_for_new_login_method', [], result => {
+                            if (!result || !result.success) console.error("Failed to reset client on backend.");
+                            isResetSettled = true;
+                            resolve(result);
+                        });
+                    });
+                    if (!isResetSettled) {
+                        pendingClientResetPromise = resetPromise;
+                        resetPromise.finally(() => {
+                            if (pendingClientResetPromise === resetPromise) {
+                                pendingClientResetPromise = null;
+                            }
+                        });
+                    } else {
+                        pendingClientResetPromise = null;
+                    }
+                }
             }
         });
     });
@@ -588,6 +609,10 @@ const UIHandler = {
 
 function showScreen(screenId) {
     closeCountryDropdown();
+    if (screenId !== 'qrScreen') {
+        activeQrRequestSeq += 1;
+        hasQrBeenGeneratedSuccessfullyOnce = false;
+    }
     document.querySelectorAll('.screen').forEach(el => el.classList.remove('active'));
     document.getElementById(screenId)?.classList.add('active');
 }
@@ -740,6 +765,7 @@ function submitApiCredentials() {
         callLoginBridge('verify_api_credentials_async', 'verify_api_credentials', [Number(apiId), apiHash], function(result) {
             setLoading('submitApiBtn', false);
             if (result && result.success) {
+                pendingClientResetPromise = null;
                 showScreen('methodScreen');
             } else {
                 UIHandler.showInlineError('apiId', UIHandler.getErrorMessage(result || {}));
@@ -749,22 +775,30 @@ function submitApiCredentials() {
 }
 
 function proceedWithMethod() {
+    showScreen(selectedMethod + 'Screen');
     if (selectedMethod === 'qr') {
         hasQrBeenGeneratedSuccessfullyOnce = false;
         startQrLogin();
     }
-    showScreen(selectedMethod + 'Screen');
 }
 
 function startQrLogin() {
+    const requestSeq = ++activeQrRequestSeq;
     const qrContainer = document.getElementById('qrCodeContainer');
     qrContainer.classList.remove('expired');
     qrContainer.innerHTML = `<div class="qr-loading"><i class="fas fa-spinner fa-spin"></i><span>${window.t('login.qr_generating')}</span></div>
                              <div class="qr-overlay" id="qrOverlay"><button id="centerRefreshQrBtn" class="center-refresh-btn"><i class="fas fa-sync-alt"></i></button></div>`;
     document.getElementById('centerRefreshQrBtn').addEventListener('click', startQrLogin);
-    
-    if(window.tdrive_bridge) {
+
+    const isStaleQrRequest = () => {
+        const qrScreen = document.getElementById('qrScreen');
+        return requestSeq !== activeQrRequestSeq || !qrScreen || !qrScreen.classList.contains('active');
+    };
+
+    const dispatchQrLogin = () => {
+        if (isStaleQrRequest() || !window.tdrive_bridge) return;
         callLoginBridge('start_qr_login_async', 'start_qr_login', [], function(result) {
+            if (isStaleQrRequest()) return;
             if (result && result.success) {
                 hasQrBeenGeneratedSuccessfullyOnce = true;
                 const img = document.createElement('img');
@@ -782,6 +816,12 @@ function startQrLogin() {
                 showErrorScreen(window.t('login.qr_gen_failed_title'), UIHandler.getErrorMessage(result || {}) !== window.t('errors.UNKNOWN') ? UIHandler.getErrorMessage(result || {}) : window.t('login.qr_gen_failed_desc'));
             }
         });
+    };
+
+    if (pendingClientResetPromise) {
+        pendingClientResetPromise.then(dispatchQrLogin);
+    } else {
+        dispatchQrLogin();
     }
 }
 
@@ -793,6 +833,11 @@ function handleQrExpired() {
 }
 
 function on_login_event(event) {
+    if (!event) return;
+    const qrScreen = document.getElementById('qrScreen');
+    if (!qrScreen || !qrScreen.classList.contains('active')) {
+        return;
+    }
     switch (event.status) {
         case 'completed': 
             loginSuccess(); 
@@ -826,15 +871,22 @@ function submitPhoneNumber() {
 
     setLoading('submitPhoneBtn', true);
     if(window.tdrive_bridge) {
-        callLoginBridge('send_code_request_async', 'send_code_request', [fullPhone], function(result) {
-            setLoading('submitPhoneBtn', false);
-            if (result && result.success) {
-                document.getElementById('verificationMessage').textContent = window.t('validation.code_sent_to') + displayPhone;
-                showScreen('verificationScreen');
-            } else {
-                UIHandler.showInlineError('phoneNumber', UIHandler.getErrorMessage(result || {}));
-            }
-        });
+        const dispatchSendCode = () => {
+            callLoginBridge('send_code_request_async', 'send_code_request', [fullPhone], function(result) {
+                setLoading('submitPhoneBtn', false);
+                if (result && result.success) {
+                    document.getElementById('verificationMessage').textContent = window.t('validation.code_sent_to') + displayPhone;
+                    showScreen('verificationScreen');
+                } else {
+                    UIHandler.showInlineError('phoneNumber', UIHandler.getErrorMessage(result || {}));
+                }
+            });
+        };
+        if (pendingClientResetPromise) {
+            pendingClientResetPromise.then(dispatchSendCode);
+        } else {
+            dispatchSendCode();
+        }
     }
 }
 

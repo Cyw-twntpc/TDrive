@@ -47,6 +47,34 @@ class AuthService:
     def __init__(self, shared_state: 'SharedState'):
         self.shared_state = shared_state
         self._cached_ip_country: Optional[str] = None
+        self._client_lock: Optional[asyncio.Lock] = None
+        self._client_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._qr_wait_task: Optional[asyncio.Task] = None
+        self._qr_wait_generation: int = 0
+
+    def _get_client_lock(self) -> asyncio.Lock:
+        """Return an asyncio lock bound to the active event loop to serialize client transitions."""
+        loop = asyncio.get_running_loop()
+        if self._client_lock is None or self._client_lock_loop is not loop:
+            self._client_lock = asyncio.Lock()
+            self._client_lock_loop = loop
+        return self._client_lock
+
+    async def _cancel_qr_wait_task(self) -> None:
+        """Invalidate and cancel any active QR login wait task before client teardown or refresh."""
+        # Bump generation first so any unawaited/mocked task or in-flight callback becomes stale immediately.
+        self._qr_wait_generation += 1
+        task = self._qr_wait_task
+        self._qr_wait_task = None
+        if task is not None and hasattr(task, "done") and not task.done():
+            task.cancel()
+            if isinstance(task, asyncio.Future) and task.get_loop() is asyncio.get_running_loop():
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug(f"Ignored exception while cancelling stale QR wait task: {exc}")
 
     # --- Credential Management ---
 
@@ -160,82 +188,114 @@ class AuthService:
             return {"logged_in": False}
 
     async def verify_api_credentials(self, api_id: int, api_hash: str) -> Dict[str, Any]:
-        client = None
-        try:
-            # Disconnect any previously attached client before creating a new session
-            if self.shared_state.client:
-                try:
-                    if self.shared_state.client.is_connected():
-                        await self.shared_state.client.disconnect()
-                except Exception as disc_err:
-                    logger.warning(f"Failed to disconnect previous client during credential verification: {disc_err}")
-                finally:
-                    self.shared_state.client = None
+        async with self._get_client_lock():
+            await self._cancel_qr_wait_task()
+            client = None
+            try:
+                # Disconnect any previously attached client before creating a new session
+                if self.shared_state.client:
+                    try:
+                        if self.shared_state.client.is_connected():
+                            await self.shared_state.client.disconnect()
+                    except Exception as disc_err:
+                        logger.warning(f"Failed to disconnect previous client during credential verification: {disc_err}")
+                    finally:
+                        self.shared_state.client = None
 
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, lambda: os.makedirs('./file/user_data', exist_ok=True))
-            
-            # Start with a fresh session for new login attempt
-            session = StringSession() 
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, lambda: os.makedirs('./file/user_data', exist_ok=True))
+                
+                # Start with a fresh session for new login attempt
+                session = StringSession() 
 
-            client = TelegramClient(session, api_id, api_hash)
-            await client.connect()
-            
-            self.shared_state.client = client
-            self.shared_state.api_id = api_id
-            self.shared_state.api_hash = api_hash
-            
-            return {"success": True, "authorized": False}
-        except ApiIdInvalidError:
-            logger.warning(f"API credential verification failed for api_id: {api_id}")
-            if client and client.is_connected(): await client.disconnect()
-            return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
-        except Exception as e:
-            logger.error(f"Connection failed during API credential verification: {e}", exc_info=True)
-            if client and client.is_connected(): await client.disconnect()
-            return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+                client = TelegramClient(session, api_id, api_hash)
+                await client.connect()
+                
+                self.shared_state.client = client
+                self.shared_state.api_id = api_id
+                self.shared_state.api_hash = api_hash
+                
+                return {"success": True, "authorized": False}
+            except ApiIdInvalidError:
+                logger.warning(f"API credential verification failed for api_id: {api_id}")
+                if client and client.is_connected(): await client.disconnect()
+                return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
+            except Exception as e:
+                logger.error(f"Connection failed during API credential verification: {e}", exc_info=True)
+                if client and client.is_connected(): await client.disconnect()
+                return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
     async def start_qr_login(self, event_callback: Callable) -> Dict[str, Any]:
-        client = self.shared_state.client
-        if not client or not client.is_connected():
-            logger.warning("QR login requested, but client is not connected.")
-            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-            
-        try:
-            import qrcode
-            qr_login = await client.qr_login()
-            
-            qr = qrcode.QRCode(version=1, box_size=10, border=5)
-            qr.add_data(qr_login.url)
-            qr.make(fit=True)
-            img = qr.make_image(fill_color="black", back_color="white")
-            
-            buffer = io.BytesIO()
-            img.save(buffer, format='PNG')
-            img_str = base64.b64encode(buffer.getvalue()).decode()
+        async with self._get_client_lock():
+            await self._cancel_qr_wait_task()
+            client = self.shared_state.client
+            if not client or not client.is_connected():
+                logger.warning("QR login requested, but client is not connected.")
+                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+                
+            try:
+                import qrcode
+                qr_login = await client.qr_login()
+                
+                qr = qrcode.QRCode(version=1, box_size=10, border=5)
+                qr.add_data(qr_login.url)
+                qr.make(fit=True)
+                img = qr.make_image(fill_color="black", back_color="white")
+                
+                buffer = io.BytesIO()
+                img.save(buffer, format='PNG')
+                img_str = base64.b64encode(buffer.getvalue()).decode()
 
-            self.shared_state.create_background_task(self._wait_for_qr_login(qr_login, event_callback))
+                generation = self._qr_wait_generation
+                self._qr_wait_task = self.shared_state.create_background_task(
+                    self._wait_for_qr_login(qr_login, event_callback, generation)
+                )
 
-            return {"success": True, "qr_url": f"data:image/png;base64,{img_str}"}
-        except ApiIdInvalidError:
-            logger.warning(f"QR code generation failed due to invalid API credentials.")
-            return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
-        except Exception as e:
-            logger.error(f"QR code generation failed: {e}", exc_info=True)
-            return {"success": False, "error_code": ErrorCode.QR_GENERATION_FAILED}
+                return {"success": True, "qr_url": f"data:image/png;base64,{img_str}"}
+            except ApiIdInvalidError:
+                logger.warning(f"QR code generation failed due to invalid API credentials.")
+                return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
+            except Exception as e:
+                logger.error(f"QR code generation failed: {e}", exc_info=True)
+                return {"success": False, "error_code": ErrorCode.QR_GENERATION_FAILED}
 
-    async def _wait_for_qr_login(self, qr_login, event_callback: Callable):
+    async def _wait_for_qr_login(
+        self, qr_login, event_callback: Callable, generation: Optional[int] = None
+    ):
+        """Await QR token acceptance and emit UI login events unless superseded or cancelled."""
+        current_task = asyncio.current_task()
         try:
             await qr_login.wait()
+            if generation is not None and generation != self._qr_wait_generation:
+                logger.debug("Ignoring completed QR login event from stale generation.")
+                return
             self.shared_state.is_logged_in = True
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self._save_api_credentials)
             event_callback({"status": "completed"})
         except SessionPasswordNeededError:
+            if generation is not None and generation != self._qr_wait_generation:
+                logger.debug("Ignoring 2FA password event from stale QR generation.")
+                return
             event_callback({"status": "password_needed"})
-        except Exception as e:
-            logger.warning(f"Error during QR login wait: {e}")
+        except asyncio.CancelledError:
+            logger.debug("QR login wait task was cancelled.")
+            return
+        except asyncio.TimeoutError:
+            if generation is not None and generation != self._qr_wait_generation:
+                logger.debug("Ignoring QR login timeout from stale generation.")
+                return
+            logger.info("QR login token expired before being scanned.")
             event_callback({"status": "failed", "error_code": ErrorCode.INTERNAL_ERROR})
+        except Exception as e:
+            if generation is not None and generation != self._qr_wait_generation:
+                logger.debug(f"Ignoring QR login error from stale generation: {type(e).__name__}: {e}")
+                return
+            logger.warning(f"Error during QR login wait: {type(e).__name__}: {e}")
+            event_callback({"status": "failed", "error_code": ErrorCode.INTERNAL_ERROR})
+        finally:
+            if self._qr_wait_task is current_task:
+                self._qr_wait_task = None
 
     async def detect_country_by_ip(self) -> Dict[str, Any]:
         """Detect the user's ISO 3166-1 alpha-2 country code from public IP providers."""
@@ -269,21 +329,23 @@ class AuthService:
         return {"success": False, "country_code": ""}
 
     async def send_code_request(self, phone_number: str) -> Dict[str, Any]:
-        client = self.shared_state.client
-        if not client:
-            logger.error("Client is not initialized.")
-            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-        try:
-            sent_code = await client.send_code_request(phone_number)
-            self.shared_state.phone = phone_number
-            self.shared_state.phone_code_hash = sent_code.phone_code_hash
-            return {"success": True}
-        except PhoneNumberInvalidError:
-            logger.warning(f"Invalid phone number provided: {phone_number}")
-            return {"success": False, "error_code": ErrorCode.PHONE_NUMBER_INVALID}
-        except Exception as e:
-            logger.error(f"Failed to send code to {phone_number}: {e}", exc_info=True)
-            return {"success": False, "error_code": ErrorCode.SEND_CODE_FAILED}
+        async with self._get_client_lock():
+            await self._cancel_qr_wait_task()
+            client = self.shared_state.client
+            if not client:
+                logger.error("Client is not initialized.")
+                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+            try:
+                sent_code = await client.send_code_request(phone_number)
+                self.shared_state.phone = phone_number
+                self.shared_state.phone_code_hash = sent_code.phone_code_hash
+                return {"success": True}
+            except PhoneNumberInvalidError:
+                logger.warning(f"Invalid phone number provided: {phone_number}")
+                return {"success": False, "error_code": ErrorCode.PHONE_NUMBER_INVALID}
+            except Exception as e:
+                logger.error(f"Failed to send code to {phone_number}: {e}", exc_info=True)
+                return {"success": False, "error_code": ErrorCode.SEND_CODE_FAILED}
 
     async def submit_verification_code(self, code: str) -> Dict[str, Any]:
         client = self.shared_state.client
@@ -324,27 +386,39 @@ class AuthService:
             return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
     async def reset_client_for_new_login_method(self) -> Dict[str, bool]:
-        try:
-            if self.shared_state.client and self.shared_state.client.is_connected():
-                await self.shared_state.client.disconnect()
-            
-            api_id = self.shared_state.api_id
-            api_hash = self.shared_state.api_hash
-            if not (api_id and api_hash):
-                 logger.warning("Cannot reset client: api_id or api_hash is missing.")
-                 return {"success": False}
+        async with self._get_client_lock():
+            await self._cancel_qr_wait_task()
+            new_client = None
+            try:
+                if self.shared_state.client:
+                    try:
+                        if self.shared_state.client.is_connected():
+                            await self.shared_state.client.disconnect()
+                    finally:
+                        self.shared_state.client = None
+                
+                api_id = self.shared_state.api_id
+                api_hash = self.shared_state.api_hash
+                if not (api_id and api_hash):
+                    logger.warning("Cannot reset client: api_id or api_hash is missing.")
+                    return {"success": False}
 
-            # Use fresh StringSession
-            session = StringSession() 
+                # Use fresh StringSession
+                session = StringSession() 
 
-            new_client = TelegramClient(session, api_id, api_hash)
-            await new_client.connect()
-            self.shared_state.client = new_client
-            logger.info("Client has been reset for a new login method.")
-            return {"success": True}
-        except Exception as e:
-            logger.error(f"An error occurred while resetting the client: {e}", exc_info=True)
-            return {"success": False}
+                new_client = TelegramClient(session, api_id, api_hash)
+                await new_client.connect()
+                self.shared_state.client = new_client
+                logger.info("Client has been reset for a new login method.")
+                return {"success": True}
+            except Exception as e:
+                if new_client and new_client.is_connected():
+                    try:
+                        await new_client.disconnect()
+                    except Exception as disc_err:
+                        logger.warning(f"Failed to disconnect partial client after reset error: {disc_err}")
+                logger.error(f"An error occurred while resetting the client: {e}", exc_info=True)
+                return {"success": False}
 
     @staticmethod
     async def _await_if_coro(val):
@@ -509,38 +583,40 @@ class AuthService:
             return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
     async def perform_logout(self) -> Dict[str, Any]:
-        logger.info("Performing logout...")
-        # Disconnect all worker bot clients in pool before clearing
-        for bot_client in list(getattr(self.shared_state, 'clients_pool', []) or []):
-            try:
-                if bot_client and bot_client.is_connected():
-                    await bot_client.disconnect()
-            except Exception as bot_err:
-                logger.warning(f"Failed to disconnect worker bot during logout: {bot_err}")
-        if hasattr(self.shared_state, 'clients_pool') and isinstance(self.shared_state.clients_pool, list):
-            self.shared_state.clients_pool.clear()
+        async with self._get_client_lock():
+            await self._cancel_qr_wait_task()
+            logger.info("Performing logout...")
+            # Disconnect all worker bot clients in pool before clearing
+            for bot_client in list(getattr(self.shared_state, 'clients_pool', []) or []):
+                try:
+                    if bot_client and bot_client.is_connected():
+                        await bot_client.disconnect()
+                except Exception as bot_err:
+                    logger.warning(f"Failed to disconnect worker bot during logout: {bot_err}")
+            if hasattr(self.shared_state, 'clients_pool') and isinstance(self.shared_state.clients_pool, list):
+                self.shared_state.clients_pool.clear()
 
-        client = self.shared_state.client
-        if client and client.is_connected():
-            await client.disconnect()
-            logger.info("Successfully disconnected the client.")
-        
-        try:
-            if os.path.exists('./file/user_data'):
-                shutil.rmtree('./file/user_data')
-                logger.info("Successfully cleaned up local file cache.")
-        except Exception as e:
-            logger.error(f"Error during local file cleanup on logout: {e}", exc_info=True)
-        self.shared_state.client = None
-        self.shared_state.api_id = None
-        self.shared_state.api_hash = None
-        self.shared_state.is_logged_in = False
-        self.shared_state._group_id = None
-        self.shared_state.group_id_map = {}
-        self.shared_state.active_group_index = 1
-        self.shared_state.current_group_msg_count = 0
-        self.shared_state.relay_channel_id = None
-        self.shared_state.relay_invite_link = None
-        self.shared_state.relay_invite_hash = None
-        logger.info("In-memory session state has been cleared.")
-        return {"success": True}
+            client = self.shared_state.client
+            if client and client.is_connected():
+                await client.disconnect()
+                logger.info("Successfully disconnected the client.")
+            
+            try:
+                if os.path.exists('./file/user_data'):
+                    shutil.rmtree('./file/user_data')
+                    logger.info("Successfully cleaned up local file cache.")
+            except Exception as e:
+                logger.error(f"Error during local file cleanup on logout: {e}", exc_info=True)
+            self.shared_state.client = None
+            self.shared_state.api_id = None
+            self.shared_state.api_hash = None
+            self.shared_state.is_logged_in = False
+            self.shared_state._group_id = None
+            self.shared_state.group_id_map = {}
+            self.shared_state.active_group_index = 1
+            self.shared_state.current_group_msg_count = 0
+            self.shared_state.relay_channel_id = None
+            self.shared_state.relay_invite_link = None
+            self.shared_state.relay_invite_hash = None
+            logger.info("In-memory session state has been cleared.")
+            return {"success": True}
