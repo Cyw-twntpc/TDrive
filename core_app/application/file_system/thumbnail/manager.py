@@ -297,7 +297,7 @@ class ThumbnailManager:
                     batch = file_ids[i:i + 900]
                     placeholders = ",".join("?" for _ in batch)
                     cur.execute(
-                        f"SELECT file_id FROM local_thumbs WHERE file_id IN ({placeholders}) AND thumb_data IS NOT NULL",
+                        f"SELECT file_id FROM local_thumbs WHERE file_id IN ({placeholders}) AND thumb_data IS NOT NULL AND LENGTH(thumb_data) > 0",
                         batch,
                     )
                     for row in cur.fetchall():

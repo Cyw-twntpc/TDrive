@@ -395,23 +395,22 @@ const FileListHandler = {
             ? b64OrUrl
             : `data:image/jpeg;base64,${b64OrUrl}`;
 
-        const gridImg = itemEl.querySelector('.grid-thumb-img');
-        if (gridImg) {
-            gridImg.loading = 'lazy';
-            gridImg.src = src;
-            gridImg.classList.remove('hidden');
-            const gridIcon = itemEl.querySelector('.grid-thumb-icon');
-            if (gridIcon) gridIcon.classList.add('hidden');
-        }
+        const applyToSlot = (imgEl, iconEl) => {
+            if (!imgEl) return;
+            imgEl.onerror = () => {
+                imgEl.onerror = null;
+                imgEl.classList.add('hidden');
+                imgEl.removeAttribute('src');
+                if (iconEl) iconEl.classList.remove('hidden');
+            };
+            imgEl.loading = 'lazy';
+            imgEl.src = src;
+            imgEl.classList.remove('hidden');
+            if (iconEl) iconEl.classList.add('hidden');
+        };
 
-        const listImg = itemEl.querySelector('.list-thumb-img');
-        if (listImg) {
-            listImg.loading = 'lazy';
-            listImg.src = src;
-            listImg.classList.remove('hidden');
-            const listIcon = itemEl.querySelector('.list-thumb-icon');
-            if (listIcon) listIcon.classList.add('hidden');
-        }
+        applyToSlot(itemEl.querySelector('.grid-thumb-img'), itemEl.querySelector('.grid-thumb-icon'));
+        applyToSlot(itemEl.querySelector('.list-thumb-img'), itemEl.querySelector('.list-thumb-icon'));
     },
 
     async loadThumbnails(folderId, force = false) {

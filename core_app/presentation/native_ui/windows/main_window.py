@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWebEngineCore import QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEngineSettings, QWebEngineUrlRequestInterceptor
 
 from core_app.core.settings_manager import SettingsManager, get_localized_text
 from core_app.core.utils import get_resource_path
@@ -452,6 +452,41 @@ class TDriveWebEngineView(QWebEngineView):
         super().dropEvent(event)
 
 
+class LocalMediaRequestInterceptor(QWebEngineUrlRequestInterceptor):
+    """Restrict WebEngine requests to local static schemes and the active localhost media proxy."""
+
+    _ALLOWED_LOCAL_SCHEMES = frozenset({"file", "data", "blob", "qrc", "about", "devtools"})
+    _ALLOWED_MEDIA_PATH_PREFIXES = ("/thumb/", "/preview/", "/stream/")
+
+    def __init__(self, tdrive_service: TDriveService, parent=None):
+        super().__init__(parent)
+        self._service = tdrive_service
+
+    def is_url_allowed(self, url: QUrl) -> bool:
+        """Return True only for local schemes or the local VideoStreamer HTTP proxy endpoints."""
+        scheme = url.scheme().lower()
+        if scheme in self._ALLOWED_LOCAL_SCHEMES:
+            return True
+
+        if scheme != "http" or url.host() != "127.0.0.1":
+            return False
+
+        video_player = getattr(self._service, "video_player", None)
+        allowed_port = getattr(video_player, "port", None)
+        if not isinstance(allowed_port, int) or isinstance(allowed_port, bool) or allowed_port <= 0:
+            return False
+
+        if url.port() != allowed_port:
+            return False
+
+        return url.path().startswith(self._ALLOWED_MEDIA_PATH_PREFIXES)
+
+    def interceptRequest(self, info) -> None:
+        """Block every external or non-allowlisted URL request before it reaches Chromium networking."""
+        if not self.is_url_allowed(info.requestUrl()):
+            info.block(True)
+
+
 class MainWindow(QMainWindow):
     logged_out = Signal()
     _RESIZE_BORDER_PX = 4
@@ -516,6 +551,12 @@ class MainWindow(QMainWindow):
         self.web_view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
         self.web_view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.PdfViewerEnabled, True)
         self.web_view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        # Allow file:// UI to load thumbnails/previews from localhost HTTP proxy, strictly gated by LocalMediaRequestInterceptor.
+        self._request_interceptor = LocalMediaRequestInterceptor(
+            self.tdrive_service, parent=self.web_view.page()
+        )
+        self.web_view.page().setUrlRequestInterceptor(self._request_interceptor)
+        self.web_view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self.web_view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
 
         self.web_view.setUrl(QUrl.fromLocalFile(str(get_resource_path("web/index.html"))))
@@ -845,11 +886,22 @@ class MainWindow(QMainWindow):
                 self._handle_entered_background("minimized")
         super().changeEvent(event)
 
+    def _detach_request_interceptor(self) -> None:
+        """Detach the page-scoped URL request interceptor safely during teardown."""
+        try:
+            web_view = getattr(self, "web_view", None)
+            page = web_view.page() if web_view is not None else None
+            if page is not None:
+                page.setUrlRequestInterceptor(None)
+        except RuntimeError:
+            pass
+
     def on_logout_complete(self):
         """Handle logout completion by shutting down active player and notifying AppController."""
         logger.info("Logout complete signal received. Returning to login window.")
         self._is_logging_out = True
         self._disconnect_app_state_signal()
+        self._detach_request_interceptor()
         if self.player_widget:
             self.player_widget.close_player()
         self.logged_out.emit()
@@ -899,6 +951,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent):
         if self._is_logging_out:
+            self._detach_request_interceptor()
             event.accept()
             return
 
