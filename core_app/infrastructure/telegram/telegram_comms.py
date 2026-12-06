@@ -427,21 +427,34 @@ async def download_single_chunk(client, message, progress_callback: Callable | N
 
 async def download_encrypted_chunk(client, group_id: int, raw_msg_id: int) -> Optional[bytes]:
     """Download the raw AES-256-GCM ciphertext bytes of a single Telegram chunk with retry."""
+    policy = _CHUNK_RETRY_POLICY.get()
+    retry_kwargs = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
     try:
-        messages = await _retry_with_backoff(lambda: client.get_messages(group_id, ids=[raw_msg_id]))
+        messages = await _retry_with_backoff(
+            lambda: client.get_messages(group_id, ids=[raw_msg_id]),
+            **retry_kwargs,
+        )
         messages = [m for m in (messages or []) if m]
         if not messages:
             logger.warning(f"download_encrypted_chunk: no message returned for raw_msg_id={raw_msg_id}")
             return None
 
         msg = messages[0]
-        encrypted_bytes = await _retry_with_backoff(lambda: msg.download_media(file=bytes))
+        encrypted_bytes = await _retry_with_backoff(
+            lambda: msg.download_media(file=bytes),
+            **retry_kwargs,
+        )
         if not encrypted_bytes:
             logger.warning(f"download_encrypted_chunk: empty media for raw_msg_id={raw_msg_id}")
             return None
         return encrypted_bytes
     except asyncio.CancelledError:
         raise
+    except FloodWaitError as fw:
+        if policy is not None:
+            raise
+        logger.error(f"download_encrypted_chunk hit FloodWait for msg_id={raw_msg_id}: {fw}", exc_info=True)
+        return None
     except Exception as e:
         logger.error(f"download_encrypted_chunk failed for msg_id={raw_msg_id}: {e}", exc_info=True)
         return None

@@ -1,0 +1,86 @@
+"""Shared lazy VLC loader and reusable video instance lifecycle manager."""
+
+import logging
+import os
+import threading
+from typing import Any, Optional
+
+from core_app.core.utils import ensure_extracted
+
+logger = logging.getLogger(__name__)
+
+# Localhost aiohttp proxy already buffers 8 MB chunks in RAM; keep libVLC caching low for fast start and seek.
+VLC_NETWORK_CACHING_MS = 350
+
+_vlc_load_lock = threading.Lock()
+_vlc_module: Optional[Any] = None
+
+_video_instance_lock = threading.Lock()
+_shared_video_instance: Optional[Any] = None
+
+
+def load_vlc_module():
+    """Lazily extract bundled VLC binaries (once), configure DLL paths, and import python-vlc."""
+    global _vlc_module
+    if _vlc_module is not None:
+        return _vlc_module
+    with _vlc_load_lock:
+        if _vlc_module is not None:
+            return _vlc_module
+        vlc_path = ensure_extracted("vlc")
+        os.environ["PYTHON_VLC_MODULE_PATH"] = vlc_path
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(vlc_path)
+            except Exception as exc:
+                logger.debug("Failed to register VLC DLL directory %s: %s", vlc_path, exc)
+        import vlc as imported_vlc
+
+        _vlc_module = imported_vlc
+        return _vlc_module
+
+
+def get_shared_video_instance(vlc_module: Optional[Any] = None):
+    """Return a shared warm libVLC Instance for video playback, or build an isolated one for mocked modules."""
+    global _shared_video_instance
+    if vlc_module is not None and _vlc_module is not None and vlc_module is not _vlc_module:
+        return vlc_module.Instance("--no-xlib", f"--network-caching={VLC_NETWORK_CACHING_MS}", "--quiet")
+
+    with _video_instance_lock:
+        if _shared_video_instance is not None:
+            return _shared_video_instance
+        mod = vlc_module if vlc_module is not None else load_vlc_module()
+        instance = mod.Instance("--no-xlib", f"--network-caching={VLC_NETWORK_CACHING_MS}", "--quiet")
+        # Do not cache instances constructed from an injected test mock when _vlc_module has not been loaded.
+        if _vlc_module is not None and mod is _vlc_module:
+            _shared_video_instance = instance
+        return instance
+
+
+def is_shared_video_instance(instance: Optional[Any]) -> bool:
+    """Return True if instance is the process-wide shared video libVLC Instance."""
+    return instance is not None and instance is _shared_video_instance
+
+
+def prewarm_vlc_runtime() -> bool:
+    """Preload python-vlc and initialize the shared video libVLC Instance in a background thread."""
+    try:
+        mod = load_vlc_module()
+        get_shared_video_instance(mod)
+        return True
+    except Exception as exc:
+        logger.warning("VLC runtime background prewarm skipped: %s", exc)
+        return False
+
+
+def release_shared_video_instance() -> None:
+    """Release the shared video libVLC Instance safely during application shutdown."""
+    global _shared_video_instance
+    with _video_instance_lock:
+        instance = _shared_video_instance
+        _shared_video_instance = None
+    if instance is not None and hasattr(instance, "release"):
+        try:
+            instance.release()
+        except Exception as exc:
+            logger.debug("Failed to release shared video VLC instance: %s", exc)

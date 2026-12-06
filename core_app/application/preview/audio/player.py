@@ -7,23 +7,14 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QCoreApplication, QMetaObject, Qt, QThread, QTimer
 
-from core_app.core.utils import ensure_extracted
+from core_app.application.preview.vlc_runtime import VLC_NETWORK_CACHING_MS, load_vlc_module
 
 logger = logging.getLogger(__name__)
 
 
 def _load_vlc_module():
-    """Locate bundled VLC binaries and import python-vlc."""
-    vlc_path = ensure_extracted("vlc")
-    os.environ["PYTHON_VLC_MODULE_PATH"] = vlc_path
-    if hasattr(os, "add_dll_directory"):
-        try:
-            os.add_dll_directory(vlc_path)
-        except Exception as exc:
-            logger.debug("add_dll_directory failed for %s: %s", vlc_path, exc)
-    import vlc
-
-    return vlc
+    """Locate bundled VLC binaries and import python-vlc via shared runtime loader."""
+    return load_vlc_module()
 
 
 class AudioPlayerManager:
@@ -96,7 +87,7 @@ class AudioPlayerManager:
             return True
         try:
             vlc = _load_vlc_module()
-            vlc_instance = vlc.Instance("--no-video", "--quiet")
+            vlc_instance = vlc.Instance("--no-video", f"--network-caching={VLC_NETWORK_CACHING_MS}", "--quiet")
             player = vlc_instance.media_player_new()
             with self._lock:
                 vol = self._volume

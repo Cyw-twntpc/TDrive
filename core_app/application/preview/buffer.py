@@ -2,9 +2,11 @@ import asyncio
 import itertools
 import logging
 import io
+import os
 import time
 from collections import OrderedDict
 from typing import Dict, Tuple
+from telethon.errors import FloodWaitError
 
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.infrastructure.local_fs import file_processor as fp
@@ -15,6 +17,9 @@ from core_app.infrastructure.database.main_db.repositories.trash_repository impo
 from core_app.core import crypto_handler as cr, utils
 
 logger = logging.getLogger(__name__)
+
+# Containers that frequently place moov/seek tables at EOF and trigger immediate tail probes on open.
+_TRAILER_PREWARM_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".m4a"})
 
 
 class StreamBuffer:
@@ -58,6 +63,7 @@ class StreamBuffer:
         file_size: int,
         file_hash: str,
         category: str = "video_chunk",
+        readahead: bool = True,
     ) -> bytes:
         """
         Reads a range of bytes from the virtual file.
@@ -78,8 +84,12 @@ class StreamBuffer:
         start_chunk_idx = offset // self.chunk_size
         end_offset = min(offset + length, file_size)
         end_chunk_idx = (end_offset - 1) // self.chunk_size
+        last_chunk_idx = max(0, (file_size - 1) // self.chunk_size) if file_size > 0 else 0
         is_trailer_probe = (
-            length <= 65536 and offset > 0 and offset >= max(0, file_size - 256 * 1024)
+            last_chunk_idx > 0
+            and start_chunk_idx == last_chunk_idx
+            and length <= 512 * 1024
+            and offset >= max(0, file_size - 2 * 1024 * 1024)
         )
 
         # Retrieve chunks information from DB
@@ -87,20 +97,21 @@ class StreamBuffer:
         if not chunk_map:
             logger.warning(f"StreamBuffer.read: chunk_map is empty for file_id={file_id}")
 
-        # Seek Detection: Cancel old readaheads if we jumped more than 1 chunk
-        async with self._state_lock:
-            last_requested = self._last_chunk_requested.get(file_id, -1)
-            if last_requested != -1 and abs(start_chunk_idx - last_requested) > 1:
-                keys_to_cancel = [k for k in self._active_readaheads.keys() if k[0] == file_id]
-                for k in keys_to_cancel:
-                    task = self._active_readaheads[k]
-                    if not task.done():
-                        task.cancel()
-                    del self._active_readaheads[k]
-            self._last_chunk_requested[file_id] = end_chunk_idx
+        # Seek Detection: Cancel old readaheads if we jumped more than 1 chunk (skip for EOF trailer probes)
+        if not is_trailer_probe:
+            async with self._state_lock:
+                last_requested = self._last_chunk_requested.get(file_id, -1)
+                if last_requested != -1 and abs(start_chunk_idx - last_requested) > 1:
+                    keys_to_cancel = [k for k in self._active_readaheads.keys() if k[0] == file_id]
+                    for k in keys_to_cancel:
+                        task = self._active_readaheads[k]
+                        if not task.done():
+                            task.cancel()
+                        del self._active_readaheads[k]
+                self._last_chunk_requested[file_id] = end_chunk_idx
 
         async def _schedule_readahead(from_chunk_idx: int) -> None:
-            if is_trailer_probe:
+            if not readahead or is_trailer_probe:
                 return
             for ra_offset in range(1, 3):
                 target_chunk = from_chunk_idx + ra_offset
@@ -150,6 +161,47 @@ class StreamBuffer:
         result = buffer.getvalue()
         return result
 
+    async def prewarm_stream(
+        self,
+        file_id: int,
+        file_size: int,
+        file_hash: str,
+        file_name: str = "",
+        category: str = "video_chunk",
+    ) -> None:
+        """Concurrently pre-fetch chunk 0 (and tail chunk for MP4/MOV/M4A moov headers) before VLC requests arrive."""
+        file_size = int(file_size or 0)
+        if file_size <= 0:
+            return
+        chunk_map = await self._get_chunk_map(file_id)
+        if not chunk_map:
+            return
+
+        target_chunks = []
+        if 1 in chunk_map:
+            target_chunks.append(0)
+
+        last_chunk_idx = max(0, (file_size - 1) // self.chunk_size)
+        ext = os.path.splitext(file_name or "")[1].lower()
+        if last_chunk_idx > 0 and (last_chunk_idx + 1) in chunk_map and ext in _TRAILER_PREWARM_EXTENSIONS:
+            target_chunks.append(last_chunk_idx)
+
+        if not target_chunks:
+            return
+
+        await asyncio.gather(
+            *(self._get_chunk(file_id, idx, file_hash, chunk_map, category=category) for idx in target_chunks),
+            return_exceptions=True,
+        )
+
+    def _mark_client_cooldown(self, client, seconds: float) -> None:
+        """Record per-client FloodWait cooldown timestamp on shared_state."""
+        cooldowns = getattr(self.shared_state, "bot_cooldown_until", None)
+        if isinstance(cooldowns, dict) and client is not None and seconds > 0:
+            until = time.monotonic() + float(seconds)
+            if until > cooldowns.get(id(client), 0.0):
+                cooldowns[id(client)] = until
+
     async def _download_chunk_from_candidates(
         self, file_id: int, chunk_idx: int, file_hash: str, chunk_map: Dict[int, int], category: str
     ) -> bytes:
@@ -170,6 +222,10 @@ class StreamBuffer:
         last_exc: Exception | None = None
         for attempt_idx, client in enumerate(candidates):
             client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
+            has_fallback = attempt_idx < len(candidates) - 1
+            policy = (1, 0.0) if has_fallback else (2, 15.0)
+            policy_var = getattr(telegram_comms, "_CHUNK_RETRY_POLICY", None)
+            token = policy_var.set(policy) if policy_var is not None else None
             try:
                 if self._preview_cache is not None:
                     encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
@@ -206,6 +262,13 @@ class StreamBuffer:
                 break
             except asyncio.CancelledError:
                 raise
+            except FloodWaitError as fw:
+                decrypted_data = None
+                last_exc = fw
+                self._mark_client_cooldown(client, fw.seconds)
+                logger.warning(
+                    f"Buffer: {client_name} hit FloodWait ({fw.seconds}s) on chunk {chunk_idx+1}; failing over."
+                )
             except Exception as dl_err:
                 decrypted_data = None
                 last_exc = dl_err
@@ -213,6 +276,9 @@ class StreamBuffer:
                     f"Buffer: chunk {chunk_idx+1} download failed on {client_name} "
                     f"(attempt {attempt_idx + 1}/{len(candidates)}): {dl_err}"
                 )
+            finally:
+                if token is not None and policy_var is not None:
+                    policy_var.reset(token)
 
         if not decrypted_data:
             logger.error(f"Buffer: failed to download chunk {chunk_idx+1} for file {file_id}")
@@ -334,7 +400,7 @@ class StreamBuffer:
         return bool(res)
 
     def _select_stream_clients(self) -> list:
-        """Select up to 3 candidate clients for streaming: rotated Worker Bots first, main client fallback."""
+        """Select up to 3 healthy candidate clients for streaming, skipping cooled-down bots when possible."""
         ordered = []
         raw_pool = getattr(self.shared_state, 'clients_pool', None)
         if isinstance(raw_pool, (list, tuple)):
@@ -346,6 +412,13 @@ class StreamBuffer:
         main_client = getattr(self.shared_state, 'client', None)
         if self._is_client_usable(main_client) and main_client not in ordered:
             ordered.append(main_client)
+
+        cooldowns = getattr(self.shared_state, "bot_cooldown_until", None)
+        if isinstance(cooldowns, dict) and cooldowns:
+            now = time.monotonic()
+            healthy = [c for c in ordered if cooldowns.get(id(c), 0.0) <= now]
+            if healthy:
+                return healthy[:3]
         return ordered[:3]
 
     def evict_idle(self, max_idle_seconds: float = 300.0) -> int:

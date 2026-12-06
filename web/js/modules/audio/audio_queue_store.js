@@ -135,13 +135,6 @@ Object.assign(AudioPlayerHandler, {
         AudioPlayerHandler._renderTransportUI();
         AudioPlayerHandler._renderStudioTrackList();
 
-        if (typeof ApiService.preloadAudio === 'function') {
-            const nextTrack = AudioPlayerHandler._getUpcomingPreloadTrack(index);
-            if (nextTrack && Number(nextTrack.id) !== Number(track.id)) {
-                ApiService.preloadAudio(nextTrack.id);
-            }
-        }
-
         try {
             const res = await ApiService.playAudio(track.id);
             if (reqSeq !== AudioPlayerHandler._playRequestSeq || (res && res.stale)) return;
@@ -158,8 +151,16 @@ Object.assign(AudioPlayerHandler, {
                 AudioPlayerHandler._playbackState = 'error';
                 AudioPlayerHandler._renderTransportUI();
                 UIManager.handleBackendError(res);
-            } else if (res.state) {
-                AudioPlayerHandler.handleBackendState(res.state);
+            } else {
+                if (res.state) {
+                    AudioPlayerHandler.handleBackendState(res.state);
+                }
+                if (typeof ApiService.preloadAudio === 'function') {
+                    const nextTrack = AudioPlayerHandler._getUpcomingPreloadTrack(index);
+                    if (nextTrack && Number(nextTrack.id) !== Number(track.id) && reqSeq === AudioPlayerHandler._playRequestSeq) {
+                        ApiService.preloadAudio(nextTrack.id);
+                    }
+                }
             }
         } catch (err) {
             if (reqSeq !== AudioPlayerHandler._playRequestSeq) return;

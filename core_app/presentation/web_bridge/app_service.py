@@ -25,6 +25,7 @@ from core_app.application.preview.buffer import StreamBuffer
 from core_app.application.preview.video.player import VideoStreamer
 from core_app.application.preview.audio.player import AudioPlayerManager
 from core_app.application.preview.audio.playlist_manager import PlaylistManager
+from core_app.application.preview.vlc_runtime import prewarm_vlc_runtime, release_shared_video_instance
 from core_app.application.auth.session_manager import SessionManager
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
 from core_app.application.system.vendor_manager import VendorComponentManager
@@ -271,6 +272,9 @@ class TDriveService:
             self._schedule_background_task(setup_worker_bots())
         except Exception as e:
             logger.error(f"Failed to start bot manager: {e}", exc_info=True)
+
+        if getattr(self, "vendor_manager", None) and self.vendor_manager.is_installed("vlc"):
+            self._schedule_background_task(asyncio.to_thread(prewarm_vlc_runtime))
             
     async def _disconnect_worker_bots(self):
         """Disconnect and clear all worker bot clients in the shared pool."""
@@ -394,6 +398,8 @@ class TDriveService:
         if getattr(self, "video_player", None):
             await self.video_player.stop()
 
+        await asyncio.to_thread(release_shared_video_instance)
+
         if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
             self.buffer.clear()
 
@@ -485,10 +491,28 @@ class TDriveService:
             logger.error("Failed to generate stream URL")
             return {"success": False}
             
-        # Fetch file name
+        # Fetch file metadata and prewarm head/tail chunks while launching the player
         loop = asyncio.get_running_loop()
-        file_name = await loop.run_in_executor(None, self._get_file_name_by_id, file_id)
-            
+        file_info = await loop.run_in_executor(
+            None,
+            lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id),
+        )
+        file_name = (
+            file_info["name"]
+            if (file_info and file_info.get("name"))
+            else await loop.run_in_executor(None, self._get_file_name_by_id, file_id)
+        )
+        if file_info and int(file_info.get("size") or 0) > 0 and hasattr(self.buffer, "prewarm_stream"):
+            self._schedule_background_task(
+                self.buffer.prewarm_stream(
+                    int(file_info["content_id"]),
+                    int(file_info["size"]),
+                    file_info["hash"],
+                    file_name=file_name,
+                    category="video_chunk",
+                )
+            )
+
         return {"success": True, "stream_url": url, "file_name": file_name}
 
     async def play_audio(self, file_id: int) -> Dict[str, Any]:
@@ -533,6 +557,17 @@ class TDriveService:
                 "state": self.audio_player.get_state(),
             }
 
+        if hasattr(self.buffer, "prewarm_stream"):
+            self._schedule_background_task(
+                self.buffer.prewarm_stream(
+                    int(file_info["content_id"]),
+                    int(file_info["size"]),
+                    file_info["hash"],
+                    file_name=file_name,
+                    category="audio_chunk",
+                )
+            )
+
         vlc_executor = getattr(self.audio_player, "vlc_executor", None)
         res = await loop.run_in_executor(
             vlc_executor,
@@ -565,7 +600,7 @@ class TDriveService:
                 return
             size = int(row["size"])
             await self.buffer.read(
-                int(row["content_id"]), 0, min(65536, size), size, row["hash"], category="audio_chunk"
+                int(row["content_id"]), 0, min(65536, size), size, row["hash"], category="audio_chunk", readahead=False
             )
         except asyncio.CancelledError:
             raise

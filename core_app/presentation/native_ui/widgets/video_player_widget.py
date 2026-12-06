@@ -3,33 +3,15 @@ import sys
 import logging
 import threading
 
+from core_app.application.preview import vlc_runtime
 from core_app.core.settings_manager import get_localized_text
-from core_app.core.utils import ensure_extracted
 
 logger = logging.getLogger(__name__)
 
-_vlc_load_lock = threading.Lock()
-_vlc_module = None
-
 
 def _load_vlc_module():
-    """Lazily extract bundled VLC binaries (once) and import python-vlc."""
-    global _vlc_module
-    if _vlc_module is not None:
-        return _vlc_module
-    with _vlc_load_lock:
-        if _vlc_module is not None:
-            return _vlc_module
-        vlc_path = ensure_extracted('vlc')
-        os.environ['PYTHON_VLC_MODULE_PATH'] = vlc_path
-        if hasattr(os, 'add_dll_directory'):
-            try:
-                os.add_dll_directory(vlc_path)
-            except Exception as e:
-                logger.debug("Failed to register VLC DLL directory %s: %s", vlc_path, e)
-        import vlc as imported_vlc
-        _vlc_module = imported_vlc
-        return _vlc_module
+    """Delegate lazy VLC binary extraction and import to the shared runtime loader."""
+    return vlc_runtime.load_vlc_module()
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                                QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
@@ -388,7 +370,7 @@ class VideoPlayerWidget(QWidget):
         """Bind libVLC instance to the native window surface and start playback."""
         vlc = _load_vlc_module()
         if not hasattr(self, 'instance') or self.instance is None:
-            self.instance = vlc.Instance('--no-xlib', '--network-caching=1500', '--quiet')
+            self.instance = vlc_runtime.get_shared_video_instance(vlc)
             self.player = self.instance.media_player_new()
 
         self.player.video_set_mouse_input(False)
@@ -429,6 +411,13 @@ class VideoPlayerWidget(QWidget):
         super().showEvent(event)
         self.loading_overlay.update_position()
         self.state_overlay.update_position()
+        if (
+            getattr(self, "is_playing", False)
+            and getattr(self, "last_time", -1) <= 0
+            and self.window().isActiveWindow()
+            and self.loading_overlay.isHidden()
+        ):
+            self.loading_overlay.show()
 
     def toggle_mute(self):
         if self.is_muted:
@@ -699,24 +688,29 @@ class VideoPlayerWidget(QWidget):
         self.instance = None
         self.media = None
         
-        def _cleanup_vlc(p, i, m):
+        owns_instance = not vlc_runtime.is_shared_video_instance(instance)
+
+        def _cleanup_vlc(p, i, m, owns_inst):
             try:
-                if sys.platform.startswith('linux'):
-                    p.set_xwindow(0)
-                elif sys.platform == "win32":
-                    p.set_hwnd(0)
-                elif sys.platform == "darwin":
-                    p.set_nsobject(0)
-                    
-                p.stop()
-                
-                del p
-                del m
-                del i
+                if p is not None:
+                    if sys.platform.startswith('linux'):
+                        p.set_xwindow(0)
+                    elif sys.platform == "win32":
+                        p.set_hwnd(0)
+                    elif sys.platform == "darwin":
+                        p.set_nsobject(0)
+
+                    p.stop()
+                    if hasattr(p, "release"):
+                        p.release()
+                if m is not None and hasattr(m, "release"):
+                    m.release()
+                if owns_inst and i is not None and hasattr(i, "release"):
+                    i.release()
             except Exception as e:
                 logger.error(f"Error releasing VLC resources: {e}")
 
-        cleanup_thread = threading.Thread(target=_cleanup_vlc, args=(player, instance, media))
+        cleanup_thread = threading.Thread(target=_cleanup_vlc, args=(player, instance, media, owns_instance))
         cleanup_thread.daemon = True
         cleanup_thread.start()
         
