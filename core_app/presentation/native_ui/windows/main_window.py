@@ -896,12 +896,27 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             pass
 
+    def _detach_web_channel(self) -> None:
+        """Detach the page web channel and deregister bridge safely during teardown."""
+        try:
+            web_view = getattr(self, "web_view", None)
+            page = web_view.page() if web_view is not None else None
+            if page is not None:
+                page.setWebChannel(None)
+            channel = getattr(self, "channel", None)
+            bridge = getattr(self, "bridge", None)
+            if channel is not None and bridge is not None:
+                channel.deregisterObject(bridge)
+        except RuntimeError:
+            pass
+
     def on_logout_complete(self):
         """Handle logout completion by shutting down active player and notifying AppController."""
         logger.info("Logout complete signal received. Returning to login window.")
         self._is_logging_out = True
         self._disconnect_app_state_signal()
         self._detach_request_interceptor()
+        self._detach_web_channel()
         if self.player_widget:
             self.player_widget.close_player()
         self.logged_out.emit()
@@ -952,6 +967,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent):
         if self._is_logging_out:
             self._detach_request_interceptor()
+            self._detach_web_channel()
             event.accept()
             return
 

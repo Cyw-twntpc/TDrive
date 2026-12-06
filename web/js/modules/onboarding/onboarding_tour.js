@@ -194,7 +194,7 @@ const OnboardingTour = {
             if (typeof AppState !== 'undefined' && AppState.onboardingCompleted) return;
             if (OnboardingTour._active) return;
             const hasBlockingOverlay = Boolean(
-                document.querySelector('.modal-overlay:not(.hidden), .popover:not(.hidden)')
+                document.querySelector('.modal-overlay:not(.hidden), .popover:not(.hidden), #audio-studio[data-mode="window"]')
             );
             if (hasBlockingOverlay) return;
             OnboardingTour.start({ skipWelcome: false });

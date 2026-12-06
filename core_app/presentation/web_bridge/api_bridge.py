@@ -97,7 +97,12 @@ class Bridge(QObject):
         logger.debug("Bridge initialized.")
 
     def _fire_and_forget(self, coro):
-        return self._service._shared_state.create_background_task(coro)
+        """Schedule a background coroutine and close it if task creation fails."""
+        try:
+            return self._service._shared_state.create_background_task(coro)
+        except BaseException:
+            _close_unstarted_coro(coro)
+            raise
 
     def _run_background_task(self, coro, result_signal, request_id):
         """Executes a coroutine in background and emits result via signal."""
@@ -124,9 +129,11 @@ class Bridge(QObject):
                     }
                     result_signal.emit(error_payload)
         
+        wrapper_coro = task_wrapper()
         try:
-            task = self._fire_and_forget(task_wrapper())
+            task = self._fire_and_forget(wrapper_coro)
         except BaseException:
+            _close_unstarted_coro(wrapper_coro)
             _close_unstarted_coro(coro)
             raise
         if task is not None:

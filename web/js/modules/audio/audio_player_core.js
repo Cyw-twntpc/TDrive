@@ -503,11 +503,6 @@ const AudioPlayerHandler = {
 
     async stopPlayback() {
         AudioPlayerHandler._playRequestSeq += 1;
-        try {
-            await ApiService.controlAudio('stop', 0);
-        } catch (err) {
-            console.error('Failed to stop audio playback:', err);
-        }
         AudioPlayerHandler._queue = [];
         AudioPlayerHandler._currentTrack = null;
         AudioPlayerHandler._currentIndex = -1;
@@ -526,6 +521,11 @@ const AudioPlayerHandler = {
         AudioPlayerHandler.setMode('mini', { skipLoad: true });
         AudioPlayerHandler._renderTransportUI();
         AudioPlayerHandler._renderStudioTrackList();
+        try {
+            await ApiService.controlAudio('stop', 0);
+        } catch (err) {
+            console.error('Failed to stop audio playback:', err);
+        }
     },
 
     reset() {
