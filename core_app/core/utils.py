@@ -1,7 +1,9 @@
-import logging
 import asyncio
+import inspect
+import logging
 import os
 import shutil
+import stat
 import sys
 import threading
 import zipfile
@@ -90,9 +92,23 @@ def decode_global_msg_id(global_id: int) -> tuple[int, int]:
 
 
 
+def _client_is_connected(client) -> bool:
+    """Safely inspect client.is_connected(), closing unawaited mock coroutines in tests."""
+    if not client:
+        return False
+    is_conn_fn = getattr(client, "is_connected", None)
+    if not callable(is_conn_fn):
+        return False
+    res = is_conn_fn()
+    if inspect.iscoroutine(res):
+        res.close()
+        return False
+    return bool(res)
+
+
 async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[TelegramClient]:
     """Serialize Telegram client reconnection behind a single-flight lock per event loop."""
-    if shared_state.client and shared_state.client.is_connected():
+    if _client_is_connected(shared_state.client):
         return shared_state.client
 
     logger.warning("Connection lost. Locking UI and attempting to reconnect to Telegram...")
@@ -117,30 +133,39 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
 
     try:
         while True:
+            new_client = None
             try:
                 if shared_state.client:
                     try:
                         await shared_state.client.disconnect()
                     except Exception as e:
-                        logger.warning(f"Error disconnecting old client: {e}") 
+                        logger.warning(f"Error disconnecting old client: {e}")
 
                 # Load encrypted StringSession instead of plain SQLite session file off the event loop
                 session = await asyncio.to_thread(SessionManager.load_session, api_id)
                 new_client = TelegramClient(session, api_id, api_hash)
                 await new_client.connect()
-                
+
                 if await new_client.is_user_authorized():
                     logger.info("Successfully reconnected to Telegram.")
                     shared_state.client = new_client
-                    
+
                     if shared_state.connection_emitter:
                         shared_state.connection_emitter('restored')
                     return new_client
-                else:
-                    logger.error("Reconnection failed: user authorization is invalid. Re-login is required.")
-                    break
+                logger.error("Reconnection failed: user authorization is invalid. Re-login is required.")
+                try:
+                    await new_client.disconnect()
+                except Exception as disc_err:
+                    logger.debug(f"Failed disconnecting unauthorized reconnect client: {disc_err}")
+                break
 
             except Exception as e:
+                if new_client is not None:
+                    try:
+                        await new_client.disconnect()
+                    except Exception as disc_err:
+                        logger.debug(f"Failed disconnecting failed reconnect client: {disc_err}")
                 logger.error(f"Telegram reconnection attempt failed: {e}. Retrying in {retry_delay} seconds...")
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, max_retry_delay)
@@ -156,7 +181,7 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
 
 
 async def ensure_client_connected(shared_state: 'SharedState') -> Optional[TelegramClient]:
-    if shared_state.client and shared_state.client.is_connected():
+    if _client_is_connected(shared_state.client):
         return shared_state.client
 
     loop = asyncio.get_running_loop()
@@ -304,12 +329,16 @@ def _promote_single_root_dir(staging_dir: Path, component_name: Optional[str]) -
     return staging_dir
 
 
+MAX_ZIP_ENTRIES = 20000
+MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
+
+
 def extract_zip_safely(
     archive_path: Union[str, Path],
     target_dir: Union[str, Path],
     component_name: Optional[str] = None,
 ) -> None:
-    """Safely extract a .zip archive with Zip-Slip guards, marker check, and atomic directory swap."""
+    """Safely extract a .zip archive with Zip-Slip, ADS, symlink, bomb, and marker guards."""
     archive = Path(archive_path)
     target = Path(target_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -323,15 +352,28 @@ def extract_zip_safely(
     try:
         staging_dir.mkdir(parents=True, exist_ok=True)
         staging_root = staging_dir.resolve()
+        total_extracted_bytes = 0
+        entry_count = 0
         with zipfile.ZipFile(archive, mode="r") as zf:
             for info in zf.infolist():
                 member_name = info.filename
                 if not member_name:
                     continue
-                # Reject absolute paths, drive prefixes, and parent-directory traversal
+                entry_count += 1
+                if entry_count > MAX_ZIP_ENTRIES:
+                    raise ValueError(f"Zip archive exceeds maximum entry count ({MAX_ZIP_ENTRIES})")
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError(f"Symlink zip entry rejected: {member_name}")
+                # Reject absolute paths, drive/ADS colons across all parts, and parent-directory traversal
                 norm_parts = Path(member_name).parts
-                if Path(member_name).is_absolute() or ".." in norm_parts or (":" in norm_parts[0] if norm_parts else False):
+                if (
+                    Path(member_name).is_absolute()
+                    or ".." in norm_parts
+                    or any(":" in part for part in norm_parts)
+                ):
                     raise ValueError(f"Unsafe zip entry path rejected: {member_name}")
+                if info.file_size > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError(f"Zip entry exceeds max uncompressed size: {member_name}")
                 dest_path = (staging_root / member_name).resolve()
                 if dest_path != staging_root and staging_root not in dest_path.parents:
                     raise ValueError(f"Zip-Slip path traversal rejected: {member_name}")
@@ -341,7 +383,14 @@ def extract_zip_safely(
                 else:
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+                        while True:
+                            chunk = src.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            total_extracted_bytes += len(chunk)
+                            if total_extracted_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
+                                raise ValueError("Zip archive exceeds maximum total uncompressed size")
+                            dst.write(chunk)
 
         payload_root = _promote_single_root_dir(staging_dir, component_name)
         if component_name and not is_vendor_dir_valid(component_name, payload_root):
@@ -388,7 +437,7 @@ def ensure_extracted(name: str) -> str:
             _extracted_cache[name] = existing
             return existing
 
-        # Search for bundled or pre-staged archives (.zip first, then .7z)
+        # Search for bundled or pre-staged .zip archives
         for search_dir in get_vendor_search_dirs():
             zip_archive = Path(search_dir) / f"{name}.zip"
             if zip_archive.is_file():
@@ -396,25 +445,6 @@ def ensure_extracted(name: str) -> str:
                 if is_vendor_dir_valid(name, target):
                     _extracted_cache[name] = str(target)
                     return str(target)
-
-            seven_z_archive = Path(search_dir) / f"{name}.7z"
-            if seven_z_archive.is_file():
-                import py7zr
-                writable_base.mkdir(parents=True, exist_ok=True)
-                tmp_dir = writable_base / f".{name}_tmp_{os.getpid()}_{threading.get_ident()}"
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                try:
-                    with py7zr.SevenZipFile(seven_z_archive, mode="r") as z:
-                        z.extractall(path=tmp_dir)
-                    payload_root = _promote_single_root_dir(tmp_dir, name)
-                    if is_vendor_dir_valid(name, payload_root):
-                        if target.exists():
-                            shutil.rmtree(target, ignore_errors=True)
-                        os.replace(payload_root, target)
-                        _extracted_cache[name] = str(target)
-                        return str(target)
-                finally:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # Never cache a missing/invalid directory so later in-app downloads take effect immediately.
     return str(target)

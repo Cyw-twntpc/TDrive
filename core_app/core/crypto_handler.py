@@ -4,12 +4,15 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 from cryptography.exceptions import InvalidTag
 import functools
-import hashlib
 import base64
-import os
+import functools
+import hashlib
+import hmac
 import json
 import logging
+import os
 import secrets
+import threading
 import machineid
 import keyring
 
@@ -19,13 +22,51 @@ _KEYRING_SERVICE = 'TDrive'
 _KEYRING_KEY = 'crypto_pepper'
 _KEYRING_FALLBACK_HWID_KEY = 'crypto_fallback_hwid'
 _HASH_BUFFER_SIZE = 1024 * 1024  # 1 MB streaming hash buffer
+PBKDF2_ITERATIONS = 600_000
+
+_REAL_KEYRING_GET_PASSWORD = keyring.get_password
+_REAL_KEYRING_SET_PASSWORD = keyring.set_password
+_REAL_MACHINEID_ID = machineid.id
+_KEY_CACHE_LOCK = threading.Lock()
+_cached_pepper: bytes | None = None
+_cached_hwid: bytes | None = None
+
+
+def clear_key_caches() -> None:
+    """Reset process-level pepper/HWID and PBKDF2 caches (intended for tests or rotation)."""
+    global _cached_pepper, _cached_hwid
+    with _KEY_CACHE_LOCK:
+        _cached_pepper = None
+        _cached_hwid = None
+    _derive_pbkdf2_key.cache_clear()
+    generate_key_from_api_id.cache_clear()
+
+
+def _is_real_keyring() -> bool:
+    return (
+        keyring.get_password is _REAL_KEYRING_GET_PASSWORD
+        and keyring.set_password is _REAL_KEYRING_SET_PASSWORD
+    )
+
 
 def _get_pepper() -> bytes:
+    global _cached_pepper
+    use_cache = _is_real_keyring()
+    if use_cache:
+        with _KEY_CACHE_LOCK:
+            if _cached_pepper is not None:
+                return _cached_pepper
     pepper = keyring.get_password(_KEYRING_SERVICE, _KEYRING_KEY)
     if pepper is None:
         pepper = secrets.token_hex(32)
         keyring.set_password(_KEYRING_SERVICE, _KEYRING_KEY, pepper)
-    return pepper.encode('utf-8')
+    encoded = pepper.encode('utf-8')
+    if use_cache:
+        with _KEY_CACHE_LOCK:
+            if _cached_pepper is None:
+                _cached_pepper = encoded
+            return _cached_pepper
+    return encoded
 
 def _get_fallback_hwid() -> bytes:
     """Retrieves or persists a deterministic fallback HWID in OS keyring when machineid fails."""
@@ -37,12 +78,12 @@ def _get_fallback_hwid() -> bytes:
 
 @functools.lru_cache(maxsize=32)
 def _derive_pbkdf2_key(salt: bytes, machine_specific_pepper: bytes) -> bytes:
-    """Cache 500k-iteration PBKDF2-HMAC-SHA256 derivation by (salt, pepper+hwid)."""
+    """Cache OWASP-recommended PBKDF2-HMAC-SHA256 derivation by (salt, pepper+hwid)."""
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=500000,
+        iterations=PBKDF2_ITERATIONS,
         backend=default_backend()
     )
     return kdf.derive(machine_specific_pepper)
@@ -50,30 +91,44 @@ def _derive_pbkdf2_key(salt: bytes, machine_specific_pepper: bytes) -> bytes:
 
 def _get_encryption_key(api_id: str) -> bytes:
     """Generates a deterministic 32-byte key from api_id, pepper, and hardware ID."""
+    global _cached_hwid
     salt = hashlib.sha256(f"tdrive-salt-{api_id}".encode()).digest()
-    
-    try:
-        hwid = machineid.id().encode('utf-8')
-    except Exception as e:
-        logger.warning(f"Could not retrieve hardware ID, using persistent fallback. Error: {e}")
-        hwid = _get_fallback_hwid()
-    
+
+    use_hwid_cache = _is_real_keyring() and (machineid.id is _REAL_MACHINEID_ID)
+    hwid: bytes | None = None
+    if use_hwid_cache:
+        with _KEY_CACHE_LOCK:
+            hwid = _cached_hwid
+
+    if hwid is None:
+        try:
+            hwid = machineid.id().encode('utf-8')
+        except Exception as e:
+            logger.warning(f"Could not retrieve hardware ID, using persistent fallback. Error: {e}")
+            hwid = _get_fallback_hwid()
+        if use_hwid_cache:
+            with _KEY_CACHE_LOCK:
+                if _cached_hwid is None:
+                    _cached_hwid = hwid
+                else:
+                    hwid = _cached_hwid
+
     machine_specific_pepper = _get_pepper() + hwid
     return _derive_pbkdf2_key(salt, machine_specific_pepper)
 
 @functools.lru_cache(maxsize=32)
 def generate_key_from_api_id(api_id: str) -> bytes:
-    """Generates a deterministic 32-byte AES key using ONLY the api_id and a fixed salt."""
-    # Fixed salt for consistency across devices
-    salt = b'TDRIVE_FIXED_SALT_V1'
+    """Derive a deterministic 32-byte AES key with a domain-separated per-account salt."""
+    salt = hashlib.sha256(f"tdrive-cloud-db-v2:{api_id}".encode("utf-8")).digest()
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=100000,
+        iterations=PBKDF2_ITERATIONS,
         backend=default_backend()
     )
     return kdf.derive(str(api_id).encode('utf-8'))
+
 
 def encrypt_secure_data(data_dict: dict, api_id: str) -> str:
     """Encrypts data using AES-GCM; returns base64(iv + ciphertext + tag)."""
@@ -91,18 +146,29 @@ def encrypt_secure_data(data_dict: dict, api_id: str) -> str:
     return base64.b64encode(encrypted_payload).decode('utf-8')
 
 def decrypt_secure_data(encrypted_str: str, api_id: str) -> dict | None:
-    """Decrypts a base64 string back into a dictionary."""
-    key = _get_encryption_key(str(api_id))
+    """Decrypts a base64 credential payload, delegating legacy fallback to core_app.migrations."""
+    api_id_str = str(api_id)
+    key = _get_encryption_key(api_id_str)
     try:
         encrypted_payload = base64.b64decode(encrypted_str.encode('utf-8'))
+        if len(encrypted_payload) < 28:
+            raise ValueError("Encrypted credential payload too short.")
         iv = encrypted_payload[:12]
         tag = encrypted_payload[-16:]
         ciphertext = encrypted_payload[12:-16]
 
-        cipher = Cipher(algorithms.AES(key), modes.GCM(iv, tag), backend=default_backend())
-        decryptor = cipher.decryptor()
-        
-        plaintext = decryptor.update(ciphertext) + decryptor.finalize()
+        try:
+            cipher = Cipher(algorithms.AES(key), modes.GCM(iv, tag), backend=default_backend())
+            decryptor = cipher.decryptor()
+            plaintext = decryptor.update(ciphertext) + decryptor.finalize()
+        except InvalidTag:
+            from core_app.migrations import try_decrypt_legacy_secure_payload
+
+            migrated_plaintext = try_decrypt_legacy_secure_payload(iv, ciphertext, tag, api_id_str)
+            if migrated_plaintext is None:
+                raise
+            plaintext = migrated_plaintext
+
         return json.loads(plaintext.decode('utf-8'))
     except (InvalidTag, ValueError, TypeError, json.JSONDecodeError) as e:
         logger.warning(f"Failed to decrypt user credentials: {e}")
@@ -120,10 +186,12 @@ def hash_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 def generate_key(password: str, salt: str) -> bytes:
-    """Derive a 32-byte AES key from high-entropy inputs.
-    Input is a SHA256 hash (64 hex chars) which already has full entropy,
-    so a single SHA256 pass is sufficient — no need for PBKDF2 stretching."""
-    return hashlib.sha256((password + salt).encode()).digest()
+    """Derive a 32-byte domain-separated HMAC-SHA256 key avoiding concatenation ambiguity."""
+    return hmac.new(
+        salt.encode("utf-8"),
+        b"tdrive-file-key-v2:" + password.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
 
 def encrypt(plaintext: bytes, key: bytes) -> bytes:
     iv = os.urandom(12)
@@ -138,6 +206,8 @@ def encrypt(plaintext: bytes, key: bytes) -> bytes:
     return bytes(out)
 
 def decrypt(encrypted_data: bytes, key: bytes) -> bytes:
+    if not isinstance(encrypted_data, (bytes, bytearray, memoryview)) or len(encrypted_data) < 28:
+        raise ValueError("Decryption failed: Encrypted payload is shorter than minimum AES-GCM overhead (28 bytes).")
     try:
         mv = memoryview(encrypted_data)
         iv = bytes(mv[:12])

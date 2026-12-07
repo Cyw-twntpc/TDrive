@@ -3,9 +3,11 @@ import os
 import datetime
 import glob
 import json
+import threading
 
 LOG_DIR = './file/log'
-MAX_LOG_FILES = 5 
+MAX_LOG_FILES = 5
+
 
 class JSONFormatter(logging.Formatter):
     def format(self, record):
@@ -20,9 +22,12 @@ class JSONFormatter(logging.Formatter):
         elif record.exc_text:
             log_object["exception"] = record.exc_text
         return json.dumps(log_object, ensure_ascii=False)
+
+
 class OneTimeFilter(logging.Filter):
     def __init__(self):
         super().__init__()
+        self._lock = threading.Lock()
         self.seen_loggers = set()
 
     def filter(self, record):
@@ -30,11 +35,13 @@ class OneTimeFilter(logging.Filter):
         if record.name.startswith(('pypdf', 'PIL', 'mutagen')):
             if record.levelno >= logging.WARNING:
                 # Group by logger name (e.g. pypdf._reader) to allow 1 warning per module
-                if record.name not in self.seen_loggers:
-                    self.seen_loggers.add(record.name)
-                    return True
-                return False
+                with self._lock:
+                    if record.name not in self.seen_loggers:
+                        self.seen_loggers.add(record.name)
+                        return True
+                    return False
         return True
+
 
 def setup_logging():
     os.makedirs(LOG_DIR, exist_ok=True)
@@ -83,6 +90,11 @@ def setup_logging():
     logging.getLogger('geventwebsocket').setLevel(logging.ERROR)
     logging.getLogger('qasync').setLevel(logging.ERROR)
 
-    root_logger.addFilter(OneTimeFilter())
+    # Attach filter to handlers so records propagated from child loggers are filtered
+    one_time_filter = OneTimeFilter()
+    file_handler.addFilter(one_time_filter)
+    info_file_handler.addFilter(one_time_filter)
+    console_handler.addFilter(one_time_filter)
+    root_logger.addFilter(one_time_filter)
 
     root_logger.info("Logging initialized. Debug: %s | Info: %s", debug_filename, info_filename)

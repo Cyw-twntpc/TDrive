@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Dict, Tuple
+from urllib.parse import urlparse
 
 
 def load_app_version() -> str:
@@ -74,11 +75,37 @@ def get_app_version_tuple(version_str: str = APP_VERSION) -> Tuple[int, int, int
     return tuple(parts[:4])  # type: ignore[return-value]
 
 
+TRUSTED_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "raw.githubusercontent.com",
+})
+
+
+def is_trusted_download_url(url: str, *, allow_local: bool = False) -> bool:
+    """Validate that a download or checksum URL uses HTTPS on an allowlisted GitHub host."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if allow_local and not getattr(sys, "frozen", False):
+        if scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):
+            return True
+    if scheme != "https":
+        return False
+    return host in TRUSTED_DOWNLOAD_HOSTS
+
+
 def get_github_releases_api_url() -> str:
-    """Return the GitHub Releases API endpoint, allowing test/mirror override via env."""
+    """Return the GitHub Releases API endpoint, allowing non-frozen test/HTTPS mirror override via env."""
     override = os.environ.get("TDRIVE_UPDATE_API_URL", "").strip()
     if override:
-        return override
+        if not getattr(sys, "frozen", False) or override.lower().startswith("https://"):
+            return override
     return f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases?per_page=15"
 
 
@@ -91,7 +118,8 @@ def get_vendor_base_url() -> str:
     """Return the base download URL for runtime vendor archives."""
     override = os.environ.get("TDRIVE_VENDOR_BASE_URL", "").strip()
     if override:
-        return override.rstrip("/")
+        if not getattr(sys, "frozen", False) or override.lower().startswith("https://"):
+            return override.rstrip("/")
     return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{RUNTIME_ASSETS_TAG}"
 
 

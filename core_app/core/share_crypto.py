@@ -21,6 +21,7 @@ _SHARE_LINK_FIXED_KEY_STRING = "TDrive-Share-Link-Fixed-Secret-Key-v1-2026"
 _LINK_ENC_KEY = hashlib.sha256((_SHARE_LINK_FIXED_KEY_STRING + ":enc").encode("utf-8")).digest()
 _LINK_MAC_KEY = hashlib.sha256((_SHARE_LINK_FIXED_KEY_STRING + ":mac").encode("utf-8")).digest()
 _PACKAGE_KEY_LENGTH = 16
+MAX_SHARE_PACKAGE_BYTES = 32 * 1024 * 1024
 _LINK_NONCE_LENGTH = 4
 _LINK_TAG_LENGTH = 4
 _FLAG_INVITE_B64 = 0x80
@@ -144,7 +145,11 @@ def decrypt_share_package(encrypted_bytes: bytes, pkg_key: bytes) -> Dict[str, A
     if not isinstance(pkg_key, (bytes, bytearray)) or len(pkg_key) != _PACKAGE_KEY_LENGTH:
         raise ValueError("Invalid package decryption key.")
     compressed = crypto_handler.decrypt(bytes(encrypted_bytes), _derive_package_aes_key(bytes(pkg_key)))
-    raw_json = zlib.decompress(compressed).decode("utf-8")
+    decompressor = zlib.decompressobj()
+    decompressed = decompressor.decompress(compressed, MAX_SHARE_PACKAGE_BYTES)
+    if decompressor.unconsumed_tail or not decompressor.eof:
+        raise ValueError("Share package exceeds maximum allowed decompressed size.")
+    raw_json = decompressed.decode("utf-8")
     parsed = json.loads(raw_json)
     if not isinstance(parsed, dict):
         raise ValueError("Decrypted share package must be a JSON object.")

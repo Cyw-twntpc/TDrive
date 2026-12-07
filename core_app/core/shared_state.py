@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class SharedState:
-    def __init__(self):
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None):
         # --- Authentication & Client ---
         self.client: Optional[TelegramClient] = None
         self.clients_pool: list[TelegramClient] = []
@@ -32,10 +32,12 @@ class SharedState:
         self.phone: Optional[str] = None
         self.phone_code_hash: Optional[str] = None
 
-        try:
-            self.loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
-        except RuntimeError:
-            self.loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
+        self._loop: Optional[asyncio.AbstractEventLoop] = loop
+        if self._loop is None:
+            try:
+                self._loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._loop = None
         # Emitter for sending connection status updates to the UI.
         self.connection_emitter: Optional[Callable] = None
 
@@ -112,26 +114,60 @@ class SharedState:
 
 
     @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        """Lazily resolve or allocate the event loop so constructing SharedState stays leak-free."""
+        if self._loop is not None:
+            return self._loop
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = asyncio.new_event_loop()
+        return self._loop
+
+    @loop.setter
+    def loop(self, value: Optional[asyncio.AbstractEventLoop]) -> None:
+        self._loop = value
+
+    @property
     def _background_tasks(self) -> set[asyncio.Task]:
         return self.background_tasks
 
     def create_background_task(self, coro) -> Optional[asyncio.Task]:
         """Create a background task on self.loop safely from same or cross-thread callers."""
+        target_loop = self.loop
+        if target_loop.is_closed():
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            return None
+
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
 
-        if running_loop is not self.loop and self.loop.is_running():
+        if running_loop is not target_loop and target_loop.is_running():
             def _schedule():
-                task = self.loop.create_task(coro)
+                if target_loop.is_closed():
+                    if asyncio.iscoroutine(coro):
+                        coro.close()
+                    return
+                task = target_loop.create_task(coro)
                 self.background_tasks.add(task)
                 task.add_done_callback(self.background_tasks.discard)
 
-            self.loop.call_soon_threadsafe(_schedule)
+            try:
+                target_loop.call_soon_threadsafe(_schedule)
+            except RuntimeError:
+                if asyncio.iscoroutine(coro):
+                    coro.close()
             return None
 
-        task = self.loop.create_task(coro)
+        try:
+            task = target_loop.create_task(coro)
+        except RuntimeError:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            return None
         self.background_tasks.add(task)
         task.add_done_callback(self.background_tasks.discard)
         return task
