@@ -23,6 +23,7 @@ from core_app.core.app_info import (
     RUNTIME_ASSETS_TAG,
     get_github_releases_api_url,
     get_github_releases_page_url,
+    is_trusted_download_url,
 )
 from core_app.core.errors import ErrorCode
 from core_app.core.settings_manager import SettingsManager
@@ -125,6 +126,16 @@ class UpdateManager:
         api_url = get_github_releases_api_url()
         current_tuple = parse_semver(self.current_version) or (0, 0, 0)
 
+        allow_local_override = bool(os.environ.get("TDRIVE_UPDATE_API_URL", "").strip())
+        if not is_trusted_download_url(api_url, allow_local=allow_local_override):
+            logger.error("Rejected untrusted update API URL: %s", api_url)
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_CHECK_FAILED,
+                "error_message": "Untrusted update API URL rejected.",
+                "current_version": self.current_version,
+            }
+
         try:
             async with self._build_session() as session:
                 timeout = aiohttp.ClientTimeout(total=15)
@@ -211,7 +222,7 @@ class UpdateManager:
         if asset_name:
             candidate = self.updates_dir / os.path.basename(asset_name)
             if candidate.is_file() and (asset_size <= 0 or candidate.stat().st_size == asset_size):
-                if not verified_expected_sha and sha256_url:
+                if not verified_expected_sha and sha256_url and is_trusted_download_url(sha256_url, allow_local=allow_local_override):
                     try:
                         async with self._build_session() as session:
                             checksum_text = await fetch_text_with_timeout(session, sha256_url, timeout_seconds=10.0)
@@ -339,6 +350,22 @@ class UpdateManager:
                     progress_callback(dict(payload))
                 except Exception as exc:
                     logger.debug("Update progress callback error: %s", exc)
+
+        allow_local_override = bool(os.environ.get("TDRIVE_UPDATE_API_URL", "").strip())
+        if not is_trusted_download_url(url, allow_local=allow_local_override):
+            logger.error("Rejected untrusted update download URL: %s", url)
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_DOWNLOAD_FAILED,
+                "error_message": "Untrusted installer download URL rejected.",
+            }
+        if checksum_url and not is_trusted_download_url(checksum_url, allow_local=allow_local_override):
+            logger.error("Rejected untrusted update checksum URL: %s", checksum_url)
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_VERIFY_FAILED,
+                "error_message": "Untrusted checksum URL rejected.",
+            }
 
         try:
             async with self._build_session() as session:
@@ -541,7 +568,18 @@ class UpdateManager:
             }
 
         try:
-            ret = int(ctypes.windll.shell32.ShellExecuteW(None, "open", str(target), args, str(target.parent), 1))
+            shell32 = ctypes.windll.shell32
+            shell32.ShellExecuteW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_int,
+            ]
+            shell32.ShellExecuteW.restype = ctypes.c_void_p
+            raw_ret = shell32.ShellExecuteW(None, "open", str(target), args, str(target.parent), 1)
+            ret = int(raw_ret or 0)
             if ret <= 32:
                 cancelled = ret in (5, 1223)
                 logger.warning("ShellExecuteW failed launching installer %s with code %d", target, ret)

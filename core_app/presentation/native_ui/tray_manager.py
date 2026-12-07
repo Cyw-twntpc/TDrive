@@ -122,9 +122,20 @@ class SystemTrayManager(QObject):
             self._tray_icon.show()
 
     def hide(self) -> None:
-        """Hide the tray icon cleanly before application exit."""
+        """Hide the tray icon and close any open context menu before application exit."""
+        if self._menu is not None:
+            self._menu.close()
         if self._tray_icon is not None:
             self._tray_icon.hide()
+
+    def cleanup(self) -> None:
+        """Hide tray icon and schedule unparented context menu deletion on exit."""
+        self.hide()
+        if self._tray_icon is not None:
+            self._tray_icon.setContextMenu(None)
+        if self._menu is not None:
+            self._menu.deleteLater()
+            self._menu = None
 
     def set_state_provider(self, provider: Optional[Callable[[], Dict[str, Any]]]) -> None:
         """Attach or replace the runtime state callback queried whenever the tray menu opens."""

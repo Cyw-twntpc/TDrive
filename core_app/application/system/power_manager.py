@@ -2,8 +2,10 @@
 
 import ctypes
 import logging
+import queue
 import sys
 import threading
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +33,44 @@ def _set_thread_execution_state(flags: int) -> bool:
 
 
 class SleepInhibitor:
-    """Thread-safe state machine preventing OS system sleep only while enabled and active."""
+    """Thread-safe state machine preventing OS system sleep from a dedicated owner thread."""
 
     def __init__(self, enabled: bool = True):
         self._lock = threading.RLock()
         self._enabled = bool(enabled)
         self._inhibited = False
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+
+    def _ensure_owner_thread(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._owner_loop, name="SleepInhibitorOwner", daemon=True
+            )
+            self._thread.start()
+
+    def _owner_loop(self) -> None:
+        """Execute all SetThreadExecutionState calls on one dedicated OS thread."""
+        while True:
+            flags, result_box, done_evt = self._queue.get()
+            if flags is None:
+                done_evt.set()
+                break
+            try:
+                result_box.append(_set_thread_execution_state(flags))
+            except Exception:
+                result_box.append(False)
+            finally:
+                done_evt.set()
+
+    def _apply_execution_state(self, flags: int) -> bool:
+        """Dispatch SetThreadExecutionState synchronously through the dedicated owner thread."""
+        self._ensure_owner_thread()
+        result_box: list[bool] = []
+        done_evt = threading.Event()
+        self._queue.put((flags, result_box, done_evt))
+        done_evt.wait(timeout=2.0)
+        return bool(result_box and result_box[0])
 
     @property
     def enabled(self) -> bool:
@@ -58,7 +92,7 @@ class SleepInhibitor:
                 return self._inhibited
 
             flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if desired else ES_CONTINUOUS
-            if _set_thread_execution_state(flags):
+            if self._apply_execution_state(flags):
                 self._inhibited = desired
                 logger.debug("System sleep inhibition %s.", "enabled" if desired else "released")
             return self._inhibited
@@ -74,7 +108,7 @@ class SleepInhibitor:
         with self._lock:
             if not self._inhibited:
                 return False
-            if _set_thread_execution_state(ES_CONTINUOUS):
+            if self._apply_execution_state(ES_CONTINUOUS):
                 self._inhibited = False
                 logger.debug("System sleep inhibition released.")
             return self._inhibited

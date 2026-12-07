@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import json
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -457,7 +458,7 @@ class TDriveWebEngineView(QWebEngineView):
 class LocalMediaRequestInterceptor(QWebEngineUrlRequestInterceptor):
     """Restrict WebEngine requests to local static schemes and the active localhost media proxy."""
 
-    _ALLOWED_LOCAL_SCHEMES = frozenset({"file", "data", "blob", "qrc", "about", "devtools"})
+    _ALLOWED_LOCAL_SCHEMES = frozenset({"file", "data", "blob", "qrc", "about"})
     _ALLOWED_MEDIA_PATH_PREFIXES = ("/thumb/", "/preview/", "/stream/")
 
     def __init__(self, tdrive_service: TDriveService, parent=None):
@@ -468,6 +469,8 @@ class LocalMediaRequestInterceptor(QWebEngineUrlRequestInterceptor):
         """Return True only for local schemes or the local VideoStreamer HTTP proxy endpoints."""
         scheme = url.scheme().lower()
         if scheme in self._ALLOWED_LOCAL_SCHEMES:
+            return True
+        if scheme == "devtools" and not getattr(sys, "frozen", False):
             return True
 
         if scheme != "http" or url.host() != "127.0.0.1":
@@ -971,7 +974,8 @@ class MainWindow(QMainWindow):
 
     def handle_play_video(self, stream_url: str, file_name: str):
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
-        logger.info(f"Embedding video player for URL: {stream_url}")
+        redacted_url = re.sub(r"([?&]token=)[^&]+", r"\1[REDACTED]", str(stream_url))
+        logger.info(f"Embedding video player for URL: {redacted_url}")
 
         if self.player_widget:
             old_player = self.player_widget

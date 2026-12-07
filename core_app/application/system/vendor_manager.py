@@ -169,10 +169,12 @@ class VendorComponentManager:
         return {name: self.get_component_status(name) for name in VENDOR_COMPONENTS}
 
     async def _resolve_expected_sha256(self, session: aiohttp.ClientSession, name: str) -> str:
-        """Resolve expected SHA-256 from remote SHA256SUMS.txt or pinned app_info fallback."""
+        """Resolve expected SHA-256, strictly prioritizing build-pinned app_info digest over remote manifests."""
         spec = VENDOR_COMPONENTS.get(name, {})
         archive_name = spec.get("archive_name", f"{name}.zip")
         pinned = str(spec.get("sha256") or "").strip().lower()
+        if pinned:
+            return pinned
 
         if self._remote_checksums is None:
             url = get_vendor_checksums_url()
@@ -189,7 +191,7 @@ class VendorComponentManager:
 
         if self._remote_checksums and archive_name in self._remote_checksums:
             return self._remote_checksums[archive_name]
-        return pinned
+        return ""
 
     def _build_session(self) -> aiohttp.ClientSession:
         if self._session_factory is not None:
@@ -272,6 +274,31 @@ class VendorComponentManager:
         try:
             async with self._build_session() as session:
                 expected_sha256 = await self._resolve_expected_sha256(session, name)
+                if not expected_sha256:
+                    logger.error("Aborting component %s download: missing expected SHA-256 checksum (fail-closed).", name)
+                    clear_partial_download(part_path, meta_path)
+                    err_msg = "Missing expected SHA-256 checksum for component"
+                    self._emit_state(
+                        {
+                            "component": name,
+                            "status": "error",
+                            "progress": 0.0,
+                            "downloaded_bytes": 0,
+                            "total_bytes": approx_size,
+                            "speed_bps": 0,
+                            "resumable": False,
+                            "error_code": ErrorCode.COMPONENT_VERIFY_FAILED,
+                            "error_message": err_msg,
+                        },
+                        progress_callback,
+                    )
+                    return {
+                        "success": False,
+                        "component": name,
+                        "error_code": ErrorCode.COMPONENT_VERIFY_FAILED,
+                        "error_message": err_msg,
+                        "resumable": False,
+                    }
 
                 def _on_dl_progress(prog: Dict[str, Any]) -> None:
                     self._emit_state(

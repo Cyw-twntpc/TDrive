@@ -41,8 +41,11 @@ def reveal_in_explorer(path: str) -> bool:
         shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
 
         shell32.ILFree.argtypes = [ctypes.c_void_p]
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        ole32.CoInitializeEx.restype = ctypes.c_long
 
-        ole32.CoInitialize(None)
+        # COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE (0x6)
+        hr = ole32.CoInitializeEx(None, 0x6)
         try:
             pidl = shell32.ILCreateFromPathW(abs_path)
             if pidl:
@@ -53,7 +56,8 @@ def reveal_in_explorer(path: str) -> bool:
                     logger.debug("Native reveal successful.")
                     return True
         finally:
-            ole32.CoUninitialize()
+            if hr in (0, 1):
+                ole32.CoUninitialize()
             
     except Exception as e:
         logger.warning(f"Native API reveal failed: {e}. Falling back to CLI.", exc_info=True)

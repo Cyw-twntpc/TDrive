@@ -97,15 +97,40 @@ async def fetch_text_with_timeout(
     url: str,
     headers: Optional[Dict[str, str]] = None,
     timeout_seconds: float = 10.0,
+    max_bytes: int = 256 * 1024,
 ) -> Optional[str]:
-    """Fetch a small UTF-8 text resource (such as SHA256SUMS.txt), returning None on failure."""
+    """Fetch a bounded UTF-8 text resource (such as SHA256SUMS.txt), rejecting oversized or downgraded redirects."""
     try:
         req_timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         async with session.get(url, headers=headers, timeout=req_timeout, allow_redirects=True) as resp:
+            if url.lower().startswith("https://"):
+                final_url = str(getattr(resp, "url", "") or "")
+                if final_url.lower().startswith("http://"):
+                    logger.warning("Rejected insecure HTTPS->HTTP downgrade redirect for %s -> %s", url, final_url)
+                    return None
             if resp.status != 200:
                 logger.debug("Checksum fetch from %s returned HTTP %s", url, resp.status)
                 return None
-            return await resp.text(encoding="utf-8", errors="replace")
+            content_len_raw = getattr(resp, "headers", {}).get("Content-Length") if hasattr(resp, "headers") else None
+            if content_len_raw is not None:
+                try:
+                    if int(content_len_raw) > max_bytes:
+                        logger.warning("Text resource %s exceeds max_bytes (%d)", url, max_bytes)
+                        return None
+                except ValueError:
+                    pass
+            content_stream = getattr(resp, "content", None)
+            if content_stream is not None and callable(getattr(content_stream, "read", None)):
+                raw = await content_stream.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    logger.warning("Text resource %s exceeded %d byte cap", url, max_bytes)
+                    return None
+                return raw.decode("utf-8", errors="replace")
+            text = await resp.text(encoding="utf-8", errors="replace")
+            if len(text.encode("utf-8", errors="replace")) > max_bytes:
+                logger.warning("Text resource %s exceeded %d byte cap", url, max_bytes)
+                return None
+            return text
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -166,6 +191,10 @@ async def download_with_resume(
         try:
             timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=60)
             async with session.get(url, headers=req_headers, timeout=timeout, allow_redirects=True) as resp:
+                if url.lower().startswith("https://"):
+                    final_url = str(getattr(resp, "url", "") or "")
+                    if final_url.lower().startswith("http://"):
+                        raise ValueError(f"Rejected insecure HTTPS->HTTP redirect to {final_url}")
                 status = resp.status
 
                 if status == 416:

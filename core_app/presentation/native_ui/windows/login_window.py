@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QUrl, Qt, QPoint, Signal
@@ -8,7 +9,7 @@ from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWidgets import QApplication, QMainWindow
 from PySide6.QtGui import QIcon, QCloseEvent, QGuiApplication, QColor, QDesktopServices
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWebEngineCore import QWebEnginePage
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineUrlRequestInterceptor
 
 from core_app.core.settings_manager import get_localized_text
 from core_app.core.utils import get_resource_path
@@ -17,10 +18,31 @@ from core_app.presentation.web_bridge.api_bridge import Bridge
 
 logger = logging.getLogger(__name__)
 
+class LoginRequestInterceptor(QWebEngineUrlRequestInterceptor):
+    """Restrict LoginWindow requests strictly to local bundled assets."""
+
+    _ALLOWED_SCHEMES = frozenset({"file", "data", "blob", "qrc", "about"})
+
+    def is_url_allowed(self, url: QUrl) -> bool:
+        scheme = url.scheme().lower()
+        if scheme in self._ALLOWED_SCHEMES:
+            return True
+        if scheme == "devtools" and not getattr(sys, "frozen", False):
+            return True
+        return False
+
+    def interceptRequest(self, info) -> None:
+        if not self.is_url_allowed(info.requestUrl()):
+            info.block(True)
+
+
 class ExternalLinkPage(QWebEnginePage):
     def acceptNavigationRequest(self, url, _type, isMainFrame):
         if _type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
-            QDesktopServices.openUrl(url)
+            if url.scheme().lower() == "https":
+                QDesktopServices.openUrl(url)
+            else:
+                logger.warning("Blocked non-HTTPS external navigation in LoginWindow: %s", url.scheme())
             return False
         return super().acceptNavigationRequest(url, _type, isMainFrame)
 
@@ -48,8 +70,8 @@ class LoginWindow(QMainWindow):
         screen_geometry = screen.availableGeometry()
         window_width = 440
         window_height = 700
-        x = (screen_geometry.width() - window_width) // 2
-        y = (screen_geometry.height() - window_height) // 2
+        x = screen_geometry.x() + (screen_geometry.width() - window_width) // 2
+        y = screen_geometry.y() + (screen_geometry.height() - window_height) // 2
         self.setGeometry(x, y, window_width, window_height)
         self.setFixedSize(window_width, window_height)
 
@@ -70,6 +92,8 @@ class LoginWindow(QMainWindow):
 
         self.web_view = QWebEngineView()
         self.web_view.setPage(ExternalLinkPage(self.web_view))
+        self._request_interceptor = LoginRequestInterceptor(self.web_view.page())
+        self.web_view.page().setUrlRequestInterceptor(self._request_interceptor)
         self.web_view.page().profile().clearHttpCache()
         self.web_view.page().setWebChannel(self.channel)
         self.web_view.page().setBackgroundColor(QColor(0, 0, 0, 0))

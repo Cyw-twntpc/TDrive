@@ -366,8 +366,6 @@ def main():
 
     initial_share_link = extract_share_link_from_argv(sys.argv)
     autostart_launch = is_autostart_launch(sys.argv)
-    if SingleInstanceBridge.try_forward_to_existing(initial_share_link or ""):
-        return
 
     single_instance = SingleInstanceBridge()
     if not single_instance.acquire_instance_lock():
@@ -423,7 +421,10 @@ def main():
             loop.run_forever()
         finally:
             try:
-                tray_manager.hide()
+                if hasattr(tray_manager, "cleanup"):
+                    tray_manager.cleanup()
+                else:
+                    tray_manager.hide()
                 clipboard_monitor.close()
                 service = getattr(controller, "tdrive_service", None)
                 has_pending = any(not task.done() for task in asyncio.all_tasks(loop))

@@ -1,6 +1,8 @@
 """System-wide TDrive share link capture: HKCU protocol registration, single-instance IPC, and clipboard monitor."""
 
 import ctypes
+import getpass
+import hashlib
 import json
 import logging
 import os
@@ -20,8 +22,15 @@ from core_app.core.utils import get_resource_path
 
 logger = logging.getLogger(__name__)
 
+def _build_default_server_name() -> str:
+    """Scope the single-instance pipe/socket name to the current OS user to block local pipe squatting."""
+    username = (os.environ.get("USERNAME") or getpass.getuser() or "default").lower()
+    user_digest = hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
+    return f"TDrive_SingleInstance_v1_{user_digest}"
+
+
 SHARE_LINK_PATTERN = re.compile(r"tdrive://s/([A-Za-z0-9_-]{20,256})", re.IGNORECASE)
-SERVER_NAME = "TDrive_SingleInstance_v1"
+SERVER_NAME = _build_default_server_name()
 MUTEX_NAME = "Local\\TDrive_SingleInstance_Mutex_v1"
 _ERROR_ALREADY_EXISTS = 183
 _MAX_IPC_PAYLOAD_BYTES = 16384
@@ -235,6 +244,7 @@ class SingleInstanceBridge(QObject):
             QLocalServer.removeServer(self._server_name)
 
         server = QLocalServer(self)
+        server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         server.newConnection.connect(self._on_new_connection)
         if not server.listen(self._server_name):
             logger.warning("Failed to listen on single-instance server '%s': %s", self._server_name, server.errorString())
