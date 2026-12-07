@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core_app.core.app_info import APP_VERSION, VENDOR_COMPONENTS
+from core_app.core.app_info import APP_VERSION, VENDOR_COMPONENTS, get_vendor_download_url
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -121,10 +122,38 @@ def generate_vendor_checksums(out_dir: Path) -> Path | None:
     return sums_path
 
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def get_inno_vendor_defines() -> list[str]:
+    """Build validated /D flags so Inno Setup inherits vendor URLs and hashes from app_info."""
+    mapping = (
+        ("vlc", "VlcUrl", "VlcSha256"),
+        ("LibreOffice", "LibreOfficeUrl", "LibreOfficeSha256"),
+    )
+    defines: list[str] = []
+    for comp_id, url_key, sha_key in mapping:
+        spec = VENDOR_COMPONENTS.get(comp_id)
+        if not spec:
+            raise ValueError(f"Missing vendor component spec in app_info: {comp_id}")
+        sha = str(spec.get("sha256") or "").strip().lower()
+        if not _SHA256_RE.fullmatch(sha):
+            raise ValueError(f"Invalid SHA-256 checksum for vendor component {comp_id}: {sha!r}")
+        url = get_vendor_download_url(comp_id)
+        defines.append(f"/D{url_key}={url}")
+        defines.append(f"/D{sha_key}={sha}")
+    return defines
+
+
 def run_inno_setup(iscc_path: Path) -> Path:
     """Compile installer/TDrive.iss with ISCC.exe and write SHA256SUMS.txt for the installer."""
     iss_file = ROOT_DIR / "installer" / "TDrive.iss"
-    cmd = [str(iscc_path), f"/DMyAppVersion={APP_VERSION}", str(iss_file)]
+    cmd = [
+        str(iscc_path),
+        f"/DMyAppVersion={APP_VERSION}",
+        *get_inno_vendor_defines(),
+        str(iss_file),
+    ]
     print(f"[build] Compiling installer: {' '.join(cmd)}")
     subprocess.run(cmd, cwd=ROOT_DIR, check=True)
 

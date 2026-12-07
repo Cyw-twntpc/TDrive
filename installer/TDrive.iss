@@ -16,10 +16,18 @@
 #define MyAppExeName "TDrive.exe"
 #define MyAppId "{{8F6E4A2B-9C1D-4E7A-B3F5-2D8C1E9A4B60}}"
 
-#define VlcUrl "https://github.com/Cyw-twntpc/TDrive/releases/download/runtime-assets/vlc.zip"
-#define VlcSha256 "8cd6d4818fa2a50cffe1dfacaaac2463c415ca9f94a8f03ebfa722b8c769df92"
-#define LibreOfficeUrl "https://github.com/Cyw-twntpc/TDrive/releases/download/runtime-assets/LibreOffice.zip"
-#define LibreOfficeSha256 "8a1e991f37e28847ac2b80cb022256a531b99fba08be1da9ed2caac74e929817"
+#ifndef VlcUrl
+  #define VlcUrl "https://github.com/Cyw-twntpc/TDrive/releases/download/runtime-assets/vlc.zip"
+#endif
+#ifndef VlcSha256
+  #define VlcSha256 "8cd6d4818fa2a50cffe1dfacaaac2463c415ca9f94a8f03ebfa722b8c769df92"
+#endif
+#ifndef LibreOfficeUrl
+  #define LibreOfficeUrl "https://github.com/Cyw-twntpc/TDrive/releases/download/runtime-assets/LibreOffice.zip"
+#endif
+#ifndef LibreOfficeSha256
+  #define LibreOfficeSha256 "8a1e991f37e28847ac2b80cb022256a531b99fba08be1da9ed2caac74e929817"
+#endif
 
 [Setup]
 AppId={#MyAppId}
@@ -246,6 +254,8 @@ var
   BackupDir: String;
   ResultCode: Integer;
   PsCmd: String;
+  QuotedZipPath: String;
+  QuotedStageDir: String;
 begin
   Result := False;
   ZipPath := ExpandConstant('{tmp}\' + ArchiveName);
@@ -271,12 +281,14 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode
   ) or (ResultCode <> 0) or (not FileExists(StageDir + '\' + MarkerRelPath)) then
   begin
-    { Fallback to PowerShell Expand-Archive }
+    { Fallback to PowerShell Expand-Archive with single-quote escaping }
     if DirExists(StageDir) then
       DelTree(StageDir, True, True, True);
     ForceDirectories(StageDir);
-    PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath ''' +
-             ZipPath + ''' -DestinationPath ''' + StageDir + ''' -Force"';
+    QuotedZipPath := StringChange(ZipPath, '''', '''''');
+    QuotedStageDir := StringChange(StageDir, '''', '''''');
+    PsCmd := '-NoLogo -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath ''' +
+             QuotedZipPath + ''' -DestinationPath ''' + QuotedStageDir + ''' -Force"';
     Exec(
       ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode
