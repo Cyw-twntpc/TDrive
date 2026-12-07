@@ -38,11 +38,33 @@ MAX_CONCURRENCY = 10
 
 
 class PrioritySemaphore(asyncio.Semaphore):
-    """Asyncio semaphore allowing waiting TDrive tasks to be reordered dynamically."""
+    """Asyncio semaphore allowing waiting TDrive tasks to be reordered and resized dynamically."""
+
+    def __init__(self, value: int = 1):
+        super().__init__(value)
+        self._limit = max(1, int(value))
+        self._in_use = 0
+        self._value = self._limit
+
+    def locked(self):
+        return self._in_use >= self._limit or (
+            self._waiters is not None and any(not w.cancelled() for w in self._waiters)
+        )
+
+    def _wake_up_next(self):
+        if not self._waiters:
+            return
+        while self._waiters and self._in_use < self._limit:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                self._in_use += 1
+                self._value = max(0, self._limit - self._in_use)
+                fut.set_result(True)
 
     async def acquire(self):
         if not self.locked():
-            self._value -= 1
+            self._in_use += 1
+            self._value = max(0, self._limit - self._in_use)
             return True
 
         if self._waiters is None:
@@ -53,20 +75,32 @@ class PrioritySemaphore(asyncio.Semaphore):
         self._waiters.append(fut)
 
         try:
-            try:
-                await fut
-            finally:
-                if self._waiters and fut in self._waiters:
-                    self._waiters.remove(fut)
+            await fut
         except asyncio.CancelledError:
-            if not fut.cancelled():
-                self._value += 1
+            if self._waiters and fut in self._waiters:
+                self._waiters.remove(fut)
+            elif not fut.cancelled() and fut.done():
+                self._in_use = max(0, self._in_use - 1)
+                self._value = max(0, self._limit - self._in_use)
                 self._wake_up_next()
             raise
+        finally:
+            if self._waiters and fut in self._waiters:
+                self._waiters.remove(fut)
 
-        if self._value > 0:
-            self._wake_up_next()
+        self._wake_up_next()
         return True
+
+    def release(self):
+        self._in_use = max(0, self._in_use - 1)
+        self._value = max(0, self._limit - self._in_use)
+        self._wake_up_next()
+
+    def set_limit(self, new_limit: int) -> None:
+        """Dynamically adjust the maximum concurrent permits without background drain tasks."""
+        self._limit = max(1, int(new_limit))
+        self._value = max(0, self._limit - self._in_use)
+        self._wake_up_next()
 
     def reorder_waiters(self, ordered_task_ids: list[str]) -> int:
         """Reorder pending waiter futures to prioritize the supplied task IDs."""
@@ -154,10 +188,10 @@ class TransferService:
                 logger.debug(f"Failed to cancel refresh timer task: {e}")
             self._refresh_timer_task = None
 
-        # Cancel all active tasks tracked in SharedState
+        # Pause active transfers rather than cancelling them so resume state and traffic stats are preserved.
         active_ids = list(self._active_sub_tasks.keys())
         for task_id in active_ids:
-            self.cancel_transfer(task_id)
+            self.pause_transfer(task_id, sync_sub_tasks=True)
             
         if self.shared_state:
             try:
@@ -249,20 +283,19 @@ class TransferService:
 
     def _trigger_folder_refresh(self, folder_ids: List[int]):
         """
-        Throttled trigger for folder list refresh. 
-        Ensures signal is sent at most once per second.
+        Throttled trigger for folder list refresh.
+        Ensures signal is sent at most once per second and is safe across threads.
         """
         if not self._refresh_callback or not folder_ids:
             return
 
         valid_ids = [fid for fid in folder_ids if fid]
-        if not valid_ids: return
-        
+        if not valid_ids:
+            return
+
         self._pending_refresh_folders.update(valid_ids)
-        
-        loop = self.shared_state.loop
-        now = time.time()
-        
+        loop = getattr(self.shared_state, "loop", None)
+
         def _emit():
             if self._refresh_callback and self._pending_refresh_folders:
                 ids = list(self._pending_refresh_folders)
@@ -271,15 +304,52 @@ class TransferService:
                 self._last_refresh_time = time.time()
             self._refresh_timer_task = None
 
-        if self._refresh_timer_task:
-            return
+        def _schedule_on_loop():
+            if self._refresh_timer_task:
+                return
+            elapsed = time.time() - self._last_refresh_time
+            if elapsed >= 1.0 or loop is None:
+                _emit()
+            else:
+                delay = 1.0 - elapsed
+                self._refresh_timer_task = loop.call_later(delay, _emit)
 
-        elapsed = now - self._last_refresh_time
-        if elapsed >= 1.0:
-            _emit()
+        if loop and loop.is_running():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                _schedule_on_loop()
+            else:
+                loop.call_soon_threadsafe(_schedule_on_loop)
         else:
-            delay = 1.0 - elapsed
-            self._refresh_timer_task = loop.call_later(delay, _emit)
+            _schedule_on_loop()
+
+    def cancel_sibling_sub_tasks(self, main_task_id: str, exclude_sub_id: Optional[str] = None) -> int:
+        """Cancel active sibling sub-tasks belonging to the same folder transfer."""
+        loop = getattr(self.shared_state, "loop", None)
+        loop_running = bool(loop and loop.is_running())
+        cancelled_count = 0
+        sub_ids = list(self._active_sub_tasks.get(main_task_id, set()))
+        for sub_id in sub_ids:
+            if sub_id == exclude_sub_id or sub_id == main_task_id:
+                continue
+            sub_task = self.shared_state.active_tasks.get(sub_id)
+            if sub_task and not sub_task.done():
+                if loop_running:
+                    try:
+                        running_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        running_loop = None
+                    if running_loop is loop:
+                        sub_task.cancel()
+                    else:
+                        loop.call_soon_threadsafe(sub_task.cancel)
+                else:
+                    sub_task.cancel()
+                cancelled_count += 1
+        return cancelled_count
 
     def set_file_status_callback(self, callback: Callable):
         self.watcher._callback = callback
@@ -360,16 +430,19 @@ class TransferService:
         except Exception as e:
             logger.error(f"Error during cleanup for task {task_info.get('task_id')}: {e}", exc_info=True)
 
-    def pause_transfer(self, task_id: str):
-        try:
-            self.controller.mark_paused(task_id)
-        except Exception as e:
-            logger.debug(f"Failed to mark task {task_id} paused in DB: {e}")
+    def pause_transfer(self, task_id: str, sync_sub_tasks: bool = False):
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None:
+            try:
+                ctrl.mark_paused(task_id)
+            except Exception as e:
+                logger.debug(f"Failed to mark task {task_id} paused in DB: {e}")
 
         loop = getattr(self.shared_state, "loop", None)
         loop_running = bool(loop and loop.is_running())
 
-        task = self.shared_state.active_tasks.get(task_id)
+        active_tasks = getattr(self.shared_state, "active_tasks", None) or {}
+        task = active_tasks.get(task_id)
         if task and not task.done():
             if loop_running:
                 loop.call_soon_threadsafe(task.cancel)
@@ -378,7 +451,7 @@ class TransferService:
 
         sub_tasks = self._active_sub_tasks.get(task_id, set()).copy()
         for sub_id in sub_tasks:
-            sub_task = self.shared_state.active_tasks.get(sub_id)
+            sub_task = active_tasks.get(sub_id)
             if sub_task and not sub_task.done():
                 if loop_running:
                     loop.call_soon_threadsafe(sub_task.cancel)
@@ -387,17 +460,25 @@ class TransferService:
 
         if task_id in self._active_sub_tasks:
             self._active_sub_tasks[task_id].clear()
-        self.sync_sleep_inhibition()
-        # Background task for pausing sub-tasks, protected against GC and unstarted coroutine warnings
-        coro = self.controller.pause_all_sub_tasks(task_id)
-        if loop_running:
-            self.shared_state.create_background_task(coro)
-        else:
-            try:
-                coro.close()
-            except Exception as e:
-                logger.debug(f"Failed to close unscheduled pause_all_sub_tasks coroutine: {e}")
-            self.controller.queue_repo.pause_active_sub_tasks(task_id)
+        if hasattr(self, "sync_sleep_inhibition"):
+            self.sync_sleep_inhibition()
+
+        if ctrl is not None:
+            if sync_sub_tasks or not loop_running:
+                try:
+                    ctrl.queue_repo.pause_active_sub_tasks(task_id)
+                except Exception as e:
+                    logger.debug(f"Failed to pause active sub-tasks for {task_id}: {e}")
+            else:
+                coro = ctrl.pause_all_sub_tasks(task_id)
+                if loop_running:
+                    self.shared_state.create_background_task(coro)
+                else:
+                    try:
+                        coro.close()
+                    except Exception as e:
+                        logger.debug(f"Failed to close unscheduled pause_all_sub_tasks coroutine: {e}")
+                    ctrl.queue_repo.pause_active_sub_tasks(task_id)
 
         logger.debug(f"Task {task_id} marked as paused (Sub-tasks cancelled: {len(sub_tasks)}).")
 
@@ -501,10 +582,18 @@ class TransferService:
             tasks_to_run = self._build_resume_coroutines(client, task_id, task_info, progress_callback)
             results = await asyncio.gather(*tasks_to_run, return_exceptions=True)
 
-            for res in results:
-                if isinstance(res, asyncio.CancelledError):
+            cancelled_errors = [res for res in results if isinstance(res, asyncio.CancelledError)]
+            if cancelled_errors:
+                status_fn = getattr(type(self.controller), "get_main_task_status_async", None)
+                if callable(status_fn):
+                    latest_status = await self.controller.get_main_task_status_async(task_id)
+                else:
+                    latest_info = await self.controller.get_task_async(task_id)
+                    latest_status = latest_info.get("status") if latest_info else None
+                if latest_status != "failed":
                     logger.debug(f"Resume task {task_id} caught cancellation signal in child tasks.")
-                    raise res
+                    raise cancelled_errors[0]
+                return
 
             failed_exceptions = [res for res in results if isinstance(res, Exception)]
             if failed_exceptions:
@@ -668,20 +757,9 @@ class TransferService:
     def set_concurrency_limit(self, limit: int):
         """Dynamically update concurrency limit without dropping waiting tasks."""
         limit = _clamp_concurrency_limit(limit, default=MIN_CONCURRENCY)
-        diff = limit - self.concurrency_limit
         self.concurrency_limit = limit
-        
-        if diff > 0:
-            for _ in range(diff):
-                self._semaphore.release()
-        elif diff < 0:
-            # Drain excess quota asynchronously so we don't block
-            async def drain():
-                for _ in range(abs(diff)):
-                    await self._semaphore.acquire()
-            # Background task to drain the buffer without blocking the caller
-            self.shared_state.create_background_task(drain())
-            
+        if hasattr(self._semaphore, "set_limit"):
+            self._semaphore.set_limit(limit)
         logger.debug(f"Concurrency limit updated to {self.concurrency_limit}")
 
     def reorder_queued_tasks(self, ordered_task_ids: list[str]) -> Dict[str, Any]:

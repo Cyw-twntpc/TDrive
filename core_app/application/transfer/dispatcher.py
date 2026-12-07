@@ -353,12 +353,15 @@ class TransferDispatcher:
 
         async def producer():
             generator = fp.stream_split_and_encrypt(file_path, key, completed_parts)
+            pending_gen_fut = None
             try:
                 while True:
                     await chunk_buf_sem.acquire()
                     enqueued = False
                     try:
-                        result = await loop.run_in_executor(None, next, generator, None)
+                        pending_gen_fut = loop.run_in_executor(None, next, generator, None)
+                        result = await asyncio.shield(pending_gen_fut)
+                        pending_gen_fut = None
                         if result is None:
                             chunk_buf_sem.release()
                             break
@@ -381,6 +384,11 @@ class TransferDispatcher:
                 for _ in range(max_workers):
                     await queue.put(None)
             finally:
+                if pending_gen_fut is not None and not pending_gen_fut.done():
+                    try:
+                        await asyncio.wait({pending_gen_fut})
+                    except BaseException:
+                        pass
                 generator.close()
 
         async def worker():
@@ -418,17 +426,22 @@ class TransferDispatcher:
             await asyncio.gather(prod_task, *worker_tasks)
         except asyncio.CancelledError:
             logger.info("Upload dispatch cancelled.")
-            prod_task.cancel()
-            for w in worker_tasks:
-                w.cancel()
+            # asyncio.gather already propagates cancel() to child tasks; await them without double-cancelling cleanup.
+            await asyncio.gather(prod_task, *worker_tasks, return_exceptions=True)
             raise
         except Exception as e:
             logger.error("Upload dispatch failed: %s", e)
-            prod_task.cancel()
-            for w in worker_tasks:
-                w.cancel()
+            for task in (prod_task, *worker_tasks):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(prod_task, *worker_tasks, return_exceptions=True)
             raise
         finally:
+            pending_tasks = [t for t in (prod_task, *worker_tasks) if not t.done()]
+            if pending_tasks:
+                for task in pending_tasks:
+                    task.cancel()
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             while not queue.empty():
                 leftover = queue.get_nowait()
                 if leftover is not None:
@@ -567,13 +580,12 @@ class TransferDispatcher:
                 g_idx, raw_msg_id = utils.decode_global_msg_id(msg_id)
                 target_group_id = shared_state.get_telegram_group_id(g_idx)
 
-                if not msg_map.get((target_group_id, raw_msg_id)):
-                    logger.warning(f"Download: chunk {part_num} message {raw_msg_id} not found in msg_map, skipping")
-                    queue.task_done()
-                    continue
-
                 active_chunk_progress[part_num] = 0
                 try:
+                    if not msg_map.get((target_group_id, raw_msg_id)):
+                        raise ValueError(
+                            f"Download chunk {part_num} message {raw_msg_id} not found in msg_map"
+                        )
                     async with download_buf_sem:
                         await TransferDispatcher._download_chunk_with_failover(
                             shared_state, loop, key, part_path, target_group_id, raw_msg_id,

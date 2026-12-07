@@ -4,22 +4,25 @@ const TransferManager = {
     ApiService: null,
     UIManager: null,
     refreshCallback: null,
-    _validityCheckInterval: null,
     _isRefreshing: false,
     _pendingRefresh: false,
+    _initialized: false,
 
     initialize(AppState, ApiService, UIManager, refreshCallback) {
         TransferManager.AppState = AppState;
         TransferManager.ApiService = ApiService;
         TransferManager.UIManager = UIManager;
         TransferManager.refreshCallback = refreshCallback;
-        TransferManager.setupEventListeners();
-        
-        if (window.tdrive_bridge && window.tdrive_bridge.transfer_progress_updated) {
-            window.tdrive_bridge.transfer_progress_updated.connect(TransferModel.updateTask.bind(TransferModel));
-        }
-        if (window.tdrive_bridge && window.tdrive_bridge.file_status_changed) {
-            window.tdrive_bridge.file_status_changed.connect(TransferModel.updateFileExistence.bind(TransferModel));
+
+        if (!TransferManager._initialized) {
+            TransferManager.setupEventListeners();
+            if (window.tdrive_bridge && window.tdrive_bridge.transfer_progress_updated) {
+                window.tdrive_bridge.transfer_progress_updated.connect(TransferModel.updateTask.bind(TransferModel));
+            }
+            if (window.tdrive_bridge && window.tdrive_bridge.file_status_changed) {
+                window.tdrive_bridge.file_status_changed.connect(TransferModel.updateFileExistence.bind(TransferModel));
+            }
+            TransferManager._initialized = true;
         }
 
         if (TransferManager.ApiService.getInitialStats) {
@@ -63,6 +66,26 @@ const TransferManager = {
     startUpdater() {
         if (!TransferManager.updateInterval) {
             TransferManager.updateInterval = setInterval(() => TransferManager.tick(), 200);
+        }
+    },
+
+    reset() {
+        if (TransferManager.updateInterval) {
+            clearInterval(TransferManager.updateInterval);
+            TransferManager.updateInterval = null;
+        }
+        TransferManager._isRefreshing = false;
+        TransferManager._pendingRefresh = false;
+        if (typeof TransferModel !== 'undefined' && typeof TransferModel.reset === 'function') {
+            TransferModel.reset();
+        }
+        if (typeof TransferView !== 'undefined') {
+            TransferView._showCompletedState = false;
+            TransferView._completedListDirty = true;
+            TransferView._lastSectionSigs = {};
+            if (typeof TransferView.setPanelToReadyState === 'function') {
+                TransferView.setPanelToReadyState();
+            }
         }
     },
 

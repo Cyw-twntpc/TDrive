@@ -5,7 +5,7 @@ import time
 import asyncio
 import inspect
 import logging
-from typing import List, Dict, Any, Callable
+from typing import List, Dict, Any, Callable, Optional
 
 from core_app.application.transfer.strategies.base_strategy import TransferStrategy
 from core_app.core import utils
@@ -31,67 +31,99 @@ class DownloadStrategy(TransferStrategy):
         loop = asyncio.get_running_loop()
         tasks_to_run = []
         single_file_entries = []
+        reserved_paths: set[str] = set()
         for item in items:
             if item['type'] == 'folder':
                 tasks_to_run.append(
-                    self._download_folder(client, item['task_id'], item, destination_dir, progress_callback)
+                    self._download_folder(
+                        client, item['task_id'], item, destination_dir, progress_callback, reserved_paths=reserved_paths
+                    )
                 )
             else:
                 task_id = item['task_id']
                 db_id = item['db_id']
-                file_details_basic = await loop.run_in_executor(None, self.context.file_repo.get_file_details, db_id)
+                try:
+                    file_details_basic = await loop.run_in_executor(None, self.context.file_repo.get_file_details, db_id)
+                except Exception as exc:
+                    logger.error(f"Download failed fetching file details for db_id={db_id}: {exc}")
+                    file_details_basic = None
                 if not file_details_basic:
-                    progress_callback(task_id, item['name'], 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+                    progress_callback(task_id, item.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
                     continue
                 single_file_entries.append((item, file_details_basic))
 
         chunks_by_fid = {}
         mm = self.context.metadata_manager
         if len(single_file_entries) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
-            chunks_by_fid = await mm.get_files_chunks_batch(
-                client,
-                self.context.shared_state.api_id,
-                [basic['file_id'] for _, basic in single_file_entries],
-            )
+            try:
+                chunks_by_fid = await mm.get_files_chunks_batch(
+                    client,
+                    self.context.shared_state.api_id,
+                    [basic['file_id'] for _, basic in single_file_entries],
+                )
+            except Exception as batch_err:
+                logger.warning(f"Batch chunk lookup failed; falling back to per-file lookup: {batch_err}")
+                chunks_by_fid = {}
 
         for item, file_details_basic in single_file_entries:
             task_id = item['task_id']
             db_id = item['db_id']
             file_id = file_details_basic['file_id']
-            if file_id in chunks_by_fid:
-                chunks = chunks_by_fid[file_id]
-            else:
-                chunks = await mm.get_file_chunks(client, self.context.shared_state.api_id, file_id)
+            try:
+                if file_id in chunks_by_fid:
+                    chunks = chunks_by_fid[file_id]
+                else:
+                    chunks = await mm.get_file_chunks(client, self.context.shared_state.api_id, file_id)
 
-            file_details = {
-                "name": file_details_basic['name'],
-                "size": file_details_basic['size'],
-                "hash": file_details_basic['hash'],
-                "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
-            }
+                file_details = {
+                    "name": file_details_basic['name'],
+                    "size": file_details_basic['size'],
+                    "hash": file_details_basic['hash'],
+                    "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
+                }
 
-            save_path = await loop.run_in_executor(None, fp.get_unique_filepath, destination_dir, file_details['name'])
-
-            await self.context.controller.add_download_task_async(
-                task_id, db_id, save_path, file_details['size'], is_folder=False, file_details=file_details
-            )
-
-            progress_callback(task_id, file_details['name'], 0, file_details['size'], 'queued', 0, is_folder=False)
-
-            task = asyncio.create_task(
-                self._download_single_item(
-                    client, task_id, task_id,
-                    save_path, file_details,
-                    progress_callback,
-                    is_new_task=True
+                save_path = await loop.run_in_executor(
+                    None, fp.get_unique_filepath, destination_dir, file_details['name'], reserved_paths
                 )
-            )
-            self.context.shared_state.active_tasks[task_id] = task
-            tasks_to_run.append(task)
 
-        await asyncio.gather(*tasks_to_run, return_exceptions=True)
+                await self.context.controller.add_download_task_async(
+                    task_id, db_id, save_path, file_details['size'], is_folder=False, file_details=file_details
+                )
 
-    async def _download_folder(self, client, main_task_id: str, folder_item: Dict, dest_path: str, progress_callback: Callable):
+                progress_callback(task_id, file_details['name'], 0, file_details['size'], 'queued', 0, is_folder=False)
+
+                task = asyncio.create_task(
+                    self._download_single_item(
+                        client, task_id, task_id,
+                        save_path, file_details,
+                        progress_callback,
+                        is_new_task=True
+                    )
+                )
+                self.context.shared_state.active_tasks[task_id] = task
+                tasks_to_run.append(task)
+            except Exception as setup_err:
+                logger.error(f"Failed to prepare download task {task_id} ({file_details_basic.get('name', '')}): {setup_err}", exc_info=True)
+                try:
+                    await self.context.controller.mark_failed_async(task_id, ErrorCode.TASK_FAILED)
+                except Exception as mark_err:
+                    logger.debug(f"Failed to mark setup error for {task_id}: {mark_err}")
+                progress_callback(
+                    task_id, file_details_basic.get('name', item.get('name', '')), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED
+                )
+
+        if tasks_to_run:
+            await asyncio.gather(*tasks_to_run, return_exceptions=True)
+
+    async def _download_folder(
+        self,
+        client,
+        main_task_id: str,
+        folder_item: Dict,
+        dest_path: str,
+        progress_callback: Callable,
+        reserved_paths: Optional[set] = None,
+    ):
         self.context.shared_state.active_tasks[main_task_id] = asyncio.current_task()
         self._sync_sleep_inhibition()
 
@@ -105,7 +137,9 @@ class DownloadStrategy(TransferStrategy):
                 return
             
             root_folder_name = contents['folder_name']
-            local_root_path = os.path.join(dest_path, root_folder_name)
+            local_root_path = await loop.run_in_executor(
+                None, fp.get_unique_dirpath, dest_path, root_folder_name, reserved_paths
+            )
             os.makedirs(local_root_path, exist_ok=True)
             
             total_size = 0
@@ -113,7 +147,7 @@ class DownloadStrategy(TransferStrategy):
             
             for item in contents['items']:
                 relative_path = item['relative_path']
-                full_local_path = os.path.join(local_root_path, relative_path)
+                full_local_path = fp.safe_join_under_root(local_root_path, relative_path)
                 
                 if item['type'] == 'folder':
                     os.makedirs(full_local_path, exist_ok=True)
@@ -191,7 +225,7 @@ class DownloadStrategy(TransferStrategy):
                 task_status = task_info.get('status') if task_info else None
             if task_status and task_status not in ['cancelled', 'failed', 'paused']:
                 await self.context.controller.mark_sub_task_completed_async(main_task_id, main_task_id)
-                progress_callback(main_task_id, root_folder_name, 0, total_size, 'completed', 0)
+                progress_callback(main_task_id, root_folder_name, total_size, total_size, 'completed', 0)
                 self.context.watcher.add_watch(main_task_id, local_root_path, 'local')
 
         except asyncio.CancelledError:
@@ -382,6 +416,10 @@ class DownloadStrategy(TransferStrategy):
                     logger.error(f"Download failed {save_path}: {e}")
                     await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
                     progress_callback(main_task_id, file_details.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+                    if main_task_id != sub_task_id:
+                        cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
+                        if callable(cancel_fn):
+                            cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
         finally:
             if curr_task is not None and self.context.shared_state.active_tasks.get(sub_task_id) is curr_task:
                 del self.context.shared_state.active_tasks[sub_task_id]
@@ -411,3 +449,12 @@ class DownloadStrategy(TransferStrategy):
                         os.remove(candidate)
                     except OSError as e:
                         logger.warning("Failed to delete %s: %s", candidate, e)
+
+        if is_folder:
+            root_dir = task_info.get('save_path')
+            if root_dir and os.path.isdir(root_dir):
+                for dirpath, _dirnames, _filenames in os.walk(root_dir, topdown=False):
+                    try:
+                        os.rmdir(dirpath)
+                    except OSError:
+                        pass

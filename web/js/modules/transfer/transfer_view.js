@@ -94,14 +94,18 @@ const TransferView = {
 
     setPanelToReadyState() {
         const panel = document.getElementById('sidebar-transfer-status');
+        if (!panel) return;
         panel.classList.remove('status-completed', 'status-failed', 'transfer-active', 'upload-active', 'download-active', 'mixed-active');
         const statusIconEl = panel.querySelector('.transfer-status-svg-icon');
         if (statusIconEl) statusIconEl.className = 'fas fa-exchange-alt transfer-status-svg-icon';
         const railBadgeEl = document.getElementById('rail-transfer-badge');
         if (railBadgeEl) railBadgeEl.classList.add('hidden');
-        document.getElementById('sidebar-transfer-title').innerHTML = '&nbsp;';
-        document.getElementById('sidebar-transfer-speed').textContent = '-- B/s';
-        document.getElementById('sidebar-transfer-bar').style.transform = 'scaleX(0)';
+        const titleEl = document.getElementById('sidebar-transfer-title');
+        if (titleEl) titleEl.innerHTML = '&nbsp;';
+        const speedEl = document.getElementById('sidebar-transfer-speed');
+        if (speedEl) speedEl.textContent = '-- B/s';
+        const barEl = document.getElementById('sidebar-transfer-bar');
+        if (barEl) barEl.style.transform = 'scaleX(0)';
     },
 
     updateDashboardHero(currentSpeed, activeCount, allTasks) {
@@ -322,12 +326,16 @@ const TransferView = {
         const pathInfo = (task.type === 'upload') 
             ? `<i class="fas fa-file-upload"></i> ${TransferManager.UIManager.escapeHtml(task.localPath || window.t('transfer.path_unknown'))}` 
             : `<i class="fas fa-cloud-download-alt"></i> ` + window.t('transfer.download_to').replace('{path}', TransferManager.UIManager.escapeHtml(task.localPath || window.t('transfer.path_default')));
+        const isFolder = Boolean(task.isFolder);
         const tileClass = typeof TransferManager.UIManager.getFileTileClass === 'function'
-            ? TransferManager.UIManager.getFileTileClass(task.name, false)
+            ? TransferManager.UIManager.getFileTileClass(task.name, isFolder)
             : 'tile-default';
+        const iconClass = isFolder
+            ? 'fa-solid fa-folder'
+            : TransferManager.UIManager.getFileTypeIcon(task.name);
         el.innerHTML = `
             <div class="card-row-main">
-                <div class="file-icon-lg icon-tile ${tileClass}"><i class="${TransferManager.UIManager.getFileTypeIcon(task.name)}"></i></div>
+                <div class="file-icon-lg icon-tile ${tileClass}"><i class="${iconClass}"></i></div>
                 <div class="card-content">
                     <div class="file-title">${TransferManager.UIManager.escapeHtml(task.name)}</div>
                     <div class="file-path">${pathInfo}</div>
@@ -527,12 +535,16 @@ const TransferView = {
             if (isUp) btnTitle = isValid ? window.t('transfer.go_to_cloud') : window.t('transfer.folder_not_exists');
             else btnTitle = isValid ? window.t('transfer.show_in_explorer') : window.t('transfer.file_removed');
 
+            const isFolder = Boolean(task.isFolder);
             const tileClass = typeof TransferManager.UIManager.getFileTileClass === 'function'
-                ? TransferManager.UIManager.getFileTileClass(task.name, false)
+                ? TransferManager.UIManager.getFileTileClass(task.name, isFolder)
                 : 'tile-default';
+            const iconClass = isFolder
+                ? 'fa-solid fa-folder'
+                : TransferManager.UIManager.getFileTypeIcon(task.name);
             row.className = itemClass;
             row.innerHTML = `
-                <div class="sm-icon icon-tile ${tileClass}"><i class="${TransferManager.UIManager.getFileTypeIcon(task.name)}"></i></div>
+                <div class="sm-icon icon-tile ${tileClass}"><i class="${iconClass}"></i></div>
                 <div class="sm-name">
                     ${TransferManager.UIManager.escapeHtml(task.name)}
                     <div class="history-path-sub">

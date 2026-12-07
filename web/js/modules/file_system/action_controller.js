@@ -5,6 +5,8 @@ const ActionController = {
     _refreshAllCallback: null,
     _navigateToCallback: null,
     _uiManager: null,
+    _isLoggingOut: false,
+    _isOpeningVideo: false,
 
     init(dependencies) {
         ActionController._appState = dependencies.appState;
@@ -257,13 +259,16 @@ const ActionController = {
         const itemsToDownload = [];
         let duplicateCount = 0;
 
+        const normalizedDestDir = TransferModel._normalizeDirPath(destinationDir);
+
         for (const item of ActionController._appState.selectedItems) {
             let isDuplicate = false;
             for (const task of TransferModel.downloads.values()) {
+                const taskDest = task.destinationDir || TransferModel._parentDirOf(task.localPath) || task.localPath;
                 if (['queued', 'transferring', 'paused'].includes(task.status) &&
                     task.db_id === item.id &&
                     Boolean(task.isFolder) === (item.type === 'folder') &&
-                    (task.destinationDir === destinationDir || task.localPath === destinationDir)) {
+                    TransferModel._normalizeDirPath(taskDest) === normalizedDestDir) {
 
                     isDuplicate = true;
                     break;
@@ -280,7 +285,8 @@ const ActionController = {
                 task_id: crypto.randomUUID(),
                 type: item.type,
                 name: item.name,
-                size: item.raw_size
+                size: item.raw_size,
+                destinationDir: destinationDir
             });
         }
 
@@ -354,6 +360,7 @@ const ActionController = {
                 name: folderName,
                 localPath: folderPath,
                 parentFolderId: targetFolderId,
+                isFolder: true,
                 size: 0
             });
             if (typeof TransferView !== 'undefined' && typeof TransferView.updateAllUI === 'function') {
@@ -470,6 +477,7 @@ const ActionController = {
                 name: folderName,
                 localPath: folderPath,
                 parentFolderId: parentId,
+                isFolder: true,
                 size: 0
             });
 
@@ -547,14 +555,38 @@ const ActionController = {
         document.getElementById('search-clear-btn')?.classList.add('hidden');
     },
 
+    _hasActiveTasksForLogout() {
+        if (typeof TransferModel !== 'undefined') {
+            const hasRunning = (taskMap) => {
+                if (!taskMap || typeof taskMap.values !== 'function') return false;
+                for (const task of taskMap.values()) {
+                    if (task && (task.status === 'transferring' || task.status === 'queued')) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (hasRunning(TransferModel.uploads) || hasRunning(TransferModel.downloads)) {
+                return true;
+            }
+        }
+        return typeof ShareController !== 'undefined' && Boolean(ShareController._isOperating);
+    },
+
     async handleLogout() {
-        const confirmed = await ActionController._uiModals.showConfirm(window.t('dialog.confirm_logout'), window.t('dialog.confirm_logout_msg'));
+        if (ActionController._isLoggingOut) return;
+        const msgKey = ActionController._hasActiveTasksForLogout()
+            ? 'dialog.confirm_logout_active_msg'
+            : 'dialog.confirm_logout_msg';
+        const confirmed = await ActionController._uiModals.showConfirm(window.t('dialog.confirm_logout'), window.t(msgKey));
         if (confirmed) {
+            ActionController._isLoggingOut = true;
             ActionController._uiManager.startProgress();
             ActionController._uiManager.setInteractionLock(true);
             try {
                 const result = await ActionController._apiService.logout();
                 if (result && result.success === false) {
+                    ActionController._isLoggingOut = false;
                     ActionController._uiManager.handleBackendError(result);
                     ActionController._uiManager.stopProgress();
                     ActionController._uiManager.setInteractionLock(false);
@@ -566,6 +598,7 @@ const ActionController = {
                     window.location.href = 'login.html';
                 }
             } catch (error) {
+                ActionController._isLoggingOut = false;
                 console.error("Logout operation failed:", error);
                 ActionController._uiManager.handleBackendError({ message: window.t('dialog.logout_err') });
                 ActionController._uiManager.stopProgress();
@@ -575,6 +608,8 @@ const ActionController = {
     },
 
     async handlePlayVideo(fileId) {
+        if (ActionController._isOpeningVideo) return;
+        ActionController._isOpeningVideo = true;
         ActionController._uiManager.startProgress();
         try {
             const result = await ActionController._apiService.playVideo(fileId);
@@ -592,6 +627,7 @@ const ActionController = {
             console.error("Play video failed:", error);
             ActionController._uiManager.handleBackendError({ message: window.t('dialog.play_err') });
         } finally {
+            ActionController._isOpeningVideo = false;
             ActionController._uiManager.stopProgress();
         }
     },

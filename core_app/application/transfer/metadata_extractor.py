@@ -181,10 +181,15 @@ def _extract_opendocument_metadata(file_path: str) -> Dict[str, Any]:
     return meta
 
 
+MAX_PLAIN_TEXT_META_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
 def _extract_plain_text_metadata(file_path: str) -> Dict[str, Any]:
-    """Count non-whitespace characters for plain-text and Markdown documents."""
+    """Count non-whitespace characters for plain-text and Markdown documents (up to 10 MB)."""
     meta: Dict[str, Any] = {}
     try:
+        if os.path.getsize(file_path) > MAX_PLAIN_TEXT_META_BYTES:
+            return meta
         char_count = 0
         with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
             while True:
@@ -201,8 +206,8 @@ def _extract_plain_text_metadata(file_path: str) -> Dict[str, Any]:
 
 _EXTENSION_EXTRACTORS = {
     **{ext: _extract_image_metadata for ext in ('.jpg', '.jpeg', '.png', '.bmp', '.webp', '.gif')},
-    **{ext: _extract_video_metadata for ext in ('.mp4', '.avi', '.mkv', '.mov', '.wmv', '.webm', '.flv')},
-    **{ext: _extract_audio_metadata for ext in ('.mp3', '.wav', '.flac', '.ogg', '.m4a', '.wma', '.aac')},
+    **{ext: _extract_video_metadata for ext in ('.mp4', '.avi', '.mkv', '.mov', '.wmv', '.webm', '.flv', '.m4v', '.ts', '.mts', '.m2ts')},
+    **{ext: _extract_audio_metadata for ext in ('.mp3', '.wav', '.flac', '.ogg', '.opus', '.m4a', '.wma', '.aac')},
     '.pdf': _extract_pdf_metadata,
     **{ext: _extract_ole_metadata for ext in ('.doc', '.xls', '.ppt')},
     **{ext: _extract_modern_office_metadata for ext in ('.docx', '.xlsx', '.pptx')},

@@ -1,6 +1,7 @@
 import ctypes
 import logging
 import os
+import re
 import threading
 from typing import Generator, Any, Set, Optional
 from core_app.core import crypto_handler as cr
@@ -40,7 +41,7 @@ def stream_split_and_encrypt(file_path: str, key: bytes, completed_parts: Option
             yield i, cr.encrypt(chunk, key)
             i += 1
 
-        if not produced_any_chunk and i not in completed_parts:
+        if not produced_any_chunk and not completed_parts:
             # Handle empty file: yield one empty encrypted block
             logger.debug(f"File '{file_path}' is empty. Generating empty encrypted block.")
             yield 1, cr.encrypt(b'', key)
@@ -74,18 +75,82 @@ def decrypt_bytes_and_write(
     except IOError as e:
         raise IOError(f"An error occurred while writing to output file '{output_path}': {e}") from e
 
-def get_unique_filepath(directory: str, filename: str) -> str:
-    """Generates unique path by appending (N) if needed."""
-    base_name, ext = os.path.splitext(filename)
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
+
+
+def sanitize_local_filename(name: str, fallback: str = "unnamed") -> str:
+    """Sanitize a single path segment for safe Windows/POSIX local filesystem creation."""
+    raw = str(name or "").strip()
+    sanitized = _INVALID_FILENAME_CHARS_RE.sub("_", raw).rstrip(". ").strip()
+    if not sanitized or sanitized in {".", ".."}:
+        sanitized = fallback
+    stem = sanitized.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        sanitized = f"_{sanitized}"
+    return sanitized
+
+
+def safe_join_under_root(root_dir: str, relative_path: str) -> str:
+    """Safely join a cloud relative path beneath root_dir, blocking traversal attempts."""
+    rel = str(relative_path or "").strip()
+    drive, _ = os.path.splitdrive(rel)
+    if drive or rel.startswith(("/", "\\")):
+        raise ValueError(f"Absolute or drive-prefixed relative path rejected: {relative_path!r}")
+    parts = [seg for seg in rel.replace("\\", "/").split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise ValueError(f"Path traversal segment rejected: {relative_path!r}")
+    sanitized_parts = [sanitize_local_filename(seg) for seg in parts]
+    root_abs = os.path.abspath(root_dir)
+    candidate = os.path.abspath(os.path.join(root_abs, *sanitized_parts))
+    if os.path.commonpath([root_abs, candidate]) != root_abs:
+        raise ValueError(f"Resolved path escapes target directory: {relative_path!r}")
+    return candidate
+
+
+def get_unique_filepath(directory: str, filename: str, reserved_paths: Optional[Set[str]] = None) -> str:
+    """Generates unique path by appending (N) if file, .tdrive.part, or reserved path exists."""
+    safe_name = sanitize_local_filename(filename)
+    base_name, ext = os.path.splitext(safe_name)
     counter = 0
-    unique_filename = filename
+    unique_filename = safe_name
     final_path = os.path.join(directory, unique_filename)
 
-    while os.path.exists(final_path):
+    while (
+        os.path.exists(final_path)
+        or os.path.exists(f"{final_path}.tdrive.part")
+        or (reserved_paths is not None and os.path.normcase(os.path.abspath(final_path)) in reserved_paths)
+    ):
         counter += 1
         unique_filename = f"{base_name} ({counter}){ext}"
         final_path = os.path.join(directory, unique_filename)
-        
+
+    if reserved_paths is not None:
+        reserved_paths.add(os.path.normcase(os.path.abspath(final_path)))
+    return final_path
+
+
+def get_unique_dirpath(directory: str, folder_name: str, reserved_paths: Optional[Set[str]] = None) -> str:
+    """Generates unique directory path by appending (N) if needed."""
+    safe_name = sanitize_local_filename(folder_name, fallback="folder")
+    counter = 0
+    unique_name = safe_name
+    final_path = os.path.join(directory, unique_name)
+
+    while (
+        os.path.exists(final_path)
+        or (reserved_paths is not None and os.path.normcase(os.path.abspath(final_path)) in reserved_paths)
+    ):
+        counter += 1
+        unique_name = f"{safe_name} ({counter})"
+        final_path = os.path.join(directory, unique_name)
+
+    if reserved_paths is not None:
+        reserved_paths.add(os.path.normcase(os.path.abspath(final_path)))
     return final_path
 
 def prepare_download_file(file_path: str, expected_size: int):

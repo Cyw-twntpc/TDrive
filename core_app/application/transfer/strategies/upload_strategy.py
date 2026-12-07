@@ -199,8 +199,14 @@ class UploadStrategy(TransferStrategy):
             else:
                 logger.warning(f"[TaskGen] Skipping file {file_path} because parent folder ID not found.")
 
+        meta_sem = asyncio.Semaphore(8)
+
+        async def _extract_bounded(fp_path: str):
+            async with meta_sem:
+                return await loop.run_in_executor(None, extract_metadata, fp_path)
+
         metas = await asyncio.gather(
-            *(loop.run_in_executor(None, extract_metadata, fp_path) for fp_path, _, _ in valid_files)
+            *(_extract_bounded(fp_path) for fp_path, _, _ in valid_files)
         ) if valid_files else []
 
         base_concurrency = getattr(self.context, "concurrency_limit", 3)
@@ -292,9 +298,13 @@ class UploadStrategy(TransferStrategy):
                 else:
                     task_info = await ctrl.get_task_async(main_task_id)
                     task_status = task_info.get('status') if task_info else None
+                if task_status not in ('cancelled', 'paused'):
+                    await self.context.metadata_manager.sync_db_to_cloud(
+                        client, self.context.shared_state.group_id, self.context.shared_state.api_id
+                    )
                 if task_status and task_status not in ['cancelled', 'failed', 'paused']:
                     await self.context.controller.mark_sub_task_completed_async(main_task_id, main_task_id)
-                    progress_callback(main_task_id, base_folder_name, 0, total_size, 'completed', 0)
+                    progress_callback(main_task_id, base_folder_name, total_size, total_size, 'completed', 0)
                     self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
 
             except asyncio.CancelledError:
@@ -422,6 +432,10 @@ class UploadStrategy(TransferStrategy):
 
             await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.ITEM_ALREADY_EXISTS)
             progress_callback(main_task_id, file_name, 0, total_size, 'failed', 0, error_code=ErrorCode.ITEM_ALREADY_EXISTS)
+            if main_task_id != sub_task_id:
+                cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
+                if callable(cancel_fn):
+                    cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
 
     async def _generate_upload_previews(self, file_path: str):
         """Prepare thumbnail bytes, inline preview bytes, or background PDF preview task by extension."""
@@ -555,22 +569,61 @@ class UploadStrategy(TransferStrategy):
                 )
         return thumb_bytes, preview_msg_id, preview_hash
 
+    async def _cleanup_orphan_uploaded_messages(
+        self, client, split_files_info: Optional[List], preview_msg_id: Optional[int]
+    ) -> None:
+        """Delete orphaned Telegram chunks/previews when a fresh upload fails or hits concurrent dedup."""
+        if not client:
+            return
+        msg_ids = []
+        if split_files_info:
+            for item in split_files_info:
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1]:
+                    msg_ids.append(item[1])
+        if preview_msg_id:
+            msg_ids.append(preview_msg_id)
+        if not msg_ids:
+            return
+
+        msgs_by_group = defaultdict(set)
+        for global_msg_id in msg_ids:
+            try:
+                g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
+                target_gid = self.context.shared_state.get_telegram_group_id(g_idx)
+                if target_gid and raw_id:
+                    msgs_by_group[target_gid].add(raw_id)
+            except Exception as exc:
+                logger.debug(f"Skipping invalid global message ID during orphan cleanup ({global_msg_id}): {exc}")
+
+        for target_gid, raw_ids in msgs_by_group.items():
+            raw_list = list(raw_ids)
+            for i in range(0, len(raw_list), 100):
+                batch = raw_list[i:i + 100]
+                try:
+                    await client.delete_messages(target_gid, batch)
+                except Exception as del_err:
+                    logger.warning(f"Failed to delete orphan messages in {target_gid}: {del_err}")
+
     def _insert_or_dedup_uploaded_file(
         self, parent_id: int, file_name: str, file_hash: str, total_size: float,
         preview_msg_id, preview_hash, has_thumb: bool,
     ):
         """Insert file record into main_db, reusing existing file_id on concurrent hash collision."""
         try:
-            return self.context.file_repo.add_file(
+            fid, ui_id = self.context.file_repo.add_file(
                 parent_id, file_name, time.time(),
                 file_hash=file_hash, size=total_size,
                 preview_msg_id=preview_msg_id, preview_hash=preview_hash,
                 map_msg_id=None, has_thumb=has_thumb,
             )
-        except (sqlite3.IntegrityError, errors.ItemAlreadyExistsError):
+            return fid, ui_id, False
+        except sqlite3.IntegrityError:
             existing_id = self.context.file_repo.find_file_by_hash(file_hash)
             if existing_id:
-                return self.context.file_repo.add_file(parent_id, file_name, time.time(), file_id=existing_id)
+                fid, ui_id = self.context.file_repo.add_file(
+                    parent_id, file_name, time.time(), file_id=existing_id
+                )
+                return fid, ui_id, True
             raise
 
     async def _upload_single_file(self, client, main_task_id: str, sub_task_id: str,
@@ -615,6 +668,12 @@ class UploadStrategy(TransferStrategy):
                     main_task_id, sub_task_id, last_uploaded, progress_callback, pending_chunk_writes
                 )
                 doc_preview_task = None
+                total_size = known_total_size or 0
+                split_files_info = list(resume_context) if resume_context else []
+                resumed_part_nums = {
+                    item[0] for item in split_files_info if isinstance(item, (list, tuple)) and len(item) >= 1
+                }
+                newly_uploaded_preview_msg_id = None
 
                 try:
                     self._sync_sleep_inhibition()
@@ -626,9 +685,37 @@ class UploadStrategy(TransferStrategy):
                     if main_task_id == sub_task_id:
                         self.context._trigger_folder_refresh([parent_id])
 
-                    total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else await loop.run_in_executor(None, os.path.getsize, file_path)
+                    actual_size = await loop.run_in_executor(None, os.path.getsize, file_path)
                     original_file_hash = pre_calculated_hash
-                    split_files_info = resume_context or []
+
+                    if (
+                        not is_new_task
+                        and (original_file_hash or split_files_info)
+                        and known_total_size is not None
+                        and known_total_size > 0
+                        and actual_size != known_total_size
+                    ):
+                        logger.warning(
+                            "Local file size changed during resume for '%s' (expected %s, actual %s); resetting partial upload.",
+                            file_path, known_total_size, actual_size,
+                        )
+                        original_file_hash = None
+                        split_files_info = []
+                        resumed_part_nums = set()
+                        last_uploaded = 0
+                        chunk_cb, ui_cb, make_hidden_progress = self._build_upload_callbacks(
+                            main_task_id, sub_task_id, 0, progress_callback, pending_chunk_writes
+                        )
+                        clear_async = getattr(self.context.controller, "clear_progress_parts_async", None)
+                        if callable(clear_async):
+                            await clear_async(sub_task_id)
+                        else:
+                            clear_sync = getattr(self.context.controller.queue_repo, "clear_progress_parts", None)
+                            if callable(clear_sync):
+                                await loop.run_in_executor(None, clear_sync, sub_task_id)
+                        total_size = actual_size
+                    else:
+                        total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else actual_size
 
                     if not original_file_hash:
                         original_file_hash = await loop.run_in_executor(None, crypto_handler.hash_data, file_path)
@@ -651,6 +738,7 @@ class UploadStrategy(TransferStrategy):
                         preview_msg_id, preview_hash = await self._upload_preview_payload(
                             client, sub_task_id, preview_bytes, make_hidden_progress(), "preview"
                         )
+                        newly_uploaded_preview_msg_id = preview_msg_id
 
                     from core_app.application.transfer.dispatcher import TransferDispatcher
 
@@ -665,12 +753,15 @@ class UploadStrategy(TransferStrategy):
                         await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
                         pending_chunk_writes.clear()
 
+                    prev_preview_id = preview_msg_id
                     thumb_bytes, preview_msg_id, preview_hash = await self._finalize_doc_preview(
                         client, sub_task_id, file_path, doc_preview_task, make_hidden_progress,
                         thumb_bytes, preview_msg_id, preview_hash,
                     )
+                    if preview_msg_id and preview_msg_id != prev_preview_id:
+                        newly_uploaded_preview_msg_id = preview_msg_id
 
-                    fid, ui_id = await loop.run_in_executor(
+                    fid, ui_id, reused_existing = await loop.run_in_executor(
                         None,
                         self._insert_or_dedup_uploaded_file,
                         parent_id, file_name, original_file_hash, total_size,
@@ -678,15 +769,24 @@ class UploadStrategy(TransferStrategy):
                     )
                     await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
 
-                    if thumb_bytes:
-                        await loop.run_in_executor(None, self.context.controller.queue_repo.add_task_thumbnail, main_task_id, parent_id, fid, thumb_bytes)
+                    if reused_existing:
+                        orphan_chunks = [
+                            item for item in split_files_info
+                            if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] not in resumed_part_nums
+                        ]
+                        await self._cleanup_orphan_uploaded_messages(client, orphan_chunks, newly_uploaded_preview_msg_id)
+                    else:
+                        if thumb_bytes:
+                            await loop.run_in_executor(
+                                None, self.context.controller.queue_repo.add_task_thumbnail, main_task_id, parent_id, fid, thumb_bytes
+                            )
 
-                    file_details = await self._resolve_file_details(main_task_id, sub_task_id, known_file_details, is_new_task)
+                        file_details = await self._resolve_file_details(main_task_id, sub_task_id, known_file_details, is_new_task)
 
-                    await self.context.metadata_manager.process_file_transfer(
-                        client, self.context.shared_state.api_id,
-                        parent_id, fid, split_files_info, metadata=file_details
-                    )
+                        await self.context.metadata_manager.process_file_transfer(
+                            client, self.context.shared_state.api_id,
+                            parent_id, fid, split_files_info, metadata=file_details
+                        )
                     await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
 
                     if main_task_id == sub_task_id:
@@ -702,6 +802,23 @@ class UploadStrategy(TransferStrategy):
                         progress_callback(main_task_id, file_name, total_size, total_size, 'completed', 0)
                         self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
 
+                except errors.ItemAlreadyExistsError:
+                    logger.warning("Upload blocked because item '%s' already exists in parent %s", file_name, parent_id)
+                    orphan_chunks = [
+                        item for item in split_files_info
+                        if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] not in resumed_part_nums
+                    ]
+                    await self._cleanup_orphan_uploaded_messages(client, orphan_chunks, newly_uploaded_preview_msg_id)
+                    await self.context.controller.mark_sub_task_failed_async(
+                        main_task_id, sub_task_id, ErrorCode.ITEM_ALREADY_EXISTS
+                    )
+                    progress_callback(
+                        main_task_id, file_name, 0, total_size, 'failed', 0, error_code=ErrorCode.ITEM_ALREADY_EXISTS
+                    )
+                    if main_task_id != sub_task_id:
+                        cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
+                        if callable(cancel_fn):
+                            cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
                 except asyncio.CancelledError:
                     logger.info(f"Upload task cancelled: {file_name}")
                     raise
@@ -709,6 +826,10 @@ class UploadStrategy(TransferStrategy):
                     logger.error(f"File upload error '{file_name}': {e}", exc_info=True)
                     await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
                     progress_callback(main_task_id, file_name, 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+                    if main_task_id != sub_task_id:
+                        cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
+                        if callable(cancel_fn):
+                            cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
                 finally:
                     if doc_preview_task is not None and not doc_preview_task.done():
                         doc_preview_task.cancel()
@@ -793,22 +914,39 @@ class UploadStrategy(TransferStrategy):
                     if res.get('msg_ids_to_delete'):
                         message_ids_to_delete.extend(res['msg_ids_to_delete'])
 
-            def collect_cleanup_info(info):
-                # Collect Chunk Message IDs
-                if info.get('split_files_info'):
-                    for item in info['split_files_info']:
-                        if len(item) >= 2:
-                            message_ids_to_delete.append(item[1])
-                # Collect Preview Message ID
-                if info.get('preview_msg_id'):
-                    message_ids_to_delete.append(info['preview_msg_id'])
+            def _collect_unreferenced_cleanup_msgs():
+                referenced_hashes: dict[str, bool] = {}
 
-            if task_info.get('is_folder'):
-                child_tasks = task_info.get('child_tasks', {})
-                for child in child_tasks.values():
-                    collect_cleanup_info(child)
-            else:
-                collect_cleanup_info(task_info)
+                def _is_hash_referenced(file_hash: Optional[str]) -> bool:
+                    if not file_hash:
+                        return False
+                    if file_hash not in referenced_hashes:
+                        referenced_hashes[file_hash] = bool(self.context.file_repo.find_file_by_hash(file_hash))
+                    return referenced_hashes[file_hash]
+
+                def collect_cleanup_info(info):
+                    # Completed items or hashes still referenced in main_db are managed by handle_deletion refcounts.
+                    if info.get('status') == 'completed':
+                        return
+                    if _is_hash_referenced(info.get('file_hash')):
+                        return
+                    # Collect Chunk Message IDs
+                    if info.get('split_files_info'):
+                        for item in info['split_files_info']:
+                            if len(item) >= 2:
+                                message_ids_to_delete.append(item[1])
+                    # Collect Preview Message ID
+                    if info.get('preview_msg_id'):
+                        message_ids_to_delete.append(info['preview_msg_id'])
+
+                if task_info.get('is_folder'):
+                    child_tasks = task_info.get('child_tasks', {})
+                    for child in child_tasks.values():
+                        collect_cleanup_info(child)
+                else:
+                    collect_cleanup_info(task_info)
+
+            await self.context.shared_state.loop.run_in_executor(None, _collect_unreferenced_cleanup_msgs)
 
             if message_ids_to_delete:
                 msgs_by_group = defaultdict(set)

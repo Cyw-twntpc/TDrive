@@ -4,7 +4,28 @@ const TransferModel = {
     uploadHistory: new Map(),
     downloadHistory: new Map(),
     currentDownloadDestination: '',
-    chunkSize: 33554432,
+    chunkSize: 8388608,
+
+    _normalizeDirPath(path) {
+        if (!path) return '';
+        return String(path).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    },
+
+    _parentDirOf(filePath) {
+        if (!filePath) return '';
+        const normalized = String(filePath).replace(/\\/g, '/').replace(/\/+$/, '');
+        const idx = normalized.lastIndexOf('/');
+        if (idx === 0) return '/';
+        return idx > 0 ? normalized.slice(0, idx) : '';
+    },
+
+    reset() {
+        TransferModel.uploads.clear();
+        TransferModel.downloads.clear();
+        TransferModel.uploadHistory.clear();
+        TransferModel.downloadHistory.clear();
+        TransferModel.currentDownloadDestination = '';
+    },
 
     restoreTasks(taskMap, type) {
         if (!taskMap) return;
@@ -36,6 +57,13 @@ const TransferModel = {
                 : '';
             const uploadName = (info.file_path || '').split(/[\\/]/).filter(Boolean).pop();
 
+            const errCode = info.error_code || info.error_message || '';
+            let resolvedMessage = info.message || '';
+            if (errCode) {
+                const translated = window.t('errors.' + errCode);
+                resolvedMessage = (translated && translated !== 'errors.' + errCode) ? translated : errCode;
+            }
+
             const task = {
                 id: taskId,
                 name: (type === 'upload')
@@ -46,9 +74,10 @@ const TransferModel = {
                 status: info.status === 'transferring' ? 'paused' : info.status,
                 parentFolderId: info.parent_id || null, 
                 localPath: (type === 'upload') ? info.file_path : info.save_path,
+                destinationDir: (type === 'download' && info.save_path) ? TransferModel._parentDirOf(info.save_path) : '',
                 db_id: info.db_id,
                 isFolder: Boolean(isFolder),
-                message: info.error_code ? window.t('errors.' + info.error_code) : (info.message || ''),
+                message: resolvedMessage,
                 feedbackShown: false,
                 alertShown: false,
                 startTime: info.created_at * 1000 || Date.now(),
@@ -74,6 +103,7 @@ const TransferModel = {
             id: item.task_id, db_id: item.db_id, name: item.name, size: item.size || 0, 
             isFolder: Boolean(item.type === 'folder' || item.is_folder),
             progress: 0, status: 'queued', localPath: item.save_path || TransferModel.currentDownloadDestination, 
+            destinationDir: item.destinationDir || TransferModel.currentDownloadDestination || '',
             parentFolderId: TransferManager.AppState.currentFolderId, feedbackShown: false, 
             alertShown: false, startTime: Date.now(), completedAt: null,
             type: 'download',
@@ -88,6 +118,7 @@ const TransferModel = {
         if (TransferModel.uploads.has(fileData.task_id)) return;
         const task = { 
             id: fileData.task_id, name: fileData.name, size: fileData.size || 0, 
+            isFolder: Boolean(fileData.isFolder || fileData.is_folder),
             progress: 0, status: 'queued', localPath: fileData.localPath, 
             parentFolderId: fileData.parentFolderId, feedbackShown: false, 
             alertShown: false, startTime: Date.now(), completedAt: null,
@@ -111,15 +142,23 @@ const TransferModel = {
             if (trafficEl) trafficEl.textContent = TransferManager.UIManager.formatBytes(data.todayTraffic);
         }
 
+        if (data.is_folder !== undefined) task.isFolder = Boolean(data.is_folder);
+        if (data.total !== undefined && data.total > 0) task.size = data.total;
+
         // Fix: Prevent progress reset on pause
         if (data.status !== 'paused') {
             if (data.delta !== undefined && data.delta !== null) {
                 task.progress += data.delta;
                 if (task.size > 0 && task.progress > task.size) task.progress = task.size;
             } else if (data.transferred !== undefined) {
-                task.progress = data.transferred;
+                if (data.status === 'completed' && data.transferred === 0 && task.size > 0) {
+                    task.progress = task.size;
+                } else {
+                    task.progress = data.transferred;
+                }
+            } else if (data.status === 'completed' && task.size > 0) {
+                task.progress = task.size;
             }
-            if (data.total !== undefined && data.total > 0) task.size = data.total;
         }
 
         let statusChanged = false;
@@ -142,7 +181,6 @@ const TransferModel = {
         }
         
         if (data.speed !== undefined) task.speed = data.speed;
-        if (data.total !== undefined && data.total > 0) task.size = data.total;
         if (data.error_code) task.message = window.t('errors.' + data.error_code);
 
         if (task.status === 'failed' && !task.alertShown) {
