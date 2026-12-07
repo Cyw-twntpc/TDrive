@@ -4,6 +4,7 @@ import base64
 import io
 import logging
 import re
+import sqlite3
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -83,7 +84,7 @@ def _collect_folder_children(
     )
     subfolders = cursor.fetchall()
     for sub in subfolders:
-        if sub["folder_type"] == FOLDER_TYPE_SHARED_ROOT:
+        if sub["folder_type"] == FOLDER_TYPE_SHARED_ROOT or sub["name"] == "Recycle Bin":
             continue
         counters["folder_count"] += 1
         sub_children = _collect_folder_children(cursor, sub["id"], visited_folders, unique_files, counters)
@@ -193,13 +194,36 @@ def collect_selection_tree(
     with main_db.locked_connection() as conn:
         cursor = conn.cursor()
         parent_map: Dict[int, Optional[int]] = {}
-        if selected_folder_ids:
-            cursor.execute("SELECT id, parent_id, name, COALESCE(folder_type, 'normal') as folder_type FROM folders")
-            for f in cursor.fetchall():
-                fid = f["id"]
-                parent_map[fid] = f["parent_id"]
-                if fid in selected_folder_ids and (f["folder_type"] == FOLDER_TYPE_SHARED_ROOT or f["name"] == "Recycle Bin"):
-                    selected_folder_ids.discard(fid)
+        blocked_roots: Set[int] = set()
+        trashed_folder_ids: Set[int] = set()
+        trashed_file_ids: Set[int] = set()
+
+        cursor.execute("SELECT id, parent_id, name, COALESCE(folder_type, 'normal') as folder_type FROM folders")
+        for f in cursor.fetchall():
+            fid = f["id"]
+            parent_map[fid] = f["parent_id"]
+            if f["folder_type"] == FOLDER_TYPE_SHARED_ROOT or f["name"] == "Recycle Bin":
+                blocked_roots.add(fid)
+                selected_folder_ids.discard(fid)
+
+        try:
+            cursor.execute("SELECT item_id, item_type FROM trash_metadata")
+            for tr in cursor.fetchall():
+                if tr["item_type"] == "folder":
+                    trashed_folder_ids.add(int(tr["item_id"]))
+                elif tr["item_type"] == "file":
+                    trashed_file_ids.add(int(tr["item_id"]))
+        except sqlite3.OperationalError:
+            pass
+
+        blocked_ancestors = blocked_roots | trashed_folder_ids
+
+        def _is_blocked_folder(folder_id: Optional[int]) -> bool:
+            return bool(folder_id is not None and _has_ancestor_in(folder_id, blocked_ancestors, parent_map, include_self=True))
+
+        for item_id in list(selected_folder_ids):
+            if _is_blocked_folder(item_id):
+                selected_folder_ids.discard(item_id)
 
         for item_type, item_id in normalized_items:
             if item_type == "folder":
@@ -210,7 +234,7 @@ def collect_selection_tree(
                     (item_id,),
                 )
                 frow = cursor.fetchone()
-                if not frow or frow["folder_type"] == FOLDER_TYPE_SHARED_ROOT or frow["name"] == "Recycle Bin":
+                if not frow or _is_blocked_folder(frow["id"]):
                     continue
                 counters["folder_count"] += 1
                 children = _collect_folder_children(cursor, frow["id"], visited_folders, unique_files, counters)
@@ -220,6 +244,8 @@ def collect_selection_tree(
                     "children": children,
                 })
             else:
+                if item_id in trashed_file_ids:
+                    continue
                 cursor.execute(
                     """
                     SELECT m.id as map_id, m.folder_id, m.name, m.modif_date,
@@ -232,7 +258,11 @@ def collect_selection_tree(
                     (item_id,),
                 )
                 row = cursor.fetchone()
-                if row and not _has_ancestor_in(row["folder_id"], selected_folder_ids, parent_map, include_self=True):
+                if (
+                    row
+                    and not _is_blocked_folder(row["folder_id"])
+                    and not _has_ancestor_in(row["folder_id"], selected_folder_ids, parent_map, include_self=True)
+                ):
                     node = _register_file_row(row, unique_files, counters)
                     if node is not None:
                         root_items.append(node)

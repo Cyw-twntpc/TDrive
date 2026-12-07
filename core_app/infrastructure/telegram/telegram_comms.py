@@ -488,6 +488,11 @@ async def get_or_create_relay_channel(shared_state, channel_name: str = RELAY_CH
             is_group = bool(getattr(dialog, "is_group", False))
             if is_group:
                 continue
+            entity = getattr(dialog, "entity", None)
+            if entity is not None:
+                # Only reuse broadcast channels owned by the current account to avoid stale joined relays.
+                if getattr(entity, "creator", None) is False or getattr(entity, "broadcast", None) is False:
+                    continue
             channel_id = getattr(dialog, "id", None)
             if channel_id is not None:
                 await _ensure_no_ttl(shared_state, channel_id)

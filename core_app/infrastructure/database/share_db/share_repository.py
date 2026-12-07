@@ -131,6 +131,69 @@ class ShareRepository:
                     score=1,
                 )
 
+    def upsert_relay_files_batch(self, records: List[Dict[str, Any]]) -> None:
+        """Persist or update multiple forwarded relay_files entries in a single batch transaction."""
+        if not records:
+            return
+        now_ts = time.time()
+        with self.db.batch_write():
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            for rec in records:
+                chunks_json = json.dumps(rec.get("relay_chunks") or [], separators=(",", ":"))
+                self._execute_write(
+                    cursor,
+                    """
+                    INSERT OR REPLACE INTO relay_files
+                    (file_hash, size, relay_chunk_msg_ids_json, relay_preview_msg_id, preview_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec["file_hash"],
+                        rec["size"],
+                        chunks_json,
+                        rec.get("relay_preview_msg_id"),
+                        rec.get("preview_hash"),
+                        now_ts,
+                    ),
+                    score=1,
+                )
+
+    @staticmethod
+    def _extract_relay_msg_ids(chunks_json: Optional[str], preview_msg_id: Optional[int]) -> List[int]:
+        """Collect all Telegram message IDs belonging to a relay_files row."""
+        ids: List[int] = []
+        try:
+            chunks = json.loads(chunks_json or "[]")
+        except (TypeError, ValueError):
+            chunks = []
+        for chunk in chunks:
+            if isinstance(chunk, list) and len(chunk) >= 2 and isinstance(chunk[1], int):
+                ids.append(chunk[1])
+            elif isinstance(chunk, int):
+                ids.append(chunk)
+        if preview_msg_id:
+            ids.append(int(preview_msg_id))
+        return ids
+
+    def purge_unreferenced_relay_files(self, file_hashes: List[str]) -> None:
+        """Remove unreferenced relay_files entries (e.g. after rolling back a failed create_share)."""
+        unique_hashes = [h for h in dict.fromkeys(file_hashes or []) if h]
+        if not unique_hashes:
+            return
+        with self.db.batch_write():
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            for fhash in unique_hashes:
+                cursor.execute("SELECT 1 FROM share_file_refs WHERE file_hash = ? LIMIT 1", (fhash,))
+                if cursor.fetchone() is None:
+                    self._execute_write(
+                        cursor,
+                        "DELETE FROM relay_files WHERE file_hash = ?",
+                        (fhash,),
+                        score=1,
+                    )
+
     def delete_relay_file(self, file_hash: str) -> None:
         """Remove a stale relay_files deduplication entry so it can be re-forwarded."""
         if not file_hash:
@@ -216,6 +279,49 @@ class ShareRepository:
             row = cursor.fetchone()
             return self._row_to_share_dict(row) if row else None
 
+    def plan_share_deletion(self, share_id: int) -> Optional[Dict[str, Any]]:
+        """Compute package and unreferenced orphan relay message IDs without mutating share_db."""
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, pkg_msg_id, relay_channel_id FROM shares WHERE id = ?", (share_id,))
+            share_row = cursor.fetchone()
+            if not share_row:
+                return None
+
+            pkg_msg_id = int(share_row["pkg_msg_id"])
+            relay_channel_id = int(share_row["relay_channel_id"])
+
+            cursor.execute("SELECT file_hash FROM share_file_refs WHERE share_id = ?", (share_id,))
+            linked_hashes = [r["file_hash"] for r in cursor.fetchall()]
+
+            orphan_msg_ids: List[int] = []
+            for fhash in linked_hashes:
+                cursor.execute(
+                    "SELECT 1 FROM share_file_refs WHERE file_hash = ? AND share_id != ? LIMIT 1",
+                    (fhash, share_id),
+                )
+                if cursor.fetchone() is not None:
+                    continue
+                cursor.execute(
+                    "SELECT relay_chunk_msg_ids_json, relay_preview_msg_id FROM relay_files WHERE file_hash = ?",
+                    (fhash,),
+                )
+                rf_row = cursor.fetchone()
+                if rf_row:
+                    orphan_msg_ids.extend(
+                        self._extract_relay_msg_ids(rf_row["relay_chunk_msg_ids_json"], rf_row["relay_preview_msg_id"])
+                    )
+
+            dedup_orphans = list(dict.fromkeys(mid for mid in orphan_msg_ids if isinstance(mid, int) and mid > 0))
+            all_msgs = list(dict.fromkeys([pkg_msg_id, *dedup_orphans]))
+            return {
+                "relay_channel_id": relay_channel_id,
+                "pkg_msg_id": pkg_msg_id,
+                "orphan_msg_ids": dedup_orphans,
+                "all_msg_ids_to_delete": all_msgs,
+            }
+
     def delete_share_and_collect_orphans(self, share_id: int) -> Optional[Dict[str, Any]]:
         """Delete a share record and return its package message plus unreferenced orphan relay message IDs."""
         with self.db.batch_write():
@@ -247,17 +353,9 @@ class ShareRepository:
                 )
                 rf_row = cursor.fetchone()
                 if rf_row:
-                    try:
-                        chunks = json.loads(rf_row["relay_chunk_msg_ids_json"] or "[]")
-                    except (TypeError, ValueError):
-                        chunks = []
-                    for chunk in chunks:
-                        if isinstance(chunk, list) and len(chunk) >= 2 and isinstance(chunk[1], int):
-                            orphan_msg_ids.append(chunk[1])
-                        elif isinstance(chunk, int):
-                            orphan_msg_ids.append(chunk)
-                    if rf_row["relay_preview_msg_id"]:
-                        orphan_msg_ids.append(int(rf_row["relay_preview_msg_id"]))
+                    orphan_msg_ids.extend(
+                        self._extract_relay_msg_ids(rf_row["relay_chunk_msg_ids_json"], rf_row["relay_preview_msg_id"])
+                    )
 
                 self._execute_write(cursor, "DELETE FROM relay_files WHERE file_hash = ?", (fhash,), score=1)
 

@@ -42,6 +42,26 @@ class FileRepository(BaseRepository):
             row = cursor.fetchone()
             return row['id'] if row else None
 
+    def find_files_by_hashes(self, file_hashes: list[str]) -> dict[str, int]:
+        """Return {file_hash: file_id} for all matching hashes currently in the files table."""
+        unique_hashes = [h for h in dict.fromkeys(file_hashes or []) if h]
+        if not unique_hashes:
+            return {}
+        results: dict[str, int] = {}
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            for i in range(0, len(unique_hashes), 900):
+                batch = unique_hashes[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cursor.execute(
+                    f"SELECT id, hash FROM files WHERE hash IN ({placeholders})",
+                    batch,
+                )
+                for row in cursor.fetchall():
+                    results[row["hash"]] = row["id"]
+        return results
+
     def has_file_in_folder(self, folder_id: int, name: str, file_hash: str | None = None, require_map: bool = True) -> bool:
         """Return True if a matching active file entry exists in the target folder."""
         with self._db_lock:
@@ -144,6 +164,22 @@ class FileRepository(BaseRepository):
             conn = self._get_conn()
             with conn:
                 self._execute_write(conn, "UPDATE files SET map_msg_id = ? WHERE id = ?", (msg_id, file_id), score=1)
+
+    def update_file_map_msg_ids_batch(self, updates: list[tuple[int, int]]) -> None:
+        """Persist map_msg_id values for multiple file records inside one batch transaction."""
+        if not updates:
+            return
+        with self.db.batch_write():
+            conn = self._get_conn()
+            with conn:
+                cursor = conn.cursor()
+                for file_id, msg_id in updates:
+                    self._execute_write(
+                        cursor,
+                        "UPDATE files SET map_msg_id = ? WHERE id = ?",
+                        (msg_id, file_id),
+                        score=1,
+                    )
 
     def rename_file(self, map_id: int, new_name: str):
         if not self._is_valid_item_name(new_name): raise errors.InvalidNameError(f"Invalid name '{new_name}'")

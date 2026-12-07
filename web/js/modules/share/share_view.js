@@ -133,7 +133,7 @@ const ShareView = {
                 <div class="share-card-info">
                     <div class="share-card-icon"><i class="fas ${mainIcon}"></i></div>
                     <div class="share-card-text">
-                        <h4 class="share-card-title" title="${UIManager.escapeHtml(share.title)}">${UIManager.escapeHtml(share.title)}</h4>
+                        <h4 class="share-card-title" data-tooltip="${UIManager.escapeHtml(share.title)}" data-tooltip-truncated="true">${UIManager.escapeHtml(share.title)}</h4>
                         <div class="share-card-meta-row">
                             <span class="share-meta-chip"><i class="fas fa-clock"></i> ${UIManager.escapeHtml(share.created_at_display || '')}</span>
                             <span class="share-meta-chip"><i class="fas fa-cubes"></i> ${UIManager.escapeHtml(countSummary)}</span>
@@ -384,7 +384,7 @@ const ShareView = {
                 ${avatarHtml}
                 <div class="share-preview-hero-info">
                     <div class="share-preview-title-row">
-                        <h4 class="share-preview-title" title="${UIManager.escapeHtml(title)}">${UIManager.escapeHtml(title)}</h4>
+                        <h4 class="share-preview-title" data-tooltip="${UIManager.escapeHtml(title)}" data-tooltip-truncated="true">${UIManager.escapeHtml(title)}</h4>
                         ${selfBadge}
                     </div>
                     <div class="share-preview-meta-sub">
@@ -459,7 +459,7 @@ const ShareView = {
                         <div class="share-preview-node-row is-folder" style="padding-left: ${pad}px;">
                             <i class="fas fa-chevron-down share-preview-folder-chevron"></i>
                             <i class="fas fa-folder folder-icon"></i>
-                            <span class="share-preview-node-name" title="${UIManager.escapeHtml(node.name || '')}">${UIManager.escapeHtml(node.name || '')}</span>
+                            <span class="share-preview-node-name" data-tooltip="${UIManager.escapeHtml(node.name || '')}" data-tooltip-truncated="true">${UIManager.escapeHtml(node.name || '')}</span>
                             <span class="share-preview-node-count tabular">${children.length}</span>
                         </div>
                         <div class="share-preview-children">${childrenHtml}</div>
@@ -471,7 +471,7 @@ const ShareView = {
             return `
                 <div class="share-preview-node-row" style="padding-left: ${pad + 18}px;">
                     <i class="${icon}"></i>
-                    <span class="share-preview-node-name" title="${UIManager.escapeHtml(node.name || '')}">${UIManager.escapeHtml(node.name || '')}</span>
+                    <span class="share-preview-node-name" data-tooltip="${UIManager.escapeHtml(node.name || '')}" data-tooltip-truncated="true">${UIManager.escapeHtml(node.name || '')}</span>
                     <span class="share-tree-size tabular">${sizeStr}</span>
                 </div>
             `;

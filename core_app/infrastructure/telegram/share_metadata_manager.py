@@ -167,8 +167,6 @@ class ShareMetadataManager:
         return None
 
     async def _restore_db_from_snapshot(self, snapshot_msg, selected_group_id: int, api_id: Optional[int], conn) -> bool:
-        self._last_snapshot_msg_id = snapshot_msg.id
-        self._last_snapshot_group_id = selected_group_id
         logger.info(f"Found share DB snapshot (ID: {snapshot_msg.id}). Downloading...")
 
         dl_res = snapshot_msg.download_media(file=bytes) if hasattr(snapshot_msg, "download_media") else None
@@ -204,6 +202,11 @@ class ShareMetadataManager:
             logger.error(f"Failed to decrypt/restore share DB snapshot: {exc}")
             with self.db._db_lock:
                 self.db._init_db()
+            self._last_snapshot_msg_id = None
+            self._last_snapshot_group_id = None
+            return False
+        self._last_snapshot_msg_id = snapshot_msg.id
+        self._last_snapshot_group_id = selected_group_id
         return True
 
     def _apply_snapshot_sql(self, conn, sql_dump: str) -> None:
@@ -303,9 +306,12 @@ class ShareMetadataManager:
                         logger.error("Share DB integrity check failed. Aborting cloud sync.")
                         return False
 
-                    file_obj = io.BytesIO(encrypted_data)
-                    file_obj.name = f"tdrive_share_snapshot_{int(time.time())}.bin"
-                    msg = await client.send_file(group_id, file=file_obj, caption=SHARE_SNAPSHOT_TAG)
+                    def _send_snapshot():
+                        file_obj = io.BytesIO(encrypted_data)
+                        file_obj.name = f"tdrive_share_snapshot_{int(time.time())}.bin"
+                        return client.send_file(group_id, file=file_obj, caption=SHARE_SNAPSHOT_TAG)
+
+                    msg = await telegram_comms._retry_with_backoff(_send_snapshot)
                     logger.info(f"Share DB snapshot uploaded (Msg ID: {msg.id}).")
 
                     if hasattr(self.db, "transaction_logger"):
@@ -316,16 +322,22 @@ class ShareMetadataManager:
                     try:
                         prev_gid = self._last_snapshot_group_id or group_id
                         if self._last_snapshot_msg_id and (prev_gid != group_id or self._last_snapshot_msg_id != msg.id):
-                            await client.delete_messages(prev_gid, [self._last_snapshot_msg_id])
+                            await telegram_comms._retry_with_backoff(
+                                lambda pg=prev_gid, mid=self._last_snapshot_msg_id: client.delete_messages(pg, [mid])
+                            )
                         self._last_snapshot_msg_id = msg.id
                         self._last_snapshot_group_id = group_id
 
                         if not self._clutter_cleaned:
                             self._clutter_cleaned = True
-                            old_msgs = await client.get_messages(group_id, limit=10, search=SHARE_SNAPSHOT_TAG)
+                            old_msgs = await telegram_comms._retry_with_backoff(
+                                lambda: client.get_messages(group_id, limit=10, search=SHARE_SNAPSHOT_TAG)
+                            )
                             ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
                             if ids_to_del:
-                                await client.delete_messages(group_id, ids_to_del)
+                                await telegram_comms._retry_with_backoff(
+                                    lambda ids=ids_to_del: client.delete_messages(group_id, ids)
+                                )
                     except Exception:
                         logger.warning("Failed to clean up old share DB snapshots.", exc_info=True)
 

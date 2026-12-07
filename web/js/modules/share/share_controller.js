@@ -11,6 +11,32 @@ const ShareController = {
     _previewData: null,
     _activeRequestId: null,
     _isOperating: false,
+    _cancelling: false,
+    _loadSharesSeq: 0,
+    _deleteRenderTimer: null,
+    _queuedIncomingLink: null,
+
+    _extractShareLink(rawText) {
+        if (typeof rawText !== 'string' || !rawText) return '';
+        const match = rawText.match(/tdrive:\/\/s\/([A-Za-z0-9_-]{8,256})/i);
+        return match ? `tdrive://s/${match[1]}` : '';
+    },
+
+    _setCancelButtonsDisabled(disabled) {
+        const createCancel = document.getElementById('share-create-cancel-btn');
+        const importCancel = document.getElementById('share-import-cancel-btn');
+        if (createCancel) createCancel.disabled = Boolean(disabled);
+        if (importCancel) importCancel.disabled = Boolean(disabled);
+    },
+
+    _drainQueuedIncomingLink() {
+        const queued = ShareController._queuedIncomingLink;
+        if (!queued || ShareController._isOperating) return;
+        ShareController._queuedIncomingLink = null;
+        setTimeout(() => {
+            ShareController.handleIncomingShareLink(queued);
+        }, 0);
+    },
 
     init(dependencies) {
         ShareController._appState = dependencies.appState;
@@ -91,13 +117,14 @@ const ShareController = {
             try {
                 const txt = await ShareController._apiService.readFromClipboard();
                 if (typeof txt === 'string' && txt.trim()) {
-                    const trimmed = txt.trim();
+                    const extracted = ShareController._extractShareLink(txt);
+                    const trimmed = extracted || txt.trim();
                     input.value = trimmed;
                     const errEl = document.getElementById('share-import-validation-err');
                     errEl?.classList.add('hidden');
                     input.classList.remove('input-error', 'shake');
-                    if (trimmed.startsWith('tdrive://s/')) {
-                        ShareController.previewImport(trimmed);
+                    if (extracted) {
+                        ShareController.previewImport(extracted);
                         return;
                     }
                 }
@@ -136,12 +163,28 @@ const ShareController = {
     },
 
     reset() {
+        ShareController._loadSharesSeq += 1;
+        if (ShareController._deleteRenderTimer) {
+            clearTimeout(ShareController._deleteRenderTimer);
+            ShareController._deleteRenderTimer = null;
+        }
         ShareController._shares = [];
         ShareController._lastImportedFolderId = null;
         ShareController._previewedLink = null;
         ShareController._previewData = null;
+        ShareController._activeRequestId = null;
         ShareController._isOperating = false;
+        ShareController._cancelling = false;
+        ShareController._queuedIncomingLink = null;
+        ShareController._setCancelButtonsDisabled(false);
         ShareView._expandedShares.clear();
+        ShareView._previewTreeNodes = [];
+        if (ShareView._renderState.observer) {
+            ShareView._renderState.observer.disconnect();
+            ShareView._renderState.observer = null;
+        }
+        UIManager.toggleModal('share-create-modal', false);
+        UIManager.toggleModal('share-import-modal', false);
         const searchInput = document.getElementById('share-search-input');
         if (searchInput) searchInput.value = '';
         ShareView.renderShareList([], '');
@@ -155,9 +198,15 @@ const ShareController = {
     },
 
     async loadShares() {
+        const reqSeq = ++ShareController._loadSharesSeq;
+        if (ShareController._deleteRenderTimer) {
+            clearTimeout(ShareController._deleteRenderTimer);
+            ShareController._deleteRenderTimer = null;
+        }
         ShareController._uiManager?.startProgress();
         try {
             const res = await ShareController._apiService.getShares();
+            if (reqSeq !== ShareController._loadSharesSeq) return;
             if (res && res.success) {
                 ShareController._shares = res.shares || [];
                 const query = document.getElementById('share-search-input')?.value || '';
@@ -166,7 +215,9 @@ const ShareController = {
                 ShareController._uiManager?.handleBackendError(res);
             }
         } catch (err) {
-            console.error('Failed to load shares:', err);
+            if (reqSeq === ShareController._loadSharesSeq) {
+                console.error('Failed to load shares:', err);
+            }
         } finally {
             ShareController._uiManager?.stopProgress();
         }
@@ -189,6 +240,8 @@ const ShareController = {
         }
 
         ShareController._isOperating = true;
+        ShareController._cancelling = false;
+        ShareController._setCancelButtonsDisabled(false);
         ShareController._activeRequestId = null;
         ShareView.setCreateModalStage('loading', { stage: 'scanning' });
         UIManager.toggleModal('share-create-modal', true);
@@ -204,6 +257,8 @@ const ShareController = {
                 if (ShareController._appState?.currentPage === 'shared') {
                     await ShareController.loadShares();
                 }
+            } else if (res?.error_code === 'CANCELLED') {
+                UIManager.toggleModal('share-create-modal', false);
             } else {
                 const errCode = res?.error_code;
                 const msg = errCode ? window.t(`errors.${errCode}`) : window.t('dialog.err_internal');
@@ -215,12 +270,17 @@ const ShareController = {
         } finally {
             ShareController._activeRequestId = null;
             ShareController._isOperating = false;
+            ShareController._cancelling = false;
+            ShareController._setCancelButtonsDisabled(false);
+            ShareController._drainQueuedIncomingLink();
         }
     },
 
     async cancelCurrentOperation() {
-        if (!ShareController._isOperating || !ShareController._activeRequestId) return;
+        if (!ShareController._isOperating || !ShareController._activeRequestId || ShareController._cancelling) return;
         const reqId = ShareController._activeRequestId;
+        ShareController._cancelling = true;
+        ShareController._setCancelButtonsDisabled(true);
         if (typeof ShareController._apiService?.cancelShareOperation === 'function') {
             try {
                 await ShareController._apiService.cancelShareOperation(reqId);
@@ -232,7 +292,7 @@ const ShareController = {
 
     openImportModal(prefillLink = '') {
         if (ShareController._isOperating) return;
-        const cleanPrefill = typeof prefillLink === 'string' ? prefillLink.trim() : '';
+        const cleanPrefill = ShareController._extractShareLink(prefillLink) || (typeof prefillLink === 'string' ? prefillLink.trim() : '');
         document.querySelectorAll('.popover').forEach(p => p.classList.add('hidden'));
         const input = document.getElementById('share-import-input');
         const errEl = document.getElementById('share-import-validation-err');
@@ -247,7 +307,7 @@ const ShareController = {
         ShareView.setImportModalStage('input');
         UIManager.toggleModal('share-import-modal', true);
         setTimeout(() => {
-            if (cleanPrefill && cleanPrefill.startsWith('tdrive://s/')) {
+            if (cleanPrefill && ShareController._extractShareLink(cleanPrefill)) {
                 ShareController.previewImport(cleanPrefill);
             } else {
                 input?.focus();
@@ -256,15 +316,18 @@ const ShareController = {
     },
 
     handleIncomingShareLink(rawLink) {
-        const link = typeof rawLink === 'string' ? rawLink.trim() : '';
-        if (!link || !link.startsWith('tdrive://s/')) return;
-        if (ShareController._isOperating) return;
+        const link = ShareController._extractShareLink(rawLink);
+        if (!link) return;
+        if (ShareController._isOperating) {
+            ShareController._queuedIncomingLink = link;
+            return;
+        }
 
         const modal = document.getElementById('share-import-modal');
         const input = document.getElementById('share-import-input');
         if (
             modal && !modal.classList.contains('hidden')
-            && ((input && input.value.trim() === link) || ShareController._previewedLink === link)
+            && ((input && ShareController._extractShareLink(input.value) === link) || ShareController._previewedLink === link)
         ) {
             return;
         }
@@ -275,9 +338,10 @@ const ShareController = {
         if (ShareController._isOperating) return;
         const input = document.getElementById('share-import-input');
         const errEl = document.getElementById('share-import-validation-err');
-        const link = (typeof explicitLink === 'string' ? explicitLink : (input?.value || '')).trim();
+        const rawInput = typeof explicitLink === 'string' ? explicitLink : (input?.value || '');
+        const link = ShareController._extractShareLink(rawInput);
 
-        if (!link || !link.startsWith('tdrive://s/')) {
+        if (!link) {
             if (errEl) {
                 errEl.textContent = window.t('errors.SHARE_LINK_INVALID');
                 errEl.classList.remove('hidden');
@@ -292,6 +356,8 @@ const ShareController = {
 
         if (input) input.value = link;
         ShareController._isOperating = true;
+        ShareController._cancelling = false;
+        ShareController._setCancelButtonsDisabled(false);
         ShareController._activeRequestId = null;
         ShareController._previewedLink = null;
         ShareController._previewData = null;
@@ -306,6 +372,8 @@ const ShareController = {
                 ShareController._previewedLink = link;
                 ShareController._previewData = res;
                 ShareView.setImportModalStage('preview', res);
+            } else if (res?.error_code === 'CANCELLED') {
+                ShareView.setImportModalStage('input');
             } else {
                 const errCode = res?.error_code;
                 const msg = errCode ? window.t(`errors.${errCode}`) : window.t('dialog.err_internal');
@@ -317,6 +385,9 @@ const ShareController = {
         } finally {
             ShareController._activeRequestId = null;
             ShareController._isOperating = false;
+            ShareController._cancelling = false;
+            ShareController._setCancelButtonsDisabled(false);
+            ShareController._drainQueuedIncomingLink();
         }
     },
 
@@ -324,9 +395,9 @@ const ShareController = {
         if (ShareController._isOperating) return;
         const input = document.getElementById('share-import-input');
         const errEl = document.getElementById('share-import-validation-err');
-        const link = (ShareController._previewedLink || input?.value || '').trim();
+        const link = ShareController._extractShareLink(ShareController._previewedLink || input?.value || '');
 
-        if (!link || !link.startsWith('tdrive://s/')) {
+        if (!link) {
             if (errEl) {
                 errEl.textContent = window.t('errors.SHARE_LINK_INVALID');
                 errEl.classList.remove('hidden');
@@ -340,6 +411,8 @@ const ShareController = {
         }
 
         ShareController._isOperating = true;
+        ShareController._cancelling = false;
+        ShareController._setCancelButtonsDisabled(false);
         ShareController._activeRequestId = null;
         ShareView.setImportModalStage('loading', { mode: 'import', stage: 'parsing' });
 
@@ -354,6 +427,13 @@ const ShareController = {
                     await ShareController._refreshAllCallback();
                 }
                 ShareView.setImportModalStage('success', res);
+            } else if (res?.error_code === 'CANCELLED') {
+                if (ShareController._previewData) {
+                    ShareController._previewedLink = link;
+                    ShareView.setImportModalStage('preview', ShareController._previewData);
+                } else {
+                    ShareView.setImportModalStage('input');
+                }
             } else {
                 const errCode = res?.error_code;
                 const msg = errCode ? window.t(`errors.${errCode}`) : window.t('dialog.err_internal');
@@ -364,7 +444,10 @@ const ShareController = {
             ShareView.setImportModalStage('error', { message: window.t('dialog.err_backend') });
         } finally {
             ShareController._isOperating = false;
+            ShareController._cancelling = false;
+            ShareController._setCancelButtonsDisabled(false);
             ShareController._activeRequestId = null;
+            ShareController._drainQueuedIncomingLink();
         }
     },
 
@@ -375,14 +458,22 @@ const ShareController = {
         if (!confirmed || ShareController._isOperating) return;
 
         ShareController._isOperating = true;
+        const seqAtDelete = ShareController._loadSharesSeq;
         cardEl?.classList.add('is-removing');
         try {
             const res = await ShareController._apiService.deleteShare(share.id);
             if (res && res.success) {
                 ShareController._shares = ShareController._shares.filter(s => s.id !== share.id);
                 ShareView._expandedShares.delete(share.id);
-                const query = document.getElementById('share-search-input')?.value || '';
-                setTimeout(() => ShareView.renderShareList(ShareController._shares, query), 180);
+                if (ShareController._deleteRenderTimer) {
+                    clearTimeout(ShareController._deleteRenderTimer);
+                }
+                ShareController._deleteRenderTimer = setTimeout(() => {
+                    ShareController._deleteRenderTimer = null;
+                    if (seqAtDelete !== ShareController._loadSharesSeq) return;
+                    const liveQuery = document.getElementById('share-search-input')?.value || '';
+                    ShareView.renderShareList(ShareController._shares, liveQuery);
+                }, 180);
             } else {
                 cardEl?.classList.remove('is-removing');
                 ShareController._uiManager?.handleBackendError(res);
@@ -393,18 +484,28 @@ const ShareController = {
             ShareController._uiManager?.handleBackendError({ message: window.t('dialog.err_backend') });
         } finally {
             ShareController._isOperating = false;
+            ShareController._drainQueuedIncomingLink();
         }
     },
 
     async copyShareLink(link, btnEl) {
         const ok = await ShareController._apiService.copyToClipboard(link);
         if (!ok || !btnEl) return;
+        if (!btnEl.dataset.originalHtml) {
+            btnEl.dataset.originalHtml = btnEl.innerHTML;
+        }
+        if (btnEl._copyResetTimer) {
+            clearTimeout(btnEl._copyResetTimer);
+        }
         btnEl.classList.add('copied');
-        const originalHtml = btnEl.innerHTML;
         btnEl.innerHTML = `<i class="fas fa-check"></i> <span>${window.t('share.copied')}</span>`;
-        setTimeout(() => {
+        btnEl._copyResetTimer = setTimeout(() => {
+            btnEl._copyResetTimer = null;
             btnEl.classList.remove('copied');
-            btnEl.innerHTML = originalHtml;
+            if (btnEl.dataset.originalHtml) {
+                btnEl.innerHTML = btnEl.dataset.originalHtml;
+                delete btnEl.dataset.originalHtml;
+            }
         }, 1800);
     },
 
