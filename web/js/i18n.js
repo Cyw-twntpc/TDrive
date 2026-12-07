@@ -72,17 +72,21 @@ class I18nManager {
     }
 
     translateDOM() {
-        // Translate text content
+        // Translate plain text content safely
         document.querySelectorAll('[data-i18n]').forEach(el => {
             const key = el.getAttribute('data-i18n');
             const translation = this.t(key);
             if (translation !== key) {
-                // Determine if we need to set innerHTML or textContent
-                if (translation.includes('<')) {
-                    el.innerHTML = translation;
-                } else {
-                    el.textContent = translation;
-                }
+                el.textContent = translation;
+            }
+        });
+
+        // Explicitly opt-in trusted HTML translations
+        document.querySelectorAll('[data-i18n-html]').forEach(el => {
+            const key = el.getAttribute('data-i18n-html');
+            const translation = this.t(key);
+            if (translation !== key) {
+                el.innerHTML = translation;
             }
         });
 

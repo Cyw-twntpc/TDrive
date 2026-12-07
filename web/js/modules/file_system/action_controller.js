@@ -346,7 +346,7 @@ const ActionController = {
                 if (!ActionController._notify('warning', dupMsg)) {
                     ActionController._uiModals.showAlert(
                         window.t('dialog.ul_failed'),
-                        window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(folderName))
+                        dupMsg
                     );
                 }
                 continue;
@@ -404,7 +404,8 @@ const ActionController = {
             const duplicateNames = [];
 
             localPaths.forEach(path => {
-                const fileName = path.split(/[\\/]/).pop();
+                const fileName = String(path || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+                if (!fileName) return;
                 const isDuplicate = ActionController._appState.currentFolderContents.files.some(f => f.name === fileName) ||
                     ActionController._appState.currentFolderContents.folders.some(f => f.name === fileName);
 
@@ -433,7 +434,7 @@ const ActionController = {
                 if (!ActionController._notify('warning', dupToastMsg, { duration: 2400 })) {
                     ActionController._uiModals.showAlert(
                         window.t('dialog.ul_failed'),
-                        window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(duplicateNames[0]))
+                        window.t('dialog.file_exists').replace('{name}', duplicateNames[0])
                     );
                 }
             }
@@ -457,7 +458,8 @@ const ActionController = {
             if (!folderPath) return;
 
             const parentId = ActionController._appState.currentFolderId;
-            const folderName = folderPath.split(/[\\/]/).pop();
+            const folderName = String(folderPath || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+            if (!folderName) return;
 
             const isDuplicate = ActionController._appState.currentFolderContents.files.some(f => f.name === folderName) ||
                 ActionController._appState.currentFolderContents.folders.some(f => f.name === folderName);
@@ -465,7 +467,7 @@ const ActionController = {
             if (isDuplicate) {
                 const dupMsg = window.t('dialog.file_exists').replace('{name}', folderName);
                 if (!ActionController._notify('warning', dupMsg)) {
-                    ActionController._uiModals.showAlert(window.t('dialog.ul_failed'), window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(folderName)));
+                    ActionController._uiModals.showAlert(window.t('dialog.ul_failed'), dupMsg);
                 }
                 return;
             }
@@ -507,7 +509,9 @@ const ActionController = {
         FileListHandler.sortAndRender(ActionController._appState); 
         FileListView.updateBreadcrumb(ActionController._appState, ActionController._navigateToCallback);
 
-        const rootFolder = ActionController._appState.folderTreeData.find(f => f.parent_id === null);
+        const rootFolder = ActionController._appState.folderTreeData.find(f => f.parent_id === null && f.name === 'TDrive')
+            || ActionController._appState.folderTreeData.find(f => f.parent_id === null && f.name !== 'Recycle Bin')
+            || ActionController._appState.folderTreeData.find(f => f.parent_id === null);
         const baseFolderId = (ActionController._appState.searchScope === 'all' && rootFolder) ? rootFolder.id : ActionController._appState.currentFolderId;
 
         let renderTimer = null;
@@ -543,6 +547,13 @@ const ActionController = {
             ActionController._uiManager.stopProgress();
             if (!response.success) {
                 ActionController._uiManager.handleBackendError({ error_code: response.error_code || 'SEARCH_FAILED' });
+            }
+        }).catch(err => {
+            if (renderTimer) clearTimeout(renderTimer);
+            if (ActionController._appState.currentViewRequestId === requestId) {
+                ActionController._uiManager.stopProgress();
+                console.error('Search failed:', err);
+                ActionController._uiManager.handleBackendError({ error_code: 'SEARCH_FAILED' });
             }
         });
     },

@@ -160,18 +160,22 @@ document.addEventListener('DOMContentLoaded', () => {
         
         const targetPathIds = [];
         let tempId = folderId;
+        const visited = new Set([folderId]);
         
         const currentFolder = AppState.folderMap.get(tempId);
         if (currentFolder && currentFolder.parent_id !== null) {
             tempId = currentFolder.parent_id;
-            while(tempId) {
+            while (tempId && !visited.has(tempId)) {
+                visited.add(tempId);
                 targetPathIds.unshift(tempId);
                 const f = AppState.folderMap.get(tempId);
                 tempId = f ? f.parent_id : null;
             }
         }
         
-        const rootFolder = AppState.folderTreeData.find(f => f.parent_id === null);
+        const rootFolder = AppState.folderTreeData.find(f => f.parent_id === null && f.name === 'TDrive')
+            || AppState.folderTreeData.find(f => f.parent_id === null && f.name !== 'Recycle Bin')
+            || AppState.folderTreeData.find(f => f.parent_id === null);
         if (rootFolder) {
             if (targetPathIds.length === 0) {
                 targetPathIds.unshift(rootFolder.id);
@@ -190,13 +194,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 clearTimeout(_navSkeletonTimer);
                 FileListView.fileListBodyEl?.classList.remove('is-loading');
             }
+            if (AppState.currentViewRequestId !== requestId) return;
             if (!response || !response.success) {
                 UIManager.stopProgress();
                 UIModals.showAlert(window.t('dialog.load_failed'), response?.error_code ? window.t('errors.' + response.error_code) : window.t('file_list.empty_text'), 'btn-primary');
                 return;
             }
 
-            if (AppState.currentFolderId !== response.current_folder.id) return;
+            if (AppState.currentFolderId !== response.current_folder?.id) return;
 
             // Reconcile AppState.folderMap and breadcrumb against authoritative backend path if cached tree was stale
             const cf = response.current_folder;
@@ -236,10 +241,12 @@ document.addEventListener('DOMContentLoaded', () => {
             FileListHandler.sortAndRender(AppState);
             UIManager.stopProgress();
         }).catch(err => {
-            clearTimeout(_navSkeletonTimer);
-            FileListView.fileListBodyEl?.classList.remove('is-loading');
+            if (AppState.currentViewRequestId === requestId) {
+                clearTimeout(_navSkeletonTimer);
+                FileListView.fileListBodyEl?.classList.remove('is-loading');
+                UIManager.stopProgress();
+            }
             console.error('Failed to load folder contents:', err);
-            UIManager.stopProgress();
         });
     }
     window.navigateTo = navigateTo;
@@ -263,7 +270,9 @@ document.addEventListener('DOMContentLoaded', () => {
         AppState.folderTreeData.forEach(f => AppState.folderMap.set(f.id, f));
 
         if (AppState.currentFolderId === null || !AppState.folderMap.has(AppState.currentFolderId)) {
-            const rootFolder = AppState.folderTreeData.find(f => f.parent_id === null);
+            const rootFolder = AppState.folderTreeData.find(f => f.parent_id === null && f.name === 'TDrive')
+                || AppState.folderTreeData.find(f => f.parent_id === null && f.name !== 'Recycle Bin')
+                || AppState.folderTreeData.find(f => f.parent_id === null);
             if (rootFolder) {
                 AppState.currentFolderId = rootFolder.id;
             } else {
@@ -693,7 +702,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     AppState.currentViewRequestId = requestId;
                     AppState.currentThumbnailsFolderId = null;
                     ApiService.getFolderContents(AppState.currentFolderId).then(response => {
-                        if (response && response.success && AppState.currentFolderId === response.current_folder.id) {
+                        if (
+                            response && response.success &&
+                            AppState.currentViewRequestId === requestId &&
+                            AppState.currentFolderId === response.current_folder?.id
+                        ) {
                             AppState.currentFolderContents = response;
                             FileListHandler.sortAndRender(AppState);
                         }

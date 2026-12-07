@@ -5,6 +5,7 @@ const TransferView = {
     _completedListDirty: true,
     _showCompletedState: false,
     _lastSectionSigs: {},
+    _lastSummarySig: null,
 
     updateAllUI() {
         TransferView.updateSummaryPanel();
@@ -14,72 +15,99 @@ const TransferView = {
 
     updateSummaryPanel() {
         const panel = document.getElementById('sidebar-transfer-status');
+        if (!panel) return;
         const titleEl = document.getElementById('sidebar-transfer-title');
         const speedEl = document.getElementById('sidebar-transfer-speed');
         const barEl = document.getElementById('sidebar-transfer-bar');
-        
-        let totalSize = 0, totalProgress = 0, currentSpeed = 0, activeCount = 0, failedCount = 0;
-        let activeUploads = 0, activeDownloads = 0;
-        const allTasks = [...TransferModel.uploads.values(), ...TransferModel.downloads.values()];
 
-        if (allTasks.length === 0) { TransferView.setPanelToReadyState(); return; }
+        let hasAny = false, totalSize = 0, totalProgress = 0, currentSpeed = 0, activeCount = 0;
+        let activeUploads = 0, activeDownloads = 0, hasPaused = false, totalRemaining = 0;
 
-        allTasks.forEach(task => {
-            if (task.status === 'failed' || task.status === 'cancelled') {
-                if (task.status === 'failed') failedCount++;
-                return;
+        const scanTasks = (taskMap, isUpload) => {
+            for (const task of taskMap.values()) {
+                hasAny = true;
+                if (task.status === 'failed' || task.status === 'cancelled') {
+                    continue;
+                }
+                totalSize += task.size;
+                const currentProgress = (task.status === 'completed') ? task.size : task.progress;
+                totalProgress += currentProgress;
+
+                if (task.status === 'transferring' || task.status === 'queued') {
+                    activeCount++;
+                    currentSpeed += (task.speed || 0);
+                    totalRemaining += (task.size - task.progress);
+                    if (isUpload) activeUploads++;
+                    else activeDownloads++;
+                } else if (task.status === 'paused') {
+                    hasPaused = true;
+                }
             }
+        };
+        scanTasks(TransferModel.uploads, true);
+        scanTasks(TransferModel.downloads, false);
 
-            totalSize += task.size;
-            const currentProgress = (task.status === 'completed') ? task.size : task.progress;
-            totalProgress += currentProgress;
-            
-            if (['transferring', 'queued'].includes(task.status)) {
-                activeCount++;
-                currentSpeed += (task.speed || 0);
-                if (TransferModel.uploads.has(task.id)) activeUploads++;
-                else activeDownloads++;
-            }
-        });
+        if (!hasAny) {
+            TransferView.setPanelToReadyState();
+            return;
+        }
 
-        panel.classList.remove('status-completed', 'transfer-active', 'upload-active', 'download-active', 'mixed-active');
-        const statusIconEl = panel.querySelector('.transfer-status-svg-icon');
-        const railBadgeEl = document.getElementById('rail-transfer-badge');
+        let stateMode = 'idle';
+        let iconClass = '';
+        let titleText = '';
+        let speedText = '-- B/s';
+        let badgeVisible = false;
 
         if (activeCount > 0) {
-            panel.classList.add('transfer-active');
-            if (activeUploads > 0 && activeDownloads === 0) {
-                panel.classList.add('upload-active');
-                if (statusIconEl) statusIconEl.className = 'fas fa-cloud-upload-alt transfer-status-svg-icon';
-            } else if (activeDownloads > 0 && activeUploads === 0) {
-                panel.classList.add('download-active');
-                if (statusIconEl) statusIconEl.className = 'fas fa-cloud-download-alt transfer-status-svg-icon';
-            } else {
-                panel.classList.add('mixed-active');
-                if (statusIconEl) statusIconEl.className = 'fas fa-sync-alt fa-spin transfer-status-svg-icon';
-            }
-
-            if (railBadgeEl) {
-                railBadgeEl.textContent = String(activeCount);
-                railBadgeEl.classList.remove('hidden');
-            }
-            titleEl.textContent = window.t('transfer.status_active').replace('{count}', activeCount);
-            speedEl.textContent = (currentSpeed > 0) ? `${TransferManager.UIManager.formatBytes(currentSpeed)}/s` : '-- B/s';
-        } else if (allTasks.some(t => t.status === 'paused')) {
-            panel.classList.add('transfer-active');
-            if (statusIconEl) statusIconEl.className = 'fas fa-pause transfer-status-svg-icon';
-            if (railBadgeEl) railBadgeEl.classList.add('hidden');
-            titleEl.textContent = window.t('transfer.status_paused');
-            speedEl.textContent = '-- B/s';
+            stateMode = activeUploads > 0 && activeDownloads === 0
+                ? 'upload'
+                : (activeDownloads > 0 && activeUploads === 0 ? 'download' : 'mixed');
+            iconClass = stateMode === 'upload'
+                ? 'fas fa-cloud-upload-alt transfer-status-svg-icon'
+                : (stateMode === 'download'
+                    ? 'fas fa-cloud-download-alt transfer-status-svg-icon'
+                    : 'fas fa-sync-alt fa-spin transfer-status-svg-icon');
+            badgeVisible = true;
+            titleText = window.t('transfer.status_active').replace('{count}', activeCount);
+            speedText = (currentSpeed > 0) ? `${TransferManager.UIManager.formatBytes(currentSpeed)}/s` : '-- B/s';
+        } else if (hasPaused) {
+            stateMode = 'paused';
+            iconClass = 'fas fa-pause transfer-status-svg-icon';
+            titleText = window.t('transfer.status_paused');
         } else if ((totalSize > 0 && totalProgress >= totalSize) || (activeCount === 0 && TransferView._showCompletedState)) {
-            panel.classList.add('status-completed');
-            if (statusIconEl) statusIconEl.className = 'fas fa-check-circle transfer-status-svg-icon';
-            if (railBadgeEl) railBadgeEl.classList.add('hidden');
-            titleEl.textContent = window.t('transfer.status_completed');
-            speedEl.textContent = '-- B/s'; 
+            stateMode = 'completed';
+            iconClass = 'fas fa-check-circle transfer-status-svg-icon';
+            titleText = window.t('transfer.status_completed');
         } else {
             TransferView.setPanelToReadyState();
             return;
+        }
+
+        const nextSig = `${stateMode}|${activeCount}|${titleText}|${speedText}`;
+        if (TransferView._lastSummarySig !== nextSig) {
+            TransferView._lastSummarySig = nextSig;
+            panel.classList.remove('status-completed', 'transfer-active', 'upload-active', 'download-active', 'mixed-active');
+            if (stateMode === 'completed') {
+                panel.classList.add('status-completed');
+            } else {
+                panel.classList.add('transfer-active');
+                if (stateMode === 'upload') panel.classList.add('upload-active');
+                else if (stateMode === 'download') panel.classList.add('download-active');
+                else if (stateMode === 'mixed') panel.classList.add('mixed-active');
+            }
+            const statusIconEl = panel.querySelector('.transfer-status-svg-icon');
+            if (statusIconEl) statusIconEl.className = iconClass;
+            const railBadgeEl = document.getElementById('rail-transfer-badge');
+            if (railBadgeEl) {
+                if (badgeVisible) {
+                    railBadgeEl.textContent = String(activeCount);
+                    railBadgeEl.classList.remove('hidden');
+                } else {
+                    railBadgeEl.classList.add('hidden');
+                }
+            }
+            titleEl.textContent = titleText;
+            speedEl.textContent = speedText;
         }
 
         let scale = 0;
@@ -89,10 +117,11 @@ const TransferView = {
             scale = 1;
         }
         barEl.style.transform = `scaleX(${scale})`;
-        TransferView.updateDashboardHero(currentSpeed, activeCount, allTasks);
+        TransferView.updateDashboardHero(currentSpeed, activeCount, totalRemaining);
     },
 
     setPanelToReadyState() {
+        TransferView._lastSummarySig = null;
         const panel = document.getElementById('sidebar-transfer-status');
         if (!panel) return;
         panel.classList.remove('status-completed', 'status-failed', 'transfer-active', 'upload-active', 'download-active', 'mixed-active');
@@ -108,18 +137,22 @@ const TransferView = {
         if (barEl) barEl.style.transform = 'scaleX(0)';
     },
 
-    updateDashboardHero(currentSpeed, activeCount, allTasks) {
+    updateDashboardHero(currentSpeed, activeCount, allTasksOrRemaining) {
         const speedEl = document.getElementById('hero-total-speed');
         if (speedEl) speedEl.textContent = currentSpeed > 0 ? `${TransferManager.UIManager.formatBytes(currentSpeed)}/s` : '-- B/s';
         
         const etaEl = document.getElementById('hero-eta');
         if (etaEl) {
             let totalRemaining = 0;
-            allTasks.forEach(t => { 
-                if(['transferring', 'queued'].includes(t.status)) {
-                    totalRemaining += (t.size - t.progress); 
-                }
-            });
+            if (typeof allTasksOrRemaining === 'number') {
+                totalRemaining = allTasksOrRemaining;
+            } else if (Array.isArray(allTasksOrRemaining)) {
+                allTasksOrRemaining.forEach(t => {
+                    if (['transferring', 'queued'].includes(t.status)) {
+                        totalRemaining += (t.size - t.progress);
+                    }
+                });
+            }
             if (currentSpeed > 0 && totalRemaining > 0) {
                 const seconds = Math.ceil(totalRemaining / currentSpeed);
                 etaEl.textContent = seconds > 86400 ? window.t('transfer.eta_days') : new Date(seconds * 1000).toISOString().substr(11, 8);

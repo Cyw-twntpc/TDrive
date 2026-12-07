@@ -1,4 +1,7 @@
 let tdrive_bridge;
+document.addEventListener('contextmenu', function(e) {
+    e.preventDefault();
+});
 let selectedMethod = 'qr';
 let hasQrBeenGeneratedSuccessfullyOnce = false;
 let activeQrRequestSeq = 0;

@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' 'unsafe-inline' file:; img-src 'self' file: data: blob:; font-src 'self' file: data:; connect-src 'self' file: data:; object-src 'none'; base-uri 'self';">
     <link rel="shortcut icon" type="image/x-icon" href="icon.ico">
     <title data-i18n="login.window_title"></title>
     <!-- FontAwesome -->
@@ -17,7 +18,7 @@
     <script type="text/javascript" src="js/country_codes.js?v=1" defer></script>
     <script type="text/javascript" src="js/login.js?v=11" defer></script>
 </head>
-<body oncontextmenu="return false;">
+<body>
     
     <div class="login-card">
         
@@ -61,7 +62,7 @@
             <div class="form-section">
                 <div class="screen active" id="apiScreen">
                     <div class="info-box">
-                        <p data-i18n="login.api_info_html"></p>
+                        <p data-i18n-html="login.api_info_html"></p>
                     </div>
                     <button type="button" class="api-guide-trigger-btn" id="openApiGuideBtn">
                         <span class="api-guide-trigger-left">
@@ -134,7 +135,7 @@
                         <!-- Step 2: Sign in to my.telegram.org -->
                         <div class="api-guide-step" data-step="1">
                             <h3 class="api-guide-step-title" data-i18n="login.api_guide_step2_title"></h3>
-                            <div class="api-guide-list" data-i18n="login.api_guide_step2_list_html"></div>
+                            <div class="api-guide-list" data-i18n-html="login.api_guide_step2_list_html"></div>
                             <a id="apiGuideOpenPortalLink" class="api-guide-portal-btn" href="https://my.telegram.org">
                                 <i class="fas fa-external-link-alt"></i>
                                 <span data-i18n="login.api_guide_open_portal"></span>
@@ -148,7 +149,7 @@
                         <!-- Step 3: Create App -->
                         <div class="api-guide-step" data-step="2">
                             <h3 class="api-guide-step-title" data-i18n="login.api_guide_step3_title"></h3>
-                            <div class="api-guide-list" data-i18n="login.api_guide_step3_list_html"></div>
+                            <div class="api-guide-list" data-i18n-html="login.api_guide_step3_list_html"></div>
                             <div class="api-guide-form-preview">
                                 <div class="api-guide-field-row">
                                     <span class="api-guide-field-label" data-i18n="login.api_guide_field_title"></span>

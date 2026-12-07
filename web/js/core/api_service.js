@@ -101,7 +101,15 @@ const ApiService = {
                 };
                 ApiService._pendingOperationCleanups.add(abortPending);
                 window.tdrive_bridge[signalName].connect(handler);
-                window.tdrive_bridge[functionName](...args, requestId);
+                try {
+                    window.tdrive_bridge[functionName](...args, requestId);
+                } catch (err) {
+                    if (!settled) {
+                        settled = true;
+                        cleanup();
+                        reject(err);
+                    }
+                }
             } else {
                 console.error(`Bridge function '${functionName}' or signal '${signalName}' is not available.`);
                 reject(new Error("Bridge or Signal is not available."));
@@ -144,7 +152,15 @@ const ApiService = {
                         clearTimeout(timeoutTimer);
                         timeoutTimer = null;
                     }
+                    ApiService._pendingOperationCleanups.delete(abortPending);
                     try { window.tdrive_bridge.queryResultReady.disconnect(handler); } catch (e) { /* ignore */ }
+                };
+
+                const abortPending = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve({ success: false, error_code: 'CANCELLED' });
                 };
 
                 const resetTimeout = () => {
@@ -176,8 +192,17 @@ const ApiService = {
                 };
 
                 resetTimeout();
+                ApiService._pendingOperationCleanups.add(abortPending);
                 window.tdrive_bridge.queryResultReady.connect(handler);
-                window.tdrive_bridge.search_db_items(baseFolderId, term, requestId);
+                try {
+                    window.tdrive_bridge.search_db_items(baseFolderId, term, requestId);
+                } catch (err) {
+                    if (!settled) {
+                        settled = true;
+                        cleanup();
+                        reject(err);
+                    }
+                }
             } else {
                 reject(new Error("Bridge or Signal is not available."));
             }
@@ -372,7 +397,15 @@ const ApiService = {
                 bridge.share_progress_updated.connect(onProgressHandler);
             }
             bridge.share_operation_finished.connect(onFinished);
-            bridge[functionName](...args, requestId);
+            try {
+                bridge[functionName](...args, requestId);
+            } catch (err) {
+                if (!settled) {
+                    settled = true;
+                    cleanup();
+                    reject(err);
+                }
+            }
         });
     },
     createShare: (items, callbacksOrProgress) =>

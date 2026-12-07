@@ -36,50 +36,50 @@ const FileListHandler = {
         FileListView.ftTrashBtn.addEventListener('click', () => ActionController.handleDelete());
     },
 
-    sortAndRender(AppState) {
-        const { key, order } = AppState.currentSort;
-        const sorter = (a, b) => {
-            // Special shared root folder is always pinned at the top regardless of sort column/direction.
-            const aSharedRoot = UIManager.isSharedRoot(a);
-            const bSharedRoot = UIManager.isSharedRoot(b);
-            if (aSharedRoot && !bSharedRoot) return -1;
-            if (!aSharedRoot && bSharedRoot) return 1;
+    _sortCategory(items, isFolder, key, order) {
+        if (!Array.isArray(items) || items.length <= 1) return items ? [...items] : [];
+        const dir = order === 'asc' ? 1 : -1;
+        // Schwartzian transform: extract displayName / column key once in O(N) before sorting
+        const decorated = items.map((item) => {
+            const isSharedRoot = isFolder && UIManager.isSharedRoot(item);
+            const displayName = isFolder ? UIManager.getFolderDisplayName(item) : item.name;
+            let sortKey = null;
+            if (key === 'type') {
+                sortKey = UIManager.getFileTypeDescription(displayName, isFolder);
+            } else if (key === 'date') {
+                sortKey = new Date(item.modif_date).getTime();
+            } else if (key === 'size') {
+                sortKey = item.raw_size;
+            }
+            return { item, isSharedRoot, displayName, sortKey };
+        });
 
-            // Folders are always sorted before files.
-            const aIsFolder = a.type === 'folder';
-            const bIsFolder = b.type === 'folder';
-            if (aIsFolder && !bIsFolder) return -1;
-            if (!aIsFolder && bIsFolder) return 1;
-
-            const nameA = aIsFolder ? UIManager.getFolderDisplayName(a) : a.name;
-            const nameB = bIsFolder ? UIManager.getFolderDisplayName(b) : b.name;
-
-            let valA, valB;
+        decorated.sort((a, b) => {
+            if (a.isSharedRoot !== b.isSharedRoot) return a.isSharedRoot ? -1 : 1;
             switch (key) {
                 case 'name':
-                    // Use cached Intl.Collator for natural string sorting.
-                    return _FILE_NAME_COLLATOR.compare(nameA, nameB) * (order === 'asc' ? 1 : -1);
+                    return _FILE_NAME_COLLATOR.compare(a.displayName, b.displayName) * dir;
                 case 'type':
-                    valA = UIManager.getFileTypeDescription(nameA, aIsFolder);
-                    valB = UIManager.getFileTypeDescription(nameB, bIsFolder);
-                    return _FILE_NAME_COLLATOR.compare(valA, valB) * (order === 'asc' ? 1 : -1);
+                    return (
+                        _FILE_NAME_COLLATOR.compare(a.sortKey, b.sortKey) * dir ||
+                        _FILE_NAME_COLLATOR.compare(a.displayName, b.displayName)
+                    );
                 case 'date':
-                    valA = new Date(a.modif_date);
-                    valB = new Date(b.modif_date);
-                    break;
                 case 'size':
-                    valA = a.raw_size;
-                    valB = b.raw_size;
-                    break;
-                default: return 0;
+                    if (a.sortKey < b.sortKey) return -1 * dir;
+                    if (a.sortKey > b.sortKey) return 1 * dir;
+                    return _FILE_NAME_COLLATOR.compare(a.displayName, b.displayName);
+                default:
+                    return 0;
             }
-            if (valA < valB) return order === 'asc' ? -1 : 1;
-            if (valA > valB) return order === 'asc' ? 1 : -1;
-            return _FILE_NAME_COLLATOR.compare(nameA, nameB); // Secondary sort by display name
-        };
+        });
+        return decorated.map((entry) => entry.item);
+    },
 
-        const sortedFolders = [...(AppState.currentFolderContents.folders || [])].sort(sorter);
-        const sortedFiles = [...(AppState.currentFolderContents.files || [])].sort(sorter);
+    sortAndRender(AppState) {
+        const { key, order } = AppState.currentSort;
+        const sortedFolders = FileListHandler._sortCategory(AppState.currentFolderContents.folders || [], true, key, order);
+        const sortedFiles = FileListHandler._sortCategory(AppState.currentFolderContents.files || [], false, key, order);
         FileListView._updateFileListDOM({ folders: sortedFolders, files: sortedFiles }, AppState);
 
         // Update the sort indicators in the table header.

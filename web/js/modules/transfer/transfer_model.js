@@ -184,10 +184,15 @@ const TransferModel = {
         if (data.error_code) task.message = window.t('errors.' + data.error_code);
 
         if (task.status === 'failed' && !task.alertShown) {
-            TransferManager.UIManager.handleBackendError({
-                error_code: 'TRANSFER_FAILED',
-                message: window.t('transfer.msg_failed').replace('{name}', task.name).replace('{reason}', task.message || window.t('transfer.reason_unknown'))
-            });
+            const safeName = UIManager.escapeHtml(task.name || '');
+            const safeReason = UIManager.escapeHtml(task.message || window.t('transfer.reason_unknown'));
+            TransferManager.UIManager.handleBackendError(
+                {
+                    error_code: 'TRANSFER_FAILED',
+                    message: window.t('transfer.msg_failed').replace('{name}', safeName).replace('{reason}', safeReason)
+                },
+                { allowHtml: true }
+            );
             task.alertShown = true;
         }
 

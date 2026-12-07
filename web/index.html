@@ -3,28 +3,18 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' 'unsafe-inline' file:; img-src 'self' file: data: blob: http://127.0.0.1:*; media-src 'self' file: blob: data: http://127.0.0.1:*; font-src 'self' file: data:; connect-src 'self' file: blob: data: http://127.0.0.1:*; frame-src 'self' file: blob:; worker-src 'self' file: blob:; object-src 'none'; base-uri 'self';">
     <link rel="shortcut icon" type="image/x-icon" href="icon.ico">
     <title data-i18n="main.window_title"></title>
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6">
     <link rel="stylesheet" href="vendor/highlightjs/github.min.css?v=11.11.1">
     <link rel="stylesheet" href="css/style.css?v=10">
     <link rel="stylesheet" href="css/themes/_dark.css?v=2">
-    <script src="vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
+    <script defer src="vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
     <script type="text/javascript" src="js/qwebchannel.js?v=6"></script>
-    <script type="text/javascript">
-        window.addEventListener('load', function() {
-            if (typeof qt !== 'undefined') {
-                new QWebChannel(qt.webChannelTransport, function(channel) {
-                    window.tdrive_bridge = channel.objects.tdrive_bridge;
-                    document.dispatchEvent(new Event("TDriveBridgeReady"));
-                });
-            } else {
-                document.dispatchEvent(new Event("TDriveBridgeReady"));
-            }
-        });
-    </script>
+    <script type="text/javascript" src="js/core/bridge_bootstrap.js?v=1"></script>
 </head>
-<body oncontextmenu="return false;">
+<body>
     <div class="app-container">
         <!-- Fixed 56px Left Navigation Rail -->
         <nav id="nav-rail" class="nav-rail">

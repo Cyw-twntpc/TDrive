@@ -5,16 +5,22 @@ const UIModals = {
     /**
      * Shows a confirmation dialog with OK and Cancel buttons.
      * @param {string} title - The title of the modal.
-     * @param {string} message - The message content (can be HTML).
+     * @param {string} message - The message content (plain text by default; pass { allowHtml: true } for trusted HTML).
      * @param {string} [okClass='btn-danger'] - The CSS class for the OK button.
+     * @param {Object|null} [options=null] - Optional display options ({ allowHtml?: boolean }).
      * @returns {Promise<boolean>} A promise that resolves to true if OK is clicked, false otherwise.
      */
-    showConfirm(title, message, okClass = 'btn-danger') {
+    showConfirm(title, message, okClass = 'btn-danger', options = null) {
         return new Promise(resolve => {
             const modalId = 'confirm-modal';
             const modal = document.getElementById(modalId);
             modal.querySelector('#confirm-title').textContent = title;
-            modal.querySelector('#confirm-message').innerHTML = message;
+            const msgEl = modal.querySelector('#confirm-message');
+            if (options && options.allowHtml === true) {
+                msgEl.innerHTML = message;
+            } else {
+                msgEl.textContent = message;
+            }
             const okBtn = modal.querySelector('#confirm-ok-btn');
             const cancelBtn = modal.querySelector('#confirm-cancel-btn');
             const closeBtn = modal.querySelector('#confirm-close-btn');
@@ -60,19 +66,25 @@ const UIModals = {
     /**
      * Shows an alert dialog with a single OK button and optional extra action button.
      * @param {string} title - The title of the modal.
-     * @param {string} message - The message content (can be HTML).
+     * @param {string} message - The message content (plain text by default; pass { allowHtml: true } for trusted HTML).
      * @param {string} [okClass='btn-primary'] - The CSS class for the OK button.
      * @param {Object|null} [extraAction=null] - Optional extra footer button ({ label, icon, className, onClick }).
+     * @param {Object|null} [options=null] - Optional display options ({ allowHtml?: boolean }).
      * @returns {Promise<boolean>} A promise that resolves to true when the dialog is closed.
      */
-    showAlert(title, message, okClass = 'btn-primary', extraAction = null) {
+    showAlert(title, message, okClass = 'btn-primary', extraAction = null, options = null) {
         return new Promise(resolve => {
             const modalId = 'alert-modal';
             const modal = document.getElementById(modalId);
             const titleEl = modal.querySelector('#alert-title');
             titleEl.removeAttribute('data-i18n');
             titleEl.textContent = title;
-            modal.querySelector('#alert-message').innerHTML = message;
+            const msgEl = modal.querySelector('#alert-message');
+            if (options && options.allowHtml === true) {
+                msgEl.innerHTML = message;
+            } else {
+                msgEl.textContent = message;
+            }
             const okBtn = modal.querySelector('#alert-ok-btn');
             const closeBtn = modal.querySelector('#alert-close-btn');
             const footerEl = modal.querySelector('.modal-footer');
@@ -161,6 +173,9 @@ const UIModals = {
             okBtn.disabled = false;
             okBtn.classList.remove('loading');
 
+            let isSubmitting = false;
+            let settled = false;
+
             const showError = (msg) => {
                 errorEl.textContent = msg;
                 errorEl.classList.remove('hidden');
@@ -173,6 +188,7 @@ const UIModals = {
             };
 
             const onOk = async () => {
+                if (isSubmitting || settled) return;
                 const value = input.value.trim();
                 
                 // Clear previous errors
@@ -185,12 +201,15 @@ const UIModals = {
                 }
 
                 if (asyncValidator) {
+                    isSubmitting = true;
                     okBtn.classList.add('loading');
                     okBtn.disabled = true;
                     try {
                         const result = await asyncValidator(value);
+                        if (settled) return;
                         okBtn.classList.remove('loading');
                         okBtn.disabled = false;
+                        isSubmitting = false;
 
                         if (result && !result.success) {
                             showError(result.error_code ? window.t('errors.' + result.error_code) : window.t('dialog.val_err_unknown'));
@@ -198,19 +217,27 @@ const UIModals = {
                             return; // Keep the prompt open
                         }
                     } catch (e) {
+                        if (settled) return;
                         okBtn.classList.remove('loading');
                         okBtn.disabled = false;
+                        isSubmitting = false;
                         showError(window.t('dialog.sys_err_retry'));
                         console.error(e);
                         return;
                     }
                 }
                 
+                settled = true;
                 cleanup();
                 resolve(value);
             };
 
-            const onClose = () => { cleanup(); resolve(null); };
+            const onClose = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(null);
+            };
             const onKeyPress = (e) => { 
                 if (e.key === 'Enter') onOk(); 
                 else if (e.key === 'Escape') { e.preventDefault(); onClose(); }

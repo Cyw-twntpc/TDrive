@@ -343,6 +343,7 @@ const SystemManager = {
                 });
                 const retryFn = SystemManager._activeComponentRetryFn;
                 setTimeout(() => {
+                    if (SystemManager._activeComponentModal !== componentName) return;
                     SystemManager._closeComponentModalOnly();
                     ToastManager?.success?.(
                         SystemManager._t('components.toast_installed', '{name} is ready')
@@ -352,6 +353,10 @@ const SystemManager = {
                         retryFn();
                     }
                 }, 350);
+                return res;
+            }
+
+            if (SystemManager._activeComponentModal !== componentName) {
                 return res;
             }
 

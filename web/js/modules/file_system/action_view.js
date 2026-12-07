@@ -126,20 +126,17 @@ const ActionView = {
         confirmBtn.disabled = true; 
         uiManager.toggleModal(modalId, true);
         return new Promise(resolve => {
-            const cleanup = () => {
-                uiManager.toggleModal(modalId, false);
-                confirmBtn.removeEventListener('click', onConfirm);
-                cancelBtn.removeEventListener('click', onCancel);
-                closeBtn.removeEventListener('click', onCancel);
-            };
-
+            let settled = false;
             const onConfirm = async () => {
-                if (selectedTargetId === null) return;
+                if (settled || selectedTargetId === null) return;
+                settled = true;
                 cleanup();
                 await onConfirmCb(selectedTargetId);
                 resolve();
             };
             const onCancel = () => {
+                if (settled) return;
+                settled = true;
                 cleanup();
                 resolve();
             };
@@ -150,27 +147,16 @@ const ActionView = {
                     onCancel();
                 }
             };
-            const origCleanup = cleanup;
-            const cleanupWithKey = () => {
-                origCleanup();
+            const cleanup = () => {
+                uiManager.toggleModal(modalId, false);
+                confirmBtn.removeEventListener('click', onConfirm);
+                cancelBtn.removeEventListener('click', onCancel);
+                closeBtn.removeEventListener('click', onCancel);
                 document.removeEventListener('keydown', onKeyDown, true);
             };
-            confirmBtn.removeEventListener('click', onConfirm);
-            cancelBtn.removeEventListener('click', onCancel);
-            closeBtn.removeEventListener('click', onCancel);
-            const onConfirmWrapped = async () => {
-                if (selectedTargetId === null) return;
-                cleanupWithKey();
-                await onConfirmCb(selectedTargetId);
-                resolve();
-            };
-            const onCancelWrapped = () => {
-                cleanupWithKey();
-                resolve();
-            };
-            confirmBtn.addEventListener('click', onConfirmWrapped);
-            cancelBtn.addEventListener('click', onCancelWrapped);
-            closeBtn.addEventListener('click', onCancelWrapped);
+            confirmBtn.addEventListener('click', onConfirm);
+            cancelBtn.addEventListener('click', onCancel);
+            closeBtn.addEventListener('click', onCancel);
             document.addEventListener('keydown', onKeyDown, true);
         });
     },
@@ -224,8 +210,12 @@ const ActionView = {
             let visualHtml = item.type === 'folder'
                 ? UIManager.getFolderIconTileHtml(item, 'grid').replace('icon-tile', 'icon-tile details-hero-tile')
                 : `<div class="icon-tile ${tileClass} details-hero-tile"><i class="${iconClass}"></i></div>`;
-            if (item.type === 'file' && appState.currentThumbnails && appState.currentThumbnails[item.id]) {
-                visualHtml = `<img src="data:image/jpeg;base64,${appState.currentThumbnails[item.id]}" class="details-hero-thumb">`;
+            const rawThumb = item.type === 'file' && appState.currentThumbnails ? appState.currentThumbnails[item.id] : null;
+            if (rawThumb && typeof rawThumb === 'string') {
+                const thumbSrc = (/^(https?:|data:image\/)/i.test(rawThumb))
+                    ? rawThumb
+                    : `data:image/jpeg;base64,${rawThumb}`;
+                visualHtml = `<img src="${UIManager.escapeHtml(thumbSrc)}" class="details-hero-thumb">`;
             }
 
             contentHTML = `
@@ -234,11 +224,11 @@ const ActionView = {
                     <h3 class="details-hero-title">${UIManager.escapeHtml(displayName)}</h3>
                 </div>
                 <table class="details-table">
-                    <tr><td>${window.t('dialog.detail_name')}</td><td>${UIManager.escapeHtml(displayName)}</td></tr>
-                    <tr><td>${window.t('dialog.detail_type')}</td><td>${typeStr}</td></tr>
-                    <tr><td>${window.t('dialog.detail_size')}</td><td class="tabular">${sizeStr}</td></tr>
-                    <tr><td>${window.t('dialog.detail_date')}</td><td class="tabular">${dateStr}</td></tr>
-                    <tr><td>${window.t('dialog.detail_path')}</td><td>${UIManager.escapeHtml(pathStr)}</td></tr>
+                    <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_name'))}</td><td>${UIManager.escapeHtml(displayName)}</td></tr>
+                    <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_type'))}</td><td>${UIManager.escapeHtml(typeStr)}</td></tr>
+                    <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_size'))}</td><td class="tabular">${UIManager.escapeHtml(sizeStr)}</td></tr>
+                    <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_date'))}</td><td class="tabular">${UIManager.escapeHtml(dateStr)}</td></tr>
+                    <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_path'))}</td><td>${UIManager.escapeHtml(pathStr)}</td></tr>
                 </table>
                 <div id="adv-details-container" class="details-adv-container">
                     <div id="adv-details-spinner" class="details-spinner">
@@ -261,7 +251,7 @@ const ActionView = {
                     },
                 }
                 : null;
-            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary', multiDownloadAction);
+            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary', multiDownloadAction, { allowHtml: true });
             
             const titleEl = document.getElementById('alert-title');
             if (titleEl) {
@@ -342,7 +332,7 @@ const ActionView = {
                     },
                 }
                 : null;
-            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary', multiDownloadAction);
+            uiModals.showAlert(window.t('dialog.details_title'), contentHTML, 'btn-primary', multiDownloadAction, { allowHtml: true });
         }
     }
 };

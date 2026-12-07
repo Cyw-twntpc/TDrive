@@ -284,7 +284,8 @@ const TrashHandler = {
             const confirmed = await UIModals.showConfirm(
                 window.t('trash.confirm_empty_title'), 
                 window.t('trash.confirm_empty_msg'),
-                'btn-danger'
+                'btn-danger',
+                { allowHtml: true }
             );
             
             if (confirmed) {

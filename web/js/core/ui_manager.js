@@ -108,6 +108,7 @@ const UIManager = {
             case 'xls': case 'xlsx': case 'ods': case 'csv':
                 return 'tile-sheet';
             case 'ppt': case 'pptx': case 'odp':
+                return 'tile-doc';
             case 'zip': case 'rar': case '7z': case 'tar': case 'gz':
                 return 'tile-archive';
             case 'py': case 'js': case 'ts': case 'html': case 'css': case 'json': case 'xml': case 'yaml': case 'yml': case 'sql': case 'sh':
@@ -118,8 +119,8 @@ const UIManager = {
     },
 
     getFileTypeIcon(fileName) {
+        if (!fileName || typeof fileName !== 'string' || !fileName.includes('.')) return 'fa-solid fa-file';
         const extension = fileName.split('.').pop().toLowerCase();
-        if (fileName.includes('.') === false) return 'fa-solid fa-file';
         switch (extension) {
             case 'txt': case 'md': return 'fa-solid fa-file-lines';
             case 'pdf': return 'fa-solid fa-file-pdf';
@@ -182,9 +183,18 @@ const UIManager = {
 
     updateUserAvatar(AppState) {
         const userBtn = document.getElementById('user-btn');
-        userBtn.innerHTML = AppState.userAvatar 
-            ? `<img src="${AppState.userAvatar}" alt="User Avatar">`
-            : `<i class="fas fa-user-circle"></i>`;
+        if (!userBtn) return;
+        userBtn.textContent = '';
+        if (typeof AppState.userAvatar === 'string' && AppState.userAvatar.startsWith('data:image/')) {
+            const img = document.createElement('img');
+            img.src = AppState.userAvatar;
+            img.alt = 'User Avatar';
+            userBtn.appendChild(img);
+        } else {
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-user-circle';
+            userBtn.appendChild(icon);
+        }
     },
 
     populateUserInfoPopover(AppState) {
@@ -225,7 +235,7 @@ const UIManager = {
         });
     },
 
-    handleBackendError(response) {
+    handleBackendError(response, options = null) {
         const resp = response || {};
         let title = window.t('dialog.err_title');
         let message = '';
@@ -263,7 +273,8 @@ const UIManager = {
                 title = window.t('dialog.err_sys');
                 break;
         }
-        UIModals.showAlert(title, message, 'btn-primary');
+        const showOptions = (options && options.allowHtml === true) ? { allowHtml: true } : null;
+        UIModals.showAlert(title, message, 'btn-primary', null, showOptions);
     },
 
     handleConnectionStatus(status) {

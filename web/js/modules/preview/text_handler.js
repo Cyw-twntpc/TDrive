@@ -521,7 +521,9 @@ const TextHandler = {
         }
         
         if (this._isPlainText) {
+            const timerToken = this._livePreviewToken;
             setTimeout(() => {
+                if (timerToken !== this._livePreviewToken || this.fileId === null) return;
                 const pct = this._calculateContinuousProgress();
                 this._updateStatusBarPct(pct);
                 this._checkFillScreen();

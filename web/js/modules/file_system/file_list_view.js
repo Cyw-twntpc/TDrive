@@ -22,6 +22,7 @@ const FileListView = {
         rowHeight: 52,
         gridItemWidth: 164,
         gridRowHeight: 174,
+        measuredMode: null,
         resizeObserver: null,
         activeDropEl: null,
     },
@@ -67,8 +68,10 @@ const FileListView = {
     },
 
     _getFilePreviewEventSpec(item) {
-        if (!item || !item.name || !item.name.includes('.')) return null;
-        const ext = item.name.split('.').pop().toLowerCase();
+        if (!item || typeof item.name !== 'string' || !item.name) return null;
+        const ext = item.name.includes('.')
+            ? item.name.split('.').pop().toLowerCase()
+            : item.name.toLowerCase();
         return [
             [FileListView.PREVIEW_EXTENSIONS.image, 'open-gallery', { id: item.id }],
             [FileListView.PREVIEW_EXTENSIONS.video, 'play-video', { id: item.id }],
@@ -283,6 +286,7 @@ const FileListView = {
         container.addEventListener('scroll', scheduleWindow, { passive: true });
         if (typeof ResizeObserver !== 'undefined') {
             vs.resizeObserver = new ResizeObserver(() => {
+                vs.measuredMode = null;
                 if (vs.active) FileListView._renderVirtualWindow(true);
             });
             vs.resizeObserver.observe(container);
@@ -376,13 +380,15 @@ const FileListView = {
         bodyEl.innerHTML = '';
         bodyEl.appendChild(fragment);
 
-        if (firstRenderedEl && firstRenderedEl.offsetHeight > 0) {
+        const modeKey = isGrid ? 'grid' : 'list';
+        if (firstRenderedEl && vs.measuredMode !== modeKey && firstRenderedEl.offsetHeight > 0) {
             if (isGrid) {
                 vs.gridRowHeight = firstRenderedEl.offsetHeight + 12;
                 if (firstRenderedEl.offsetWidth > 0) vs.gridItemWidth = firstRenderedEl.offsetWidth + 12;
             } else {
                 vs.rowHeight = firstRenderedEl.offsetHeight;
             }
+            vs.measuredMode = modeKey;
         }
     },
 
@@ -861,9 +867,9 @@ const FileListView = {
         const deleteBtnHtml = (!isSharedRootItem)
             ? `<button class="item-action-btn delete-btn" data-tooltip="${window.t('menu.move_to_trash')}"><i class="fas fa-trash"></i></button>`
             : '';
-        const dateCellText = isSharedRootItem ? '' : item.modif_date;
-        const typeCellText = isSharedRootItem ? '' : UIManager.getFileTypeDescription(displayName, isFolder);
-        const sizeCellText = isSharedRootItem ? '' : item.size;
+        const dateCellText = isSharedRootItem ? '' : UIManager.escapeHtml(item.modif_date || '');
+        const typeCellText = isSharedRootItem ? '' : UIManager.escapeHtml(UIManager.getFileTypeDescription(displayName, isFolder));
+        const sizeCellText = isSharedRootItem ? '' : UIManager.escapeHtml(item.size || '');
 
         itemEl.innerHTML = `
             <div class="col file-item-col name">
