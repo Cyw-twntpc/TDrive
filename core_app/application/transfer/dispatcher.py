@@ -125,10 +125,14 @@ class TransferDispatcher:
         async def throttled_cb(current: int, total: int) -> None:
             if base_progress_cb is not None:
                 base_progress_cb(current, total)
+            if current < accounted_ref[0]:
+                # Reset byte offset if a chunk RPC retries from byte 0
+                accounted_ref[0] = 0
             if current > accounted_ref[0]:
                 delta = current - accounted_ref[0]
                 accounted_ref[0] = current
-                await rate_limiter.consume(delta)
+                if rate_limiter.is_enabled():
+                    await rate_limiter.consume(delta)
 
         return throttled_cb, accounted_ref
 

@@ -61,7 +61,10 @@ class SettingsManager:
                 
         if not os.path.exists(self.settings_file):
             logger.info("Settings file not found. Creating default settings file.")
-            self.restore_defaults()
+            initial = self.DEFAULT_SETTINGS.copy()
+            # Omit autoStartOnBoot on true first boot so startup resolver can inspect installer registry choice
+            initial.pop("autoStartOnBoot", None)
+            self._save(initial)
 
     def get_all(self):
         """Returns all current settings as a dictionary using mtime/size cache."""

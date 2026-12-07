@@ -216,7 +216,16 @@ class TrashRepository(BaseRepository):
                 """, (item_id, item_type, info['parent_id'], info['name'], time.time()), score=5)
                 
                 timestamp_suffix = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
-                new_name = f"{info['name']}_deleted_{timestamp_suffix}"
+                base_deleted_name = f"{info['name']}_deleted_{timestamp_suffix}_{item_id}"
+                new_name = base_deleted_name
+                dup_counter = 0
+                while True:
+                    try:
+                        self._check_name_collision(cursor, recycle_bin_id, new_name, item_type, exclude_id=item_id)
+                        break
+                    except errors.ItemAlreadyExistsError:
+                        dup_counter += 1
+                        new_name = f"{base_deleted_name}_{dup_counter}"
                 
                 if item_type == 'folder':
                     self._execute_write(cursor, "UPDATE folders SET parent_id = ?, name = ?, modif_date = ? WHERE id = ?", 

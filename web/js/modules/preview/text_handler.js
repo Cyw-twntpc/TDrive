@@ -66,7 +66,7 @@ const TextHandler = {
         this._isLast = false;
         this._loading = false;
         this._fragments = new Map();
-        this._livePreviewToken = 0;
+        const openToken = ++this._livePreviewToken;
 
         const modal = document.getElementById('text-modal');
         const filenameEl = document.getElementById('text-filename');
@@ -92,6 +92,7 @@ const TextHandler = {
 
         this._loading = true;
         ApiService.getPreviewText(fileId).then(response => {
+            if (openToken !== this._livePreviewToken || !this._fragments) return;
             if (!response || response.content === undefined) {
                 this._showError(window.t('preview.err_load_failed'));
                 return;
@@ -112,6 +113,7 @@ const TextHandler = {
             this._renderPageData(0, response.content);
             this._showRender();
         }).catch(err => {
+            if (openToken !== this._livePreviewToken || !this._fragments) return;
             this._showError(window.t('preview.err_network') + ': ' + err.message);
         });
     },
@@ -439,16 +441,33 @@ const TextHandler = {
                 div.textContent = line;
                 fragment.appendChild(div);
             }
-        } else if (typeof hljs !== 'undefined') {
-            const result = hljs.highlight(content, { language: this._language });
-            pageDiv.className = 'hljs';
-            const htmlLines = result.value.replace(/\r\n/g, '\n').split('\n');
-            if (htmlLines.length > 0 && htmlLines[htmlLines.length - 1] === '') htmlLines.pop();
-            for (const html of htmlLines) {
-                const div = document.createElement('div');
-                div.className = 'code-line';
-                div.innerHTML = html || '';
-                fragment.appendChild(div);
+        } else if (typeof hljs !== 'undefined' && typeof hljs.getLanguage === 'function' && hljs.getLanguage(this._language)) {
+            let highlightedHtml = null;
+            try {
+                highlightedHtml = hljs.highlight(content, { language: this._language }).value;
+            } catch (err) {
+                console.warn(`Syntax highlighting failed for language '${this._language}', falling back to plain text:`, err);
+            }
+            if (highlightedHtml !== null) {
+                pageDiv.className = 'hljs';
+                const htmlLines = highlightedHtml.replace(/\r\n/g, '\n').split('\n');
+                if (htmlLines.length > 0 && htmlLines[htmlLines.length - 1] === '') htmlLines.pop();
+                for (const html of htmlLines) {
+                    const div = document.createElement('div');
+                    div.className = 'code-line';
+                    div.innerHTML = html || '';
+                    fragment.appendChild(div);
+                }
+            } else {
+                pageDiv.className = '';
+                const lines = content.replace(/\r\n/g, '\n').split('\n');
+                if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+                for (const line of lines) {
+                    const div = document.createElement('div');
+                    div.className = 'code-line';
+                    div.textContent = line;
+                    fragment.appendChild(div);
+                }
             }
         } else {
             pageDiv.className = '';
@@ -530,9 +549,7 @@ const TextHandler = {
         this._loading = true;
         const currentToken = this._livePreviewToken;
         ApiService.getTextPage(this.fileId, pageIndex).then(response => {
-            if (currentToken !== this._livePreviewToken) {
-                // If a jump interrupted this load, we must still reset loading state
-                // if no active jump is holding the lock. But _handleLiveJump manages the lock.
+            if (currentToken !== this._livePreviewToken || !this._fragments) {
                 return;
             }
             this._loading = false;

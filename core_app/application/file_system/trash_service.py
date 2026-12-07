@@ -133,29 +133,30 @@ class TrashService:
         self, client, deletion_results: List[Dict[str, Any]], log_prefix: str
     ) -> None:
         """Delete cloud metadata maps, batched preview/thumb Telegram messages, and local caches."""
-        await self.shared_state.metadata_manager.handle_deletion(
-            client, self.shared_state.group_id, self.shared_state.api_id, deletion_results
-        )
+        try:
+            await self.shared_state.metadata_manager.handle_deletion(
+                client, self.shared_state.group_id, self.shared_state.api_id, deletion_results
+            )
 
-        extra_msg_ids = []
-        for res in deletion_results:
-            if res.get('msg_ids_to_delete'):
-                extra_msg_ids.extend(res['msg_ids_to_delete'])
+            extra_msg_ids = []
+            for res in deletion_results:
+                if res.get('msg_ids_to_delete'):
+                    extra_msg_ids.extend(res['msg_ids_to_delete'])
 
-        if extra_msg_ids:
-            msgs_by_group = defaultdict(set)
-            for global_msg_id in extra_msg_ids:
-                g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
-                target_gid = self.shared_state.get_telegram_group_id(g_idx)
-                msgs_by_group[target_gid].add(raw_id)
+            if extra_msg_ids:
+                msgs_by_group = defaultdict(set)
+                for global_msg_id in extra_msg_ids:
+                    g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
+                    target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                    msgs_by_group[target_gid].add(raw_id)
 
-            for target_gid, raw_ids in msgs_by_group.items():
-                raw_list = list(raw_ids)
-                logger.info(f"{log_prefix}: deleting {len(raw_list)} extra chunks (previews/thumbs) from Telegram group {target_gid}.")
-                for i in range(0, len(raw_list), 100):
-                    await client.delete_messages(target_gid, raw_list[i:i + 100])
-
-        await self._invalidate_caches_cb(deletion_results)
+                for target_gid, raw_ids in msgs_by_group.items():
+                    raw_list = list(raw_ids)
+                    logger.info(f"{log_prefix}: deleting {len(raw_list)} extra chunks (previews/thumbs) from Telegram group {target_gid}.")
+                    for i in range(0, len(raw_list), 100):
+                        await client.delete_messages(target_gid, raw_list[i:i + 100])
+        finally:
+            await self._invalidate_caches_cb(deletion_results)
 
     async def delete_items_permanently(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Permanently delete selected items from DB, Telegram storage, and preview caches."""
@@ -223,6 +224,9 @@ class TrashService:
             deletion_results = await asyncio.to_thread(_sync_empty)
             await self._finalize_permanent_deletion(client, deletion_results, "Emptying trash")
             return {"success": True}
+        except telethon_errors.FloodWaitError as e:
+            logger.warning(f"Empty trash hit a flood wait for {e.seconds} seconds.")
+            return {"success": False, "error_code": errors.ErrorCode.FLOOD_WAIT_ERROR}
         except Exception as e:
             logger.error(f"Error emptying trash: {e}", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}

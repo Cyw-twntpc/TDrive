@@ -4,6 +4,8 @@ import asyncio
 import base64
 import io
 import logging
+import re
+import sqlite3
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -56,6 +58,25 @@ class ShareService:
         self._preview_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._sharer_profile_cache: Optional[Tuple[int, float, Dict[str, Optional[str]]]] = None
         self._active_op_count: int = 0
+        self._share_op_lock: asyncio.Lock = asyncio.Lock()
+
+    def _get_share_op_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_share_op_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._share_op_lock = lock
+        return lock
+
+    @staticmethod
+    def _sanitize_import_name(raw: Any, fallback: str = "Untitled") -> str:
+        """Normalize untrusted shared folder/file names against Windows reserved chars and system folder collisions."""
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(raw or ""))
+        cleaned = cleaned.strip().rstrip(". ")
+        if not cleaned or cleaned in (".", ".."):
+            cleaned = fallback
+        if cleaned.lower() in ("recycle bin", "tdrive"):
+            cleaned = f"{cleaned} (imported)"
+        return cleaned
 
     @staticmethod
     def _sanitize_avatar_b64(raw: Any) -> Optional[str]:
@@ -446,54 +467,56 @@ class ShareService:
         if not root_items:
             return {"success": False, "error_code": ErrorCode.SHARE_EMPTY_SELECTION}
 
-        self._active_op_count += 1
-        self.share_db.sync_manager.set_busy(True)
-        try:
-            total_unique = len(unique_files)
-            package_files, dedup_count = await self._prepare_share_files_for_relay(
-                client, relay_channel_id, unique_files, progress_cb
-            )
-            sharer_profile = await self._fetch_sharer_profile(client)
-            package_dict = {
-                "v": 1,
-                "created_at": time.time(),
-                "sharer": sharer_profile,
-                "root_items": root_items,
-                "files": package_files,
-            }
+        async with self._get_share_op_lock():
+            self._active_op_count += 1
+            self.share_db.sync_manager.set_busy(True)
+            try:
+                total_unique = len(unique_files)
+                package_files, dedup_count = await self._prepare_share_files_for_relay(
+                    client, relay_channel_id, unique_files, progress_cb
+                )
+                sharer_profile = await self._fetch_sharer_profile(client)
+                package_dict = {
+                    "v": 1,
+                    "created_at": time.time(),
+                    "sharer": sharer_profile,
+                    "root_items": root_items,
+                    "files": package_files,
+                }
 
-            pkg_key, pkg_key_b64 = share_crypto.generate_package_key()
-            encrypted_pkg = await asyncio.to_thread(share_crypto.encrypt_share_package, package_dict, pkg_key)
+                pkg_key, pkg_key_b64 = share_crypto.generate_package_key()
+                encrypted_pkg = await asyncio.to_thread(share_crypto.encrypt_share_package, package_dict, pkg_key)
 
-            pkg_file = io.BytesIO(encrypted_pkg)
-            pkg_file.name = "share_pkg.bin"
-            pkg_msg = await telegram_comms._retry_with_backoff(
-                lambda: client.send_file(relay_channel_id, file=pkg_file, force_document=True)
-            )
-            pkg_msg_id = int(pkg_msg.id)
-            share_token = share_crypto.encode_share_link(invite_hash, pkg_msg_id, pkg_key_b64)
+                def _send_pkg():
+                    buf = io.BytesIO(encrypted_pkg)
+                    buf.name = "share_pkg.bin"
+                    return client.send_file(relay_channel_id, file=buf, force_document=True)
 
-            share_record = await asyncio.to_thread(
-                self.share_repo.create_share_record,
-                share_token,
-                build_auto_share_title(root_items),
-                pkg_msg_id,
-                relay_channel_id,
-                stats["item_count"],
-                stats["folder_count"],
-                stats["file_count"],
-                stats["total_size"],
-                build_structure_preview(root_items),
-                list(unique_files.keys()),
-            )
-            self._emit_progress(progress_cb, "done", total_unique, total_unique, dedup_count)
-            return {"success": True, "share": share_record, "dedup_count": dedup_count}
-        except Exception as exc:
-            logger.error(f"Failed to create share: {exc}", exc_info=True)
-            return {"success": False, "error_code": ErrorCode.TASK_FAILED}
-        finally:
-            self.share_db.sync_manager.set_busy(False)
-            self._active_op_count = max(0, self._active_op_count - 1)
+                pkg_msg = await telegram_comms._retry_with_backoff(_send_pkg)
+                pkg_msg_id = int(pkg_msg.id)
+                share_token = share_crypto.encode_share_link(invite_hash, pkg_msg_id, pkg_key_b64)
+
+                share_record = await asyncio.to_thread(
+                    self.share_repo.create_share_record,
+                    share_token,
+                    build_auto_share_title(root_items),
+                    pkg_msg_id,
+                    relay_channel_id,
+                    stats["item_count"],
+                    stats["folder_count"],
+                    stats["file_count"],
+                    stats["total_size"],
+                    build_structure_preview(root_items),
+                    list(unique_files.keys()),
+                )
+                self._emit_progress(progress_cb, "done", total_unique, total_unique, dedup_count)
+                return {"success": True, "share": share_record, "dedup_count": dedup_count}
+            except Exception as exc:
+                logger.error(f"Failed to create share: {exc}", exc_info=True)
+                return {"success": False, "error_code": ErrorCode.TASK_FAILED}
+            finally:
+                self.share_db.sync_manager.set_busy(False)
+                self._active_op_count = max(0, self._active_op_count - 1)
 
     async def _forward_relay_file_to_storage(
         self,
@@ -540,15 +563,23 @@ class ShareService:
             except Exception as exc:
                 logger.warning(f"Failed to decode thumbnail bytes for {file_hash}: {exc}")
 
-        new_file_id = await asyncio.to_thread(
-            file_repo.insert_file_content,
-            file_hash,
-            float(fdata.get("size") or 0),
-            new_preview_global_id,
-            preview_hash,
-            None,
-            bool(thumb_bytes),
-        )
+        def _insert_or_lookup_content():
+            try:
+                return file_repo.insert_file_content(
+                    file_hash,
+                    float(fdata.get("size") or 0),
+                    new_preview_global_id,
+                    preview_hash,
+                    None,
+                    bool(thumb_bytes),
+                )
+            except sqlite3.IntegrityError:
+                existing_fid = file_repo.find_file_by_hash(file_hash)
+                if existing_fid is None:
+                    raise
+                return existing_fid
+
+        new_file_id = await asyncio.to_thread(_insert_or_lookup_content)
 
         await self.shared_state.metadata_manager.process_file_transfer(
             client,
@@ -573,7 +604,7 @@ class ShareService:
         file_repo = FileRepository(self.main_db)
 
         shared_root_id = folder_repo.get_shared_root_id()
-        desired_root_name = build_import_folder_name(sharer_name)
+        desired_root_name = self._sanitize_import_name(build_import_folder_name(sharer_name), fallback="Shared Import")
         folder_thumbs_map: Dict[int, Dict[int, bytes]] = defaultdict(dict)
         counts = {"folders": 0, "files": 0}
 
@@ -589,7 +620,7 @@ class ShareService:
             def _insert_nodes(parent_id: int, nodes: List[Dict[str, Any]]) -> None:
                 for node in nodes:
                     ntype = node.get("type")
-                    raw_name = str(node.get("name") or "Untitled")
+                    raw_name = self._sanitize_import_name(node.get("name"), fallback="Untitled")
                     if ntype == "folder":
                         unique_name = folder_repo.ensure_unique_folder_name(parent_id, raw_name)
                         sub_id = folder_repo.add_folder(parent_id, unique_name)
@@ -799,7 +830,12 @@ class ShareService:
             return None, None, False, ErrorCode.SHARE_JOIN_FAILED
 
         self._emit_progress(progress_cb, "downloading")
-        package_dict, pkg_err = await self._download_and_decrypt_package(client, relay_peer, pkg_msg_id, pkg_key)
+        try:
+            package_dict, pkg_err = await self._download_and_decrypt_package(client, relay_peer, pkg_msg_id, pkg_key)
+        except Exception:
+            if joined_by_us and relay_peer is not None:
+                await telegram_comms.leave_relay_channel(client, relay_peer)
+            raise
         if pkg_err or package_dict is None:
             return None, relay_peer, joined_by_us, pkg_err or ErrorCode.SHARE_PACKAGE_NOT_FOUND
         return package_dict, relay_peer, joined_by_us, None
@@ -927,18 +963,19 @@ class ShareService:
         if not client:
             return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
-        cleanup_info = await asyncio.to_thread(self.share_repo.delete_share_and_collect_orphans, int(share_id))
-        if not cleanup_info:
-            return {"success": False, "error_code": ErrorCode.SHARE_NOT_FOUND}
+        async with self._get_share_op_lock():
+            cleanup_info = await asyncio.to_thread(self.share_repo.delete_share_and_collect_orphans, int(share_id))
+            if not cleanup_info:
+                return {"success": False, "error_code": ErrorCode.SHARE_NOT_FOUND}
 
-        self._preview_cache.clear()
-        msg_ids = cleanup_info.get("all_msg_ids_to_delete") or []
-        relay_channel_id = cleanup_info.get("relay_channel_id")
-        if msg_ids and relay_channel_id:
-            try:
-                await telegram_comms.delete_messages_batched(client, relay_channel_id, msg_ids)
-            except Exception as exc:
-                logger.error(f"Failed to delete relay messages for share {share_id}: {exc}", exc_info=True)
-                return {"success": False, "error_code": ErrorCode.TASK_FAILED}
+            self._preview_cache.clear()
+            msg_ids = cleanup_info.get("all_msg_ids_to_delete") or []
+            relay_channel_id = cleanup_info.get("relay_channel_id")
+            if msg_ids and relay_channel_id:
+                try:
+                    await telegram_comms.delete_messages_batched(client, relay_channel_id, msg_ids)
+                except Exception as exc:
+                    logger.error(f"Failed to delete relay messages for share {share_id}: {exc}", exc_info=True)
+                    return {"success": False, "error_code": ErrorCode.TASK_FAILED}
 
-        return {"success": True, "deleted_messages": len(msg_ids)}
+            return {"success": True, "deleted_messages": len(msg_ids)}

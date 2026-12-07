@@ -1150,9 +1150,9 @@ class Bridge(QObject):
 
     @Slot(str, str)
     def install_update_async(self, installer_path: str, request_id: str):
-        """Launch the verified installer and trigger graceful shutdown when started."""
+        """Validate the downloaded installer first, then trigger graceful shutdown before launching it."""
         async def _op():
-            res = await asyncio.to_thread(self._service.install_downloaded_update, installer_path)
+            res = await asyncio.to_thread(self._service.prepare_update_install, installer_path)
             self.queryResultReady.emit({"data": res, "request_id": request_id})
             if res.get("success"):
                 await asyncio.sleep(0.1)

@@ -119,7 +119,7 @@ const OnboardingTour = {
 
         document.addEventListener('keydown', (e) => {
             if (!OnboardingTour._active) return;
-            if (document.querySelector('.modal-overlay:not(.hidden), .popover:not(.hidden)')) {
+            if (document.querySelector('.modal-overlay:not(.hidden), .gallery-overlay:not(.hidden), .popover:not(.hidden)')) {
                 return;
             }
             if (e.key === 'Escape') {
@@ -194,7 +194,7 @@ const OnboardingTour = {
             if (typeof AppState !== 'undefined' && AppState.onboardingCompleted) return;
             if (OnboardingTour._active) return;
             const hasBlockingOverlay = Boolean(
-                document.querySelector('.modal-overlay:not(.hidden), .popover:not(.hidden), #audio-studio[data-mode="window"]')
+                document.querySelector('.modal-overlay:not(.hidden), .gallery-overlay:not(.hidden), .popover:not(.hidden), #audio-studio[data-mode="window"]')
             );
             if (hasBlockingOverlay) return;
             OnboardingTour.start({ skipWelcome: false });

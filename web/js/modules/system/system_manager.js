@@ -298,6 +298,7 @@ const SystemManager = {
         if (SystemManager._componentBusy) return;
         SystemManager._componentBusy = true;
 
+        SystemManager._activeComponentReinstall = Boolean(reinstall);
         const retryBtn = document.getElementById('comp-dl-retry-btn');
         const cancelBtn = document.getElementById('comp-dl-cancel-btn');
         const errorEl = document.getElementById('comp-dl-error');
@@ -419,8 +420,10 @@ const SystemManager = {
 
     _retryComponentModal() {
         if (!SystemManager._activeComponentModal) return;
-        // Never discard partial progress on retry; always resume if possible
-        SystemManager._startComponentDownload(SystemManager._activeComponentModal, false);
+        SystemManager._startComponentDownload(
+            SystemManager._activeComponentModal,
+            Boolean(SystemManager._activeComponentReinstall),
+        );
     },
 
     _handleComponentModalCancel() {
@@ -443,6 +446,7 @@ const SystemManager = {
         document.getElementById('component-download-modal')?.classList.add('hidden');
         SystemManager._activeComponentModal = null;
         SystemManager._activeComponentRetryFn = null;
+        SystemManager._activeComponentReinstall = false;
     },
 
     // --- Version Check & User-Controlled Auto-Update ---
@@ -1126,9 +1130,18 @@ const SystemManager = {
 
     async _handleInstallUpdate() {
         const installerPath = SystemManager._latestUpdateInfo?.downloaded_installer_path || '';
-        const activeCount = (typeof TransferModel !== 'undefined' && Array.isArray(TransferModel.activeTasks))
-            ? TransferModel.activeTasks.length
-            : 0;
+        let activeCount = 0;
+        if (typeof TransferModel !== 'undefined') {
+            for (const mapRef of [TransferModel.uploads, TransferModel.downloads]) {
+                if (mapRef instanceof Map) {
+                    for (const t of mapRef.values()) {
+                        if (t && (t.status === 'transferring' || t.status === 'queued')) {
+                            activeCount += 1;
+                        }
+                    }
+                }
+            }
+        }
         if (activeCount > 0 && typeof UIModals !== 'undefined' && typeof UIModals.showConfirm === 'function') {
             const confirmed = await UIModals.showConfirm(
                 SystemManager._t('update.confirm_install_title', 'Install Update & Restart'),

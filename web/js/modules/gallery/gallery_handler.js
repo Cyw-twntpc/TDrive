@@ -4,6 +4,7 @@
 const _GALLERY_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
 
 const GalleryHandler = {
+    _initialized: false,
     modal: null,
     imageEl: null,
     filenameEl: null,
@@ -24,8 +25,10 @@ const GalleryHandler = {
     _filmstripObserver: null,
 
     init() {
+        if (this._initialized) return;
         this.modal = document.getElementById('gallery-modal');
         if (!this.modal) return; // HTML not injected yet
+        this._initialized = true;
 
         this.imageEl = document.getElementById('gallery-image');
         this.filenameEl = document.getElementById('gallery-filename');
@@ -81,9 +84,26 @@ const GalleryHandler = {
         // Keyboard nav
         document.addEventListener('keydown', (e) => {
             if (this.modal.classList.contains('hidden')) return;
-            if (e.key === 'Escape') this.close();
-            if (e.key === 'ArrowLeft') this.nav(-1);
-            if (e.key === 'ArrowRight') this.nav(1);
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                this.close();
+            } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                this.nav(-1);
+            } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                this.nav(1);
+            } else if (e.code === 'Space' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+            }
         });
     },
 
@@ -136,6 +156,10 @@ const GalleryHandler = {
 
     close() {
         this._showReqSeq += 1;
+        if (typeof this._abortPendingImageLoad === 'function') {
+            this._abortPendingImageLoad();
+            this._abortPendingImageLoad = null;
+        }
         if (this._filmstripObserver) {
             this._filmstripObserver.disconnect();
             this._filmstripObserver = null;
@@ -162,6 +186,10 @@ const GalleryHandler = {
     },
 
     async showImage(index) {
+        if (typeof this._abortPendingImageLoad === 'function') {
+            this._abortPendingImageLoad();
+            this._abortPendingImageLoad = null;
+        }
         const reqSeq = ++this._showReqSeq;
         this.currentIndex = index;
         const file = this.currentImages[index];
@@ -196,18 +224,35 @@ const GalleryHandler = {
             }
 
             if (previewUrl) {
-                const loaded = await new Promise((resolve) => {
-                    const imgEl = this.imageEl;
-                    const cleanup = () => {
-                        imgEl.removeEventListener('load', onLoad);
-                        imgEl.removeEventListener('error', onErr);
-                    };
-                    const onLoad = () => { cleanup(); resolve(true); };
-                    const onErr = () => { cleanup(); resolve(false); };
-                    imgEl.addEventListener('load', onLoad, { once: true });
-                    imgEl.addEventListener('error', onErr, { once: true });
-                    imgEl.src = previewUrl;
-                });
+                const imgEl = this.imageEl;
+                let loaded = false;
+                if (imgEl.src === previewUrl && imgEl.complete && imgEl.naturalWidth > 0) {
+                    loaded = true;
+                } else {
+                    if (imgEl.src === previewUrl) {
+                        imgEl.src = '';
+                    }
+                    loaded = await new Promise((resolve) => {
+                        let settled = false;
+                        const finish = (ok) => {
+                            if (settled) return;
+                            settled = true;
+                            imgEl.removeEventListener('load', onLoad);
+                            imgEl.removeEventListener('error', onErr);
+                            if (this._abortPendingImageLoad === abortFn) {
+                                this._abortPendingImageLoad = null;
+                            }
+                            resolve(ok);
+                        };
+                        const onLoad = () => finish(true);
+                        const onErr = () => finish(false);
+                        const abortFn = () => finish(false);
+                        this._abortPendingImageLoad = abortFn;
+                        imgEl.addEventListener('load', onLoad, { once: true });
+                        imgEl.addEventListener('error', onErr, { once: true });
+                        imgEl.src = previewUrl;
+                    });
+                }
                 if (reqSeq !== this._showReqSeq || this.modal.classList.contains('hidden')) {
                     return;
                 }

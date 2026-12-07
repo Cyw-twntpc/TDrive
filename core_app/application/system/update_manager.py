@@ -96,6 +96,7 @@ class UpdateManager:
         self._download_lock = asyncio.Lock()
         self._active_download_task: Optional[asyncio.Task] = None
         self._downloaded_installer_path: Optional[Path] = None
+        self._expected_installer_sha256: str = ""
 
     @property
     def updates_dir(self) -> Path:
@@ -206,11 +207,35 @@ class UpdateManager:
         sha256_url = str(checksum_asset.get("browser_download_url") or "") if checksum_asset else ""
 
         existing_ready_path = ""
+        verified_expected_sha = asset_sha256.lower() if asset_sha256 else ""
         if asset_name:
             candidate = self.updates_dir / os.path.basename(asset_name)
             if candidate.is_file() and (asset_size <= 0 or candidate.stat().st_size == asset_size):
-                existing_ready_path = str(candidate)
-                self._downloaded_installer_path = candidate
+                if not verified_expected_sha and sha256_url:
+                    try:
+                        async with self._build_session() as session:
+                            checksum_text = await fetch_text_with_timeout(session, sha256_url, timeout_seconds=10.0)
+                            if checksum_text:
+                                manifest = parse_sha256_manifest(checksum_text)
+                                verified_expected_sha = (
+                                    manifest.get(os.path.basename(asset_name)) or manifest.get("*") or ""
+                                ).lower()
+                    except Exception as exc:
+                        logger.warning("Failed fetching checksum manifest for cached installer verification: %s", exc)
+                if verified_expected_sha:
+                    actual_sha = await asyncio.to_thread(compute_file_sha256, candidate)
+                    if actual_sha == verified_expected_sha:
+                        existing_ready_path = str(candidate)
+                        self._downloaded_installer_path = candidate
+                        self._expected_installer_sha256 = verified_expected_sha
+                    else:
+                        logger.warning("Cached installer %s failed SHA-256 check; removing stale file.", candidate)
+                        try:
+                            candidate.unlink(missing_ok=True)
+                        except OSError as exc:
+                            logger.warning("Could not delete corrupted cached installer %s: %s", candidate, exc)
+                else:
+                    logger.warning("Cached installer %s lacks expected SHA-256 checksum; failing closed.", candidate)
 
         result = {
             "success": True,
@@ -325,6 +350,24 @@ class UpdateManager:
                         manifest = parse_sha256_manifest(checksum_text)
                         expected_sha256 = manifest.get(safe_name) or manifest.get("*") or ""
 
+                if not expected_sha256:
+                    logger.error("Aborting update download for %s: no expected SHA-256 checksum available (fail-closed).", safe_name)
+                    clear_partial_download(part_path, meta_path)
+                    _emit({
+                        "status": "error",
+                        "progress": 0.0,
+                        "downloaded_bytes": 0,
+                        "total_bytes": expected_size,
+                        "speed_bps": 0,
+                        "error_code": ErrorCode.UPDATE_VERIFY_FAILED,
+                        "error_message": "Missing expected SHA-256 checksum for installer",
+                    })
+                    return {
+                        "success": False,
+                        "error_code": ErrorCode.UPDATE_VERIFY_FAILED,
+                        "error_message": "Missing expected SHA-256 checksum for installer",
+                    }
+
                 def _on_prog(prog: Dict[str, Any]) -> None:
                     _emit({
                         "status": "downloading",
@@ -397,6 +440,7 @@ class UpdateManager:
             os.replace(part_path, final_path)
             clear_partial_download(part_path, meta_path)
             self._downloaded_installer_path = final_path
+            self._expected_installer_sha256 = expected_sha256.lower()
             if self._last_check_result is not None:
                 self._last_check_result["downloaded_installer_path"] = str(final_path)
 
@@ -434,8 +478,8 @@ class UpdateManager:
             return True
         return False
 
-    def launch_installer(self, installer_path: Optional[str] = None) -> Dict[str, Any]:
-        """Launch the verified downloaded Inno Setup installer to upgrade and restart TDrive."""
+    def validate_installer(self, installer_path: Optional[str] = None) -> Dict[str, Any]:
+        """Verify that the target installer resides inside updates_dir, is an .exe, and matches expected SHA-256."""
         raw_path = str(installer_path or self._downloaded_installer_path or "").strip()
         if not raw_path:
             return {
@@ -459,7 +503,36 @@ class UpdateManager:
                 "error_message": "Downloaded installer executable not found.",
             }
 
-        args = "/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER"
+        expected_sha = str(self._expected_installer_sha256 or "").strip().lower()
+        if not expected_sha and self._last_check_result:
+            if os.path.basename(str(self._last_check_result.get("asset_name") or "")) == target.name:
+                expected_sha = str(self._last_check_result.get("asset_sha256") or "").strip().lower()
+        if not expected_sha:
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_VERIFY_FAILED,
+                "error_message": "Missing verified SHA-256 checksum for installer.",
+            }
+
+        actual_sha = compute_file_sha256(target)
+        if actual_sha != expected_sha:
+            logger.error("Installer integrity verification failed before launch (%s != %s).", actual_sha, expected_sha)
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_VERIFY_FAILED,
+                "error_message": "Installer SHA-256 verification failed.",
+            }
+
+        return {"success": True, "installer_path": str(target)}
+
+    def launch_installer(self, installer_path: Optional[str] = None) -> Dict[str, Any]:
+        """Launch the verified downloaded Inno Setup installer to upgrade and restart TDrive."""
+        validation = self.validate_installer(installer_path)
+        if not validation.get("success"):
+            return validation
+        target = Path(validation["installer_path"])
+
+        args = "/SILENT /CLOSEAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER"
         if sys.platform != "win32":
             return {
                 "success": False,

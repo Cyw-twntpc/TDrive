@@ -227,9 +227,14 @@ class TransferService:
             logger.debug("Failed reading tray transfer summary: %s", exc)
             return {"active": 0, "paused": 0, "total": 0}
 
+        if isinstance(tasks.get("uploads"), dict) or isinstance(tasks.get("downloads"), dict):
+            entries = list((tasks.get("uploads") or {}).values()) + list((tasks.get("downloads") or {}).values())
+        else:
+            entries = list(tasks.values())
+
         active = 0
         paused = 0
-        for info in tasks.values():
+        for info in entries:
             status = str((info or {}).get("status") or "").lower()
             if status in ("transferring", "queued"):
                 active += 1
@@ -475,7 +480,8 @@ class TransferService:
         cancelled = getattr(self, "_cancelled_task_ids", None)
         if isinstance(cancelled, set):
             cancelled.discard(task_id)
-        self.shared_state.active_tasks[task_id] = asyncio.current_task()
+        resume_task = asyncio.current_task()
+        self.shared_state.active_tasks[task_id] = resume_task
         self.sync_sleep_inhibition()
         try:
             task_info = await self.controller.get_task_async(task_id)
@@ -508,8 +514,8 @@ class TransferService:
                 return
 
             latest_info = await self.controller.get_task_async(task_id)
-            if latest_info and latest_info.get('status') in ('cancelled', 'failed', 'paused'):
-                logger.debug(f"Resume task {task_id} ended with status '{latest_info.get('status')}', skipping completion.")
+            if not latest_info or latest_info.get('status') in ('cancelled', 'failed', 'paused'):
+                logger.debug(f"Resume task {task_id} ended with status '{latest_info.get('status') if latest_info else 'missing'}', skipping completion.")
                 return
 
             if task_info['type'] == 'upload':
@@ -523,7 +529,7 @@ class TransferService:
             logger.debug(f"Resume task {task_id} cancelled/paused.")
             raise
         finally:
-            if task_id in self.shared_state.active_tasks:
+            if self.shared_state.active_tasks.get(task_id) is resume_task:
                 del self.shared_state.active_tasks[task_id]
             self._active_sub_tasks.pop(task_id, None)
             self.sync_sleep_inhibition()

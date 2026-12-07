@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import struct
 import threading
+import time
 import zlib
 from typing import Tuple, Any
 
@@ -60,6 +61,8 @@ class TransactionLogger:
         self._lock = threading.RLock()
         self._batch_depth = 0
         self._batch_buffer = bytearray()
+        self.last_replay_count = 0
+        self.last_replay_had_corruption = False
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
 
     @contextlib.contextmanager
@@ -152,8 +155,27 @@ class TransactionLogger:
 
     def replay(self, conn: sqlite3.Connection):
         """Replays the transaction log to the in-memory database."""
+        self.last_replay_count = 0
+        self.last_replay_had_corruption = False
         self._replay_file(conn, self.log_path + '.bak')
         self._replay_file(conn, self.log_path)
+
+    def quarantine_corrupt_logs(self) -> None:
+        """Quarantine corrupted WAL files aside so subsequent startups do not repeatedly replay damaged frames."""
+        ts = int(time.time())
+        with self._lock:
+            self._batch_buffer.clear()
+            for candidate in (self.log_path + '.bak', self.log_path):
+                if os.path.exists(candidate):
+                    quarantined = f"{candidate}.corrupt.{ts}"
+                    try:
+                        os.replace(candidate, quarantined)
+                        logger.warning("Quarantined corrupt WAL file '%s' -> '%s'", candidate, quarantined)
+                    except OSError:
+                        try:
+                            os.remove(candidate)
+                        except OSError as rm_err:
+                            logger.warning("Failed to remove corrupt WAL file '%s': %s", candidate, rm_err)
 
     def _replay_file(self, conn: sqlite3.Connection, path: str):
         if not os.path.exists(path): return
@@ -168,6 +190,7 @@ class TransactionLogger:
                         if not header:
                             break # EOF reached safely
                         if len(header) < 4:
+                            self.last_replay_had_corruption = True
                             logger.warning(f"Incomplete length header found in {path}. Safe truncation applied.")
                             break
                         
@@ -175,11 +198,13 @@ class TransactionLogger:
                         
                         data = f.read(data_len)
                         if len(data) < data_len:
+                            self.last_replay_had_corruption = True
                             logger.warning(f"Incomplete payload in {path}: expected {data_len}, got {len(data)}.")
                             break
                             
                         footer = f.read(4)
                         if len(footer) < 4:
+                            self.last_replay_had_corruption = True
                             logger.warning(f"Incomplete CRC32 footer found in {path}. Safe truncation applied.")
                             break
                             
@@ -187,6 +212,7 @@ class TransactionLogger:
                         actual_crc = zlib.crc32(data) & 0xFFFFFFFF
                         
                         if expected_crc != actual_crc:
+                            self.last_replay_had_corruption = True
                             logger.error(f"CRC32 mismatch detected in {path}! Dropping corrupted record and stopping replay.")
                             break
                         
@@ -199,11 +225,14 @@ class TransactionLogger:
                             logger.warning(f"Skipping conflicting/already-applied WAL record in {path}: {integrity_err}")
                             continue
                         except Exception as parse_err:
+                            self.last_replay_had_corruption = True
                             logger.error(f"Failed to parse or execute healthy record: {parse_err}")
                             break
 
+            self.last_replay_count += count
             logger.info(f"Successfully replayed {count} healthy transactions from {path}.")
         except Exception as e:
+            self.last_replay_had_corruption = True
             logger.error(f"Replay from {path} encountered an unexpected error: {e}")
 
     def has_pending_ops(self) -> bool:

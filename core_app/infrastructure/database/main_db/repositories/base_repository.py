@@ -94,3 +94,40 @@ class BaseRepository:
         cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'Recycle Bin'")
         return cursor.fetchone()['id']
 
+    def _is_folder_in_trash(self, cursor: sqlite3.Cursor, folder_id: int | None) -> bool:
+        """Return True if folder_id is Recycle Bin, inside its subtree, or flagged in trash_metadata."""
+        if folder_id is None:
+            return False
+        cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'Recycle Bin'")
+        bin_row = cursor.fetchone()
+        recycle_bin_id = bin_row['id'] if bin_row else None
+        visited = set()
+        curr_id = folder_id
+        while curr_id is not None:
+            if curr_id in visited:
+                return False
+            if recycle_bin_id is not None and curr_id == recycle_bin_id:
+                return True
+            visited.add(curr_id)
+            cursor.execute(
+                "SELECT 1 FROM trash_metadata WHERE item_id = ? AND item_type = 'folder' LIMIT 1",
+                (curr_id,),
+            )
+            if cursor.fetchone() is not None:
+                return True
+            cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (curr_id,))
+            row = cursor.fetchone()
+            curr_id = row['parent_id'] if row else None
+        return False
+
+    def _is_item_in_trash(self, cursor: sqlite3.Cursor, item_id: int, item_type: str, folder_id: int | None = None) -> bool:
+        """Return True if an item is explicitly in trash_metadata or under Recycle Bin."""
+        cursor.execute(
+            "SELECT 1 FROM trash_metadata WHERE item_id = ? AND item_type = ? LIMIT 1",
+            (item_id, item_type),
+        )
+        if cursor.fetchone() is not None:
+            return True
+        target_folder = item_id if item_type == 'folder' else folder_id
+        return self._is_folder_in_trash(cursor, target_folder)
+

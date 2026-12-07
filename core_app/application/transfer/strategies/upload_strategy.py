@@ -589,8 +589,10 @@ class UploadStrategy(TransferStrategy):
         curr_task = asyncio.current_task()
         if curr_task is not None:
             curr_task._tdrive_main_task_id = main_task_id
-            # Register queued task before acquiring semaphore so pause/cancel can abort it while waiting
-            self.context.shared_state.active_tasks[sub_task_id] = curr_task
+            # Register queued task without overwriting an active parent handle (e.g. resume_transfer)
+            existing = self.context.shared_state.active_tasks.get(sub_task_id)
+            if existing is None or existing.done():
+                self.context.shared_state.active_tasks[sub_task_id] = curr_task
         self.context._active_sub_tasks[main_task_id].add(sub_task_id)
         loop = asyncio.get_running_loop()
         active_sem = semaphore_override or self.context._semaphore
@@ -678,13 +680,13 @@ class UploadStrategy(TransferStrategy):
                     if thumb_bytes:
                         await loop.run_in_executor(None, self.context.controller.queue_repo.add_task_thumbnail, main_task_id, parent_id, fid, thumb_bytes)
 
-                    await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
                     file_details = await self._resolve_file_details(main_task_id, sub_task_id, known_file_details, is_new_task)
 
                     await self.context.metadata_manager.process_file_transfer(
                         client, self.context.shared_state.api_id,
                         parent_id, fid, split_files_info, metadata=file_details
                     )
+                    await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
 
                     if main_task_id == sub_task_id:
                         sync_mgr = getattr(self.context.db, 'sync_manager', None)

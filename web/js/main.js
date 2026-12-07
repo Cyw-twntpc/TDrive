@@ -50,6 +50,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (prevPage === 'trash' && pageId !== 'trash' && typeof TrashView !== 'undefined' && TrashView._thumbnails instanceof Map) {
             TrashView._thumbnails.clear();
         }
+
+        // Reset active selection and floating toolbars across page switches so stale items cannot leak into other views
+        AppState.selectedItems = [];
+        AppState.lastSelectedAnchorKey = null;
+        document.querySelectorAll('.selected').forEach((el) => el.classList.remove('selected'));
+        document.getElementById('file-floating-toolbar')?.classList.remove('visible');
+        document.getElementById('trash-floating-toolbar')?.classList.remove('visible');
         
         document.querySelectorAll('.page-view').forEach(el => el.classList.add('hidden'));
         const targetPage = document.getElementById(`page-${pageId}`);

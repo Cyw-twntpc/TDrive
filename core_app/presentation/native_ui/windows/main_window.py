@@ -501,6 +501,7 @@ class MainWindow(QMainWindow):
         self._pending_show_maximized = False
         self._restore_maximized = False
         self._is_logging_out = False
+        self._launch_update_on_exit = False
         self._win32_frameless_applied = False
         self._current_theme = SettingsManager().get("theme", "light")
         if self._current_theme not in ("light", "dark"):
@@ -953,6 +954,15 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logger.error(f"Error during shutdown: {e}", exc_info=True)
         finally:
+            if getattr(self, "_launch_update_on_exit", False):
+                self._launch_update_on_exit = False
+                pending_path = getattr(self.tdrive_service, "_pending_update_installer_path", "")
+                if hasattr(self.tdrive_service, "install_downloaded_update"):
+                    launch_res = await asyncio.to_thread(
+                        self.tdrive_service.install_downloaded_update, pending_path
+                    )
+                    if not isinstance(launch_res, dict) or not launch_res.get("success"):
+                        logger.error("Deferred update installer launch failed: %s", launch_res)
             logger.info("Shutdown complete. Quitting application.")
             app = QApplication.instance()
             if app is not None:
@@ -1036,11 +1046,12 @@ class MainWindow(QMainWindow):
         self._shutdown_task.add_done_callback(self.tdrive_service._shared_state.background_tasks.discard)
 
     def handle_update_install_exit(self) -> None:
-        """Gracefully sync cloud metadata and exit so the launched update installer can upgrade files."""
+        """Gracefully sync cloud metadata and exit so the verified update installer launches after teardown."""
         existing_task = getattr(self, "_shutdown_task", None)
         if isinstance(existing_task, asyncio.Future) and not existing_task.done():
             return
-        logger.info("Update installer launched; initiating graceful application shutdown...")
+        logger.info("Update installation confirmed; shutting down gracefully before launching installer...")
+        self._launch_update_on_exit = True
         self._force_quit = True
         self._force_quit_no_prompt = True
         self._disconnect_app_state_signal()

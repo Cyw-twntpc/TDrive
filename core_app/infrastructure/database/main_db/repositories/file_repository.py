@@ -154,6 +154,10 @@ class FileRepository(BaseRepository):
                 cursor.execute("SELECT folder_id FROM file_folder_map WHERE id = ?", (map_id,))
                 info = cursor.fetchone()
                 if not info: raise errors.PathNotFoundError(f"File {map_id} not found")
+                if self._is_item_in_trash(cursor, map_id, 'file', folder_id=info['folder_id']):
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
+                    )
                 self._check_name_collision(cursor, info['folder_id'], new_name, 'file', exclude_id=map_id)
                 self._execute_write(cursor, "UPDATE file_folder_map SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), map_id), score=1)
 
@@ -168,8 +172,11 @@ class FileRepository(BaseRepository):
                 """, (map_id,))
                 info = cursor.fetchone()
                 if not info: raise errors.PathNotFoundError(f"File {map_id} not found")
-                
                 old_parent_id = info['folder_id']
+                if self._is_item_in_trash(cursor, map_id, 'file', folder_id=old_parent_id):
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
+                    )
                 if old_parent_id == new_parent_id: return
 
                 if new_parent_id:

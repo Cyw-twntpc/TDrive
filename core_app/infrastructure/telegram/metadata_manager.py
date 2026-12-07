@@ -339,98 +339,107 @@ class MetadataManager:
                 conn.execute("PRAGMA foreign_keys = ON")
 
     def _replay_pending_transactions(self, conn) -> None:
-        """Replay pending WAL operations and discard corrupt transaction logs if malformed."""
+        """Replay pending WAL operations, quarantine corrupt logs, and flag SyncManager if records replayed."""
         if not hasattr(self.db, 'transaction_logger'):
             return
+        txn_logger = self.db.transaction_logger
         try:
             with self.db._db_lock:
-                self.db.transaction_logger.replay(conn)
+                txn_logger.replay(conn)
+            if getattr(txn_logger, 'last_replay_count', 0) > 0 and getattr(self.db, 'sync_manager', None):
+                self.db.sync_manager.add_change(1)
+            if getattr(txn_logger, 'last_replay_had_corruption', False) and hasattr(txn_logger, 'quarantine_corrupt_logs'):
+                txn_logger.quarantine_corrupt_logs()
         except Exception as log_err:
             logger.error(f"Transaction log replay failed: {log_err}")
             if "malformed" in str(log_err) or "corrupt" in str(log_err):
-                logger.warning("Deleting corrupt transaction log files.")
-                self.db.transaction_logger.clear()
-                try:
-                    if os.path.exists(self.db.transaction_logger.log_path):
-                        os.remove(self.db.transaction_logger.log_path)
-                except Exception:
-                    logger.warning("Failed to remove corrupt transaction log file.", exc_info=True)
+                logger.warning("Quarantining corrupt transaction log files.")
+                if hasattr(txn_logger, 'quarantine_corrupt_logs'):
+                    txn_logger.quarantine_corrupt_logs()
+                else:
+                    txn_logger.clear()
 
     async def sync_db_to_cloud(self, client, group_id: int, api_id: int) -> bool:
         """
         Dumps in-memory DB, compresses, encrypts, and uploads.
+        Drains any coalesced _sync_pending flag before releasing the lock.
         Returns True on successful upload, False on integrity failure or upload error.
         """
         async with self._lock:
             try:
                 sync_mgr = getattr(self.db, 'sync_manager', None)
-                sync_seq = getattr(sync_mgr, '_change_seq', None) if sync_mgr is not None else None
 
-                def _dump_and_encrypt():
-                    # 0. Pre-Sync Integrity Check inside worker thread
-                    if hasattr(self.db, 'run_integrity_check') and not self.db.run_integrity_check():
-                        return None
+                while True:
+                    self._sync_pending = False
+                    sync_seq = getattr(sync_mgr, '_change_seq', None) if sync_mgr is not None else None
 
-                    temp_conn = sqlite3.connect(":memory:")
+                    def _dump_and_encrypt():
+                        # 0. Pre-Sync Integrity Check inside worker thread
+                        if hasattr(self.db, 'run_integrity_check') and not self.db.run_integrity_check():
+                            return None
+
+                        temp_conn = sqlite3.connect(":memory:")
+                        try:
+                            with self.db._db_lock:
+                                if hasattr(self.db, 'transaction_logger'):
+                                    self.db.transaction_logger.rotate()
+                                conn = self.db._get_conn()
+                                conn.backup(temp_conn)
+
+                            # Strip FTS5 shadow tables/triggers outside _db_lock to shrink snapshot 3-5x
+                            for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
+                                temp_conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                            temp_conn.execute("DROP TABLE IF EXISTS search_index")
+                            raw_db_bytes = temp_conn.serialize()
+                        finally:
+                            temp_conn.close()
+
+                        compressed_data = gzip.compress(raw_db_bytes, compresslevel=3)
+                        key = cr.generate_key_from_api_id(str(api_id))
+                        return cr.encrypt(compressed_data, key)
+
+                    loop = asyncio.get_running_loop()
+                    encrypted_data = await loop.run_in_executor(None, _dump_and_encrypt)
+                    if encrypted_data is None:
+                        logger.error("DB integrity check failed. Aborting cloud sync.")
+                        return False
+
+                    # 4. Upload
+                    caption = "#tdrive_db_snapshot"
+                    timestamp = int(time.time())
+                    file_obj = io.BytesIO(encrypted_data)
+                    file_obj.name = f"tdrive_snapshot_{timestamp}.bin"
+
+                    msg = await client.send_file(group_id, file=file_obj, caption=caption)
+                    logger.info(f"Database snapshot uploaded (Msg ID: {msg.id}).")
+
+                    # 5. Clear Log: Remove the backed-up log since it's now in cloud
+                    if hasattr(self.db, 'transaction_logger'):
+                        await asyncio.to_thread(self.db.transaction_logger.clear)
+                    if sync_mgr is not None and hasattr(sync_mgr, 'mark_synced'):
+                        sync_mgr.mark_synced(sync_seq)
+
+                    # Cleanup old snapshots reliably using in-memory tracker across storage groups
                     try:
-                        with self.db._db_lock:
-                            if hasattr(self.db, 'transaction_logger'):
-                                self.db.transaction_logger.rotate()
-                            conn = self.db._get_conn()
-                            conn.backup(temp_conn)
+                        prev_group_id = self._last_snapshot_group_id or group_id
+                        if self._last_snapshot_msg_id and (prev_group_id != group_id or self._last_snapshot_msg_id != msg.id):
+                            await client.delete_messages(prev_group_id, [self._last_snapshot_msg_id])
+                        self._last_snapshot_msg_id = msg.id
+                        self._last_snapshot_group_id = group_id
 
-                        # Strip FTS5 shadow tables/triggers outside _db_lock to shrink snapshot 3-5x
-                        for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
-                            temp_conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-                        temp_conn.execute("DROP TABLE IF EXISTS search_index")
-                        raw_db_bytes = temp_conn.serialize()
-                    finally:
-                        temp_conn.close()
+                        if not self._clutter_cleaned:
+                            self._clutter_cleaned = True
+                            old_msgs = await client.get_messages(group_id, limit=10, search='#tdrive_db_snapshot')
+                            ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
+                            if ids_to_del:
+                                await client.delete_messages(group_id, ids_to_del)
+                    except Exception:
+                        logger.warning("Failed to clean up old database snapshots.", exc_info=True)
 
-                    compressed_data = gzip.compress(raw_db_bytes, compresslevel=3)
-                    key = cr.generate_key_from_api_id(str(api_id))
-                    return cr.encrypt(compressed_data, key)
-
-                loop = asyncio.get_running_loop()
-                encrypted_data = await loop.run_in_executor(None, _dump_and_encrypt)
-                if encrypted_data is None:
-                    logger.error("DB integrity check failed. Aborting cloud sync.")
-                    return False
-                
-                # 4. Upload
-                caption = "#tdrive_db_snapshot"
-                
-                timestamp = int(time.time())
-                file_obj = io.BytesIO(encrypted_data)
-                file_obj.name = f"tdrive_snapshot_{timestamp}.bin"
-                
-                msg = await client.send_file(group_id, file=file_obj, caption=caption)
-                logger.info(f"Database snapshot uploaded (Msg ID: {msg.id}).")
-                
-                # 5. Clear Log: Remove the backed-up log since it's now in cloud
-                if hasattr(self.db, 'transaction_logger'):
-                    await asyncio.to_thread(self.db.transaction_logger.clear)
-                if sync_mgr is not None and hasattr(sync_mgr, 'mark_synced'):
-                    sync_mgr.mark_synced(sync_seq)
-                
-                # Cleanup old snapshots reliably using in-memory tracker across storage groups
-                try:
-                    prev_group_id = self._last_snapshot_group_id or group_id
-                    if self._last_snapshot_msg_id and (prev_group_id != group_id or self._last_snapshot_msg_id != msg.id):
-                        await client.delete_messages(prev_group_id, [self._last_snapshot_msg_id])
-                    self._last_snapshot_msg_id = msg.id
-                    self._last_snapshot_group_id = group_id
-                    
-                    if not self._clutter_cleaned:
-                        self._clutter_cleaned = True
-                        old_msgs = await client.get_messages(group_id, limit=10, search='#tdrive_db_snapshot')
-                        ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
-                        if ids_to_del:
-                            await client.delete_messages(group_id, ids_to_del)
-                except Exception:
-                    logger.warning("Failed to clean up old database snapshots.", exc_info=True)
+                    if not getattr(self, '_sync_pending', False):
+                        break
                 return True
-                
+
             except Exception as e:
                 logger.error(f"Failed to sync DB to cloud: {e}", exc_info=True)
                 return False

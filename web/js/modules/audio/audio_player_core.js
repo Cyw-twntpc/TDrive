@@ -259,7 +259,7 @@ const AudioPlayerHandler = {
             if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT' || (target && target.isContentEditable)) {
                 return;
             }
-            if (document.querySelector('.modal-overlay:not(.hidden)')) return;
+            if (document.querySelector('.modal-overlay:not(.hidden), .gallery-overlay:not(.hidden)')) return;
 
             const mode = AudioPlayerHandler._mode;
             if (e.key === 'Escape') {

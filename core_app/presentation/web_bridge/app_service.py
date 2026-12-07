@@ -883,20 +883,53 @@ class TDriveService:
     async def create_folder(self, parent_id: int, folder_name: str) -> Dict[str, Any]:
         return await self._file_service.create_folder(parent_id, folder_name)
 
+    def _invalidate_media_proxy_caches(self, map_ids: Optional[List[int]] = None) -> None:
+        """Evict VideoStreamer RAM caches after rename, trash, deletion, or manual cache clear."""
+        vp = getattr(self, "video_player", None)
+        if vp is None:
+            return
+        if not map_ids:
+            if hasattr(vp, "invalidate_doc_cache"):
+                vp.invalidate_doc_cache()
+            if hasattr(vp, "invalidate_file_info"):
+                vp.invalidate_file_info()
+            return
+        for mid in map_ids:
+            if hasattr(vp, "invalidate_doc_cache"):
+                vp.invalidate_doc_cache(mid)
+            if hasattr(vp, "invalidate_file_info"):
+                vp.invalidate_file_info(mid)
+
     async def rename_item(self, item_id: int, new_name: str, item_type: str) -> Dict[str, Any]:
-        return await self._file_service.rename_item(item_id, new_name, item_type)
+        res = await self._file_service.rename_item(item_id, new_name, item_type)
+        if isinstance(res, dict) and res.get("success"):
+            self._invalidate_media_proxy_caches([item_id] if item_type == "file" else None)
+        return res
 
     async def delete_items(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
-        return await self._file_service.delete_items(items)
+        res = await self._file_service.delete_items(items)
+        if isinstance(res, dict) and res.get("success"):
+            file_ids = [int(it["id"]) for it in (items or []) if it.get("type") == "file" and it.get("id") is not None]
+            has_folders = any(it.get("type") != "file" for it in (items or []))
+            self._invalidate_media_proxy_caches(None if has_folders else file_ids)
+        return res
 
     async def restore_items(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         return await self._file_service.restore_items(items)
 
     async def delete_items_permanently(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
-        return await self._file_service.delete_items_permanently(items)
+        res = await self._file_service.delete_items_permanently(items)
+        if isinstance(res, dict) and res.get("success"):
+            file_ids = [int(it["id"]) for it in (items or []) if it.get("type") == "file" and it.get("id") is not None]
+            has_folders = any(it.get("type") != "file" for it in (items or []))
+            self._invalidate_media_proxy_caches(None if has_folders else file_ids)
+        return res
 
     async def empty_trash(self) -> Dict[str, Any]:
-        return await self._file_service.empty_trash()
+        res = await self._file_service.empty_trash()
+        if isinstance(res, dict) and res.get("success"):
+            self._invalidate_media_proxy_caches()
+        return res
 
     async def get_trash_items(self) -> Dict[str, Any]:
         return await self._file_service.get_trash_items()
@@ -1041,16 +1074,32 @@ class TDriveService:
 
         synced_main = False
         synced_share = False
+        share_needed = bool(getattr(self, "share_metadata_manager", None) and getattr(state, "relay_channel_id", None))
         try:
-            await self.metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
-            synced_main = True
-            if getattr(self, "share_metadata_manager", None) and getattr(state, "relay_channel_id", None):
-                await self.share_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
-                synced_share = True
-            return {"success": True, "synced_main": synced_main, "synced_share": synced_share}
+            synced_main = bool(
+                await self.metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+            )
+            if share_needed:
+                synced_share = bool(
+                    await self.share_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+                )
+            overall_ok = bool(synced_main and (synced_share or not share_needed))
+            result: Dict[str, Any] = {
+                "success": overall_ok,
+                "synced_main": synced_main,
+                "synced_share": synced_share,
+            }
+            if not overall_ok:
+                result["error_code"] = ErrorCode.INTERNAL_ERROR
+            return result
         except Exception as exc:
             logger.error(f"Manual cloud sync failed: {exc}", exc_info=True)
-            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+            return {
+                "success": False,
+                "synced_main": synced_main,
+                "synced_share": synced_share,
+                "error_code": ErrorCode.INTERNAL_ERROR,
+            }
 
     def clear_preview_cache(self) -> Dict[str, Any]:
         """Purge decrypted/encrypted local preview caches on disk and in memory."""
@@ -1061,6 +1110,7 @@ class TDriveService:
             self.buffer.clear()
         if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
             self._file_service.clear_memory_caches()
+        self._invalidate_media_proxy_caches()
         return {"success": True, **cleared}
 
     # --- Runtime Components & Auto-Update ---
@@ -1079,6 +1129,10 @@ class TDriveService:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Download, verify SHA-256, and extract a runtime component."""
+        if component_name == "vlc" and reinstall:
+            if getattr(self, "audio_player", None) and hasattr(self.audio_player, "cleanup"):
+                await asyncio.to_thread(self.audio_player.cleanup)
+            await asyncio.to_thread(release_shared_video_instance)
         return await self.vendor_manager.ensure_component(
             component_name,
             reinstall=bool(reinstall),
@@ -1109,6 +1163,15 @@ class TDriveService:
         """Record a skipped version so background checks stay quiet for that release."""
         return self.update_manager.skip_version(version)
 
+    def prepare_update_install(self, installer_path: str = "") -> Dict[str, Any]:
+        """Verify the staged installer and arm deferred launch for graceful application shutdown."""
+        validation = self.update_manager.validate_installer(installer_path or None)
+        if validation.get("success"):
+            self._pending_update_installer_path = validation["installer_path"]
+        return validation
+
     def install_downloaded_update(self, installer_path: str = "") -> Dict[str, Any]:
         """Launch the downloaded installer so TDrive can shut down and upgrade cleanly."""
-        return self.update_manager.launch_installer(installer_path or None)
+        target = installer_path or getattr(self, "_pending_update_installer_path", "") or None
+        self._pending_update_installer_path = ""
+        return self.update_manager.launch_installer(target)

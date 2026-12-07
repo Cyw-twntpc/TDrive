@@ -369,10 +369,12 @@ const ShareController = {
     },
 
     async handleDeleteShare(share, cardEl) {
+        if (ShareController._isOperating) return;
         const msg = window.t('share.confirm_delete_msg').replace('{title}', UIManager.escapeHtml(share.title || ''));
         const confirmed = await ShareController._uiModals.showConfirm(window.t('share.confirm_delete_title'), msg, 'btn-danger');
-        if (!confirmed) return;
+        if (!confirmed || ShareController._isOperating) return;
 
+        ShareController._isOperating = true;
         cardEl?.classList.add('is-removing');
         try {
             const res = await ShareController._apiService.deleteShare(share.id);
@@ -389,6 +391,8 @@ const ShareController = {
             cardEl?.classList.remove('is-removing');
             console.error('Delete share failed:', err);
             ShareController._uiManager?.handleBackendError({ message: window.t('dialog.err_backend') });
+        } finally {
+            ShareController._isOperating = false;
         }
     },
 

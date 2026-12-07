@@ -200,6 +200,10 @@ class FolderRepository(BaseRepository):
                 cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (folder_id,))
                 info = cursor.fetchone()
                 if not info: raise errors.PathNotFoundError(f"Folder {folder_id} not found")
+                if self._is_item_in_trash(cursor, folder_id, 'folder'):
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
+                    )
                 self._check_name_collision(cursor, info['parent_id'], new_name, 'folder', exclude_id=folder_id)
                 self._execute_write(cursor, "UPDATE folders SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), folder_id), score=1)
 
@@ -211,7 +215,10 @@ class FolderRepository(BaseRepository):
                 cursor.execute("SELECT parent_id, name, total_size FROM folders WHERE id = ?", (folder_id,))
                 info = cursor.fetchone()
                 if not info: raise errors.PathNotFoundError(f"Folder {folder_id} not found")
-                
+                if self._is_item_in_trash(cursor, folder_id, 'folder'):
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
+                    )
                 old_parent_id = info['parent_id']
                 if old_parent_id == new_parent_id: return
 

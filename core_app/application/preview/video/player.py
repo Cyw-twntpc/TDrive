@@ -93,6 +93,13 @@ class VideoStreamer:
             _ts, old_data = self._doc_bytes_cache.pop(key)
             self._doc_bytes_cache_bytes = max(0, self._doc_bytes_cache_bytes - len(old_data))
 
+    def invalidate_file_info(self, map_id: int | None = None) -> None:
+        """Evict cached stream/thumb file metadata for a specific map_id or clear all entries."""
+        if map_id is None:
+            self._file_info_cache.clear()
+            return
+        self._file_info_cache.pop(int(map_id), None)
+
     def attach_file_service(self, file_service) -> None:
         """Attach FileService so local HTTP routes can serve cached thumbnails, images, and PDFs."""
         self._file_service = file_service
@@ -111,8 +118,13 @@ class VideoStreamer:
 
     async def stop(self):
         self.invalidate_doc_cache()
-        if self.runner:
-            await self.runner.cleanup()
+        self.invalidate_file_info()
+        runner = self.runner
+        self.runner = None
+        self.site = None
+        self.port = None
+        if runner:
+            await runner.cleanup()
             logger.info("Streaming Proxy stopped.")
 
     def get_stream_url(self, file_id: int) -> str:
@@ -303,6 +315,19 @@ class VideoStreamer:
             logger.error(f"HTTP thumbnail error: {e}", exc_info=True)
             return web.Response(status=500)
 
+    @staticmethod
+    def _detect_image_mime(data: bytes) -> str:
+        """Detect image Content-Type from magic bytes, defaulting to image/jpeg."""
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"BM"):
+            return "image/bmp"
+        return "image/jpeg"
+
     async def handle_preview_image(self, request: web.Request):
         """Serve raw image preview bytes for map_id directly to WebEngine <img> elements."""
         if request.query.get('token') != self.session_token:
@@ -316,11 +341,12 @@ class VideoStreamer:
             img_bytes = await preview_svc.get_preview_bytes(map_id)
             if not img_bytes:
                 return web.Response(status=404, text="Preview not found")
+            mime_type = self._detect_image_mime(img_bytes)
             return web.Response(
                 status=200,
                 body=img_bytes,
                 headers={
-                    'Content-Type': 'image/jpeg',
+                    'Content-Type': mime_type,
                     'Cache-Control': 'private, max-age=3600',
                     'Access-Control-Allow-Origin': '*',
                 },

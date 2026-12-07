@@ -86,6 +86,13 @@ class VendorComponentManager:
         if callback not in self._progress_listeners:
             self._progress_listeners.append(callback)
 
+    def remove_progress_listener(self, callback: Callable[[Dict[str, Any]], None]) -> None:
+        """Remove a previously registered progress listener if present."""
+        try:
+            self._progress_listeners.remove(callback)
+        except ValueError:
+            pass
+
     def _emit_state(self, payload: Dict[str, Any], extra_cb: Optional[Callable[[Dict[str, Any]], None]] = None) -> None:
         comp = payload.get("component")
         if comp:
@@ -226,7 +233,11 @@ class VendorComponentManager:
         if active is not None and not active.done():
             if progress_callback is not None:
                 self.add_progress_listener(progress_callback)
-            return await active
+            try:
+                return await active
+            finally:
+                if progress_callback is not None:
+                    self.remove_progress_listener(progress_callback)
 
         lock = self._get_lock(name)
         async with lock:
@@ -257,9 +268,6 @@ class VendorComponentManager:
         meta_path = self._get_meta_path(name)
         target_dir = self.vendor_dir / name
         url = get_vendor_download_url(name)
-
-        if reinstall:
-            clear_partial_download(part_path, meta_path)
 
         try:
             async with self._build_session() as session:
@@ -375,6 +383,30 @@ class VendorComponentManager:
 
             try:
                 await asyncio.to_thread(extract_zip_safely, part_path, target_dir, name)
+            except PermissionError as exc:
+                logger.warning("Component %s extraction blocked by locked files: %s", name, exc)
+                err_msg = "Component files are currently in use. Please restart TDrive and try reinstalling again."
+                self._emit_state(
+                    {
+                        "component": name,
+                        "status": "error",
+                        "progress": 0.0,
+                        "downloaded_bytes": part_path.stat().st_size if part_path.is_file() else 0,
+                        "total_bytes": total_bytes,
+                        "speed_bps": 0,
+                        "resumable": part_path.is_file(),
+                        "error_code": ErrorCode.COMPONENT_EXTRACT_FAILED,
+                        "error_message": err_msg,
+                    },
+                    progress_callback,
+                )
+                return {
+                    "success": False,
+                    "component": name,
+                    "error_code": ErrorCode.COMPONENT_EXTRACT_FAILED,
+                    "error_message": err_msg,
+                    "resumable": part_path.is_file(),
+                }
             except Exception as exc:
                 logger.error("Failed to extract component %s: %s", name, exc, exc_info=True)
                 self._emit_state(
