@@ -29,6 +29,7 @@ from typing import Any, Callable, List, TypeVar, Awaitable, Optional
 from core_app.core import crypto_handler as cr
 from core_app.core import share_crypto
 from core_app.infrastructure.local_fs import file_processor as fp
+from core_app.migrations import decrypt_with_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -36,15 +37,24 @@ CALLBACK_ELAPSED = 0.5 # seconds - Throttle UI updates
 MAX_FLOOD_WAIT_SLEEP_SECONDS = 60
 RETRIABLE_EXCEPTIONS = (
     OSError,
-    ValueError,
     asyncio.TimeoutError,
     ServerError,
     RpcCallFailError,
     TimedOutError,
 )
 
-_rotation_lock = asyncio.Lock()
+_rotation_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 _CHUNK_RETRY_POLICY: ContextVar[tuple[int, float] | None] = ContextVar("_chunk_retry_policy", default=None)
+
+
+def _get_rotation_lock() -> asyncio.Lock:
+    """Return a per-event-loop asyncio.Lock for storage group rotation."""
+    loop = asyncio.get_running_loop()
+    lock = _rotation_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _rotation_locks[loop] = lock
+    return lock
 
 T = TypeVar('T')
 
@@ -140,11 +150,15 @@ async def get_all_tdrive_groups(shared_state) -> list[tuple[int, int, str]]:
         pattern = re.compile(r"^TDrive(?:[_\s]+(\d+))?$")
         groups = []
         for dialog in dialogs:
+            if getattr(dialog, 'is_group', None) is False:
+                continue
             name = getattr(dialog, 'name', '') or ""
             match = pattern.match(name)
             if match:
                 idx_str = match.group(1)
                 group_index = int(idx_str) if idx_str is not None else 1
+                if group_index < 1:
+                    continue
                 group_id = getattr(dialog, 'id', None)
                 if group_id is not None:
                     groups.append((group_index, group_id, name))
@@ -189,13 +203,14 @@ async def rotate_storage_group(shared_state, db_connection=None) -> tuple[int, i
         ))
         chats = getattr(result, 'chats', [])
         channel = chats[0] if chats else None
-        raw_id = getattr(channel, 'id', 0) if channel else 0
-        try:
-            val = int(raw_id)
-            raw_str = str(val)
-            new_group_id = val if raw_str.startswith("-100") else int(f"-100{abs(val)}")
-        except (ValueError, TypeError):
-            new_group_id = -1000000000000 + new_index
+        raw_id = getattr(channel, 'id', None) if channel else None
+        if channel is None or raw_id is None:
+            raise RuntimeError("CreateChannelRequest returned no valid channel")
+        val = int(raw_id)
+        if val == 0:
+            raise RuntimeError("CreateChannelRequest returned channel with id=0")
+        raw_str = str(val)
+        new_group_id = val if raw_str.startswith("-100") else int(f"-100{abs(val)}")
 
         await _ensure_permanently_muted(shared_state, new_group_id)
         await _ensure_no_ttl(shared_state, new_group_id)
@@ -208,18 +223,27 @@ async def rotate_storage_group(shared_state, db_connection=None) -> tuple[int, i
 
         if db_connection is not None:
             try:
-                with db_connection._db_lock:
-                    conn = db_connection._get_conn()
-                    cursor = conn.cursor()
-                    cursor.execute("UPDATE storage_groups SET is_active = 0 WHERE is_active = 1")
-                    now_str = time.strftime('%Y-%m-%d %H:%M:%S')
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO storage_groups (group_index, telegram_group_id, group_name, created_at, msg_count, is_active) VALUES (?, ?, ?, ?, ?, ?)",
-                        (new_index, new_group_id, new_group_name, now_str, 0, 1)
-                    )
-                    conn.commit()
+                with db_connection.batch_write():
+                    with db_connection.transaction() as conn:
+                        cursor = conn.cursor()
+                        db_connection._execute_write(
+                            cursor,
+                            "UPDATE storage_groups SET is_active = 0 WHERE is_active = 1",
+                            (),
+                            score=1,
+                        )
+                        now_str = time.strftime('%Y-%m-%d %H:%M:%S')
+                        db_connection._execute_write(
+                            cursor,
+                            "INSERT INTO storage_groups (group_index, telegram_group_id, group_name, created_at, msg_count, is_active) VALUES (?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(group_index) DO UPDATE SET telegram_group_id = excluded.telegram_group_id, group_name = excluded.group_name, "
+                            "created_at = excluded.created_at, msg_count = excluded.msg_count, is_active = excluded.is_active",
+                            (new_index, new_group_id, new_group_name, now_str, 0, 1),
+                            score=20,
+                        )
             except Exception as dbe:
                 logger.error(f"Failed to update storage_groups DB table during rotation: {dbe}")
+                raise
 
         # Update shared_state
         if shared_state is not None:
@@ -271,7 +295,7 @@ async def check_and_rotate_group_if_needed(shared_state, db_connection=None) -> 
     threshold = getattr(shared_state, 'max_group_messages', 995000)
     current_count = getattr(shared_state, 'current_group_msg_count', 0)
     if current_count >= threshold:
-        async with _rotation_lock:
+        async with _get_rotation_lock():
             current_count = getattr(shared_state, 'current_group_msg_count', 0)
             if current_count >= threshold:
                 logger.info(f"Current group message count ({current_count}) >= threshold ({threshold}). Triggering auto group rotation...")
@@ -403,7 +427,9 @@ async def download_data_as_bytes(client, group_id: int, msg_ids: List[int], orig
                 logger.error(f"download_data_as_bytes: message {idx} returned empty media; aborting to avoid corrupt data")
                 return None
 
-            decrypted_chunk = await loop.run_in_executor(None, cr.decrypt, encrypted_bytes, key)
+            decrypted_chunk = await loop.run_in_executor(
+                None, decrypt_with_migrations, encrypted_bytes, key, "file_chunk", original_hash[:32], original_hash[-32:]
+            )
             final_buffer.write(decrypted_chunk)
 
         result = final_buffer.getvalue()

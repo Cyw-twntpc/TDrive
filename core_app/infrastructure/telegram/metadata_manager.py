@@ -15,6 +15,7 @@ from collections import OrderedDict as SysOrderedDict, defaultdict
 
 from core_app.core import utils
 from core_app.core import crypto_handler as cr
+from core_app.migrations import decrypt_with_migrations
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
@@ -66,16 +67,16 @@ class MetadataManager:
         self._clutter_cleaned = False
         self._sync_pending = False
 
-    async def _trigger_background_sync(self) -> bool:
+    async def _trigger_background_sync(self) -> bool | None:
         """Callback for SyncManager to trigger DB upload, coalescing concurrent triggers."""
         if not self.shared_state.is_logged_in or not self.shared_state.client:
             logger.debug("Skipping background sync: Not logged in.")
-            return True
+            return None
 
         if self._lock.locked():
             self._sync_pending = True
             logger.debug("Coalescing background sync: previous sync already in progress.")
-            return True
+            return None
 
         try:
             while True:
@@ -219,8 +220,6 @@ class MetadataManager:
 
     async def _restore_db_from_snapshot(self, snapshot_msg, selected_group_id: int, api_id: int | None, conn) -> bool:
         """Download, decrypt, and import SQL statements from a Telegram DB snapshot message."""
-        self._last_snapshot_msg_id = snapshot_msg.id
-        self._last_snapshot_group_id = selected_group_id
         logger.info(f"Found DB snapshot (ID: {snapshot_msg.id}). Downloading...")
 
         dl_res = snapshot_msg.download_media(file=bytes) if hasattr(snapshot_msg, 'download_media') else None
@@ -235,7 +234,7 @@ class MetadataManager:
 
         key = cr.generate_key_from_api_id(str(api_id))
         def _decrypt_and_restore():
-            decrypted_gzip = cr.decrypt(encrypted_bytes, key)
+            decrypted_gzip = decrypt_with_migrations(encrypted_bytes, key, "cloud_db", str(api_id))
             raw_bytes = gzip.decompress(decrypted_gzip)
             if raw_bytes.startswith(b"SQLite format 3\x00"):
                 temp_conn = sqlite3.connect(":memory:")
@@ -243,12 +242,14 @@ class MetadataManager:
                     temp_conn.deserialize(raw_bytes)
                     with self.db._db_lock:
                         conn.execute("PRAGMA foreign_keys = OFF")
-                        temp_conn.backup(conn)
-                        self.db._create_tables()
-                        self.db._seed_default_data()
-                        self.db._create_triggers()
-                        self.db.rebuild_search_index()
-                        conn.execute("PRAGMA foreign_keys = ON")
+                        try:
+                            temp_conn.backup(conn)
+                            self.db._create_tables()
+                            self.db._seed_default_data()
+                            self.db._create_triggers()
+                            self.db.rebuild_search_index()
+                        finally:
+                            conn.execute("PRAGMA foreign_keys = ON")
                 finally:
                     temp_conn.close()
             else:
@@ -258,9 +259,15 @@ class MetadataManager:
         try:
             await asyncio.to_thread(_decrypt_and_restore)
         except Exception as e:
-            logger.error(f"Failed to decrypt/restore snapshot: {e}")
+            logger.error(f"Failed to decrypt/restore snapshot: {e}", exc_info=True)
+            self._last_snapshot_msg_id = None
+            self._last_snapshot_group_id = None
             with self.db._db_lock:
                 self.db._init_db()
+            return False
+
+        self._last_snapshot_msg_id = snapshot_msg.id
+        self._last_snapshot_group_id = selected_group_id
         return True
 
     @staticmethod
@@ -331,12 +338,16 @@ class MetadataManager:
                 self.db._seed_default_data()
                 self.db._create_triggers()
                 self.db.rebuild_search_index()
-                conn.execute("PRAGMA foreign_keys = ON")
                 logger.info("Database successfully restored from snapshot.")
             except Exception as restore_err:
                 logger.error(f"SQL execution failed during restoration: {restore_err}", exc_info=True)
                 self.db._init_db()
-                conn.execute("PRAGMA foreign_keys = ON")
+                raise
+            finally:
+                try:
+                    conn.execute("PRAGMA foreign_keys = ON")
+                except sqlite3.Error:
+                    pass
 
     def _replay_pending_transactions(self, conn) -> None:
         """Replay pending WAL operations, quarantine corrupt logs, and flag SyncManager if records replayed."""
@@ -381,15 +392,23 @@ class MetadataManager:
                         temp_conn = sqlite3.connect(":memory:")
                         try:
                             with self.db._db_lock:
-                                if hasattr(self.db, 'transaction_logger'):
-                                    self.db.transaction_logger.rotate()
+                                if getattr(self.db, '_connection', None) is None:
+                                    return None
                                 conn = self.db._get_conn()
+                                epoch_row = conn.execute("PRAGMA user_version").fetchone()
+                                next_epoch = (int(epoch_row[0]) if epoch_row else 0) + 1
+                                conn.execute(f"PRAGMA user_version = {next_epoch}")
+                                if conn.in_transaction:
+                                    conn.commit()
+                                if hasattr(self.db, 'transaction_logger'):
+                                    self.db.transaction_logger.rotate(epoch=next_epoch)
                                 conn.backup(temp_conn)
 
-                            # Strip FTS5 shadow tables/triggers outside _db_lock to shrink snapshot 3-5x
+                            # Strip FTS5 shadow tables/triggers and VACUUM outside _db_lock to shrink snapshot ~65%
                             for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
                                 temp_conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
                             temp_conn.execute("DROP TABLE IF EXISTS search_index")
+                            temp_conn.execute("VACUUM")
                             raw_db_bytes = temp_conn.serialize()
                         finally:
                             temp_conn.close()
@@ -447,14 +466,17 @@ class MetadataManager:
     # --- Map File Management ---
 
     @staticmethod
-    def _decode_map_bytes_sync(raw_payload, is_inline_tdm: bool, key: bytes, map_msg_id: int) -> Dict:
-        """Decrypt, decompress, and parse TDM or legacy map bytes synchronously inside executor thread."""
+    def _decode_map_bytes_sync(
+        raw_payload, is_inline_tdm: bool, key: bytes, map_msg_id: int, api_id: Any = None
+    ) -> Dict:
+        """Decrypt, decompress, and parse TDM or media map bytes inside an executor thread."""
+        key_args = (str(api_id),) if api_id is not None else ()
         if is_inline_tdm:
             compressed_data = base64.b64decode(raw_payload)
-            decrypted = cr.decrypt(compressed_data, key)
+            decrypted = decrypt_with_migrations(compressed_data, key, "cloud_db", *key_args)
             json_data = json.loads(zlib.decompress(decrypted).decode('utf-8'))
         else:
-            decrypted = cr.decrypt(raw_payload, key)
+            decrypted = decrypt_with_migrations(raw_payload, key, "cloud_db", *key_args)
             decompressed = gzip.decompress(decrypted)
             json_data = json.loads(decompressed.decode('utf-8'))
 
@@ -462,13 +484,17 @@ class MetadataManager:
             raise ValueError(f"Invalid map file format for {map_msg_id}: expected dict, got {type(json_data)}")
         return json_data
 
-    async def _decode_map_message(self, msg, key: bytes, map_msg_id: int) -> Dict:
-        """Decode an inline TDM text message or legacy gzipped map media message off the event loop."""
+    async def _decode_map_message(self, msg, key: bytes, map_msg_id: int, api_id: Any = None) -> Dict:
+        """Decode an inline TDM text message or media map message off the event loop."""
         if getattr(msg, 'text', None) and str(msg.text).startswith("TDM:"):
             encoded_data = msg.text[4:]
-            return await asyncio.to_thread(self._decode_map_bytes_sync, encoded_data, True, key, map_msg_id)
+            return await asyncio.to_thread(
+                self._decode_map_bytes_sync, encoded_data, True, key, map_msg_id, api_id
+            )
         enc_data = await msg.download_media(file=bytes)
-        return await asyncio.to_thread(self._decode_map_bytes_sync, enc_data, False, key, map_msg_id)
+        return await asyncio.to_thread(
+            self._decode_map_bytes_sync, enc_data, False, key, map_msg_id, api_id
+        )
 
     async def fetch_map_file(self, client, api_id: int, map_msg_id: int) -> Dict:
         if map_msg_id in self._map_cache:
@@ -487,7 +513,7 @@ class MetadataManager:
                 return {}
             
             key = cr.generate_key_from_api_id(str(api_id))
-            json_data = await self._decode_map_message(msgs[0], key, map_msg_id)
+            json_data = await self._decode_map_message(msgs[0], key, map_msg_id, api_id=api_id)
 
             # Cache it
             if len(self._map_cache) >= self._cache_size:
@@ -513,7 +539,7 @@ class MetadataManager:
         self, client, api_id: int, target_gid: int, pairs: List[tuple[int, int]],
         key: bytes, results: Dict[int, Dict], legacy_downloads: List[tuple[int, Any]]
     ) -> None:
-        """Fetch up to 100 map messages from one Telegram group and queue legacy downloads."""
+        """Fetch up to 100 map messages from one Telegram group and queue media map downloads."""
         raw_to_global = {raw_id: gid for raw_id, gid in pairs}
         raw_ids = [raw_id for raw_id, _ in pairs]
         try:
@@ -539,7 +565,9 @@ class MetadataManager:
 
             if getattr(msg, 'text', None) and str(msg.text).startswith("TDM:"):
                 try:
-                    results[global_msg_id] = await self._decode_map_message(msg, key, global_msg_id)
+                    results[global_msg_id] = await self._decode_map_message(
+                        msg, key, global_msg_id, api_id=api_id
+                    )
                 except Exception as e:
                     logger.error(f"Failed to decode map {global_msg_id} during deletion: {e}")
             else:
@@ -596,7 +624,9 @@ class MetadataManager:
             async def _download_legacy(gid: int, message):
                 async with sem:
                     try:
-                        results[gid] = await self._decode_map_message(message, key, gid)
+                        results[gid] = await self._decode_map_message(
+                            message, key, gid, api_id=api_id
+                        )
                     except Exception as e:
                         logger.error(f"Failed to download legacy map {gid} during deletion: {e}")
 
@@ -807,15 +837,23 @@ class MetadataManager:
                     total_deleted = 0
                     for target_gid, raw_ids in msgs_by_group.items():
                         raw_list = list(raw_ids)
-                        for i in range(0, len(raw_list), 100):
-                            batch = raw_list[i:i+100]
-                            await client.delete_messages(target_gid, batch)
-                            total_deleted += len(batch)
-                    logger.info(f"Deleted {len(maps_to_delete_cloud_ids)} map files and {total_deleted - len(maps_to_delete_cloud_ids)} chunks across target groups.")
+                        try:
+                            total_deleted += await telegram_comms.delete_messages_batched(client, target_gid, raw_list)
+                        except Exception as del_err:
+                            logger.error(f"Failed deleting batch of {len(raw_list)} cloud messages in group {target_gid}: {del_err}")
+                    logger.info(f"Deleted {len(maps_to_delete_cloud_ids)} map files and {max(0, total_deleted - len(maps_to_delete_cloud_ids))} chunks across target groups.")
             except Exception as e:
-                logger.error(f"Failed to delete map files and chunks: {e}")
+                logger.error(f"Failed to delete map files and chunks: {e}", exc_info=True)
 
-    async def update_folder_thumbnails(self, client, group_id: int, folder_id: int, new_thumbs_map: Dict[int, bytes], thumb_manager: Any):
+    async def update_folder_thumbnails(
+        self,
+        client,
+        group_id: int,
+        folder_id: int,
+        new_thumbs_map: Dict[int, bytes],
+        thumb_manager: Any,
+        updated_file_ids: list[int] | None = None,
+    ):
         """
         Thread-safe method to update thumbs.db for a specific folder.
         Handles download, merge, re-upload, and cleanup of old versions.
@@ -860,21 +898,38 @@ class MetadataManager:
                         raw_new_msg_id = upload_info[0][1]
                         new_msg_id = utils.encode_global_msg_id(upload_group_index, raw_new_msg_id)
 
-                        # 4-6. Read old msg id & update folder/file records atomically under DB lock
+                        # 4-6. Read old msg id & update folder/file records atomically under batch_write + WAL
                         def _persist_folder_thumbs_meta():
-                            with self.db.locked_connection() as conn:
-                                cur = conn.cursor()
-                                cur.execute("SELECT thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,))
-                                row = cur.fetchone()
-                                old_id = row['thumbs_db_msg_id'] if row else None
+                            with self.db.batch_write():
+                                with self.db.transaction() as conn:
+                                    cur = conn.cursor()
+                                    cur.execute("SELECT thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,))
+                                    row = cur.fetchone()
+                                    old_id = row['thumbs_db_msg_id'] if row else None
 
-                                self.folder_repo.update_folder_thumbs_info(folder_id, new_msg_id, db_hash)
-                                cur.execute('''
-                                    UPDATE files SET thumb_src_folder_id = NULL 
-                                    WHERE id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)
-                                ''', (folder_id,))
-                                conn.commit()
-                                return old_id
+                                    self.folder_repo.update_folder_thumbs_info(folder_id, new_msg_id, db_hash)
+                                    if updated_file_ids is None:
+                                        self.db._execute_write(
+                                            cur,
+                                            '''
+                                            UPDATE files SET thumb_src_folder_id = NULL 
+                                            WHERE id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)
+                                            ''',
+                                            (folder_id,),
+                                            score=1,
+                                        )
+                                    else:
+                                        clean_ids = [int(fid) for fid in dict.fromkeys(updated_file_ids)]
+                                        for i in range(0, len(clean_ids), 900):
+                                            batch = clean_ids[i:i + 900]
+                                            ph = ",".join("?" for _ in batch)
+                                            self.db._execute_write(
+                                                cur,
+                                                f"UPDATE files SET thumb_src_folder_id = NULL WHERE id IN ({ph}) AND id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)",
+                                                tuple(batch) + (folder_id,),
+                                                score=1,
+                                            )
+                                    return old_id
 
                         old_msg_id = await asyncio.to_thread(_persist_folder_thumbs_meta)
                         # 7. Delete Old Cloud Message

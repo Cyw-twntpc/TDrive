@@ -132,26 +132,22 @@ class FolderRepository(BaseRepository):
                 get_localized_text("errors.INVALID_FOLDER_NAME", "Folder name '{name}' contains invalid characters.").format(name=name)
             )
         
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT name FROM folders WHERE id = ?", (parent_id,))
-                p_info = cursor.fetchone()
-                if p_info and p_info['name'] == 'Recycle Bin':
-                    raise errors.InvalidOperationError(
-                        get_localized_text("errors.CANNOT_CREATE_FOLDER_IN_TRASH", "Cannot create folders inside the Recycle Bin.")
-                    )
-
-                self._check_name_collision(cursor, parent_id, name, 'folder')
-
-                self._execute_write(
-                    cursor,
-                    "INSERT INTO folders (parent_id, name, modif_date, total_size, folder_type, icon_data) VALUES (?, ?, ?, ?, ?, ?)",
-                    (parent_id, name, time.time(), 0, folder_type or FOLDER_TYPE_NORMAL, icon_data),
-                    score=2,
+        with self.db.transaction() as conn:
+            cursor = conn.cursor()
+            if self._is_folder_in_trash(cursor, parent_id):
+                raise errors.InvalidOperationError(
+                    get_localized_text("errors.CANNOT_CREATE_FOLDER_IN_TRASH", "Cannot create folders inside the Recycle Bin.")
                 )
-                return cursor.lastrowid
+
+            self._check_name_collision(cursor, parent_id, name, 'folder')
+
+            self._execute_write(
+                cursor,
+                "INSERT INTO folders (parent_id, name, modif_date, total_size, folder_type, icon_data) VALUES (?, ?, ?, ?, ?, ?)",
+                (parent_id, name, time.time(), 0, folder_type or FOLDER_TYPE_NORMAL, icon_data),
+                score=2,
+            )
+            return cursor.lastrowid
 
     def get_shared_root_id(self) -> int:
         """Return the ID of the dedicated imported-shares root folder, creating it under TDrive if missing."""
@@ -168,14 +164,15 @@ class FolderRepository(BaseRepository):
             if not root_row:
                 raise errors.PathNotFoundError("TDrive root folder not found.")
             tdrive_root_id = root_row['id']
-            with conn:
+            with self.db.transaction() as tx_conn:
+                tx_cursor = tx_conn.cursor()
                 self._execute_write(
-                    cursor,
+                    tx_cursor,
                     "INSERT INTO folders (parent_id, name, modif_date, total_size, folder_type, icon_data) VALUES (?, ?, ?, ?, ?, ?)",
                     (tdrive_root_id, SHARED_ROOT_INTERNAL_NAME, time.time(), 0, FOLDER_TYPE_SHARED_ROOT, None),
                     score=1,
                 )
-                return cursor.lastrowid
+                return tx_cursor.lastrowid
 
     def ensure_unique_folder_name(self, parent_id: int, desired_name: str) -> str:
         """Return a collision-free folder name under parent_id by appending (N) if necessary."""
@@ -193,28 +190,33 @@ class FolderRepository(BaseRepository):
 
     def rename_folder(self, folder_id: int, new_name: str):
         if not self._is_valid_item_name(new_name): raise errors.InvalidNameError(f"Invalid name '{new_name}'")
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (folder_id,))
-                info = cursor.fetchone()
-                if not info: raise errors.PathNotFoundError(f"Folder {folder_id} not found")
-                if self._is_item_in_trash(cursor, folder_id, 'folder'):
-                    raise errors.InvalidOperationError(
-                        get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
-                    )
-                self._check_name_collision(cursor, info['parent_id'], new_name, 'folder', exclude_id=folder_id)
-                self._execute_write(cursor, "UPDATE folders SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), folder_id), score=1)
+        with self.db.transaction() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT parent_id, name, COALESCE(folder_type, 'normal') as folder_type FROM folders WHERE id = ?", (folder_id,))
+            info = cursor.fetchone()
+            if not info: raise errors.PathNotFoundError(f"Folder {folder_id} not found")
+            if (info['parent_id'] is None and info['name'] in ('TDrive', 'Recycle Bin')) or info['folder_type'] == FOLDER_TYPE_SHARED_ROOT:
+                raise errors.InvalidOperationError(
+                    get_localized_text("errors.CANNOT_MODIFY_SYSTEM_FOLDER", "Cannot modify system root folder.")
+                )
+            if self._is_item_in_trash(cursor, folder_id, 'folder'):
+                raise errors.InvalidOperationError(
+                    get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
+                )
+            self._check_name_collision(cursor, info['parent_id'], new_name, 'folder', exclude_id=folder_id)
+            self._execute_write(cursor, "UPDATE folders SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), folder_id), score=1)
 
     def move_folder(self, folder_id: int, new_parent_id: int):
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT parent_id, name, total_size FROM folders WHERE id = ?", (folder_id,))
+                cursor.execute("SELECT parent_id, name, total_size, COALESCE(folder_type, 'normal') as folder_type FROM folders WHERE id = ?", (folder_id,))
                 info = cursor.fetchone()
                 if not info: raise errors.PathNotFoundError(f"Folder {folder_id} not found")
+                if (info['parent_id'] is None and info['name'] in ('TDrive', 'Recycle Bin')) or info['folder_type'] == FOLDER_TYPE_SHARED_ROOT:
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_MODIFY_SYSTEM_FOLDER", "Cannot modify system root folder.")
+                    )
                 if self._is_item_in_trash(cursor, folder_id, 'folder'):
                     raise errors.InvalidOperationError(
                         get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
@@ -222,18 +224,21 @@ class FolderRepository(BaseRepository):
                 old_parent_id = info['parent_id']
                 if old_parent_id == new_parent_id: return
 
-                if new_parent_id:
-                    cursor.execute("SELECT name FROM folders WHERE id = ?", (new_parent_id,))
-                    dest = cursor.fetchone()
-                    if not dest: raise errors.PathNotFoundError(f"Dest {new_parent_id} not found")
-                    if dest['name'] == 'Recycle Bin': raise errors.InvalidOperationError("Use delete to move to Recycle Bin")
-                    
-                    check_id = new_parent_id
-                    while check_id:
-                        if check_id == folder_id: raise errors.InvalidOperationError("Cannot move folder into itself")
-                        cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (check_id,))
-                        res = cursor.fetchone()
-                        check_id = res['parent_id'] if res else None
+                if new_parent_id is None or new_parent_id <= 0:
+                    raise errors.InvalidOperationError("Destination folder ID must be positive.")
+                cursor.execute("SELECT name FROM folders WHERE id = ?", (new_parent_id,))
+                dest = cursor.fetchone()
+                if not dest: raise errors.PathNotFoundError(f"Dest {new_parent_id} not found")
+                if self._is_folder_in_trash(cursor, new_parent_id): raise errors.InvalidOperationError("Use delete to move to Recycle Bin")
+                
+                check_id = new_parent_id
+                visited = set()
+                while check_id is not None and check_id not in visited:
+                    if check_id == folder_id: raise errors.InvalidOperationError("Cannot move folder into itself")
+                    visited.add(check_id)
+                    cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (check_id,))
+                    res = cursor.fetchone()
+                    check_id = res['parent_id'] if res else None
 
                 self._check_name_collision(cursor, new_parent_id, info['name'], 'folder')
                 self._execute_write(cursor, "UPDATE folders SET parent_id = ?, modif_date = ? WHERE id = ?", 
@@ -276,11 +281,9 @@ class FolderRepository(BaseRepository):
             return {"folder_name": root['name'], "items": items}
 
     def update_folder_thumbs_info(self, folder_id: int, msg_id: int, hash_val: str):
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                self._execute_write(conn.cursor(), "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?", 
-                                    (msg_id, hash_val, folder_id), score=1)
+        with self.db.transaction() as conn:
+            self._execute_write(conn.cursor(), "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?", 
+                                (msg_id, hash_val, folder_id), score=1)
 
     def get_fragmented_folders(self, folder_ids: list[int]) -> list[int]:
         """
@@ -327,29 +330,37 @@ class FolderRepository(BaseRepository):
         return fragmented
 
     def mark_files_thumb_src(self, file_ids: list, src_folder_id: Optional[int]):
-        """Marks or clears the thumb_src_folder_id for moved files."""
-        if not file_ids: return
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                placeholders = ",".join("?" for _ in file_ids)
-                query = f"UPDATE files SET thumb_src_folder_id = ? WHERE id IN ({placeholders})"
-                params = [src_folder_id] + file_ids
-                self._execute_write(conn, query, tuple(params), score=1)
+        """Marks or clears the thumb_src_folder_id for moved files (chunked at 900)."""
+        unique_ids = [int(fid) for fid in dict.fromkeys(file_ids or []) if fid is not None]
+        if not unique_ids:
+            return
+        with self.db.batch_write():
+            with self.db.transaction() as conn:
+                cursor = conn.cursor()
+                for i in range(0, len(unique_ids), 900):
+                    batch = unique_ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    query = f"UPDATE files SET thumb_src_folder_id = ? WHERE id IN ({placeholders})"
+                    params = [src_folder_id] + batch
+                    self._execute_write(cursor, query, tuple(params), score=1)
 
     def get_thumb_src_folders(self, file_ids: list) -> dict:
-        """Returns a mapping of src_folder_id -> list of file_ids"""
-        if not file_ids:
+        """Returns a mapping of src_folder_id -> list of file_ids (chunked at 900)."""
+        unique_ids = [int(fid) for fid in dict.fromkeys(file_ids or []) if fid is not None]
+        if not unique_ids:
             return {}
+        rows = []
         with self._db_lock:
             conn = self._get_conn()
-            placeholders = ",".join("?" for _ in file_ids)
             cursor = conn.cursor()
-            cursor.execute(
-                f"SELECT id, thumb_src_folder_id FROM files WHERE id IN ({placeholders}) AND thumb_src_folder_id IS NOT NULL",
-                file_ids,
-            )
-            rows = cursor.fetchall()
+            for i in range(0, len(unique_ids), 900):
+                batch = unique_ids[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cursor.execute(
+                    f"SELECT id, thumb_src_folder_id FROM files WHERE id IN ({placeholders}) AND thumb_src_folder_id IS NOT NULL",
+                    batch,
+                )
+                rows.extend(cursor.fetchall())
 
         result = {}
         for row in rows:

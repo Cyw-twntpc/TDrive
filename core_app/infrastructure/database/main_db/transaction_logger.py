@@ -14,6 +14,7 @@ from typing import Tuple, Any
 logger = logging.getLogger(__name__)
 
 _BYTES_MARKER = "__tdrive_bytes__"
+MAX_WAL_RECORD_BYTES = 16 * 1024 * 1024
 
 
 def _encode_param(value: Any) -> Any:
@@ -80,14 +81,11 @@ class TransactionLogger:
                 del self._batch_buffer[mark:]
             raise
         finally:
-            should_flush = False
             with self._lock:
                 if self._batch_depth > 0:
                     self._batch_depth -= 1
                 if not failed and self._batch_depth == 0 and self._batch_buffer:
-                    should_flush = True
-            if should_flush:
-                self.flush_batch()
+                    self.flush_batch()
 
     def flush_batch(self):
         """Flush buffered WAL records to disk in a single write and fsync."""
@@ -102,6 +100,7 @@ class TransactionLogger:
                     os.fsync(f.fileno())
                 self._batch_buffer.clear()
             except Exception as e:
+                self._batch_buffer.clear()
                 logger.error(f"Batch log flush failed: {e}")
                 raise
 
@@ -130,42 +129,86 @@ class TransactionLogger:
             logger.error(f"Log append failed: {e}")
             raise # Ensure caller (DB Handler) knows the write failed
 
-    def rotate(self):
-        """Atomic log rotation: append to .bak, then truncate via os.replace."""
+    def rotate(self, epoch: int | None = None):
+        """Atomic log rotation: append to .bak, tag optional snapshot epoch, then truncate via os.replace."""
         with self._lock:
             if self._batch_buffer:
                 self.flush_batch()
-            if not os.path.exists(self.log_path): return
-            
             bak_path = self.log_path + '.bak'
-            try:
-                if os.path.getsize(self.log_path) > 0:
-                    with open(self.log_path, 'rb') as src, open(bak_path, 'ab') as dst:
-                        shutil.copyfileobj(src, dst, length=65536)
-                        dst.flush()
-                        os.fsync(dst.fileno())
-                    
-                    tmp_path = self.log_path + '.tmp'
-                    with open(tmp_path, 'wb') as f:
-                        pass
-                    os.replace(tmp_path, self.log_path)
-                        
-            except OSError as e:
-                logger.error(f"Log rotation failed: {e}")
+            if os.path.exists(self.log_path):
+                try:
+                    if os.path.getsize(self.log_path) > 0:
+                        with open(self.log_path, 'rb') as src, open(bak_path, 'ab') as dst:
+                            shutil.copyfileobj(src, dst, length=65536)
+                            dst.flush()
+                            os.fsync(dst.fileno())
+
+                        tmp_path = self.log_path + '.tmp'
+                        with open(tmp_path, 'wb') as f:
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp_path, self.log_path)
+                except OSError as e:
+                    logger.error(f"Log rotation failed: {e}")
+                    raise
+
+            if epoch is not None and os.path.exists(bak_path) and os.path.getsize(bak_path) > 0:
+                epoch_path = self.log_path + '.bak.epoch'
+                epoch_tmp = epoch_path + '.tmp'
+                try:
+                    with open(epoch_tmp, 'w', encoding='ascii') as ef:
+                        ef.write(str(int(epoch)))
+                        ef.flush()
+                        os.fsync(ef.fileno())
+                    os.replace(epoch_tmp, epoch_path)
+                except OSError as e:
+                    logger.error(f"Failed recording WAL backup epoch: {e}")
+                    raise
 
     def replay(self, conn: sqlite3.Connection):
-        """Replays the transaction log to the in-memory database."""
-        self.last_replay_count = 0
-        self.last_replay_had_corruption = False
-        self._replay_file(conn, self.log_path + '.bak')
-        self._replay_file(conn, self.log_path)
+        """Replays the transaction log to the in-memory database, skipping .bak already included in snapshot."""
+        with self._lock:
+            self.last_replay_count = 0
+            self.last_replay_had_corruption = False
+
+            bak_path = self.log_path + '.bak'
+            bak_epoch_path = self.log_path + '.bak.epoch'
+            skip_bak = False
+
+            if os.path.exists(bak_epoch_path):
+                try:
+                    with open(bak_epoch_path, 'r', encoding='ascii') as ef:
+                        bak_epoch = int(ef.read().strip())
+                    row = conn.execute("PRAGMA user_version").fetchone()
+                    db_epoch = int(row[0]) if row else 0
+                    if bak_epoch <= db_epoch:
+                        skip_bak = True
+                        logger.info(
+                            "Skipping WAL backup replay: snapshot epoch %d already supersedes .bak epoch %d.",
+                            db_epoch,
+                            bak_epoch,
+                        )
+                except (OSError, ValueError) as exc:
+                    logger.warning(f"Failed inspecting WAL backup epoch ({bak_epoch_path}): {exc}")
+
+            if skip_bak:
+                for stale_path in (bak_path, bak_epoch_path):
+                    if os.path.exists(stale_path):
+                        try:
+                            os.remove(stale_path)
+                        except OSError as rm_err:
+                            logger.warning(f"Failed removing superseded WAL backup {stale_path}: {rm_err}")
+            else:
+                self._replay_file(conn, bak_path)
+
+            self._replay_file(conn, self.log_path)
 
     def quarantine_corrupt_logs(self) -> None:
         """Quarantine corrupted WAL files aside so subsequent startups do not repeatedly replay damaged frames."""
         ts = int(time.time())
         with self._lock:
             self._batch_buffer.clear()
-            for candidate in (self.log_path + '.bak', self.log_path):
+            for candidate in (self.log_path + '.bak', self.log_path + '.bak.epoch', self.log_path):
                 if os.path.exists(candidate):
                     quarantined = f"{candidate}.corrupt.{ts}"
                     try:
@@ -183,6 +226,7 @@ class TransactionLogger:
         logger.info(f"Replaying transactions from {path}...")
         count = 0
         try:
+            file_size = os.path.getsize(path)
             with open(path, 'rb') as f:
                 with conn:
                     while True:
@@ -195,6 +239,13 @@ class TransactionLogger:
                             break
                         
                         data_len = struct.unpack('<I', header)[0]
+                        remaining = max(0, file_size - f.tell())
+                        if data_len == 0 or data_len > MAX_WAL_RECORD_BYTES or (data_len + 4) > remaining:
+                            self.last_replay_had_corruption = True
+                            logger.error(
+                                f"Invalid/corrupted WAL record length {data_len} in {path} (remaining={remaining}). Stopping replay."
+                            )
+                            break
                         
                         data = f.read(data_len)
                         if len(data) < data_len:
@@ -253,7 +304,13 @@ class TransactionLogger:
         with self._lock:
             self._batch_buffer.clear()
             self._batch_depth = 0
-            for candidate in (self.log_path, self.log_path + '.bak', self.log_path + '.tmp'):
+            for candidate in (
+                self.log_path,
+                self.log_path + '.bak',
+                self.log_path + '.bak.epoch',
+                self.log_path + '.bak.epoch.tmp',
+                self.log_path + '.tmp',
+            ):
                 if os.path.exists(candidate):
                     try:
                         os.remove(candidate)
@@ -261,11 +318,12 @@ class TransactionLogger:
                         logger.warning(f"Failed to remove WAL file {candidate}: {e}")
 
     def clear(self):
-        """Clears backup log after successful cloud sync."""
-        bak_path = self.log_path + '.bak'
-        if os.path.exists(bak_path):
-            try:
-                os.remove(bak_path)
-                logger.debug("Backup transaction log cleared.")
-            except OSError as e:
-                logger.error(f"Failed to clear backup log: {e}")
+        """Clears backup log and epoch marker after successful cloud sync."""
+        with self._lock:
+            for candidate in (self.log_path + '.bak', self.log_path + '.bak.epoch'):
+                if os.path.exists(candidate):
+                    try:
+                        os.remove(candidate)
+                        logger.debug("Cleared WAL backup artifact: %s", candidate)
+                    except OSError as e:
+                        logger.error(f"Failed to clear backup log {candidate}: {e}")

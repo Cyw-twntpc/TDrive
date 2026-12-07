@@ -5,6 +5,7 @@ import re
 import threading
 from typing import Generator, Any, Set, Optional
 from core_app.core import crypto_handler as cr
+from core_app.migrations import decrypt_with_migrations
 
 if os.name == 'nt':
     import msvcrt
@@ -56,9 +57,9 @@ def decrypt_bytes_and_write(
     file_handle: Optional[Any] = None,
     write_lock: Optional[threading.Lock] = None,
 ):
-    """Decrypts bytes and writes to offset in output_file (Thread-safe)."""
+    """Decrypts bytes (via centralized migration hooks) and writes to offset in output_file."""
     try:
-        decrypted_content = cr.decrypt(encrypted_bytes, key)
+        decrypted_content = decrypt_with_migrations(encrypted_bytes, key, "file_chunk")
 
         if file_handle is not None:
             if write_lock is not None:

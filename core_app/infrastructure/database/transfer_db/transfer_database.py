@@ -95,6 +95,7 @@ class TransferDatabaseConnection:
             conn.commit()
         except Exception as e:
             logger.error(f'Failed to initialize transfer DB: {e}')
+            raise
 
     @classmethod
     def close_all(cls):
@@ -134,15 +135,32 @@ class TransferDatabaseConnection:
 
     def _rebuild_table(self, conn: sqlite3.Connection, table_name: str, definition: Dict, common_cols: set):
         """
-            Recreates the table preserving data for common columns.
-            SQLite standard migration pattern: New -> Copy -> Drop Old -> Rename
+            Recreates the table preserving data for common columns without cascading child deletes.
+            SQLite standard migration pattern: FK OFF -> BEGIN -> New -> Copy -> Drop Old -> Rename -> COMMIT -> FK check -> FK ON
             """
         temp_table = f'{table_name}_new'
-        cursor = conn.cursor()
-        self._create_table(cursor, temp_table, definition)
-        if common_cols:
-            cols_str = ', '.join(list(common_cols))
-            cursor.execute(f'INSERT INTO {temp_table} ({cols_str}) SELECT {cols_str} FROM {table_name}')
-        cursor.execute(f'DROP TABLE {table_name}')
-        cursor.execute(f'ALTER TABLE {temp_table} RENAME TO {table_name}')
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute('PRAGMA foreign_keys = OFF')
+        try:
+            conn.execute('BEGIN')
+            try:
+                cursor = conn.cursor()
+                cursor.execute(f'DROP TABLE IF EXISTS {temp_table}')
+                self._create_table(cursor, temp_table, definition)
+                if common_cols:
+                    cols_str = ', '.join(list(common_cols))
+                    cursor.execute(f'INSERT INTO {temp_table} ({cols_str}) SELECT {cols_str} FROM {table_name}')
+                cursor.execute(f'DROP TABLE {table_name}')
+                cursor.execute(f'ALTER TABLE {temp_table} RENAME TO {table_name}')
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            fk_errors = conn.execute('PRAGMA foreign_key_check').fetchall()
+            if fk_errors:
+                raise sqlite3.IntegrityError(f'Foreign key check failed after rebuilding {table_name}: {len(fk_errors)} violations')
+        finally:
+            conn.execute('PRAGMA foreign_keys = ON')
 

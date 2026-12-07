@@ -23,6 +23,16 @@ class BotManager:
         self.db = db if db else DatabaseConnection()
         self._repo = BotRepository(self.db)
         self._botfather = BotFatherClient()
+        self._botfather_lock: Optional[asyncio.Lock] = None
+        self._botfather_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_botfather_lock(self) -> asyncio.Lock:
+        """Return a per-event-loop asyncio.Lock serializing @BotFather interactions."""
+        loop = asyncio.get_running_loop()
+        if self._botfather_lock is None or self._botfather_lock_loop is not loop:
+            self._botfather_lock = asyncio.Lock()
+            self._botfather_lock_loop = loop
+        return self._botfather_lock
 
     @property
     def _cached_mybots(self):
@@ -143,21 +153,26 @@ class BotManager:
     ) -> bool:
         """Query @BotFather /mybots for a fresh token and retry starting an expired worker bot."""
         logger.warning(f"[init] Token expired for @{username}. Attempting refresh via /mybots...")
-        bf_msg_id, bf_bots = await self._query_mybots_list(shared_state)
-        bf_bot = next((b for b in bf_bots if b['username'] == username), None) if bf_bots else None
-        if not bf_bot:
-            logger.error(f"[init] @{username} not found in BotFather /mybots list.")
-            return False
+        async with self._get_botfather_lock():
+            bf_msg_id, bf_bots = await self._query_mybots_list(shared_state)
+            bf_bot = next((b for b in bf_bots if b['username'] == username), None) if bf_bots else None
+            if not bf_bot:
+                self._botfather.invalidate_mybots_cache()
+                bf_msg_id, bf_bots = await self._query_mybots_list(shared_state)
+                bf_bot = next((b for b in bf_bots if b['username'] == username), None) if bf_bots else None
+            if not bf_bot:
+                logger.error(f"[init] @{username} not found in BotFather /mybots list.")
+                return False
 
-        options_msg_id = await self._click_bot_button(shared_state, bf_msg_id, bf_bot['callback_data'])
-        if not options_msg_id:
-            logger.error(f"[init] Could not open options for @{username} in /mybots.")
-            return False
+            options_msg_id = await self._click_bot_button(shared_state, bf_msg_id, bf_bot['callback_data'])
+            if not options_msg_id:
+                logger.error(f"[init] Could not open options for @{username} in /mybots.")
+                return False
 
-        new_token, _ = await self._get_token_and_navigate_back(shared_state, options_msg_id)
-        if not new_token:
-            logger.error(f"[init] Refresh failed for @{username}. Could not get new token.")
-            return False
+            new_token, _ = await self._get_token_and_navigate_back(shared_state, options_msg_id)
+            if not new_token:
+                logger.error(f"[init] Refresh failed for @{username}. Could not get new token.")
+                return False
 
         self.update_bot_token(bot_id, new_token)
         logger.info(f"[init] Retrying @{username} with refreshed token...")
@@ -211,34 +226,35 @@ class BotManager:
 
         self.db.sync_manager.set_busy(True)
         try:
-            logger.info("[recover] Querying /mybots from BotFather...")
-            bf_msg_id, bf_bots = await self._query_mybots_list(shared_state)
-            if not bf_bots:
-                logger.warning("[recover] No bots found in BotFather. Cannot recover.")
-                return
+            async with self._get_botfather_lock():
+                logger.info("[recover] Querying /mybots from BotFather...")
+                bf_msg_id, bf_bots = await self._query_mybots_list(shared_state)
+                if not bf_bots:
+                    logger.warning("[recover] No bots found in BotFather. Cannot recover.")
+                    return
 
-            bf_usernames = {b['username'] for b in bf_bots}
-            current_bots = self.get_all_bots()
-            db_usernames = {b['username'] for b in current_bots}
+                bf_usernames = {b['username'] for b in bf_bots}
+                current_bots = self.get_all_bots()
+                db_usernames = {b['username'] for b in current_bots}
 
-            deleted = db_usernames - bf_usernames
-            for username in deleted:
-                bot_info = next((b for b in current_bots if b['username'] == username), None)
-                if bot_info:
-                    logger.warning(f"[recover] @{username} in DB but not in BotFather. Removing from DB.")
-                    self.remove_bot(bot_info['bot_id'])
+                deleted = db_usernames - bf_usernames
+                for username in deleted:
+                    bot_info = next((b for b in current_bots if b['username'] == username), None)
+                    if bot_info:
+                        logger.warning(f"[recover] @{username} in DB but not in BotFather. Removing from DB.")
+                        self.remove_bot(bot_info['bot_id'])
 
-            for username in bf_usernames - db_usernames:
-                bf_msg_id = await self._recover_missing_bot(shared_state, bf_msg_id, bf_bots, username)
+                for username in bf_usernames - db_usernames:
+                    bf_msg_id = await self._recover_missing_bot(shared_state, bf_msg_id, bf_bots, username)
 
-            for bot_info in current_bots:
-                username = bot_info['username']
-                if username in deleted:
-                    continue
-                if any(getattr(c, 'tdrive_worker_name', '') == username for c in shared_state.clients_pool):
-                    logger.debug(f"[recover] @{username} already in pool. Skipping.")
-                    continue
-                bf_msg_id = await self._refresh_stale_bot(shared_state, bf_msg_id, bf_bots, bot_info)
+                for bot_info in current_bots:
+                    username = bot_info['username']
+                    if username in deleted:
+                        continue
+                    if any(getattr(c, 'tdrive_worker_name', '') == username for c in shared_state.clients_pool):
+                        logger.debug(f"[recover] @{username} already in pool. Skipping.")
+                        continue
+                    bf_msg_id = await self._refresh_stale_bot(shared_state, bf_msg_id, bf_bots, bot_info)
 
             active_count = len([b for b in shared_state.clients_pool if b.is_connected()])
             logger.info(f"[recover] Final: {active_count} active bots in pool")
@@ -348,41 +364,42 @@ class BotManager:
                 return
 
             logger.info(f"[provision] Starting auto-provision of {needed} worker bots...")
-            for i in range(needed):
-                logger.info(f"[provision] Bot {i+1}/{needed}: starting BotFather conversation...")
-                try:
-                    result = await self._botfather.create_new_bot(shared_state)
-                    status = result["status"]
-                    if status == "rate_limited":
-                        wait_time = result["wait_seconds"]
-                        logger.info(f"[provision] Rate limited. Sleeping {wait_time}s...")
-                        await asyncio.sleep(wait_time + 1)
-                        continue
-                    if status == "limit_reached":
-                        if shared_state.connection_emitter:
-                            shared_state.connection_emitter('bot_limit_reached')
+            async with self._get_botfather_lock():
+                for i in range(needed):
+                    logger.info(f"[provision] Bot {i+1}/{needed}: starting BotFather conversation...")
+                    try:
+                        result = await self._botfather.create_new_bot(shared_state)
+                        status = result["status"]
+                        if status == "rate_limited":
+                            wait_time = result["wait_seconds"]
+                            logger.info(f"[provision] Rate limited. Sleeping {wait_time}s...")
+                            await asyncio.sleep(wait_time + 1)
+                            continue
+                        if status == "limit_reached":
+                            if shared_state.connection_emitter:
+                                shared_state.connection_emitter('bot_limit_reached')
+                            break
+                        if status != "created":
+                            continue
+
+                        bot_id, token, username = result["bot_id"], result["token"], result["username"]
+                        self.add_bot(bot_id, token, username)
+                        logger.info(f"[provision] Created and registered bot: {username} (bot_id={bot_id})")
+
+                        if await self._invite_and_promote_bot(shared_state, username):
+                            self.mark_bot_joined(bot_id)
+                            await self._start_worker_client(
+                                shared_state, username, token,
+                                group_joined=1, require_get_me=False, log_prefix="[provision]"
+                            )
+                        else:
+                            logger.error(f"[provision] Failed to invite {username}. Not added to pool.")
+                    except asyncio.TimeoutError:
+                        logger.error("[provision] Timeout waiting for BotFather response.")
                         break
-                    if status != "created":
-                        continue
-
-                    bot_id, token, username = result["bot_id"], result["token"], result["username"]
-                    self.add_bot(bot_id, token, username)
-                    logger.info(f"[provision] Created and registered bot: {username} (bot_id={bot_id})")
-
-                    if await self._invite_and_promote_bot(shared_state, username):
-                        self.mark_bot_joined(bot_id)
-                        await self._start_worker_client(
-                            shared_state, username, token,
-                            group_joined=1, require_get_me=False, log_prefix="[provision]"
-                        )
-                    else:
-                        logger.error(f"[provision] Failed to invite {username}. Not added to pool.")
-                except asyncio.TimeoutError:
-                    logger.error("[provision] Timeout waiting for BotFather response.")
-                    break
-                except Exception as e:
-                    logger.error(f"[provision] Error during provisioning: {e}", exc_info=True)
-                    break
+                    except Exception as e:
+                        logger.error(f"[provision] Error during provisioning: {e}", exc_info=True)
+                        break
         except Exception as overall_e:
             logger.error(f"[provision] Error: {overall_e}")
         finally:
@@ -417,28 +434,34 @@ class BotManager:
 
         logger.info(f"[_invite] Inviting {username} to group {group_id}...")
         t_rpc = time.time()
-        try:
-            await client(InviteToChannelRequest(channel=group_id, users=[bot_entity]))
-            logger.info(f"[_invite] Invite OK in {time.time() - t_rpc:.1f}s for group {group_id}")
-        except UserAlreadyParticipantError:
-            logger.info(f"[_invite] Already participant in group {group_id} ({time.time() - t_rpc:.1f}s)")
-        except FloodWaitError as e:
-            logger.warning(f"[_invite] FloodWait on invite group {group_id}: wait {e.seconds}s")
-            await asyncio.sleep(e.seconds)
-        except Exception as e:
-            logger.error(f"[_invite] Invite FAILED in {time.time() - t_rpc:.1f}s for group {group_id}: {e}")
+        for attempt in range(2):
+            try:
+                await client(InviteToChannelRequest(channel=group_id, users=[bot_entity]))
+                logger.info(f"[_invite] Invite OK in {time.time() - t_rpc:.1f}s for group {group_id}")
+                break
+            except UserAlreadyParticipantError:
+                logger.info(f"[_invite] Already participant in group {group_id} ({time.time() - t_rpc:.1f}s)")
+                break
+            except FloodWaitError as e:
+                logger.warning(f"[_invite] FloodWait on invite group {group_id}: wait {e.seconds}s")
+                await asyncio.sleep(e.seconds)
+            except Exception as e:
+                logger.error(f"[_invite] Invite FAILED in {time.time() - t_rpc:.1f}s for group {group_id}: {e}")
+                break
 
         logger.info(f"[_invite] Promoting {username} in group {group_id}...")
         t_rpc = time.time()
-        try:
-            await client(EditAdminRequest(channel=group_id, user_id=bot_entity, admin_rights=rights, rank="Worker Node"))
-            logger.info(f"[_invite] Promote OK in {time.time() - t_rpc:.1f}s for group {group_id}")
-            return True
-        except FloodWaitError as e:
-            logger.warning(f"[_invite] FloodWait on promote group {group_id}: wait {e.seconds}s")
-            await asyncio.sleep(e.seconds)
-        except Exception as e:
-            logger.error(f"[_invite] Promote FAILED in {time.time() - t_rpc:.1f}s for group {group_id}: {e}")
+        for attempt in range(2):
+            try:
+                await client(EditAdminRequest(channel=group_id, user_id=bot_entity, admin_rights=rights, rank="Worker Node"))
+                logger.info(f"[_invite] Promote OK in {time.time() - t_rpc:.1f}s for group {group_id}")
+                return True
+            except FloodWaitError as e:
+                logger.warning(f"[_invite] FloodWait on promote group {group_id}: wait {e.seconds}s")
+                await asyncio.sleep(e.seconds)
+            except Exception as e:
+                logger.error(f"[_invite] Promote FAILED in {time.time() - t_rpc:.1f}s for group {group_id}: {e}")
+                break
         return False
 
     async def invite_and_promote_bot_to_group(self, shared_state: SharedState, username: str, group_id: int) -> bool:
@@ -477,10 +500,10 @@ class BotManager:
                 logger.error(f"[_invite] Failed to resolve entity for {username} in {time.time() - t_rpc:.1f}s: {e}")
                 return False
 
-            overall_success = False
+            overall_success = True
             for group_id in target_group_ids:
-                if await self._invite_and_promote_in_group(client, bot_entity, username, group_id):
-                    overall_success = True
+                if not await self._invite_and_promote_in_group(client, bot_entity, username, group_id):
+                    overall_success = False
 
             logger.info(f"[_invite] Done: {username}, overall_success={overall_success}, elapsed={time.time() - t_start:.1f}s")
             return overall_success

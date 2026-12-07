@@ -116,20 +116,24 @@ class ShareRepository:
         """Persist or update forwarded relay message IDs for a file_hash."""
         chunks_json = json.dumps(relay_chunks, separators=(",", ":"))
         now_ts = time.time()
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                cursor = conn.cursor()
-                self._execute_write(
-                    cursor,
-                    """
-                    INSERT OR REPLACE INTO relay_files
-                    (file_hash, size, relay_chunk_msg_ids_json, relay_preview_msg_id, preview_hash, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (file_hash, size, chunks_json, relay_preview_msg_id, preview_hash, now_ts),
-                    score=1,
-                )
+        with self.db.transaction() as conn:
+            cursor = conn.cursor()
+            self._execute_write(
+                cursor,
+                """
+                INSERT INTO relay_files
+                (file_hash, size, relay_chunk_msg_ids_json, relay_preview_msg_id, preview_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_hash) DO UPDATE SET
+                    size = excluded.size,
+                    relay_chunk_msg_ids_json = excluded.relay_chunk_msg_ids_json,
+                    relay_preview_msg_id = excluded.relay_preview_msg_id,
+                    preview_hash = excluded.preview_hash,
+                    created_at = excluded.created_at
+                """,
+                (file_hash, size, chunks_json, relay_preview_msg_id, preview_hash, now_ts),
+                score=1,
+            )
 
     def upsert_relay_files_batch(self, records: List[Dict[str, Any]]) -> None:
         """Persist or update multiple forwarded relay_files entries in a single batch transaction."""
@@ -137,27 +141,33 @@ class ShareRepository:
             return
         now_ts = time.time()
         with self.db.batch_write():
-            conn = self._get_conn()
-            cursor = conn.cursor()
-            for rec in records:
-                chunks_json = json.dumps(rec.get("relay_chunks") or [], separators=(",", ":"))
-                self._execute_write(
-                    cursor,
-                    """
-                    INSERT OR REPLACE INTO relay_files
-                    (file_hash, size, relay_chunk_msg_ids_json, relay_preview_msg_id, preview_hash, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        rec["file_hash"],
-                        rec["size"],
-                        chunks_json,
-                        rec.get("relay_preview_msg_id"),
-                        rec.get("preview_hash"),
-                        now_ts,
-                    ),
-                    score=1,
-                )
+            with self.db.transaction() as conn:
+                cursor = conn.cursor()
+                for rec in records:
+                    chunks_json = json.dumps(rec.get("relay_chunks") or [], separators=(",", ":"))
+                    self._execute_write(
+                        cursor,
+                        """
+                        INSERT INTO relay_files
+                        (file_hash, size, relay_chunk_msg_ids_json, relay_preview_msg_id, preview_hash, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(file_hash) DO UPDATE SET
+                            size = excluded.size,
+                            relay_chunk_msg_ids_json = excluded.relay_chunk_msg_ids_json,
+                            relay_preview_msg_id = excluded.relay_preview_msg_id,
+                            preview_hash = excluded.preview_hash,
+                            created_at = excluded.created_at
+                        """,
+                        (
+                            rec["file_hash"],
+                            rec["size"],
+                            chunks_json,
+                            rec.get("relay_preview_msg_id"),
+                            rec.get("preview_hash"),
+                            now_ts,
+                        ),
+                        score=1,
+                    )
 
     @staticmethod
     def _extract_relay_msg_ids(chunks_json: Optional[str], preview_msg_id: Optional[int]) -> List[int]:
@@ -198,15 +208,13 @@ class ShareRepository:
         """Remove a stale relay_files deduplication entry so it can be re-forwarded."""
         if not file_hash:
             return
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                self._execute_write(
-                    conn.cursor(),
-                    "DELETE FROM relay_files WHERE file_hash = ?",
-                    (file_hash,),
-                    score=1,
-                )
+        with self.db.transaction() as conn:
+            self._execute_write(
+                conn.cursor(),
+                "DELETE FROM relay_files WHERE file_hash = ?",
+                (file_hash,),
+                score=1,
+            )
 
     def create_share_record(
         self,

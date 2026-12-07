@@ -4,6 +4,7 @@ import time
 import datetime
 from core_app.core import errors
 from core_app.core.settings_manager import get_localized_text
+from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
 from .base_repository import BaseRepository
 
 
@@ -13,55 +14,53 @@ class TrashRepository(BaseRepository):
     TRASH_RETENTION_DAYS = 30
 
     def remove_file(self, map_id: int) -> dict | None:
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                cursor = conn.cursor()
+        with self.db.transaction() as conn:
+            cursor = conn.cursor()
                 
-                cursor.execute("""
-                    SELECT m.folder_id, m.file_id, f.size, f.preview_msg_id, f.map_msg_id 
-                    FROM file_folder_map m
-                    JOIN files f ON m.file_id = f.id
-                    WHERE m.id = ?
-                """, (map_id,))
-                
-                map_info = cursor.fetchone()
-                if not map_info:
-                    return None
-                
-                folder_id = map_info['folder_id']
-                file_id = map_info['file_id']
-                size = map_info['size']
-                used_map_msg_id = map_info['map_msg_id']
+            cursor.execute("""
+                SELECT m.folder_id, m.file_id, f.size, f.preview_msg_id, f.map_msg_id 
+                FROM file_folder_map m
+                JOIN files f ON m.file_id = f.id
+                WHERE m.id = ?
+            """, (map_id,))
+            
+            map_info = cursor.fetchone()
+            if not map_info:
+                return None
+            
+            folder_id = map_info['folder_id']
+            file_id = map_info['file_id']
+            size = map_info['size']
+            used_map_msg_id = map_info['map_msg_id']
 
-                self._execute_write(cursor, "DELETE FROM file_folder_map WHERE id = ?", (map_id,), score=5)
-                self._execute_write(cursor, "DELETE FROM trash_metadata WHERE item_id = ? AND item_type = 'file'", (map_id,), score=0)
+            self._execute_write(cursor, "DELETE FROM file_folder_map WHERE id = ?", (map_id,), score=5)
+            self._execute_write(cursor, "DELETE FROM trash_metadata WHERE item_id = ? AND item_type = 'file'", (map_id,), score=0)
+            
+            self._update_folder_size_recursively(cursor, folder_id, -size)
+            
+            cursor.execute("SELECT 1 FROM file_folder_map WHERE file_id = ?", (file_id,))
+            still_referenced = cursor.fetchone() is not None
+
+            result = {
+                "orphan": False, 
+                "file_id": file_id, 
+                "map_msg_id": used_map_msg_id,
+                "parent_id": folder_id,
+                "msg_ids_to_delete": [],
+                "map_msg_id_to_delete": None
+            }
+
+            if not still_referenced:
+                result["orphan"] = True
+                if map_info['preview_msg_id']:
+                    result['msg_ids_to_delete'].append(map_info['preview_msg_id'])
                 
-                self._update_folder_size_recursively(cursor, folder_id, -size)
+                self._execute_write(cursor, "DELETE FROM files WHERE id = ?", (file_id,), score=1)
                 
-                cursor.execute("SELECT 1 FROM file_folder_map WHERE file_id = ?", (file_id,))
-                still_referenced = cursor.fetchone() is not None
+                if used_map_msg_id:
+                    result["map_msg_id_to_delete"] = used_map_msg_id
 
-                result = {
-                    "orphan": False, 
-                    "file_id": file_id, 
-                    "map_msg_id": used_map_msg_id,
-                    "parent_id": folder_id,
-                    "msg_ids_to_delete": [],
-                    "map_msg_id_to_delete": None
-                }
-
-                if not still_referenced:
-                    result["orphan"] = True
-                    if map_info['preview_msg_id']:
-                        result['msg_ids_to_delete'].append(map_info['preview_msg_id'])
-                    
-                    self._execute_write(cursor, "DELETE FROM files WHERE id = ?", (file_id,), score=1)
-                    
-                    if used_map_msg_id:
-                        result["map_msg_id_to_delete"] = used_map_msg_id
-
-                return result
+            return result
 
     def _batch_lock_or_write(self):
         """Use batch_write when supported by db connection to coalesce fsyncs."""
@@ -69,17 +68,19 @@ class TrashRepository(BaseRepository):
 
     def remove_folder(self, folder_id: int) -> list:
         with self._batch_lock_or_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 
-                cursor.execute("SELECT parent_id, total_size, thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,))
+                cursor.execute(
+                    "SELECT parent_id, total_size, thumbs_db_msg_id, COALESCE(folder_type, 'normal') as folder_type FROM folders WHERE id = ?",
+                    (folder_id,),
+                )
                 folder_info = cursor.fetchone()
                 if not folder_info: return []
-
-                msgs_to_delete = []
-                if folder_info['thumbs_db_msg_id']:
-                    msgs_to_delete.append(folder_info['thumbs_db_msg_id'])
+                if folder_info['parent_id'] is None or folder_info['folder_type'] == FOLDER_TYPE_SHARED_ROOT:
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_DELETE_SYSTEM_FOLDER", "Cannot delete system root folder.")
+                    )
 
                 # Get all sub-folders
                 get_descendants = """
@@ -91,22 +92,22 @@ class TrashRepository(BaseRepository):
                 SELECT id FROM folder_hierarchy;
                 """
                 cursor.execute(get_descendants, (folder_id,))
-                all_folder_ids = [row['id'] for row in cursor.fetchall()]
-                
+                all_folder_ids = list(dict.fromkeys(row['id'] for row in cursor.fetchall()))
                 if not all_folder_ids:
-                    return [{"msg_ids_to_delete": msgs_to_delete, "parent_id": folder_info['parent_id']}]
+                    all_folder_ids = [folder_id]
 
                 def _chunks(seq, size=900):
                     for i in range(0, len(seq), size):
                         yield seq[i:i + size]
 
-                # Get thumbs_db_msg_id for all descendant folders (chunked to respect SQLite variable limits)
+                # Map folder_id -> thumbs_db_msg_id for all descendant folders (chunked)
+                thumbs_by_folder: dict[int, int] = {}
                 for batch in _chunks(all_folder_ids):
                     f_ph = ','.join(['?'] * len(batch))
-                    cursor.execute(f"SELECT thumbs_db_msg_id FROM folders WHERE id IN ({f_ph})", batch)
+                    cursor.execute(f"SELECT id, thumbs_db_msg_id FROM folders WHERE id IN ({f_ph})", batch)
                     for row in cursor.fetchall():
                         if row['thumbs_db_msg_id'] and row['thumbs_db_msg_id'] != 0:
-                            msgs_to_delete.append(row['thumbs_db_msg_id'])
+                            thumbs_by_folder[row['id']] = row['thumbs_db_msg_id']
 
                 # Find all files in these folders (Need map_ids for trash cleanup)
                 map_ids = []
@@ -125,15 +126,13 @@ class TrashRepository(BaseRepository):
                         files_by_id.setdefault(row['file_id'], row)
 
                 results = []
-                if msgs_to_delete:
-                    results.append({"msg_ids_to_delete": msgs_to_delete, "parent_id": folder_info['parent_id']})
 
                 # Delete maps (Path mappings)
                 for batch in _chunks(all_folder_ids):
                     f_ph = ','.join(['?'] * len(batch))
                     self._execute_write(cursor, f"DELETE FROM file_folder_map WHERE folder_id IN ({f_ph})", batch, score=5)
 
-                # [FIX] Clean up Trash Metadata for these files
+                # Clean up Trash Metadata for these files
                 for batch in _chunks(map_ids):
                     m_ph = ','.join(['?'] * len(batch))
                     self._execute_write(cursor, f"DELETE FROM trash_metadata WHERE item_type = 'file' AND item_id IN ({m_ph})", batch, score=0)
@@ -154,6 +153,24 @@ class TrashRepository(BaseRepository):
                     id_ph = ','.join(['?'] * len(batch))
                     self._execute_write(cursor, f"DELETE FROM files WHERE id IN ({id_ph})", batch, score=len(batch))
 
+                # Preserve cloud thumbs.db messages still referenced by surviving files outside this deleted subtree
+                protected_thumb_folders: set[int] = set()
+                for batch in _chunks(all_folder_ids):
+                    f_ph = ','.join(['?'] * len(batch))
+                    cursor.execute(
+                        f"SELECT DISTINCT thumb_src_folder_id FROM files WHERE thumb_src_folder_id IN ({f_ph})",
+                        batch,
+                    )
+                    protected_thumb_folders.update(row['thumb_src_folder_id'] for row in cursor.fetchall())
+
+                msgs_to_delete = list(
+                    dict.fromkeys(
+                        mid for fid, mid in thumbs_by_folder.items() if fid not in protected_thumb_folders
+                    )
+                )
+                if msgs_to_delete:
+                    results.append({"msg_ids_to_delete": msgs_to_delete, "parent_id": folder_info['parent_id']})
+
                 for fid in orphan_ids:
                     finfo = files_by_id[fid]
                     res = {
@@ -166,14 +183,11 @@ class TrashRepository(BaseRepository):
                         res['msg_ids_to_delete'].append(finfo['preview_msg_id'])
                     results.append(res)
 
-                # Delete folders (reverse BFS order deletes leaves first)
+                # Delete folders (reverse BFS order deletes leaves first) and descendant trash_metadata
                 for batch in _chunks(list(reversed(all_folder_ids))):
                     f_ph = ','.join(['?'] * len(batch))
+                    self._execute_write(cursor, f"DELETE FROM trash_metadata WHERE item_type = 'folder' AND item_id IN ({f_ph})", batch, score=0)
                     self._execute_write(cursor, f"DELETE FROM folders WHERE id IN ({f_ph})", batch, score=20)
-                self._execute_write(cursor, "DELETE FROM trash_metadata WHERE item_id = ? AND item_type = 'folder'", (folder_id,), score=0)
-                
-                # Force commit to ensure deletion persists in memory DB
-                conn.commit()
 
                 if folder_info['parent_id']:
                     self._update_folder_size_recursively(cursor, folder_info['parent_id'], -folder_info['total_size'])
@@ -182,30 +196,28 @@ class TrashRepository(BaseRepository):
 
     def soft_delete_item(self, item_id: int, item_type: str):
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 recycle_bin_id = self._get_recycle_bin_id(cursor)
                 
                 if item_type == 'folder':
-                    cursor.execute("SELECT parent_id, name, total_size FROM folders WHERE id = ?", (item_id,))
+                    cursor.execute("SELECT parent_id, name, total_size, COALESCE(folder_type, 'normal') as folder_type FROM folders WHERE id = ?", (item_id,))
                     info = cursor.fetchone()
                 else:
                     cursor.execute("""
-                        SELECT m.folder_id as parent_id, m.name, f.size as total_size 
+                        SELECT m.folder_id as parent_id, m.name, f.size as total_size, NULL as folder_type 
                         FROM file_folder_map m JOIN files f ON m.file_id = f.id WHERE m.id = ?
                     """, (item_id,))
                     info = cursor.fetchone()
 
                 if not info: raise errors.PathNotFoundError(f"Item {item_id} not found.")
 
-                if item_type == 'folder' and (item_id == recycle_bin_id or info['parent_id'] is None):
+                if item_type == 'folder' and (item_id == recycle_bin_id or info['parent_id'] is None or info['folder_type'] == FOLDER_TYPE_SHARED_ROOT):
                     raise errors.InvalidOperationError(
                         get_localized_text("errors.CANNOT_DELETE_SYSTEM_FOLDER", "Cannot delete system root folder.")
                     )
                 
-                current_parent_id = info['parent_id']
-                if current_parent_id == recycle_bin_id:
+                if self._is_item_in_trash(cursor, item_id, item_type, folder_id=info['parent_id']):
                     raise errors.InvalidOperationError(
                         get_localized_text("errors.ITEM_ALREADY_IN_TRASH", "Item is already in the Recycle Bin.")
                     )
@@ -268,8 +280,7 @@ class TrashRepository(BaseRepository):
 
     def restore_item(self, item_id: int, item_type: str):
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT original_parent_id, original_name FROM trash_metadata WHERE item_id = ? AND item_type = ?", (item_id, item_type))
                 meta = cursor.fetchone()
@@ -301,14 +312,20 @@ class TrashRepository(BaseRepository):
                 
                 if item_type == 'folder':
                     cursor.execute("SELECT total_size FROM folders WHERE id = ?", (item_id,))
-                    size = cursor.fetchone()['total_size']
+                    size_row = cursor.fetchone()
+                    if not size_row:
+                        raise errors.PathNotFoundError(f"Folder {item_id} not found")
+                    size = size_row['total_size']
                     self._execute_write(cursor, "UPDATE folders SET parent_id = ?, name = ?, modif_date = ? WHERE id = ?", 
                                    (original_parent_id, target_name, time.time(), item_id), score=5)
                 else:
                     cursor.execute("""
                         SELECT f.size FROM file_folder_map m JOIN files f ON m.file_id = f.id WHERE m.id = ?
                     """, (item_id,))
-                    size = cursor.fetchone()['size']
+                    size_row = cursor.fetchone()
+                    if not size_row:
+                        raise errors.PathNotFoundError(f"File {item_id} not found")
+                    size = size_row['size']
                     self._execute_write(cursor, "UPDATE file_folder_map SET folder_id = ?, name = ?, modif_date = ? WHERE id = ?", 
                                    (original_parent_id, target_name, time.time(), item_id), score=5)
                 

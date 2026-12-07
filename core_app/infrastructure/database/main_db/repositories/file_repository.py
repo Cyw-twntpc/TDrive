@@ -23,8 +23,7 @@ class FileRepository(BaseRepository):
     ) -> int:
         """Create a standalone content record in files table and return its file_id."""
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 self._execute_write(
                     cursor,
@@ -93,12 +92,9 @@ class FileRepository(BaseRepository):
             )
 
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT name FROM folders WHERE id = ?", (folder_id,))
-                target_info = cursor.fetchone()
-                if target_info and target_info['name'] == 'Recycle Bin':
+                if self._is_folder_in_trash(cursor, folder_id):
                     raise errors.InvalidOperationError(
                         get_localized_text("errors.CANNOT_ADD_FILE_IN_TRASH", "Cannot add files inside the Recycle Bin.")
                     )
@@ -160,18 +156,15 @@ class FileRepository(BaseRepository):
             }
 
     def update_file_map_msg_id(self, file_id: int, msg_id: int | None):
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                self._execute_write(conn, "UPDATE files SET map_msg_id = ? WHERE id = ?", (msg_id, file_id), score=1)
+        with self.db.transaction() as conn:
+            self._execute_write(conn, "UPDATE files SET map_msg_id = ? WHERE id = ?", (msg_id, file_id), score=1)
 
     def update_file_map_msg_ids_batch(self, updates: list[tuple[int, int]]) -> None:
         """Persist map_msg_id values for multiple file records inside one batch transaction."""
         if not updates:
             return
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 for file_id, msg_id in updates:
                     self._execute_write(
@@ -184,8 +177,7 @@ class FileRepository(BaseRepository):
     def rename_file(self, map_id: int, new_name: str):
         if not self._is_valid_item_name(new_name): raise errors.InvalidNameError(f"Invalid name '{new_name}'")
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT folder_id FROM file_folder_map WHERE id = ?", (map_id,))
                 info = cursor.fetchone()
@@ -199,8 +191,7 @@ class FileRepository(BaseRepository):
 
     def move_file(self, map_id: int, new_parent_id: int):
         with self.db.batch_write():
-            conn = self._get_conn()
-            with conn:
+            with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     SELECT m.folder_id, m.name, m.file_id, f.size 
@@ -215,11 +206,12 @@ class FileRepository(BaseRepository):
                     )
                 if old_parent_id == new_parent_id: return
 
-                if new_parent_id:
-                    cursor.execute("SELECT name FROM folders WHERE id = ?", (new_parent_id,))
-                    dest = cursor.fetchone()
-                    if not dest: raise errors.PathNotFoundError(f"Dest folder {new_parent_id} not found")
-                    if dest['name'] == 'Recycle Bin': raise errors.InvalidOperationError("Use delete to move to Recycle Bin")
+                if new_parent_id is None or new_parent_id <= 0:
+                    raise errors.InvalidOperationError("Destination folder ID must be positive.")
+                cursor.execute("SELECT name FROM folders WHERE id = ?", (new_parent_id,))
+                dest = cursor.fetchone()
+                if not dest: raise errors.PathNotFoundError(f"Dest folder {new_parent_id} not found")
+                if self._is_folder_in_trash(cursor, new_parent_id): raise errors.InvalidOperationError("Use delete to move to Recycle Bin")
 
                 self._check_name_collision(cursor, new_parent_id, info['name'], 'file')
                 self._execute_write(cursor, "UPDATE file_folder_map SET folder_id = ?, modif_date = ? WHERE id = ?", 
@@ -236,10 +228,8 @@ class FileRepository(BaseRepository):
                 self._update_folder_size_recursively(cursor, new_parent_id, info['size'])
 
     def update_file_preview_info(self, file_id: int, msg_id: int, hash_val: str):
-        with self._db_lock:
-            conn = self._get_conn()
-            with conn:
-                self._execute_write(conn, "UPDATE files SET preview_msg_id = ?, preview_hash = ? WHERE id = ?", (msg_id, hash_val, file_id), score=1)
+        with self.db.transaction() as conn:
+            self._execute_write(conn, "UPDATE files SET preview_msg_id = ?, preview_hash = ? WHERE id = ?", (msg_id, hash_val, file_id), score=1)
 
     def search_db_items(self, search_term: str, base_folder_id: int, progress_callback: callable):
         clean_term = search_term.replace('"', '""')
@@ -247,9 +237,9 @@ class FileRepository(BaseRepository):
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
-            cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (base_folder_id,))
+            cursor.execute("SELECT parent_id, name FROM folders WHERE id = ?", (base_folder_id,))
             root_check = cursor.fetchone()
-            is_global_search = (root_check and root_check['parent_id'] is None)
+            is_global_search = bool(root_check and root_check['parent_id'] is None and root_check['name'] == 'TDrive')
 
         # Batching variables
         folders_batch, files_batch = [], []
@@ -399,7 +389,7 @@ class FileRepository(BaseRepository):
               )
               AND NOT EXISTS (
                   SELECT 1 FROM ancestors a
-                  WHERE a.name = 'Recycle Bin'
+                  WHERE (a.parent_id IS NULL AND a.name = 'Recycle Bin')
                      OR EXISTS (
                          SELECT 1 FROM trash_metadata tm
                          WHERE tm.item_id = a.id AND tm.item_type = 'folder'

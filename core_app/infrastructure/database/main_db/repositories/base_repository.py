@@ -84,7 +84,9 @@ class BaseRepository:
 
     def _update_folder_size_recursively(self, cursor: sqlite3.Cursor, folder_id: int, size_delta: float):
         current_id = folder_id
-        while current_id is not None:
+        visited = set()
+        while current_id is not None and current_id not in visited:
+            visited.add(current_id)
             self._execute_write(cursor, "UPDATE folders SET total_size = total_size + ? WHERE id = ?", (size_delta, current_id), score=0)
             cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (current_id,))
             result = cursor.fetchone()

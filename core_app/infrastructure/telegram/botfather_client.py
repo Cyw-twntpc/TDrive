@@ -25,6 +25,13 @@ class BotFatherClient:
         self._cached_mybots = None
 
     @staticmethod
+    def _redact_tokens(text: Optional[str]) -> str:
+        """Mask any BotFather API tokens before logging message excerpts."""
+        if not text:
+            return ""
+        return _TOKEN_PATTERN.sub("[REDACTED_TOKEN]", text)
+
+    @staticmethod
     def extract_token(text: Optional[str]) -> Optional[str]:
         """Parse a BotFather API token string from a message body."""
         if not text:
@@ -125,7 +132,7 @@ class BotFatherClient:
             logger.debug("[mybots] Received token response from BotFather (length=%d).", len(text))
             token = self.extract_token(text)
             if not token:
-                logger.warning(f"[mybots] Could not parse token from: {repr(text[:200])}")
+                logger.warning(f"[mybots] Could not parse token from: {repr(self._redact_tokens(text)[:200])}")
 
         new_bf_msg_id = await self._navigate_back_to_bot_list(client, token_msg)
         return token, new_bf_msg_id
@@ -164,7 +171,7 @@ class BotFatherClient:
             logger.debug("[mybots] Received revoked token response from BotFather (length=%d).", len(text))
             new_token = self.extract_token(text)
             if not new_token:
-                logger.warning(f"[mybots] Could not parse new token from: {repr(text[:200])}")
+                logger.warning(f"[mybots] Could not parse new token from: {repr(self._redact_tokens(text)[:200])}")
 
         new_bf_msg_id = await self._navigate_back_to_bot_list(client, new_token_msg)
         self.invalidate_mybots_cache()
@@ -175,10 +182,10 @@ class BotFatherClient:
         async with shared_state.client.conversation('BotFather', timeout=15) as conv:
             await conv.send_message('/newbot')
             resp = await conv.get_response()
-            logger.info(f"[provision] BotFather: {resp.text[:200]}")
+            logger.info(f"[provision] BotFather: {self._redact_tokens(resp.text)[:200]}")
 
             if 'How are we going to call it' not in resp.text:
-                logger.warning(f"[provision] BotFather refused to create new bot. Response: {resp.text:.200s}")
+                logger.warning(f"[provision] BotFather refused to create new bot. Response: {self._redact_tokens(resp.text):.200s}")
                 if 'too many attempts' in resp.text.lower():
                     match = re.search(r'in (\d+) seconds', resp.text)
                     wait_time = int(match.group(1)) if match else 10
@@ -187,16 +194,16 @@ class BotFatherClient:
 
             await conv.send_message("TDrive Worker Node")
             resp = await conv.get_response()
-            logger.info(f"[provision] Name response: {resp.text[:200]}")
+            logger.info(f"[provision] Name response: {self._redact_tokens(resp.text)[:200]}")
             if 'choose a username' not in resp.text:
-                logger.error(f"[provision] Unexpected response when setting name: {resp.text:.200s}")
+                logger.error(f"[provision] Unexpected response when setting name: {self._redact_tokens(resp.text):.200s}")
                 return {"status": "retry"}
 
             random_suffix = ''.join(random.choices(string.ascii_letters + string.digits, k=6))
             username = f"tdrive_worker_{random_suffix}_bot"
             await conv.send_message(username)
             resp = await conv.get_response()
-            logger.info(f"[provision] Username response: {resp.text[:200]}")
+            logger.info(f"[provision] Username response: {self._redact_tokens(resp.text)[:200]}")
 
             if 'Sorry, this username is already taken' in resp.text:
                 random_suffix = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
@@ -205,7 +212,7 @@ class BotFatherClient:
                 resp = await conv.get_response()
 
             if 'Done!' not in resp.text:
-                logger.error(f"[provision] Failed to create bot {username}. Response: {resp.text:.200s}")
+                logger.error(f"[provision] Failed to create bot {username}. Response: {self._redact_tokens(resp.text):.200s}")
                 return {"status": "retry"}
 
             token = self.extract_token(resp.text)

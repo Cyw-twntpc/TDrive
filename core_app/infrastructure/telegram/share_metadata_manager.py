@@ -12,6 +12,7 @@ from typing import Any, Optional, TYPE_CHECKING
 from core_app.core import crypto_handler as cr
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.infrastructure.telegram import telegram_comms
+from core_app.migrations import decrypt_with_migrations
 
 if TYPE_CHECKING:
     from core_app.core.shared_state import SharedState
@@ -43,16 +44,16 @@ class ShareMetadataManager:
         self._clutter_cleaned = False
         self._sync_pending = False
 
-    async def _trigger_background_sync(self) -> bool:
+    async def _trigger_background_sync(self) -> bool | None:
         """Callback for ShareDatabaseConnection.sync_manager to upload snapshots."""
         if not self.shared_state.is_logged_in or not self.shared_state.client:
             logger.debug("Skipping share DB background sync: not logged in.")
-            return True
+            return None
 
         if self._lock.locked():
             self._sync_pending = True
             logger.debug("Coalescing share DB background sync: previous sync in progress.")
-            return True
+            return None
 
         try:
             while True:
@@ -178,7 +179,7 @@ class ShareMetadataManager:
         key = cr.generate_key_from_api_id(str(api_id))
 
         def _decrypt_and_restore():
-            decrypted_gzip = cr.decrypt(encrypted_bytes, key)
+            decrypted_gzip = decrypt_with_migrations(encrypted_bytes, key, "cloud_db", str(api_id))
             raw_bytes = gzip.decompress(decrypted_gzip)
             if raw_bytes.startswith(b"SQLite format 3\x00"):
                 temp_conn = sqlite3.connect(":memory:")
@@ -290,9 +291,16 @@ class ShareMetadataManager:
                         temp_conn = sqlite3.connect(":memory:")
                         try:
                             with self.db._db_lock:
-                                if hasattr(self.db, "transaction_logger"):
-                                    self.db.transaction_logger.rotate()
+                                if getattr(self.db, "_connection", None) is None:
+                                    return None
                                 conn = self.db._get_conn()
+                                epoch_row = conn.execute("PRAGMA user_version").fetchone()
+                                next_epoch = (int(epoch_row[0]) if epoch_row else 0) + 1
+                                conn.execute(f"PRAGMA user_version = {next_epoch}")
+                                if conn.in_transaction:
+                                    conn.commit()
+                                if hasattr(self.db, "transaction_logger"):
+                                    self.db.transaction_logger.rotate(epoch=next_epoch)
                                 conn.backup(temp_conn)
                             raw_db_bytes = temp_conn.serialize()
                         finally:

@@ -27,13 +27,15 @@ class FileStatusWatcher:
     def start(self):
         if not self._running:
             self._running = True
-            self._loop_task = self._loop.create_task(self._check_loop())
+            if self._loop_task is None or self._loop_task.done():
+                self._loop_task = self._loop.create_task(self._check_loop())
             logger.info("FileStatusWatcher started.")
 
     def stop(self):
         self._running = False
-        if self._loop_task:
+        if self._loop_task and not self._loop_task.done():
             self._loop_task.cancel()
+        self._loop_task = None
 
     def add_watch(self, task_id: str, target: Any, check_type: str = 'local'):
         if not target: return
@@ -57,22 +59,32 @@ class FileStatusWatcher:
                     self.add_watch(task_id, remote_id, 'remote')
 
     async def _check_loop(self):
-        while self._running:
-            try:
-                items = list(self._watch_list.items())
-                if items:
-                    changes = await self._loop.run_in_executor(None, self._run_checks, items)
-                    
-                    if changes:
-                        try:
-                            self._callback(changes)
-                        except Exception as e:
-                            logger.error(f"Error in FileStatusWatcher callback: {e}")
+        try:
+            while self._running:
+                try:
+                    items = list(self._watch_list.items())
+                    if items:
+                        changes = await self._loop.run_in_executor(None, self._run_checks, items)
 
-            except Exception as e:
-                logger.error(f"Error in FileStatusWatcher loop: {e}")
-            
-            await asyncio.sleep(self._interval)
+                        if changes and self._running:
+                            try:
+                                self._callback(changes)
+                            except Exception as e:
+                                logger.error(f"Error in FileStatusWatcher callback: {e}")
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Error in FileStatusWatcher loop: {e}")
+
+                if not self._running:
+                    break
+                await asyncio.sleep(self._interval)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._running = False
+            self._loop_task = None
 
     def _run_checks(self, items: list) -> list:
         changes = []

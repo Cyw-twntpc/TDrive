@@ -154,6 +154,8 @@ class SyncManager:
         else:
             try:
                 res = fut.result()
+                if res is None:
+                    return
                 succeeded = res is not False
             except Exception as err:
                 logger.error(f"Adaptive background sync result error: {err}", exc_info=True)

@@ -7,6 +7,7 @@ import threading
 
 from core_app.application.sync.sync_manager import SyncManager
 from core_app.infrastructure.database.main_db.transaction_logger import TransactionLogger
+from core_app.migrations import migrate_share_db
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class ShareDatabaseConnection:
         self._db_lock = threading.RLock()
         self._batch_depth = 0
         self._pending_batch_score = 0
+        self._savepoint_seq = 0
         self.transaction_logger = TransactionLogger(log_path="./file/user_data/share_pending_ops.bin")
         self.sync_manager = SyncManager()
         self.shared_state = shared_state
@@ -55,6 +57,8 @@ class ShareDatabaseConnection:
             self._connection = sqlite3.connect(":memory:", check_same_thread=False, cached_statements=100)
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")
+            self._connection.execute("PRAGMA temp_store = MEMORY")
+            self._connection.execute("PRAGMA cache_size = -16384")
 
         return self._connection
 
@@ -65,13 +69,48 @@ class ShareDatabaseConnection:
             yield self._get_conn()
 
     @contextlib.contextmanager
+    def transaction(self):
+        """Execute a share repository write unit atomically with WAL logging (using SAVEPOINT inside batch_write)."""
+        with self._db_lock:
+            conn = self._get_conn()
+            if getattr(self, "_batch_depth", 0) > 0:
+                self._savepoint_seq = getattr(self, "_savepoint_seq", 0) + 1
+                sp_name = f"tdrive_share_sp_{self._savepoint_seq}"
+                conn.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    with self.transaction_logger.batch():
+                        yield conn
+                except BaseException:
+                    try:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    except sqlite3.Error as rb_err:
+                        logger.warning(f"Savepoint rollback failed in share transaction: {rb_err}")
+                    raise
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            else:
+                try:
+                    with self.transaction_logger.batch():
+                        yield conn
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error as rb_err:
+                        logger.warning(f"Rollback failed in share transaction: {rb_err}")
+                    raise
+
+    @contextlib.contextmanager
     def batch_write(self):
         """Coalesce WAL fsyncs and SyncManager notifications across bulk share DB mutations."""
         with self._db_lock:
             is_outer = self._batch_depth == 0
+            conn = self._get_conn()
             if is_outer:
                 self.sync_manager.set_busy(True)
                 self._pending_batch_score = 0
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
             self._batch_depth += 1
             succeeded = False
             try:
@@ -153,6 +192,7 @@ class ShareDatabaseConnection:
             FOREIGN KEY (file_hash) REFERENCES relay_files(file_hash) ON DELETE CASCADE
         )
         """)
+        migrate_share_db(cursor)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_share_file_refs_hash ON share_file_refs(file_hash)")
         conn.commit()
 
