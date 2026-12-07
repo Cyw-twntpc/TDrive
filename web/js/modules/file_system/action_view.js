@@ -83,7 +83,7 @@ const ActionView = {
                 if (isLockedTarget) {
                     contentEl.classList.add('move-target-locked');
                     contentEl.setAttribute('data-tooltip', window.t('share.move_into_blocked'));
-                } else if (folder.id === appState.currentFolderId) {
+                } else if (!appState.isSearching && folder.id === appState.currentFolderId) {
                     contentEl.classList.add('current-location');
                     contentEl.setAttribute('data-tooltip', window.t('dialog.current_location'));
                 }
@@ -96,7 +96,7 @@ const ActionView = {
                         renderMoveTree(); 
                         return;
                     }
-                    if (isLockedTarget || folder.id === appState.currentFolderId) return;
+                    if (isLockedTarget || (!appState.isSearching && folder.id === appState.currentFolderId)) return;
                     document.querySelectorAll('#move-tree-container .tree-content.selected').forEach(el => el.classList.remove('selected'));
                     contentEl.classList.add('selected');
                     selectedTargetId = folder.id;

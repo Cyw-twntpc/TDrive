@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import logging
 import sys
+import time
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -502,6 +503,7 @@ class MainWindow(QMainWindow):
         self._restore_maximized = False
         self._is_logging_out = False
         self._launch_update_on_exit = False
+        self._suppress_inactive_pause_until: float = 0.0
         self._win32_frameless_applied = False
         self._current_theme = SettingsManager().get("theme", "light")
         if self._current_theme not in ("light", "dark"):
@@ -588,9 +590,18 @@ class MainWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
 
+    def suppress_inactive_auto_pause(self, duration_sec: float = 1.5) -> None:
+        """Temporarily ignore window-inactive auto-pause while interacting with the system tray menu."""
+        self._suppress_inactive_pause_until = max(
+            getattr(self, "_suppress_inactive_pause_until", 0.0),
+            time.monotonic() + float(duration_sec),
+        )
+
     def _handle_entered_background(self, reason: str) -> None:
         """Pause active video/audio playback when TDrive enters the background according to user settings."""
         if self._is_logging_out:
+            return
+        if reason == "inactive" and time.monotonic() < getattr(self, "_suppress_inactive_pause_until", 0.0):
             return
         existing_task = getattr(self, "_shutdown_task", None)
         if isinstance(existing_task, asyncio.Future) and not existing_task.done():

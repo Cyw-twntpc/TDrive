@@ -149,6 +149,18 @@ def _register_file_row(
     }
 
 
+def _has_ancestor_in(folder_id: Optional[int], selected_folders: Set[int], parent_map: Dict[int, Optional[int]], *, include_self: bool = True) -> bool:
+    """Return True if folder_id (when include_self=True) or any ancestor is present in selected_folders."""
+    curr = folder_id if include_self else parent_map.get(folder_id) if folder_id is not None else None
+    seen: Set[int] = set()
+    while curr is not None and curr not in seen:
+        if curr in selected_folders:
+            return True
+        seen.add(curr)
+        curr = parent_map.get(curr)
+    return False
+
+
 def collect_selection_tree(
     main_db: DatabaseConnection,
     items: List[Dict[str, Any]],
@@ -159,24 +171,40 @@ def collect_selection_tree(
     counters: Dict[str, Any] = {"item_count": 0, "folder_count": 0, "file_count": 0, "total_size": 0.0}
     visited_folders: Set[int] = set()
     seen_roots: Set[Tuple[str, int]] = set()
+    normalized_items: List[Tuple[str, int]] = []
+    selected_folder_ids: Set[int] = set()
+
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        try:
+            item_id = int(item.get("id"))
+        except (TypeError, ValueError) as exc:
+            logger.debug("Skipping share item with invalid id %r: %s", item.get("id"), exc)
+            continue
+        if item_type not in ("folder", "file") or (item_type, item_id) in seen_roots:
+            continue
+        seen_roots.add((item_type, item_id))
+        normalized_items.append((item_type, item_id))
+        if item_type == "folder":
+            selected_folder_ids.add(item_id)
 
     with main_db.locked_connection() as conn:
         cursor = conn.cursor()
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            item_type = item.get("type")
-            try:
-                item_id = int(item.get("id"))
-            except (TypeError, ValueError) as exc:
-                logger.debug("Skipping share item with invalid id %r: %s", item.get("id"), exc)
-                continue
+        parent_map: Dict[int, Optional[int]] = {}
+        if selected_folder_ids:
+            cursor.execute("SELECT id, parent_id, name, COALESCE(folder_type, 'normal') as folder_type FROM folders")
+            for f in cursor.fetchall():
+                fid = f["id"]
+                parent_map[fid] = f["parent_id"]
+                if fid in selected_folder_ids and (f["folder_type"] == FOLDER_TYPE_SHARED_ROOT or f["name"] == "Recycle Bin"):
+                    selected_folder_ids.discard(fid)
 
-            if item_type not in ("folder", "file") or (item_type, item_id) in seen_roots:
-                continue
-            seen_roots.add((item_type, item_id))
-
+        for item_type, item_id in normalized_items:
             if item_type == "folder":
+                if item_id not in selected_folder_ids or _has_ancestor_in(item_id, selected_folder_ids, parent_map, include_self=False):
+                    continue
                 cursor.execute(
                     "SELECT id, name, COALESCE(folder_type, 'normal') as folder_type FROM folders WHERE id = ?",
                     (item_id,),
@@ -204,7 +232,7 @@ def collect_selection_tree(
                     (item_id,),
                 )
                 row = cursor.fetchone()
-                if row:
+                if row and not _has_ancestor_in(row["folder_id"], selected_folder_ids, parent_map, include_self=True):
                     node = _register_file_row(row, unique_files, counters)
                     if node is not None:
                         root_items.append(node)

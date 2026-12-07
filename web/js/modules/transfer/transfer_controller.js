@@ -123,6 +123,9 @@ const TransferManager = {
     resumeTask(id) {
         const result = TransferModel.findTask(id);
         if (!result) return;
+        result.task.alertShown = false;
+        result.task.feedbackShown = false;
+        result.task.message = '';
         TransferManager.ApiService.resumeTransfer(id);
     },
 

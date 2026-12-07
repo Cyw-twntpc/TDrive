@@ -1,7 +1,8 @@
 import time
 import logging
+import threading
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 from collections import defaultdict
 import asyncio
 
@@ -19,6 +20,7 @@ class TransferController:
         self._traffic_save_threshold = 5 * 1024 * 1024 # 5 MB
         self._last_traffic_flush = time.monotonic()
         self._last_date_str = self._get_today_str()
+        self._traffic_state_lock = threading.Lock()
         self._load_initial_traffic()
         self._traffic_lock = asyncio.Lock()
         self._main_update_counters = defaultdict(int)
@@ -29,14 +31,25 @@ class TransferController:
     def _load_initial_traffic(self):
         self._today_traffic = self.queue_repo.get_traffic_by_date(self._last_date_str)
 
-    def get_today_traffic(self) -> int:
-        current_date = self._get_today_str()
+    def _rollover_traffic_date_locked(self, current_date: str) -> Tuple[str, int]:
+        """Reset daily counters on date change under _traffic_state_lock and return any unflushed prior traffic."""
         if current_date != self._last_date_str:
+            prev_date = self._last_date_str
+            prev_unsaved = self._unsaved_traffic
             self._last_date_str = current_date
             self._today_traffic = 0
             self._unsaved_traffic = 0
-            
-        return self._today_traffic
+            return prev_date, prev_unsaved
+        return "", 0
+
+    def get_today_traffic(self) -> int:
+        current_date = self._get_today_str()
+        with self._traffic_state_lock:
+            prev_date, prev_unsaved = self._rollover_traffic_date_locked(current_date)
+            today_val = self._today_traffic
+        if prev_unsaved > 0:
+            self._persist_traffic_chunk(prev_date, prev_unsaved)
+        return today_val
 
     async def update_transferred_bytes(self, delta: int):
         if delta <= 0:
@@ -44,26 +57,31 @@ class TransferController:
 
         async with self._traffic_lock:
             current_date = self._get_today_str()
-            
-            if current_date != self._last_date_str:
-                self._last_date_str = current_date
-                self._today_traffic = 0
-                self._unsaved_traffic = 0
-            
-            self._today_traffic += delta
-            self._unsaved_traffic += delta
             now_mono = time.monotonic()
-            should_flush = (
-                self._unsaved_traffic >= self._traffic_save_threshold
-                or (self._unsaved_traffic > 0 and (now_mono - self._last_traffic_flush) >= 3.0)
-            )
-            if should_flush:
-                try:
+            with self._traffic_state_lock:
+                prev_date, prev_unsaved = self._rollover_traffic_date_locked(current_date)
+                self._today_traffic += delta
+                self._unsaved_traffic += delta
+                should_flush = (
+                    self._unsaved_traffic >= self._traffic_save_threshold
+                    or (self._unsaved_traffic > 0 and (now_mono - self._last_traffic_flush) >= 3.0)
+                )
+                to_save = 0
+                date_str = self._last_date_str
+                if should_flush:
                     to_save = self._unsaved_traffic
                     self._unsaved_traffic = 0
                     self._last_traffic_flush = now_mono
-                    date_str = self._last_date_str
-                    loop = asyncio.get_running_loop()
+
+            loop = asyncio.get_running_loop()
+            if prev_unsaved > 0:
+                try:
+                    await loop.run_in_executor(None, self._persist_traffic_chunk, prev_date, prev_unsaved)
+                except RuntimeError as e:
+                    logger.warning("Failed to persist prior-day traffic chunk: %s", e)
+
+            if to_save > 0:
+                try:
                     await loop.run_in_executor(None, self._persist_traffic_chunk, date_str, to_save)
                 except RuntimeError as e:
                     logger.warning("Failed to persist traffic chunk: %s", e)
@@ -73,10 +91,12 @@ class TransferController:
             self.queue_repo.update_traffic(date_str, to_save)
 
     def save_pending_traffic_stats(self):
-        if self._unsaved_traffic > 0:
+        with self._traffic_state_lock:
             to_save = self._unsaved_traffic
+            date_str = self._last_date_str
             self._unsaved_traffic = 0
-            self.queue_repo.update_traffic(self._last_date_str, to_save)
+        if to_save > 0:
+            self.queue_repo.update_traffic(date_str, to_save)
         logger.debug("Pending traffic statistics have been persisted.")
 
     # --- Task Registration ---

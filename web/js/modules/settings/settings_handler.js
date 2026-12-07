@@ -999,19 +999,41 @@ const SettingsHandler = {
             SettingsHandler._closeSelectMenu();
         });
 
-        document.getElementById('restore-settings-btn')?.addEventListener('click', () => {
+        document.getElementById('restore-settings-btn')?.addEventListener('click', async () => {
             SettingsHandler._closeSelectMenu();
             if (!window.tdrive_bridge) return;
             window.tdrive_bridge.restore_default_settings();
             SettingsHandler.applyTheme('light');
-            this.loadAndApply();
-            if (window.i18n) {
-                window.i18n.init().then(() => {
-                    const langSelect = document.getElementById('language-select');
-                    if (langSelect) langSelect.value = window.i18n.locale;
-                    SettingsHandler._syncSelectVisuals();
-                });
+
+            let defaultLang = 'zh-TW';
+            if (typeof window.tdrive_bridge.get_settings === 'function') {
+                try {
+                    const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
+                    const parsed = JSON.parse(settingsStr);
+                    if (parsed && parsed.language) defaultLang = parsed.language;
+                } catch (err) {
+                    console.warn('Failed to parse default settings after restore:', err);
+                }
             }
+
+            if (window.i18n) {
+                if (typeof window.i18n.changeLanguage === 'function' && window.i18n.locale !== defaultLang) {
+                    await window.i18n.changeLanguage(defaultLang);
+                } else {
+                    if (typeof window.i18n.loadTranslations === 'function') {
+                        await window.i18n.loadTranslations(defaultLang);
+                    }
+                    if (typeof window.i18n.translateDOM === 'function') {
+                        window.i18n.translateDOM();
+                    }
+                }
+                const langSelect = document.getElementById('language-select');
+                if (langSelect) langSelect.value = window.i18n.locale || defaultLang;
+            }
+
+            await this.loadAndApply();
+            SettingsHandler._syncSelectVisuals();
+
             if (typeof ToastManager !== 'undefined' && typeof ToastManager.info === 'function') {
                 ToastManager.info(window.t('dialog.settings_restored_msg'));
             } else {

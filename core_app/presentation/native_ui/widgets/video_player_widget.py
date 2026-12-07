@@ -569,7 +569,10 @@ class VideoPlayerWidget(QWidget):
         self.hide_timer.start()
 
     def pause(self):
-        self.player.pause()
+        if hasattr(self.player, "set_pause"):
+            self.player.set_pause(1)
+        else:
+            self.player.pause()
         self.play_button.setText(self.play_icon)
         self.is_playing = False
         self.show_controls()

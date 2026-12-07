@@ -66,6 +66,7 @@ class AppController(QObject):
         self._pending_share_link = initial_share_link
         self._autostart_launch = bool(autostart_launch)
         self._pending_external_activation = False
+        self._last_tray_audio_sig = None
         self.tdrive_service = TDriveService(loop=self.loop)
 
         if self._single_instance is not None:
@@ -144,10 +145,35 @@ class AppController(QObject):
         if self.main_window.bridge is not None:
             self.main_window.bridge.tray_action_requested.emit("open_transfers")
 
+    def _on_tray_menu_about_to_show(self) -> None:
+        """Suppress inactive-focus auto-pause briefly when the user opens the tray menu."""
+        if self.main_window is not None and hasattr(self.main_window, "suppress_inactive_auto_pause"):
+            self.main_window.suppress_inactive_auto_pause(1.5)
+
+    def _on_audio_state_changed_for_tray(self, payload) -> None:
+        """Refresh tray menu only when audio playback state or track identity actually changes."""
+        if self._tray_manager is None:
+            return
+        sig = (
+            (
+                str(payload.get("state") or "").lower(),
+                payload.get("file_id"),
+                str(payload.get("file_name") or ""),
+            )
+            if isinstance(payload, dict)
+            else None
+        )
+        if sig == self._last_tray_audio_sig and sig is not None:
+            return
+        self._last_tray_audio_sig = sig
+        self._tray_manager.refresh_state()
+
     def handle_tray_toggle_transfers(self, action: str) -> None:
         """Forward global pause-all or resume-all transfer requests from the tray menu."""
         if self.main_window is None or self.main_window.bridge is None:
             return
+        if hasattr(self.main_window, "suppress_inactive_auto_pause"):
+            self.main_window.suppress_inactive_auto_pause(1.5)
         if action == "pause_all":
             self.main_window.bridge.tray_action_requested.emit("pause_all_transfers")
         elif action == "resume_all":
@@ -157,7 +183,17 @@ class AppController(QObject):
         """Forward play/pause, track skip, or Audio Studio open actions from the tray menu."""
         if self.main_window is None or self.main_window.bridge is None:
             return
-        if action == "open_studio":
+        if hasattr(self.main_window, "suppress_inactive_auto_pause"):
+            self.main_window.suppress_inactive_auto_pause(1.5)
+        should_bring_front = action == "open_studio"
+        if action == "toggle" and not should_bring_front:
+            audio_player = getattr(self.tdrive_service, "audio_player", None)
+            state_dict = audio_player.get_state() if audio_player is not None and hasattr(audio_player, "get_state") else {}
+            audio_state = str((state_dict or {}).get("state") or "stopped").lower()
+            has_track = bool((state_dict or {}).get("file_id") or (state_dict or {}).get("file_name")) and audio_state != "stopped"
+            if not has_track:
+                should_bring_front = True
+        if should_bring_front:
             self.main_window.bring_to_front()
         self.main_window.bridge.tray_action_requested.emit(f"audio_{action}")
 
@@ -225,9 +261,11 @@ class AppController(QObject):
             self.main_window.bridge.clipboard_monitor_toggled.connect(self._clipboard_monitor.set_enabled)
 
         if self._tray_manager is not None and self.main_window.bridge is not None:
+            if hasattr(self._tray_manager, "menu_about_to_show"):
+                self._tray_manager.menu_about_to_show.connect(self._on_tray_menu_about_to_show)
             self.main_window.bridge.language_changed.connect(lambda _lang: self._tray_manager.refresh_labels())
             if hasattr(service_instance, "audio_player") and service_instance.audio_player is not None:
-                self.main_window.bridge.audio_state_changed.connect(lambda _s: self._tray_manager.refresh_state())
+                self.main_window.bridge.audio_state_changed.connect(self._on_audio_state_changed_for_tray)
 
         if self._pending_share_link and self.main_window.bridge is not None:
             self.main_window.bridge.set_pending_share_link(self._pending_share_link)

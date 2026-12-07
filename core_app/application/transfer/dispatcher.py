@@ -353,32 +353,35 @@ class TransferDispatcher:
 
         async def producer():
             generator = fp.stream_split_and_encrypt(file_path, key, completed_parts)
-            while True:
-                await chunk_buf_sem.acquire()
-                enqueued = False
-                try:
-                    result = await loop.run_in_executor(None, next, generator, None)
-                    if result is None:
-                        chunk_buf_sem.release()
-                        break
-                    part_num, part_bytes = result
-                    if part_num in completed_parts:
-                        chunk_buf_sem.release()
-                        continue
-                    await queue.put((part_num, part_bytes))
-                    enqueued = True
-                except Exception as e:
-                    if not enqueued:
-                        chunk_buf_sem.release()
-                    logger.error(f"Error in encryption stream: {e}")
-                    raise
-                except BaseException:
-                    if not enqueued:
-                        chunk_buf_sem.release()
-                    raise
+            try:
+                while True:
+                    await chunk_buf_sem.acquire()
+                    enqueued = False
+                    try:
+                        result = await loop.run_in_executor(None, next, generator, None)
+                        if result is None:
+                            chunk_buf_sem.release()
+                            break
+                        part_num, part_bytes = result
+                        if part_num in completed_parts:
+                            chunk_buf_sem.release()
+                            continue
+                        await queue.put((part_num, part_bytes))
+                        enqueued = True
+                    except Exception as e:
+                        if not enqueued:
+                            chunk_buf_sem.release()
+                        logger.error(f"Error in encryption stream: {e}")
+                        raise
+                    except BaseException:
+                        if not enqueued:
+                            chunk_buf_sem.release()
+                        raise
 
-            for _ in range(max_workers):
-                await queue.put(None)
+                for _ in range(max_workers):
+                    await queue.put(None)
+            finally:
+                generator.close()
 
         async def worker():
             while True:

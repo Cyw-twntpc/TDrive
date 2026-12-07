@@ -51,18 +51,20 @@ def _extract_video_metadata(file_path: str) -> Dict[str, Any]:
     try:
         import cv2
         cap = cv2.VideoCapture(file_path)
-        if cap.isOpened():
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-            if width > 0 and height > 0:
-                meta['res'] = f"{width}x{height}"
-            if fps > 0:
-                meta['fps'] = round(fps, 2)
-                if frame_count > 0:
-                    meta['dur'] = _format_duration(frame_count / fps)
-        cap.release()
+        try:
+            if cap.isOpened():
+                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                if width > 0 and height > 0:
+                    meta['res'] = f"{width}x{height}"
+                if fps > 0:
+                    meta['fps'] = round(fps, 2)
+                    if frame_count > 0:
+                        meta['dur'] = _format_duration(frame_count / fps)
+        finally:
+            cap.release()
     except ImportError as e:
         logger.debug(f"OpenCV not installed; skipping video metadata extraction: {e}")
     except Exception as e:

@@ -3,6 +3,32 @@ let selectedMethod = 'qr';
 let hasQrBeenGeneratedSuccessfullyOnce = false;
 let activeQrRequestSeq = 0;
 let pendingClientResetPromise = null;
+
+function triggerClientResetForMethodScreen() {
+    if (!window.tdrive_bridge) return;
+    const hasResetSlot = typeof window.tdrive_bridge.reset_client_for_new_login_method_async === 'function'
+        || typeof window.tdrive_bridge.reset_client_for_new_login_method === 'function';
+    if (!hasResetSlot) return;
+
+    let isResetSettled = false;
+    const resetPromise = new Promise(resolve => {
+        callLoginBridge('reset_client_for_new_login_method_async', 'reset_client_for_new_login_method', [], result => {
+            if (!result || !result.success) console.error("Failed to reset client on backend.");
+            isResetSettled = true;
+            resolve(result);
+        });
+    });
+    if (!isResetSettled) {
+        pendingClientResetPromise = resetPromise;
+        resetPromise.finally(() => {
+            if (pendingClientResetPromise === resetPromise) {
+                pendingClientResetPromise = null;
+            }
+        });
+    } else {
+        pendingClientResetPromise = null;
+    }
+}
 let selectedCountry = { iso: 'TW', dial: '+886', zh: '台灣', en: 'Taiwan' };
 let userSelectedCountryManually = false;
 let pendingIpCountryRequestId = null;
@@ -402,29 +428,8 @@ function setupEventListeners() {
             const targetScreen = e.currentTarget.dataset.target;
             showScreen(targetScreen);
 
-            if (targetScreen === 'methodScreen' && window.tdrive_bridge) {
-                const hasResetSlot = typeof window.tdrive_bridge.reset_client_for_new_login_method_async === 'function'
-                    || typeof window.tdrive_bridge.reset_client_for_new_login_method === 'function';
-                if (hasResetSlot) {
-                    let isResetSettled = false;
-                    const resetPromise = new Promise(resolve => {
-                        callLoginBridge('reset_client_for_new_login_method_async', 'reset_client_for_new_login_method', [], result => {
-                            if (!result || !result.success) console.error("Failed to reset client on backend.");
-                            isResetSettled = true;
-                            resolve(result);
-                        });
-                    });
-                    if (!isResetSettled) {
-                        pendingClientResetPromise = resetPromise;
-                        resetPromise.finally(() => {
-                            if (pendingClientResetPromise === resetPromise) {
-                                pendingClientResetPromise = null;
-                            }
-                        });
-                    } else {
-                        pendingClientResetPromise = null;
-                    }
-                }
+            if (targetScreen === 'methodScreen') {
+                triggerClientResetForMethodScreen();
             }
         });
     });
@@ -910,7 +915,7 @@ function submitVerificationCode() {
 
 function submitPassword() {
     UIHandler.showInlineError('password', '');
-    const password = document.getElementById('password').value.trim();
+    const password = document.getElementById('password').value;
     if (!password) { UIHandler.showInlineError('password', window.t('validation.password_empty')); return; }
     
     setLoading('submitPasswordBtn', true);
@@ -935,6 +940,7 @@ function loginSuccess() {
                     window.tdrive_bridge.notify_login_complete();
                 } else {
                     UIHandler.handleBackendError(result || {});
+                    triggerClientResetForMethodScreen();
                     showScreen('methodScreen');
                 }
             });

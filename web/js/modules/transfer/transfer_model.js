@@ -31,15 +31,24 @@ const TransferModel = {
                 estimatedProgress = calculateProgress(info);
             }
 
+            const folderFallbackName = (isFolder && info.save_path)
+                ? info.save_path.split(/[\\/]/).filter(Boolean).pop()
+                : '';
+            const uploadName = (info.file_path || '').split(/[\\/]/).filter(Boolean).pop();
+
             const task = {
                 id: taskId,
-                name: (type === 'upload') ? info.file_path.split(/[\\/]/).pop() : (info.file_details?.name || window.t('transfer.unknown_name')),
+                name: (type === 'upload')
+                    ? (uploadName || window.t('transfer.unknown_name'))
+                    : (info.file_details?.name || folderFallbackName || window.t('transfer.unknown_name')),
                 size: info.total_size || 0,
                 progress: estimatedProgress,
                 status: info.status === 'transferring' ? 'paused' : info.status,
                 parentFolderId: info.parent_id || null, 
                 localPath: (type === 'upload') ? info.file_path : info.save_path,
                 db_id: info.db_id,
+                isFolder: Boolean(isFolder),
+                message: info.error_code ? window.t('errors.' + info.error_code) : (info.message || ''),
                 feedbackShown: false,
                 alertShown: false,
                 startTime: info.created_at * 1000 || Date.now(),
@@ -47,10 +56,6 @@ const TransferModel = {
                 type: type,
                 targetExists: true 
             };
-
-            if (isFolder && type === 'download' && !task.name) {
-                task.name = info.save_path ? info.save_path.split(/[\\/]/).pop() : 'Unknown Folder';
-            }
 
             if (task.status === 'completed') {
                 if (type === 'upload') TransferModel.uploadHistory.set(taskId, task);
@@ -67,6 +72,7 @@ const TransferModel = {
         if (TransferModel.downloads.has(item.task_id)) return;
         const task = { 
             id: item.task_id, db_id: item.db_id, name: item.name, size: item.size || 0, 
+            isFolder: Boolean(item.type === 'folder' || item.is_folder),
             progress: 0, status: 'queued', localPath: item.save_path || TransferModel.currentDownloadDestination, 
             parentFolderId: TransferManager.AppState.currentFolderId, feedbackShown: false, 
             alertShown: false, startTime: Date.now(), completedAt: null,
@@ -121,8 +127,14 @@ const TransferModel = {
             const newStatus = data.status;
             
             if (task.status !== newStatus) {
+                const prevStatus = task.status;
                 task.status = newStatus;
                 statusChanged = true;
+                if (['queued', 'transferring'].includes(newStatus) && ['failed', 'paused'].includes(prevStatus)) {
+                    task.alertShown = false;
+                    task.feedbackShown = false;
+                    if (!data.error_code) task.message = '';
+                }
                 if (['completed', 'failed'].includes(newStatus)) {
                     TransferView._completedListDirty = true;
                 }

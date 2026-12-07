@@ -291,6 +291,9 @@ class FileService:
         except errors.ItemAlreadyExistsError as e:
             logger.warning(f"Failed to create folder '{folder_name}': {e}")
             return {"success": False, "error_code": errors.ErrorCode.ITEM_ALREADY_EXISTS}
+        except errors.InvalidNameError as e:
+            logger.warning(f"Invalid folder name '{folder_name}': {e}")
+            return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
         except Exception as e:
             logger.error(f"Unknown error creating folder '{folder_name}'.", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
@@ -316,9 +319,15 @@ class FileService:
             await asyncio.to_thread(_sync_rename)
             logger.info(f"Successfully renamed {item_type} with id {item_id} to '{new_name}'.")
             return {"success": True}
+        except errors.PathNotFoundError as e:
+            logger.warning(f"Item not found for rename ({item_id}): {e}")
+            return {"success": False, "error_code": errors.ErrorCode.PATH_NOT_FOUND}
         except errors.ItemAlreadyExistsError as e:
             logger.warning(f"Failed to rename item {item_id}: {e}")
             return {"success": False, "error_code": errors.ErrorCode.ITEM_ALREADY_EXISTS}
+        except (errors.InvalidNameError, errors.InvalidOperationError) as e:
+            logger.warning(f"Invalid rename operation for item {item_id}: {e}")
+            return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
         except Exception as e:
             logger.error(f"Unknown error renaming item {item_id}.", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
@@ -362,8 +371,8 @@ class FileService:
         except errors.ItemAlreadyExistsError as e:
             logger.warning(f"Item already exists during move: {e}")
             return {"success": False, "error_code": errors.ErrorCode.ITEM_ALREADY_EXISTS}
-        except errors.InvalidNameError as e:
-            logger.error(f"Exception: {e}")
+        except (errors.InvalidNameError, errors.InvalidOperationError) as e:
+            logger.warning(f"Invalid move operation: {e}")
             return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
         except Exception as e:
             logger.error(f"Unknown error moving items: {e}", exc_info=True)

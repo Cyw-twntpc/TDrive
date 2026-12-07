@@ -71,7 +71,7 @@ const ActionController = {
 
     async executeMove(items, targetFolderId) {
         if (!items || items.length === 0) return;
-        if (targetFolderId === ActionController._appState.currentFolderId) return;
+        if (!ActionController._appState.isSearching && targetFolderId === ActionController._appState.currentFolderId) return;
 
         if (UIManager.isInsideSharedZone(targetFolderId, ActionController._appState?.folderMap) ||
             items.some(item => item.type === 'folder' && UIManager.isSharedRoot(item))) {
@@ -262,6 +262,7 @@ const ActionController = {
             for (const task of TransferModel.downloads.values()) {
                 if (['queued', 'transferring', 'paused'].includes(task.status) &&
                     task.db_id === item.id &&
+                    Boolean(task.isFolder) === (item.type === 'folder') &&
                     (task.destinationDir === destinationDir || task.localPath === destinationDir)) {
 
                     isDuplicate = true;

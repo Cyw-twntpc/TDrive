@@ -25,6 +25,7 @@ def _truncate_label(text: str, max_len: int = 36) -> str:
 class SystemTrayManager(QObject):
     """Manages the persistent OS tray icon, dynamic context menu, and single-click restore."""
 
+    menu_about_to_show = Signal()
     open_requested = Signal()
     view_transfers_requested = Signal()
     toggle_transfers_requested = Signal(str)
@@ -66,6 +67,7 @@ class SystemTrayManager(QObject):
         tray.activated.connect(self._on_activated)
 
         menu = QMenu()
+        menu.aboutToShow.connect(self.menu_about_to_show.emit)
         menu.aboutToShow.connect(self.refresh_state)
 
         self._open_action = menu.addAction("")

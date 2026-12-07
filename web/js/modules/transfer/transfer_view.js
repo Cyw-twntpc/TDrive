@@ -212,7 +212,7 @@ const TransferView = {
         if (!listEl) return;
 
         if (type !== 'active') {
-            const sig = tasks.map(t => `${t.id}:${t.status}:${t.error_message || ''}:${t.speed || 0}`).join('|');
+            const sig = tasks.map(t => `${t.id}:${t.status}:${t.message || ''}:${t.speed || 0}`).join('|');
             if (TransferView._lastSectionSigs[type] === sig && listEl.children.length === tasks.length) {
                 return;
             }

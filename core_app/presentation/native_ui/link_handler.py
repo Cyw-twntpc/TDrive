@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Tuple
 from urllib.parse import unquote
 
-from PySide6.QtCore import QLockFile, QObject, QStandardPaths, Signal
+from PySide6.QtCore import QLockFile, QObject, QStandardPaths, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
@@ -24,6 +24,8 @@ SHARE_LINK_PATTERN = re.compile(r"tdrive://s/([A-Za-z0-9_-]{20,256})", re.IGNORE
 SERVER_NAME = "TDrive_SingleInstance_v1"
 MUTEX_NAME = "Local\\TDrive_SingleInstance_Mutex_v1"
 _ERROR_ALREADY_EXISTS = 183
+_MAX_IPC_PAYLOAD_BYTES = 16384
+_IPC_IDLE_TIMEOUT_MS = 2000
 
 
 def extract_valid_share_link(text: Optional[str]) -> Optional[str]:
@@ -182,13 +184,20 @@ class SingleInstanceBridge(QObject):
 
         try:
             payload = (json.dumps({"share_link": share_link or ""}) + "\n").encode("utf-8")
-            socket.write(payload)
+            written = socket.write(payload)
+            if written < 0 or not socket.waitForBytesWritten(timeout_ms):
+                logger.warning("Timed out or failed writing activation payload to existing instance.")
+                return False
             socket.flush()
-            socket.waitForBytesWritten(timeout_ms)
             # Wait for the primary instance's ACK so Windows does not tear down
             # the named pipe handle before the server drains the payload.
-            if socket.waitForReadyRead(timeout_ms):
-                socket.readAll()
+            if not socket.waitForReadyRead(timeout_ms):
+                logger.warning("Timed out waiting for single-instance IPC ACK.")
+                return False
+            ack = bytes(socket.readAll()).strip()
+            if not ack.startswith(b"OK"):
+                logger.warning("Unexpected single-instance IPC ACK: %r", ack)
+                return False
             socket.disconnectFromServer()
             if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
                 socket.waitForDisconnected(min(timeout_ms, 200))
@@ -250,11 +259,33 @@ class SingleInstanceBridge(QObject):
         buffer = bytearray()
         done = False
 
+        idle_timer = QTimer(socket)
+        idle_timer.setSingleShot(True)
+
+        def done_cleanup() -> None:
+            nonlocal done
+            if not done:
+                done = True
+                idle_timer.stop()
+                self._pending_sockets.discard(socket)
+                socket.deleteLater()
+
+        def _on_idle_timeout() -> None:
+            if not done:
+                logger.warning("Closing idle single-instance IPC client socket after %dms.", _IPC_IDLE_TIMEOUT_MS)
+                buffer.clear()
+                done_cleanup()
+                socket.abort()
+
+        idle_timer.timeout.connect(_on_idle_timeout)
+        idle_timer.start(_IPC_IDLE_TIMEOUT_MS)
+
         def _process_payload() -> None:
             nonlocal done
             if done:
                 return
             done = True
+            idle_timer.stop()
             self._pending_sockets.discard(socket)
             raw_text = bytes(buffer).decode("utf-8", errors="ignore").strip()
             validated_link = ""
@@ -278,19 +309,25 @@ class SingleInstanceBridge(QObject):
             socket.deleteLater()
 
         def _drain_and_maybe_process(force: bool = False) -> None:
+            if done:
+                return
             if socket.bytesAvailable() > 0:
-                buffer.extend(bytes(socket.readAll()))
+                remaining = _MAX_IPC_PAYLOAD_BYTES + 1 - len(buffer)
+                if remaining > 0:
+                    buffer.extend(bytes(socket.read(remaining)))
+                if len(buffer) > _MAX_IPC_PAYLOAD_BYTES:
+                    logger.warning(
+                        "Rejecting oversized single-instance IPC payload (> %d bytes).", _MAX_IPC_PAYLOAD_BYTES
+                    )
+                    buffer.clear()
+                    done_cleanup()
+                    socket.abort()
+                    return
+                idle_timer.start(_IPC_IDLE_TIMEOUT_MS)
             if b"\n" in buffer or (force and buffer):
                 _process_payload()
             elif force and not done:
                 done_cleanup()
-
-        def done_cleanup() -> None:
-            nonlocal done
-            if not done:
-                done = True
-                self._pending_sockets.discard(socket)
-                socket.deleteLater()
 
         socket.readyRead.connect(lambda: _drain_and_maybe_process(force=False))
         socket.disconnected.connect(lambda: _drain_and_maybe_process(force=True))

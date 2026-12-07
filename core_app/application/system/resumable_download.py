@@ -203,6 +203,10 @@ async def download_with_resume(
                         start_offset = existing_bytes
                     else:
                         logger.warning("Server returned invalid Content-Range '%s' for offset %d; restarting.", cr, existing_bytes)
+                        clear_partial_download(part_path, meta_path)
+                        meta = {"url": url}
+                        _write_meta(meta_path, meta)
+                        continue
 
                 total_bytes = _parse_total_from_headers(resp, start_offset)
                 if total_bytes <= 0 and meta.get("total_bytes"):

@@ -7,7 +7,15 @@ import io
 import shutil
 import aiohttp
 from telethon import TelegramClient
-from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, ApiIdInvalidError, PasswordHashInvalidError, PhoneNumberInvalidError
+from telethon.errors import (
+    ApiIdInvalidError,
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberInvalidError,
+    SessionPasswordNeededError,
+)
 from telethon.sessions import StringSession
 from core_app.core.errors import ErrorCode
 
@@ -148,7 +156,18 @@ class AuthService:
         client = TelegramClient(session, api_id, api_hash)
         
         try:
-            await client.connect()
+            connect_backoff = (0.5, 1.0)
+            for attempt in range(3):
+                try:
+                    await client.connect()
+                    break
+                except (ConnectionError, OSError, asyncio.TimeoutError) as conn_err:
+                    if attempt >= 2:
+                        raise
+                    logger.warning(
+                        f"Transient network error during startup connect (attempt {attempt + 1}/3): {conn_err}"
+                    )
+                    await asyncio.sleep(connect_backoff[attempt])
             if await client.is_user_authorized():
                 logger.info("Valid session detected. Proceeding with startup initialization.")
                 self.shared_state.client = client
@@ -340,6 +359,12 @@ class AuthService:
                 self.shared_state.phone = phone_number
                 self.shared_state.phone_code_hash = sent_code.phone_code_hash
                 return {"success": True}
+            except ApiIdInvalidError:
+                logger.warning("API credentials invalid when sending verification code.")
+                return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
+            except FloodWaitError as exc:
+                logger.warning(f"FloodWait ({exc.seconds}s) while sending verification code to {phone_number}.")
+                return {"success": False, "error_code": ErrorCode.FLOOD_WAIT_ERROR}
             except PhoneNumberInvalidError:
                 logger.warning(f"Invalid phone number provided: {phone_number}")
                 return {"success": False, "error_code": ErrorCode.PHONE_NUMBER_INVALID}
@@ -348,42 +373,50 @@ class AuthService:
                 return {"success": False, "error_code": ErrorCode.SEND_CODE_FAILED}
 
     async def submit_verification_code(self, code: str) -> Dict[str, Any]:
-        client = self.shared_state.client
-        if not client:
-            logger.error("Client is not initialized.")
-            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-        try:
-            await client.sign_in(self.shared_state.phone, code, phone_code_hash=self.shared_state.phone_code_hash)
-            self.shared_state.is_logged_in = True
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._save_api_credentials)
-            return {"success": True}
-        except PhoneCodeInvalidError:
-            logger.warning("An invalid verification code was submitted.")
-            return {"success": False, "error_code": ErrorCode.INVALID_VERIFICATION_CODE}
-        except SessionPasswordNeededError:
-            return {"success": True, "password_needed": True}
-        except Exception as e:
-            logger.error(f"Unknown error while submitting verification code: {e}", exc_info=True)
-            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        async with self._get_client_lock():
+            client = self.shared_state.client
+            if not client:
+                logger.error("Client is not initialized.")
+                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+            try:
+                await client.sign_in(self.shared_state.phone, code, phone_code_hash=self.shared_state.phone_code_hash)
+                self.shared_state.is_logged_in = True
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self._save_api_credentials)
+                return {"success": True}
+            except (PhoneCodeInvalidError, PhoneCodeExpiredError):
+                logger.warning("An invalid or expired verification code was submitted.")
+                return {"success": False, "error_code": ErrorCode.INVALID_VERIFICATION_CODE}
+            except FloodWaitError as exc:
+                logger.warning(f"FloodWait ({exc.seconds}s) while verifying code.")
+                return {"success": False, "error_code": ErrorCode.FLOOD_WAIT_ERROR}
+            except SessionPasswordNeededError:
+                return {"success": True, "password_needed": True}
+            except Exception as e:
+                logger.error(f"Unknown error while submitting verification code: {e}", exc_info=True)
+                return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
     async def submit_password(self, password: str) -> Dict[str, Any]:
-        client = self.shared_state.client
-        if not client:
-            logger.error("Client is not initialized.")
-            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-        try:
-            await client.sign_in(password=password)
-            self.shared_state.is_logged_in = True
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._save_api_credentials)
-            return {"success": True}
-        except PasswordHashInvalidError:
-            logger.warning("An invalid 2FA password was submitted.")
-            return {"success": False, "error_code": ErrorCode.INVALID_PASSWORD}
-        except Exception as e:
-            logger.error(f"Unknown error while submitting password: {e}", exc_info=True)
-            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        async with self._get_client_lock():
+            client = self.shared_state.client
+            if not client:
+                logger.error("Client is not initialized.")
+                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+            try:
+                await client.sign_in(password=password)
+                self.shared_state.is_logged_in = True
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self._save_api_credentials)
+                return {"success": True}
+            except PasswordHashInvalidError:
+                logger.warning("An invalid 2FA password was submitted.")
+                return {"success": False, "error_code": ErrorCode.INVALID_PASSWORD}
+            except FloodWaitError as exc:
+                logger.warning(f"FloodWait ({exc.seconds}s) while verifying 2FA password.")
+                return {"success": False, "error_code": ErrorCode.FLOOD_WAIT_ERROR}
+            except Exception as e:
+                logger.error(f"Unknown error while submitting password: {e}", exc_info=True)
+                return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
     async def reset_client_for_new_login_method(self) -> Dict[str, bool]:
         async with self._get_client_lock():

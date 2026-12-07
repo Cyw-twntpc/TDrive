@@ -12,6 +12,7 @@ const SystemManager = {
     _latestUpdateInfo: null,
     _updateDownloading: false,
     _settingsRefreshPromise: null,
+    _startupUpdateTimer: null,
 
     _t(key, fallback = '') {
         if (typeof window.t === 'function') {
@@ -68,7 +69,8 @@ const SystemManager = {
         SystemManager.refreshSettingsComponents();
 
         // Background version check ONLY (never auto-downloads); informs user when a newer release exists.
-        setTimeout(() => {
+        SystemManager._startupUpdateTimer = setTimeout(() => {
+            SystemManager._startupUpdateTimer = null;
             SystemManager._runStartupUpdateCheck();
         }, 2000);
     },

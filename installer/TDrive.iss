@@ -265,7 +265,7 @@ begin
   ForceDirectories(StageDir);
 
   { Prefer built-in Windows 10/11 tar.exe for fast zip extraction }
-  if not ExecAsOriginalUser(
+  if not Exec(
     ExpandConstant('{sys}\tar.exe'),
     '-xf "' + ZipPath + '" -C "' + StageDir + '"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode
@@ -277,7 +277,7 @@ begin
     ForceDirectories(StageDir);
     PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath ''' +
              ZipPath + ''' -DestinationPath ''' + StageDir + ''' -Force"';
-    ExecAsOriginalUser(
+    Exec(
       ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode
     );

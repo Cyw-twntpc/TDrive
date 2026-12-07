@@ -614,6 +614,7 @@ class UploadStrategy(TransferStrategy):
                 chunk_cb, ui_cb, make_hidden_progress = self._build_upload_callbacks(
                     main_task_id, sub_task_id, last_uploaded, progress_callback, pending_chunk_writes
                 )
+                doc_preview_task = None
 
                 try:
                     self._sync_sleep_inhibition()
@@ -708,6 +709,10 @@ class UploadStrategy(TransferStrategy):
                     logger.error(f"File upload error '{file_name}': {e}", exc_info=True)
                     await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
                     progress_callback(main_task_id, file_name, 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+                finally:
+                    if doc_preview_task is not None and not doc_preview_task.done():
+                        doc_preview_task.cancel()
+                        await asyncio.gather(doc_preview_task, return_exceptions=True)
         finally:
             if curr_task is not None and self.context.shared_state.active_tasks.get(sub_task_id) is curr_task:
                 del self.context.shared_state.active_tasks[sub_task_id]
