@@ -13,6 +13,7 @@ from core_app.infrastructure.database.main_db.repositories.file_repository impor
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
+from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
 
@@ -793,7 +794,37 @@ class TDriveService:
 
     async def logout(self) -> Dict[str, Any]:
         logger.info("Logging out, shutting down services...")
+        needs_db_sync = self._has_unsynced_db_changes()
+        needs_share_db_sync = self._has_unsynced_share_db_changes()
+        if getattr(self, "_transfer_service", None) and getattr(self._transfer_service, "controller", None):
+            self._transfer_service.controller.save_pending_traffic_stats()
+
         await self._cancel_and_drain_tasks()
+
+        if self._shared_state and self._shared_state.client and self._shared_state.client.is_connected() and self._shared_state.is_logged_in:
+            try:
+                if needs_db_sync and getattr(self, "metadata_manager", None):
+                    logger.info("Syncing main database to cloud before logout...")
+                    await asyncio.wait_for(
+                        self.metadata_manager.sync_db_to_cloud(
+                            self._shared_state.client,
+                            self._shared_state.group_id,
+                            self._shared_state.api_id,
+                        ),
+                        timeout=15.0,
+                    )
+                if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
+                    logger.info("Syncing share database to cloud before logout...")
+                    await asyncio.wait_for(
+                        self.share_metadata_manager.sync_db_to_cloud(
+                            self._shared_state.client,
+                            self._shared_state.group_id,
+                            self._shared_state.api_id,
+                        ),
+                        timeout=15.0,
+                    )
+            except Exception as exc:
+                logger.warning("Failed to sync databases to cloud during logout: %s", exc)
 
         if getattr(self, 'audio_player', None):
             await asyncio.to_thread(self.audio_player.cleanup)
@@ -824,6 +855,8 @@ class TDriveService:
 
         if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
             self.share_db_handler.reset_in_memory_db()
+
+        TransferDatabaseConnection.close_all()
 
         return await self._auth_service.perform_logout()
 

@@ -157,8 +157,9 @@ const FileTreeView = {
         } else if (UIManager.isSharedRoot(folder)) {
             iconHtml = '<i class="fas fa-inbox folder-icon shared-root-icon"></i>';
         } else if (UIManager.isSharedImport(folder)) {
-            iconHtml = folder.icon_data
-                ? `<img class="tree-avatar-icon" src="data:image/jpeg;base64,${folder.icon_data}" alt="" draggable="false" />`
+            const safeAvatar = UIManager.sanitizeBase64Image(folder.icon_data);
+            iconHtml = safeAvatar
+                ? `<img class="tree-avatar-icon" src="data:image/jpeg;base64,${safeAvatar}" alt="" draggable="false" />`
                 : '<i class="fas fa-user-circle folder-icon shared-import-icon"></i>';
         } else {
             iconHtml = '<i class="fas fa-folder folder-icon"></i>';

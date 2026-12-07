@@ -73,15 +73,25 @@ class ShareDatabaseConnection:
                 self.sync_manager.set_busy(True)
                 self._pending_batch_score = 0
             self._batch_depth += 1
+            succeeded = False
             try:
                 with self.transaction_logger.batch():
                     yield
                 if is_outer:
                     self._get_conn().commit()
+                succeeded = True
+            except BaseException:
+                if is_outer:
+                    self._pending_batch_score = 0
+                    try:
+                        self._get_conn().rollback()
+                    except sqlite3.Error as rb_err:
+                        logger.warning(f"Rollback failed in share batch_write: {rb_err}")
+                raise
             finally:
                 self._batch_depth = max(0, self._batch_depth - 1)
                 if is_outer:
-                    pending_score = self._pending_batch_score
+                    pending_score = self._pending_batch_score if succeeded else 0
                     self._pending_batch_score = 0
                     try:
                         if pending_score > 0:
@@ -92,8 +102,8 @@ class ShareDatabaseConnection:
     def _execute_write(self, cursor: sqlite3.Cursor, sql: str, params: tuple, score: int = 1):
         """Execute a write SQL statement with WAL logging and adaptive sync scoring."""
         with self._db_lock:
-            self.transaction_logger.append(sql, params)
             cursor.execute(sql, params)
+            self.transaction_logger.append(sql, params)
             if getattr(self, "_batch_depth", 0) > 0:
                 self._pending_batch_score += score
             else:

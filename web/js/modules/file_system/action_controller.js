@@ -306,7 +306,20 @@ const ActionController = {
         const paths = rawPaths.filter(p => typeof p === 'string' && p.length > 0);
         if (paths.length === 0) return;
 
-        const targetFolderId = ActionController._appState.currentFolderId || 'root';
+        let targetFolderId = Number(ActionController._appState.currentFolderId);
+        if (!Number.isFinite(targetFolderId) || targetFolderId <= 0) {
+            const folderMap = ActionController._appState.folderMap;
+            if (folderMap && typeof folderMap.values === 'function') {
+                for (const f of folderMap.values()) {
+                    if (f && (f.parent_id === null || f.parent_id === undefined) && f.name === 'TDrive') {
+                        targetFolderId = Number(f.id);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!Number.isFinite(targetFolderId) || targetFolderId <= 0) return;
+
         const classified = await ActionController._apiService.classifyLocalPaths(paths);
         const files = Array.isArray(classified?.files) ? classified.files : [];
         const folders = Array.isArray(classified?.folders) ? classified.folders : [];
@@ -314,21 +327,52 @@ const ActionController = {
         if (files.length > 0) {
             await ActionController.handleFileUpload(files);
         }
+
+        const currentContents = ActionController._appState.currentFolderContents || { files: [], folders: [] };
+        let queuedFolders = 0;
         for (const folderPath of folders) {
             const folderName = folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath;
-            const taskId = 'ul_dir_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
-            if (window.TransferManager && window.TransferManager.addUpload) {
-                window.TransferManager.addUpload(taskId, folderName, 0, true);
+            const isDuplicate = (currentContents.files || []).some(f => f.name === folderName)
+                || (currentContents.folders || []).some(f => f.name === folderName);
+            if (isDuplicate) {
+                const dupMsg = window.t('dialog.file_exists').replace('{name}', folderName);
+                if (!ActionController._notify('warning', dupMsg)) {
+                    ActionController._uiModals.showAlert(
+                        window.t('dialog.ul_failed'),
+                        window.t('dialog.file_exists').replace('{name}', UIManager.escapeHtml(folderName))
+                    );
+                }
+                continue;
             }
+
+            const taskId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+                ? crypto.randomUUID()
+                : ('ul_dir_' + Date.now() + '_' + Math.floor(Math.random() * 10000));
+            TransferModel.addUpload({
+                task_id: taskId,
+                name: folderName,
+                localPath: folderPath,
+                parentFolderId: targetFolderId,
+                size: 0
+            });
+            if (typeof TransferView !== 'undefined' && typeof TransferView.updateAllUI === 'function') {
+                TransferView.updateAllUI();
+            }
+            queuedFolders += 1;
             const res = await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId);
-            if (!res || !res.success) {
-                if (window.TransferManager && window.TransferManager.updateTask) {
-                    window.TransferManager.updateTask(taskId, {
-                        status: 'failed',
-                        error: (res && res.error) || 'Upload failed',
-                    });
+            if (res && res.success === false) {
+                TransferModel.updateTask({
+                    id: taskId,
+                    status: 'failed',
+                    error_code: res.error_code || 'TASK_FAILED'
+                });
+                if (typeof TransferView !== 'undefined' && typeof TransferView.updateAllUI === 'function') {
+                    TransferView.updateAllUI();
                 }
             }
+        }
+        if (queuedFolders > 0) {
+            ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', String(queuedFolders)));
         }
     },
 

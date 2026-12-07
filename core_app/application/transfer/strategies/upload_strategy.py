@@ -19,6 +19,7 @@ from core_app.application.file_system.thumbnail.image_generator import ImageThum
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
 from core_app.application.transfer.metadata_extractor import extract_metadata
+from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +62,9 @@ class UploadStrategy(TransferStrategy):
 
                 progress_callback(task_id, file_name, 0, total_size, 'queued', 0, is_folder=False)
 
-                tasks_to_run.append(
+                task = asyncio.create_task(
                     self._upload_single_file(
-                        client, task_id, task_id, 
+                        client, task_id, task_id,
                         file_path, parent_id,
                         progress_callback,
                         known_total_size=total_size,
@@ -71,6 +72,8 @@ class UploadStrategy(TransferStrategy):
                         is_new_task=True
                     )
                 )
+                self.context.shared_state.active_tasks[task_id] = task
+                tasks_to_run.append(task)
                 
             await asyncio.gather(*tasks_to_run, return_exceptions=True)
             
@@ -586,122 +589,130 @@ class UploadStrategy(TransferStrategy):
         curr_task = asyncio.current_task()
         if curr_task is not None:
             curr_task._tdrive_main_task_id = main_task_id
+            # Register queued task before acquiring semaphore so pause/cancel can abort it while waiting
+            self.context.shared_state.active_tasks[sub_task_id] = curr_task
+        self.context._active_sub_tasks[main_task_id].add(sub_task_id)
         loop = asyncio.get_running_loop()
         active_sem = semaphore_override or self.context._semaphore
-        async with active_sem:
-            main_status = await loop.run_in_executor(None, self.context.controller.queue_repo.get_main_task_status, main_task_id)
-            if main_status in ['paused', 'cancelled', 'failed']:
-                return
+        try:
+            async with active_sem:
+                cancelled_ids = getattr(self.context, "_cancelled_task_ids", None)
+                if isinstance(cancelled_ids, set) and main_task_id in cancelled_ids:
+                    return
+                queue_repo = self.context.controller.queue_repo
+                main_status = await loop.run_in_executor(None, queue_repo.get_main_task_status, main_task_id)
+                if main_status in ('paused', 'cancelled', 'failed'):
+                    return
+                if main_status is None and isinstance(queue_repo, QueueRepository):
+                    return
 
-            last_uploaded = await self._restore_completed_sub_progress(
-                main_task_id, sub_task_id, file_path, is_new_task, resume_context
-            )
-            chunk_cb, ui_cb, make_hidden_progress = self._build_upload_callbacks(
-                main_task_id, sub_task_id, last_uploaded, progress_callback, pending_chunk_writes
-            )
-
-            try:
-                self.context.shared_state.active_tasks[sub_task_id] = asyncio.current_task()
-                self.context._active_sub_tasks[main_task_id].add(sub_task_id)
-                self._sync_sleep_inhibition()
-
-                if not await loop.run_in_executor(None, os.path.exists, file_path):
-                    raise FileNotFoundError(f"File not found: {file_path}")
-
-                await loop.run_in_executor(None, self.context.controller.queue_repo.update_sub_task_status, sub_task_id, "transferring")
-                if main_task_id == sub_task_id:
-                    self.context._trigger_folder_refresh([parent_id])
-
-                total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else await loop.run_in_executor(None, os.path.getsize, file_path)
-                original_file_hash = pre_calculated_hash
-                split_files_info = resume_context or []
-
-                if not original_file_hash:
-                    original_file_hash = await loop.run_in_executor(None, crypto_handler.hash_data, file_path)
-                    await self.context.controller.set_file_hash_async(sub_task_id, original_file_hash)
-
-                existing_file_id = await loop.run_in_executor(None, self.context.file_repo.find_file_by_hash, original_file_hash)
-                if existing_file_id:
-                    await self._try_dedup_upload(
-                        client, main_task_id, sub_task_id, parent_id, file_name,
-                        existing_file_id, original_file_hash, total_size, split_files_info,
-                        last_uploaded, is_new_task, progress_callback
-                    )
-                    return None
-
-                progress_callback(main_task_id, file_name, -1, -1, 'transferring', 0, is_folder=False)
-                thumb_bytes, preview_bytes, doc_preview_task = await self._generate_upload_previews(file_path)
-
-                preview_msg_id, preview_hash = None, None
-                if preview_bytes:
-                    preview_msg_id, preview_hash = await self._upload_preview_payload(
-                        client, sub_task_id, preview_bytes, make_hidden_progress(), "preview"
-                    )
-
-                from core_app.application.transfer.dispatcher import TransferDispatcher
-
-                skip_chunk_db_cb = is_new_task and main_task_id != sub_task_id and total_size <= fp.CHUNK_SIZE
-                split_files_info = await TransferDispatcher.dispatch_upload(
-                    self.context.shared_state, self.context.shared_state.group_id, file_path, original_file_hash,
-                    progress_callback=ui_cb,
-                    resume_context=split_files_info,
-                    chunk_callback=None if skip_chunk_db_cb else chunk_cb
+                last_uploaded = await self._restore_completed_sub_progress(
+                    main_task_id, sub_task_id, file_path, is_new_task, resume_context
                 )
-                if pending_chunk_writes:
-                    await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
-                    pending_chunk_writes.clear()
-
-                thumb_bytes, preview_msg_id, preview_hash = await self._finalize_doc_preview(
-                    client, sub_task_id, file_path, doc_preview_task, make_hidden_progress,
-                    thumb_bytes, preview_msg_id, preview_hash,
+                chunk_cb, ui_cb, make_hidden_progress = self._build_upload_callbacks(
+                    main_task_id, sub_task_id, last_uploaded, progress_callback, pending_chunk_writes
                 )
 
-                fid, ui_id = await loop.run_in_executor(
-                    None,
-                    self._insert_or_dedup_uploaded_file,
-                    parent_id, file_name, original_file_hash, total_size,
-                    preview_msg_id, preview_hash, bool(thumb_bytes),
-                )
-                await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
+                try:
+                    self._sync_sleep_inhibition()
 
-                if thumb_bytes:
-                    await loop.run_in_executor(None, self.context.controller.queue_repo.add_task_thumbnail, main_task_id, parent_id, fid, thumb_bytes)
+                    if not await loop.run_in_executor(None, os.path.exists, file_path):
+                        raise FileNotFoundError(f"File not found: {file_path}")
 
-                await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
-                file_details = await self._resolve_file_details(main_task_id, sub_task_id, known_file_details, is_new_task)
+                    await loop.run_in_executor(None, self.context.controller.queue_repo.update_sub_task_status, sub_task_id, "transferring")
+                    if main_task_id == sub_task_id:
+                        self.context._trigger_folder_refresh([parent_id])
 
-                await self.context.metadata_manager.process_file_transfer(
-                    client, self.context.shared_state.api_id,
-                    parent_id, fid, split_files_info, metadata=file_details
-                )
+                    total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else await loop.run_in_executor(None, os.path.getsize, file_path)
+                    original_file_hash = pre_calculated_hash
+                    split_files_info = resume_context or []
 
-                if main_task_id == sub_task_id:
-                    sync_mgr = getattr(self.context.db, 'sync_manager', None)
-                    is_batch_busy = (
-                        getattr(sync_mgr, '_busy_count', 0) > 0
-                        or bool(getattr(sync_mgr, '_busy', False))
-                    )
-                    if not is_batch_busy:
-                        await self.context.metadata_manager.sync_db_to_cloud(
-                            client, self.context.shared_state.group_id, self.context.shared_state.api_id
+                    if not original_file_hash:
+                        original_file_hash = await loop.run_in_executor(None, crypto_handler.hash_data, file_path)
+                        await self.context.controller.set_file_hash_async(sub_task_id, original_file_hash)
+
+                    existing_file_id = await loop.run_in_executor(None, self.context.file_repo.find_file_by_hash, original_file_hash)
+                    if existing_file_id:
+                        await self._try_dedup_upload(
+                            client, main_task_id, sub_task_id, parent_id, file_name,
+                            existing_file_id, original_file_hash, total_size, split_files_info,
+                            last_uploaded, is_new_task, progress_callback
                         )
-                    progress_callback(main_task_id, file_name, total_size, total_size, 'completed', 0)
-                    self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
+                        return None
 
-            except asyncio.CancelledError:
-                logger.info(f"Upload task cancelled: {file_name}")
-                raise
-            except Exception as e:
-                logger.error(f"File upload error '{file_name}': {e}", exc_info=True)
-                await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
-                progress_callback(main_task_id, file_name, 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
-            finally:
-                if sub_task_id in self.context.shared_state.active_tasks:
-                    del self.context.shared_state.active_tasks[sub_task_id]
-                self.context._active_sub_tasks[main_task_id].discard(sub_task_id)
-                if main_task_id == sub_task_id:
-                    self.context._active_sub_tasks.pop(main_task_id, None)
-                self._sync_sleep_inhibition()
+                    progress_callback(main_task_id, file_name, -1, -1, 'transferring', 0, is_folder=False)
+                    thumb_bytes, preview_bytes, doc_preview_task = await self._generate_upload_previews(file_path)
+
+                    preview_msg_id, preview_hash = None, None
+                    if preview_bytes:
+                        preview_msg_id, preview_hash = await self._upload_preview_payload(
+                            client, sub_task_id, preview_bytes, make_hidden_progress(), "preview"
+                        )
+
+                    from core_app.application.transfer.dispatcher import TransferDispatcher
+
+                    skip_chunk_db_cb = is_new_task and main_task_id != sub_task_id and total_size <= fp.CHUNK_SIZE
+                    split_files_info = await TransferDispatcher.dispatch_upload(
+                        self.context.shared_state, self.context.shared_state.group_id, file_path, original_file_hash,
+                        progress_callback=ui_cb,
+                        resume_context=split_files_info,
+                        chunk_callback=None if skip_chunk_db_cb else chunk_cb
+                    )
+                    if pending_chunk_writes:
+                        await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
+                        pending_chunk_writes.clear()
+
+                    thumb_bytes, preview_msg_id, preview_hash = await self._finalize_doc_preview(
+                        client, sub_task_id, file_path, doc_preview_task, make_hidden_progress,
+                        thumb_bytes, preview_msg_id, preview_hash,
+                    )
+
+                    fid, ui_id = await loop.run_in_executor(
+                        None,
+                        self._insert_or_dedup_uploaded_file,
+                        parent_id, file_name, original_file_hash, total_size,
+                        preview_msg_id, preview_hash, bool(thumb_bytes),
+                    )
+                    await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
+
+                    if thumb_bytes:
+                        await loop.run_in_executor(None, self.context.controller.queue_repo.add_task_thumbnail, main_task_id, parent_id, fid, thumb_bytes)
+
+                    await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
+                    file_details = await self._resolve_file_details(main_task_id, sub_task_id, known_file_details, is_new_task)
+
+                    await self.context.metadata_manager.process_file_transfer(
+                        client, self.context.shared_state.api_id,
+                        parent_id, fid, split_files_info, metadata=file_details
+                    )
+
+                    if main_task_id == sub_task_id:
+                        sync_mgr = getattr(self.context.db, 'sync_manager', None)
+                        is_batch_busy = (
+                            getattr(sync_mgr, '_busy_count', 0) > 0
+                            or bool(getattr(sync_mgr, '_busy', False))
+                        )
+                        if not is_batch_busy:
+                            await self.context.metadata_manager.sync_db_to_cloud(
+                                client, self.context.shared_state.group_id, self.context.shared_state.api_id
+                            )
+                        progress_callback(main_task_id, file_name, total_size, total_size, 'completed', 0)
+                        self.context.watcher.add_watch(main_task_id, parent_id, 'remote')
+
+                except asyncio.CancelledError:
+                    logger.info(f"Upload task cancelled: {file_name}")
+                    raise
+                except Exception as e:
+                    logger.error(f"File upload error '{file_name}': {e}", exc_info=True)
+                    await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
+                    progress_callback(main_task_id, file_name, 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+        finally:
+            if curr_task is not None and self.context.shared_state.active_tasks.get(sub_task_id) is curr_task:
+                del self.context.shared_state.active_tasks[sub_task_id]
+            self.context._active_sub_tasks[main_task_id].discard(sub_task_id)
+            if main_task_id == sub_task_id:
+                self.context._active_sub_tasks.pop(main_task_id, None)
+            self._sync_sleep_inhibition()
 
     async def _finalize_thumbnails(self, client, main_task_id: str):
         try:

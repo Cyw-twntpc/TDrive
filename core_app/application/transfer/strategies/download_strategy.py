@@ -3,11 +3,13 @@ import os
 import uuid
 import time
 import asyncio
+import inspect
 import logging
 from typing import List, Dict, Any, Callable
 
 from core_app.application.transfer.strategies.base_strategy import TransferStrategy
 from core_app.core import utils
+from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 from core_app.infrastructure.local_fs import file_processor as fp
 
 logger = logging.getLogger(__name__)
@@ -76,7 +78,7 @@ class DownloadStrategy(TransferStrategy):
 
             progress_callback(task_id, file_details['name'], 0, file_details['size'], 'queued', 0, is_folder=False)
 
-            tasks_to_run.append(
+            task = asyncio.create_task(
                 self._download_single_item(
                     client, task_id, task_id,
                     save_path, file_details,
@@ -84,6 +86,8 @@ class DownloadStrategy(TransferStrategy):
                     is_new_task=True
                 )
             )
+            self.context.shared_state.active_tasks[task_id] = task
+            tasks_to_run.append(task)
 
         await asyncio.gather(*tasks_to_run, return_exceptions=True)
 
@@ -282,70 +286,108 @@ class DownloadStrategy(TransferStrategy):
         curr_task = asyncio.current_task()
         if curr_task is not None:
             curr_task._tdrive_main_task_id = main_task_id
+            # Register queued task before acquiring semaphore so pause/cancel can abort it while waiting
+            self.context.shared_state.active_tasks[sub_task_id] = curr_task
+        self.context._active_sub_tasks[main_task_id].add(sub_task_id)
         loop = asyncio.get_running_loop()
         sem = semaphore_override or self.context._semaphore
-        async with sem:
-            main_status = await loop.run_in_executor(None, self.context.controller.queue_repo.get_main_task_status, main_task_id)
-            if main_status in ['paused', 'cancelled', 'failed']:
-                return
+        try:
+            async with sem:
+                cancelled_ids = getattr(self.context, "_cancelled_task_ids", None)
+                if isinstance(cancelled_ids, set) and main_task_id in cancelled_ids:
+                    return
+                queue_repo = self.context.controller.queue_repo
+                main_status = await loop.run_in_executor(None, queue_repo.get_main_task_status, main_task_id)
+                if main_status in ('paused', 'cancelled', 'failed'):
+                    return
+                if main_status is None and isinstance(queue_repo, QueueRepository):
+                    return
 
-            try:
-                self.context.shared_state.active_tasks[sub_task_id] = asyncio.current_task()
-                self.context._active_sub_tasks[main_task_id].add(sub_task_id)
-                self._sync_sleep_inhibition()
+                try:
+                    self._sync_sleep_inhibition()
 
-                # JIT Chunk Fetching
-                if not file_details.get('chunks') and file_details.get('file_id'):
-                    chunks = await self.context.metadata_manager.get_file_chunks(
-                        client, self.context.shared_state.api_id, file_details['file_id']
+                    # JIT Chunk Fetching
+                    if not file_details.get('chunks') and file_details.get('file_id'):
+                        chunks = await self.context.metadata_manager.get_file_chunks(
+                            client, self.context.shared_state.api_id, file_details['file_id']
+                        )
+                        file_details['chunks'] = [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
+
+                    if not file_details.get('chunks'):
+                        if int(file_details.get('size', 0) or 0) == 0:
+                            await loop.run_in_executor(None, self._create_empty_downloaded_file, save_path)
+                            await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
+                            if main_task_id == sub_task_id:
+                                progress_callback(main_task_id, file_details['name'], 0, 0, 'completed', 0)
+                                self.context.watcher.add_watch(main_task_id, save_path, 'local')
+                            return
+                        raise Exception("Unable to retrieve file chunks from cloud.")
+
+                    if resume_parts:
+                        expected_size = int(file_details.get('size', 0) or 0)
+                        part_path = f"{save_path}.tdrive.part"
+                        part_valid = await loop.run_in_executor(
+                            None,
+                            lambda: os.path.exists(part_path) and os.path.getsize(part_path) == expected_size,
+                        )
+                        already_promoted = (
+                            not part_valid
+                            and len(resume_parts) == len(file_details['chunks'])
+                            and await loop.run_in_executor(
+                                None,
+                                lambda: os.path.exists(save_path) and os.path.getsize(save_path) == expected_size,
+                            )
+                        )
+                        if not part_valid and not already_promoted:
+                            logger.warning(
+                                "Resume partial file missing or size mismatched for '%s'; resetting %d recorded parts.",
+                                part_path, len(resume_parts),
+                            )
+                            resume_parts = set()
+                            last_downloaded = 0
+                            clear_async = getattr(self.context.controller, 'clear_progress_parts_async', None)
+                            if inspect.iscoroutinefunction(clear_async):
+                                await clear_async(sub_task_id)
+                            else:
+                                clear_sync = getattr(self.context.controller, 'clear_progress_parts', None)
+                                if callable(clear_sync):
+                                    await loop.run_in_executor(None, clear_sync, sub_task_id)
+
+                    progress_callback(main_task_id, file_details['name'], -1, -1, 'transferring', 0)
+
+                    from core_app.application.transfer.dispatcher import TransferDispatcher
+
+                    await TransferDispatcher.dispatch_download(
+                        self.context.shared_state, file_details, save_path,
+                        progress_callback=ui_cb,
+                        completed_parts=resume_parts,
+                        chunk_callback=chunk_cb
                     )
-                    file_details['chunks'] = [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
+                    # Ensure all queued chunk progress DB writes finish before marking completion
+                    if pending_chunk_writes:
+                        await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
+                        pending_chunk_writes.clear()
 
-                if not file_details.get('chunks'):
-                    if int(file_details.get('size', 0) or 0) == 0:
-                        await loop.run_in_executor(None, self._create_empty_downloaded_file, save_path)
-                        await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
-                        if main_task_id == sub_task_id:
-                            progress_callback(main_task_id, file_details['name'], 0, 0, 'completed', 0)
-                            self.context.watcher.add_watch(main_task_id, save_path, 'local')
-                        return
-                    raise Exception("Unable to retrieve file chunks from cloud.")
+                    await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
 
-                progress_callback(main_task_id, file_details['name'], -1, -1, 'transferring', 0)
+                    if main_task_id == sub_task_id:
+                        progress_callback(main_task_id, file_details['name'], file_details['size'], file_details['size'], 'completed', 0)
+                        self.context.watcher.add_watch(main_task_id, save_path, 'local')
 
-                from core_app.application.transfer.dispatcher import TransferDispatcher
-                
-                await TransferDispatcher.dispatch_download(
-                    self.context.shared_state, file_details, save_path,
-                    progress_callback=ui_cb,
-                    completed_parts=resume_parts,
-                    chunk_callback=chunk_cb
-                )
-                # Ensure all queued chunk progress DB writes finish before marking completion
-                if pending_chunk_writes:
-                    await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
-                    pending_chunk_writes.clear()
-                
-                await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
-
-                if main_task_id == sub_task_id:
-                    progress_callback(main_task_id, file_details['name'], file_details['size'], file_details['size'], 'completed', 0)
-                    self.context.watcher.add_watch(main_task_id, save_path, 'local')
-
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.error(f"Download failed {save_path}: {e}")
-                await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
-                progress_callback(main_task_id, file_details.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
-            finally:
-                if sub_task_id in self.context.shared_state.active_tasks:
-                    del self.context.shared_state.active_tasks[sub_task_id]
-                self.context._active_sub_tasks[main_task_id].discard(sub_task_id)
-                # Clean up tracking set for standalone tasks
-                if main_task_id == sub_task_id:
-                    self.context._active_sub_tasks.pop(main_task_id, None)
-                self._sync_sleep_inhibition()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Download failed {save_path}: {e}")
+                    await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
+                    progress_callback(main_task_id, file_details.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+        finally:
+            if curr_task is not None and self.context.shared_state.active_tasks.get(sub_task_id) is curr_task:
+                del self.context.shared_state.active_tasks[sub_task_id]
+            self.context._active_sub_tasks[main_task_id].discard(sub_task_id)
+            # Clean up tracking set for standalone tasks
+            if main_task_id == sub_task_id:
+                self.context._active_sub_tasks.pop(main_task_id, None)
+            self._sync_sleep_inhibition()
 
     async def cleanup(self, task_info: Dict[str, Any]):
         paths_to_delete = []

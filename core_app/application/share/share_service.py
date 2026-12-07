@@ -57,6 +57,25 @@ class ShareService:
         self._sharer_profile_cache: Optional[Tuple[int, float, Dict[str, Optional[str]]]] = None
         self._active_op_count: int = 0
 
+    @staticmethod
+    def _sanitize_avatar_b64(raw: Any) -> Optional[str]:
+        """Validate base64-encoded sharer avatar bytes against known raster image headers."""
+        if not isinstance(raw, str):
+            return None
+        cleaned = "".join(raw.split())
+        if not cleaned or len(cleaned) > 256 * 1024:
+            return None
+        try:
+            decoded = base64.b64decode(cleaned, validate=True)
+        except Exception:
+            return None
+        is_jpeg = decoded.startswith(b"\xff\xd8\xff")
+        is_png = decoded.startswith(b"\x89PNG\r\n\x1a\n")
+        is_webp = len(decoded) >= 12 and decoded[:4] == b"RIFF" and decoded[8:12] == b"WEBP"
+        if not (is_jpeg or is_png or is_webp):
+            return None
+        return base64.b64encode(decoded).decode("ascii")
+
     def has_active_operations(self) -> bool:
         """Return True while any share create, preview, or import operation is running."""
         return self._active_op_count > 0
@@ -564,7 +583,7 @@ class ShareService:
                 shared_root_id,
                 unique_root_name,
                 folder_type=FOLDER_TYPE_SHARED_IMPORT,
-                icon_data=sharer_avatar_b64,
+                icon_data=self._sanitize_avatar_b64(sharer_avatar_b64),
             )
 
             def _insert_nodes(parent_id: int, nodes: List[Dict[str, Any]]) -> None:
@@ -713,7 +732,7 @@ class ShareService:
             root_items = package_dict.get("root_items") or []
             sharer = package_dict.get("sharer") or {}
             sharer_name = sharer.get("name") or "TDrive User"
-            sharer_avatar_b64 = sharer.get("avatar_b64")
+            sharer_avatar_b64 = self._sanitize_avatar_b64(sharer.get("avatar_b64"))
             created_at = package_dict.get("created_at")
 
             summary = summarize_package_tree(root_items, max_nodes=500)
@@ -842,7 +861,7 @@ class ShareService:
             root_items = package_dict.get("root_items") or []
             sharer = package_dict.get("sharer") or {}
             sharer_name = sharer.get("name") or "TDrive User"
-            sharer_avatar_b64 = sharer.get("avatar_b64")
+            sharer_avatar_b64 = self._sanitize_avatar_b64(sharer.get("avatar_b64"))
             total_unique = len(files_map)
 
             self.main_db.sync_manager.set_busy(True)

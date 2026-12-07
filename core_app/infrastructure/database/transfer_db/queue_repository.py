@@ -171,6 +171,12 @@ class QueueRepository:
                     (sub_task_id,),
                 )
 
+    def clear_progress_parts(self, sub_task_id: str) -> None:
+        """Delete persisted chunk progress rows for sub_task_id when partial data must be reset."""
+        with self.db.locked_connection() as conn:
+            with conn:
+                conn.execute('DELETE FROM task_progress WHERE sub_task_id = ?', (sub_task_id,))
+
     def delete_task(self, task_id: str):
         with self.db.locked_connection() as conn:
             with conn:
@@ -325,7 +331,10 @@ class QueueRepository:
         with self.db.locked_connection() as conn:
             try:
                 with conn:
-                    conn.execute("UPDATE sub_tasks SET status = 'paused' WHERE main_task_id = ? AND status = 'transferring'", (main_task_id,))
+                    conn.execute(
+                        "UPDATE sub_tasks SET status = 'paused' WHERE main_task_id = ? AND status IN ('transferring', 'queued', 'pending')",
+                        (main_task_id,),
+                    )
             except Exception as e:
                 logger.error(f'Error pausing sub-tasks for {main_task_id}: {e}')
 

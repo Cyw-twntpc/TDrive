@@ -52,14 +52,22 @@ const UIManager = {
         return folder.name || '';
     },
 
+    sanitizeBase64Image(val) {
+        if (typeof val !== 'string') return '';
+        const cleaned = val.trim();
+        if (!cleaned || cleaned.length > 350000) return '';
+        return /^[A-Za-z0-9+/]+=*$/.test(cleaned) ? cleaned : '';
+    },
+
     getFolderIconTileHtml(folder, variant = 'list') {
         const iconSizeClass = variant === 'grid' ? 'grid-thumb-icon' : 'list-thumb-icon';
         if (UIManager.isSharedRoot(folder)) {
             return `<div class="icon-tile tile-shared-root"><i class="fas fa-inbox ${iconSizeClass}"></i></div>`;
         }
         if (UIManager.isSharedImport(folder)) {
-            if (folder && folder.icon_data) {
-                return `<div class="icon-tile tile-shared-import shared-avatar-tile"><img class="shared-avatar-img" src="data:image/jpeg;base64,${folder.icon_data}" alt="Sharer" draggable="false" /><span class="shared-avatar-badge"><i class="fas fa-share-alt"></i></span></div>`;
+            const safeAvatar = UIManager.sanitizeBase64Image(folder && folder.icon_data);
+            if (safeAvatar) {
+                return `<div class="icon-tile tile-shared-import shared-avatar-tile"><img class="shared-avatar-img" src="data:image/jpeg;base64,${safeAvatar}" alt="Sharer" draggable="false" /><span class="shared-avatar-badge"><i class="fas fa-share-alt"></i></span></div>`;
             }
             return `<div class="icon-tile tile-shared-import"><i class="fas fa-user-circle ${iconSizeClass}"></i></div>`;
         }

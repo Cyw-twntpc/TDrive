@@ -235,12 +235,26 @@ class FileRepository(BaseRepository):
             sql_params = [base_folder_id, fts_query]
         else:
             cte_prefix = """
-            WITH matched AS (
+            WITH RECURSIVE
+            trashed_folders(id) AS (
+                SELECT id FROM folders WHERE parent_id IS NULL AND name = 'Recycle Bin'
+                UNION ALL
+                SELECT f.id FROM folders f JOIN trashed_folders tf ON f.parent_id = tf.id
+            ),
+            matched AS (
                 SELECT item_type, item_id FROM search_index WHERE search_index MATCH ?
             )
             """
-            ancestry_filter_folder = ""
-            ancestry_filter_file = ""
+            ancestry_filter_folder = (
+                "AND f.parent_id IS NOT NULL "
+                "AND f.id NOT IN (SELECT id FROM trashed_folders) "
+                "AND f.parent_id NOT IN (SELECT id FROM trashed_folders) "
+                "AND NOT EXISTS (SELECT 1 FROM trash_metadata tm WHERE tm.item_type = 'folder' AND tm.item_id = f.id)"
+            )
+            ancestry_filter_file = (
+                "AND m.folder_id NOT IN (SELECT id FROM trashed_folders) "
+                "AND NOT EXISTS (SELECT 1 FROM trash_metadata tm WHERE tm.item_type = 'file' AND tm.item_id = m.id)"
+            )
             sql_params = [fts_query]
 
         full_sql = f"""

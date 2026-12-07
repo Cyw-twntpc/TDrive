@@ -198,6 +198,11 @@ class TrashRepository(BaseRepository):
                     info = cursor.fetchone()
 
                 if not info: raise errors.PathNotFoundError(f"Item {item_id} not found.")
+
+                if item_type == 'folder' and (item_id == recycle_bin_id or info['parent_id'] is None):
+                    raise errors.InvalidOperationError(
+                        get_localized_text("errors.CANNOT_DELETE_SYSTEM_FOLDER", "Cannot delete system root folder.")
+                    )
                 
                 current_parent_id = info['parent_id']
                 if current_parent_id == recycle_bin_id:
@@ -230,6 +235,28 @@ class TrashRepository(BaseRepository):
                 self._update_folder_size_recursively(cursor, info['parent_id'], -info['total_size'])
                 self._update_folder_size_recursively(cursor, recycle_bin_id, info['total_size'])
 
+    @staticmethod
+    def _is_folder_active(cursor, folder_id: int, recycle_bin_id: int) -> bool:
+        """Return True iff folder_id exists and neither it nor any ancestor is trashed or Recycle Bin."""
+        visited = set()
+        curr_id = folder_id
+        while curr_id is not None:
+            if curr_id in visited or curr_id == recycle_bin_id:
+                return False
+            visited.add(curr_id)
+            cursor.execute(
+                "SELECT 1 FROM trash_metadata WHERE item_id = ? AND item_type = 'folder' LIMIT 1",
+                (curr_id,),
+            )
+            if cursor.fetchone() is not None:
+                return False
+            cursor.execute("SELECT parent_id FROM folders WHERE id = ?", (curr_id,))
+            row = cursor.fetchone()
+            if row is None:
+                return False
+            curr_id = row['parent_id']
+        return True
+
     def restore_item(self, item_id: int, item_type: str):
         with self.db.batch_write():
             conn = self._get_conn()
@@ -239,11 +266,11 @@ class TrashRepository(BaseRepository):
                 meta = cursor.fetchone()
                 if not meta: raise errors.PathNotFoundError("Metadata not found")
                 
+                recycle_bin_id = self._get_recycle_bin_id(cursor)
                 original_parent_id = meta['original_parent_id']
                 target_name = meta['original_name']
                 
-                cursor.execute("SELECT id FROM folders WHERE id = ?", (original_parent_id,))
-                if not cursor.fetchone():
+                if not self._is_folder_active(cursor, original_parent_id, recycle_bin_id):
                     cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'")
                     original_parent_id = cursor.fetchone()['id']
                 

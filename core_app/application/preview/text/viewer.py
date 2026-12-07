@@ -240,39 +240,76 @@ class TextPreviewer:
             enc_lower = enc.lower()
             if 'utf-16le' in enc_lower:
                 nl_bytes = b'\x0a\x00'
+                unit_size = 2
             elif 'utf-16be' in enc_lower:
                 nl_bytes = b'\x00\x0a'
+                unit_size = 2
             elif 'utf-32le' in enc_lower:
                 nl_bytes = b'\x0a\x00\x00\x00'
+                unit_size = 4
+            elif 'utf-32be' in enc_lower:
+                nl_bytes = b'\x00\x00\x00\x0a'
+                unit_size = 4
             else:
                 nl_bytes = b'\n'
+                unit_size = 1
+
+            is_utf8_like = unit_size == 1 and ('utf-8' in enc_lower or 'utf8' in enc_lower)
 
             offsets = [0]
             pos = 0
             lines = 0
             LINES_PER_PAGE = 100
-            
             MAX_PAGE_BYTES = 512 * 1024
-            
+
+            def _find_aligned_newline(start: int) -> int:
+                search_pos = start
+                while True:
+                    found = data.find(nl_bytes, search_pos)
+                    if found == -1:
+                        return -1
+                    if unit_size == 1 or (found % unit_size) == 0:
+                        return found
+                    search_pos = found + 1
+
+            def _aligned_split_pos(start: int, raw_end: int) -> int:
+                split_pos = raw_end
+                if unit_size > 1:
+                    split_pos -= (split_pos % unit_size)
+                elif is_utf8_like and split_pos < len(data):
+                    # Back off UTF-8 continuation bytes (10xxxxxx) so multibyte sequences stay intact
+                    for _ in range(3):
+                        if split_pos <= start or (data[split_pos] & 0xC0) != 0x80:
+                            break
+                        split_pos -= 1
+                if split_pos <= start:
+                    return raw_end
+                return split_pos
+
             while True:
-                next_pos = data.find(nl_bytes, pos)
-                if next_pos == -1:
+                found = _find_aligned_newline(pos)
+                if found == -1:
                     next_pos = len(data)
                 else:
-                    next_pos += len(nl_bytes)
-                
+                    next_pos = found + len(nl_bytes)
+
                 while next_pos - offsets[-1] > MAX_PAGE_BYTES:
-                    offsets.append(offsets[-1] + MAX_PAGE_BYTES)
-                    
+                    split_pos = _aligned_split_pos(offsets[-1], offsets[-1] + MAX_PAGE_BYTES)
+                    offsets.append(split_pos)
+
                 if next_pos == len(data):
                     break
-                    
+
                 lines += 1
                 if lines % LINES_PER_PAGE == 0 and offsets[-1] != next_pos:
                     offsets.append(next_pos)
-                
+
                 pos = next_pos
-                
+
+            # Ensure final offset reaches EOF so the trailing page is never truncated
+            if len(data) > 0 and offsets[-1] != len(data):
+                offsets.append(len(data))
+
             return enc, offsets
 
         enc, offsets = await asyncio.to_thread(_compute)

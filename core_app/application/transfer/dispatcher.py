@@ -444,15 +444,38 @@ class TransferDispatcher:
         if completed_parts is None:
             completed_parts = set()
 
+        completed_parts = set(completed_parts) if completed_parts else set()
+
         chunks = file_details['chunks']
         total_size = int(file_details['size'])
         key = cr.generate_key(file_details['hash'][:32], file_details['hash'][-32:])
         part_path = f"{save_path}{PART_SUFFIX}"
 
         loop = asyncio.get_running_loop()
+        part_exists = await loop.run_in_executor(None, os.path.exists, part_path)
+        part_size_matches = bool(
+            part_exists and await loop.run_in_executor(None, os.path.getsize, part_path) == total_size
+        )
+
+        if completed_parts and not part_size_matches:
+            save_already_ready = bool(
+                len(completed_parts) == len(chunks)
+                and not part_exists
+                and await loop.run_in_executor(None, os.path.exists, save_path)
+                and await loop.run_in_executor(None, os.path.getsize, save_path) == total_size
+            )
+            if save_already_ready:
+                logger.info("Final download file already present with expected size; skipping download loop.")
+                return
+            logger.warning(
+                "Partial file '%s' missing or size-mismatched for resume; clearing %d completed parts.",
+                part_path, len(completed_parts),
+            )
+            completed_parts = set()
+
         if len(completed_parts) == len(chunks):
             logger.info("All parts marked as completed. Skipping download loop.")
-            if await loop.run_in_executor(None, os.path.exists, part_path):
+            if part_exists:
                 await loop.run_in_executor(None, os.replace, part_path, save_path)
             return
 
@@ -562,6 +585,19 @@ class TransferDispatcher:
                     active_chunk_progress.pop(part_num, None)
                     queue.task_done()
 
+        def _close_download_handle_safely() -> None:
+            if write_lock is not None:
+                with write_lock:
+                    try:
+                        download_handle.flush()
+                    finally:
+                        download_handle.close()
+            else:
+                try:
+                    download_handle.flush()
+                finally:
+                    download_handle.close()
+
         worker_tasks = [asyncio.create_task(worker()) for _ in range(max_workers)]
         try:
             await asyncio.gather(*worker_tasks)
@@ -569,18 +605,22 @@ class TransferDispatcher:
             logger.info("Download dispatch cancelled.")
             for w in worker_tasks:
                 w.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
             raise
         except Exception as e:
             logger.error("Download dispatch failed: %s", e)
             for w in worker_tasks:
                 w.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
             raise
         finally:
+            pending_workers = [w for w in worker_tasks if not w.done()]
+            if pending_workers:
+                for w in pending_workers:
+                    w.cancel()
+                await asyncio.gather(*pending_workers, return_exceptions=True)
             if download_handle is not None:
-                try:
-                    await loop.run_in_executor(None, download_handle.flush)
-                finally:
-                    await loop.run_in_executor(None, download_handle.close)
+                await loop.run_in_executor(None, _close_download_handle_safely)
 
         # Atomically promote .tdrive.part to final path only after all chunks succeed and verify
         if await loop.run_in_executor(None, os.path.exists, part_path):

@@ -332,8 +332,9 @@ const ShareView = {
         } else if (stage === 'success') {
             const sharerCard = document.getElementById('share-import-sharer-card');
             if (sharerCard) {
-                const avatarHtml = payload.sharer_avatar
-                    ? `<img class="share-sharer-avatar" src="data:image/jpeg;base64,${payload.sharer_avatar}" alt="">`
+                const safeAvatar = UIManager.sanitizeBase64Image(payload.sharer_avatar);
+                const avatarHtml = safeAvatar
+                    ? `<img class="share-sharer-avatar" src="data:image/jpeg;base64,${safeAvatar}" alt="">`
                     : `<div class="share-sharer-avatar"><i class="fas fa-user"></i></div>`;
                 sharerCard.innerHTML = `
                     ${avatarHtml}
@@ -369,8 +370,9 @@ const ShareView = {
         const sharerName = payload.sharer_name || 'TDrive User';
         const title = payload.title || 'Share';
         if (heroEl) {
-            const avatarHtml = payload.sharer_avatar
-                ? `<img class="share-sharer-avatar" src="data:image/jpeg;base64,${payload.sharer_avatar}" alt="">`
+            const safeAvatar = UIManager.sanitizeBase64Image(payload.sharer_avatar);
+            const avatarHtml = safeAvatar
+                ? `<img class="share-sharer-avatar" src="data:image/jpeg;base64,${safeAvatar}" alt="">`
                 : `<div class="share-sharer-avatar"><i class="fas fa-user"></i></div>`;
             const selfBadge = payload.is_self_share
                 ? `<span class="share-preview-self-badge">${UIManager.escapeHtml(window.t('share.preview_self_badge'))}</span>`

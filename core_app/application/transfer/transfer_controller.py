@@ -227,6 +227,10 @@ class TransferController:
     def set_preview_msg_id(self, sub_task_id: str, msg_id: int):
         self.queue_repo.set_preview_msg_id(sub_task_id, msg_id)
 
+    def clear_progress_parts(self, sub_task_id: str) -> None:
+        """Clear persisted chunk progress rows for sub_task_id."""
+        self.queue_repo.clear_progress_parts(sub_task_id)
+
     def reset_zombie_tasks(self):
         self.queue_repo.reset_zombie_tasks()
         logger.debug("Reset zombie tasks in SQL database to 'paused' state.")
@@ -314,3 +318,8 @@ class TransferController:
     async def set_preview_msg_id_async(self, *args, **kwargs):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: self.set_preview_msg_id(*args, **kwargs))
+
+    async def clear_progress_parts_async(self, sub_task_id: str) -> None:
+        """Asynchronously clear persisted chunk progress rows for sub_task_id."""
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self.clear_progress_parts, sub_task_id)

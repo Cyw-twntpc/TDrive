@@ -64,17 +64,24 @@ class TransactionLogger:
 
     @contextlib.contextmanager
     def batch(self):
-        """Buffer WAL appends in memory and flush once with a single fsync on exit."""
+        """Buffer WAL appends in memory and flush once with a single fsync on clean exit."""
         with self._lock:
+            mark = len(self._batch_buffer)
             self._batch_depth += 1
+        failed = False
         try:
             yield
+        except BaseException:
+            failed = True
+            with self._lock:
+                del self._batch_buffer[mark:]
+            raise
         finally:
             should_flush = False
             with self._lock:
                 if self._batch_depth > 0:
                     self._batch_depth -= 1
-                if self._batch_depth == 0 and self._batch_buffer:
+                if not failed and self._batch_depth == 0 and self._batch_buffer:
                     should_flush = True
             if should_flush:
                 self.flush_batch()

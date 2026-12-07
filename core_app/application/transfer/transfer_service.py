@@ -124,6 +124,7 @@ class TransferService:
         )
         # Tracking active sub-tasks for cancellation
         self._active_sub_tasks: Dict[str, set] = defaultdict(set)
+        self._cancelled_task_ids: set[str] = set()
         
         self._refresh_callback: Optional[Callable] = None
         self._last_refresh_time = 0
@@ -141,7 +142,9 @@ class TransferService:
     def shutdown(self):
         """Stops the watcher and cancels all active tasks during shutdown."""
         logger.info("Shutting down TransferService...")
-        self.sleep_inhibitor.release()
+        sleep_inhibitor = getattr(self, "sleep_inhibitor", None)
+        if sleep_inhibitor is not None:
+            sleep_inhibitor.release()
         self.watcher.stop()
         
         if self._refresh_timer_task:
@@ -195,11 +198,16 @@ class TransferService:
 
     def sync_sleep_inhibition(self) -> bool:
         """Synchronize OS sleep inhibition with whether any transfer tasks are currently running."""
-        return self.sleep_inhibitor.update(self.has_active_transfers())
+        sleep_inhibitor = getattr(self, "sleep_inhibitor", None)
+        if sleep_inhibitor is None:
+            return False
+        return sleep_inhibitor.update(self.has_active_transfers())
 
     def set_prevent_sleep(self, enabled: bool) -> None:
         """Toggle prevent-sleep-during-transfer behavior and sync OS power state immediately."""
-        self.sleep_inhibitor.set_enabled(bool(enabled), is_active=self.has_active_transfers())
+        sleep_inhibitor = getattr(self, "sleep_inhibitor", None)
+        if sleep_inhibitor is not None:
+            sleep_inhibitor.set_enabled(bool(enabled), is_active=self.has_active_transfers())
 
     def has_active_transfers(self) -> bool:
         """Returns True if any upload or download transfer task is currently active."""
@@ -287,17 +295,31 @@ class TransferService:
     # --- Public API (Delegates to Strategies) ---
 
     async def upload_files(self, parent_id: int, upload_items: List[Dict[str, Any]], progress_callback: Callable):
+        cancelled = getattr(self, "_cancelled_task_ids", None)
+        if isinstance(cancelled, set):
+            for item in upload_items:
+                cancelled.discard(item.get('task_id'))
         return await self.uploader.start('files', parent_id, upload_items, progress_callback)
 
     async def upload_folder_recursive(self, parent_id: int, local_folder_path: str, main_task_id: str, progress_callback: Callable):
+        cancelled = getattr(self, "_cancelled_task_ids", None)
+        if isinstance(cancelled, set):
+            cancelled.discard(main_task_id)
         return await self.uploader.start('folder', parent_id, local_folder_path, main_task_id, progress_callback)
 
     async def download_items(self, items: List[Dict], destination_dir: str, progress_callback: Callable):
+        cancelled = getattr(self, "_cancelled_task_ids", None)
+        if isinstance(cancelled, set):
+            for item in items:
+                cancelled.discard(item.get('task_id'))
         return await self.downloader.start('items', items, destination_dir, progress_callback)
 
     # --- Task Control & Cleanup ---
 
     def cancel_transfer(self, task_id: str) -> Dict[str, Any]:
+        if not hasattr(self, "_cancelled_task_ids") or self._cancelled_task_ids is None:
+            self._cancelled_task_ids = set()
+        self._cancelled_task_ids.add(task_id)
         self.pause_transfer(task_id)
         self.watcher.remove_watch(task_id)
         
@@ -334,22 +356,44 @@ class TransferService:
             logger.error(f"Error during cleanup for task {task_info.get('task_id')}: {e}", exc_info=True)
 
     def pause_transfer(self, task_id: str):
+        try:
+            self.controller.mark_paused(task_id)
+        except Exception as e:
+            logger.debug(f"Failed to mark task {task_id} paused in DB: {e}")
+
+        loop = getattr(self.shared_state, "loop", None)
+        loop_running = bool(loop and loop.is_running())
+
         task = self.shared_state.active_tasks.get(task_id)
         if task and not task.done():
-            self.shared_state.loop.call_soon_threadsafe(task.cancel)
-        
+            if loop_running:
+                loop.call_soon_threadsafe(task.cancel)
+            else:
+                task.cancel()
+
         sub_tasks = self._active_sub_tasks.get(task_id, set()).copy()
         for sub_id in sub_tasks:
             sub_task = self.shared_state.active_tasks.get(sub_id)
             if sub_task and not sub_task.done():
-                 self.shared_state.loop.call_soon_threadsafe(sub_task.cancel)
-        
+                if loop_running:
+                    loop.call_soon_threadsafe(sub_task.cancel)
+                else:
+                    sub_task.cancel()
+
         if task_id in self._active_sub_tasks:
             self._active_sub_tasks[task_id].clear()
         self.sync_sleep_inhibition()
-        # Background task for pausing sub-tasks, protected against GC
-        self.shared_state.create_background_task(self.controller.pause_all_sub_tasks(task_id))
-        
+        # Background task for pausing sub-tasks, protected against GC and unstarted coroutine warnings
+        coro = self.controller.pause_all_sub_tasks(task_id)
+        if loop_running:
+            self.shared_state.create_background_task(coro)
+        else:
+            try:
+                coro.close()
+            except Exception as e:
+                logger.debug(f"Failed to close unscheduled pause_all_sub_tasks coroutine: {e}")
+            self.controller.queue_repo.pause_active_sub_tasks(task_id)
+
         logger.debug(f"Task {task_id} marked as paused (Sub-tasks cancelled: {len(sub_tasks)}).")
 
     # --- Resume Logic (Complex, kept here for now as it orchestrates both) ---
@@ -428,6 +472,9 @@ class TransferService:
 
     async def resume_transfer(self, task_id: str, progress_callback: Callable):
         """Resume a paused or interrupted single-file or folder transfer task."""
+        cancelled = getattr(self, "_cancelled_task_ids", None)
+        if isinstance(cancelled, set):
+            cancelled.discard(task_id)
         self.shared_state.active_tasks[task_id] = asyncio.current_task()
         self.sync_sleep_inhibition()
         try:
