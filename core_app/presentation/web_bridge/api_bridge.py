@@ -70,34 +70,126 @@ class Bridge(QObject):
     language_changed = Signal(str)
     tray_action_requested = Signal(str)
 
-    def __init__(self, tdrive_service: TDriveService, loop: asyncio.AbstractEventLoop, parent=None):
+    def __init__(
+        self,
+        tdrive_service: TDriveService,
+        loop: asyncio.AbstractEventLoop,
+        parent=None,
+        attach_runtime_callbacks: bool = True,
+    ):
         super().__init__(parent)
         self._service = tdrive_service
         self._loop = loop
         self._is_busy = False # A simple mutex to prevent re-entrant critical async operations.
         self._pending_share_link: Optional[str] = None
-        
-        # Connect Watcher Signal
-        self._service._transfer_service.set_file_status_callback(self.file_status_changed.emit)
-        # Connect Folder Refresh Signal
-        self._service._transfer_service.set_refresh_callback(self.folder_content_refresh_required.emit)
-        if getattr(self._service, "_share_service", None) is not None:
-            self._service._share_service.set_refresh_callback(self.folder_content_refresh_required.emit)
-        # Connect Audio Player State Signal
-        if getattr(self._service, "audio_player", None) is not None:
-            self._service.audio_player.set_state_callback(
-                lambda state: self.audio_state_changed.emit(json.dumps(state))
-            )
-        
+        self._detached = False
+        self._attached_runtime_callbacks = bool(attach_runtime_callbacks)
+
+        if self._attached_runtime_callbacks:
+            # Connect Watcher Signal
+            self._service._transfer_service.set_file_status_callback(self._emit_file_status)
+            # Connect Folder Refresh Signal
+            self._service._transfer_service.set_refresh_callback(self._emit_folder_refresh)
+            if getattr(self._service, "_share_service", None) is not None:
+                self._service._share_service.set_refresh_callback(self._emit_folder_refresh)
+            # Connect Audio Player State Signal
+            if getattr(self._service, "audio_player", None) is not None:
+                self._service.audio_player.set_state_callback(self._emit_audio_state)
+
         from core_app.core.settings_manager import SettingsManager
         self._settings_manager = SettingsManager()
-        
+
         self._active_sync_tasks = set()
         self._active_share_tasks: dict[str, asyncio.Task] = {}
-        logger.debug("Bridge initialized.")
+        self._active_bg_tasks: dict[str, asyncio.Task] = {}
+        logger.debug("Bridge initialized (attach_runtime_callbacks=%s).", self._attached_runtime_callbacks)
+
+    def _emit_file_status(self, changes) -> None:
+        if self._detached:
+            return
+        try:
+            self.file_status_changed.emit(changes)
+        except RuntimeError:
+            pass
+
+    def _emit_folder_refresh(self, folder_ids) -> None:
+        if self._detached:
+            return
+        try:
+            self.folder_content_refresh_required.emit(folder_ids)
+        except RuntimeError:
+            pass
+
+    def _emit_audio_state(self, state: dict) -> None:
+        if self._detached:
+            return
+        try:
+            self.audio_state_changed.emit(json.dumps(state))
+        except RuntimeError:
+            pass
+
+    def _cancel_task_handle(self, task_obj) -> None:
+        if task_obj is None or not hasattr(task_obj, "done") or task_obj.done():
+            return
+        try:
+            if self._loop and self._loop.is_running():
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is self._loop:
+                    task_obj.cancel()
+                else:
+                    self._loop.call_soon_threadsafe(task_obj.cancel)
+            else:
+                task_obj.cancel()
+        except Exception as exc:
+            logger.debug("Failed cancelling bridge task handle: %s", exc)
+
+    def detach(self) -> None:
+        """Detach UI callbacks and cancel active bridge RPC tasks before window teardown."""
+        if self._detached:
+            return
+        self._detached = True
+
+        for task in list(self._active_sync_tasks):
+            self._cancel_task_handle(task)
+        self._active_sync_tasks.clear()
+
+        for task in list(self._active_share_tasks.values()):
+            self._cancel_task_handle(task)
+        self._active_share_tasks.clear()
+
+        for task in list(self._active_bg_tasks.values()):
+            self._cancel_task_handle(task)
+        self._active_bg_tasks.clear()
+
+        if self._attached_runtime_callbacks and self._service is not None:
+            ss = getattr(self._service, "_shared_state", None)
+            if ss is not None and getattr(ss, "connection_emitter", None) == self.connection_status_changed.emit:
+                ss.connection_emitter = None
+
+            ts = getattr(self._service, "_transfer_service", None)
+            if ts is not None:
+                if getattr(ts, "_refresh_callback", None) == self._emit_folder_refresh and hasattr(ts, "set_refresh_callback"):
+                    ts.set_refresh_callback(None)
+                watcher = getattr(ts, "watcher", None)
+                if watcher is not None and getattr(watcher, "_callback", None) == self._emit_file_status:
+                    watcher._callback = None
+
+            sh = getattr(self._service, "_share_service", None)
+            if sh is not None and getattr(sh, "_refresh_callback", None) == self._emit_folder_refresh and hasattr(sh, "set_refresh_callback"):
+                sh.set_refresh_callback(None)
+
+            ap = getattr(self._service, "audio_player", None)
+            if ap is not None and getattr(ap, "_state_callback", None) == self._emit_audio_state and hasattr(ap, "set_state_callback"):
+                ap.set_state_callback(None)
 
     def _fire_and_forget(self, coro):
         """Schedule a background coroutine and close it if task creation fails."""
+        if self._detached:
+            _close_unstarted_coro(coro)
+            return None
         try:
             return self._service._shared_state.create_background_task(coro)
         except BaseException:
@@ -106,28 +198,34 @@ class Bridge(QObject):
 
     def _run_background_task(self, coro, result_signal, request_id):
         """Executes a coroutine in background and emits result via signal."""
+        if self._detached:
+            _close_unstarted_coro(coro)
+            return None
+
+        def _safe_emit(payload):
+            if self._detached or not result_signal:
+                return
+            try:
+                result_signal.emit(payload)
+            except RuntimeError:
+                pass
+
         async def task_wrapper():
             try:
                 result = await coro
-                if result_signal:
-                    payload = {'data': result, 'request_id': request_id}
-                    result_signal.emit(payload)
+                _safe_emit({'data': result, 'request_id': request_id})
             except asyncio.CancelledError:
                 logger.info("Background task was cancelled (request_id: %s).", request_id)
-                if result_signal:
-                    payload = {
-                        'data': {"success": False, "error_code": ErrorCode.CANCELLED},
-                        'request_id': request_id
-                    }
-                    result_signal.emit(payload)
+                _safe_emit({
+                    'data': {"success": False, "error_code": ErrorCode.CANCELLED},
+                    'request_id': request_id
+                })
             except Exception as e:
-                logger.error(f"Background task failed (request_id: {request_id}): {e}", exc_info=True)
-                if result_signal:
-                    error_payload = {
-                        'data': {"success": False, "error_code": ErrorCode.TASK_FAILED},
-                        'request_id': request_id
-                    }
-                    result_signal.emit(error_payload)
+                logger.error(f"Background task failed (request_id: %s): {e}", exc_info=True)
+                _safe_emit({
+                    'data': {"success": False, "error_code": ErrorCode.TASK_FAILED},
+                    'request_id': request_id
+                })
         
         wrapper_coro = task_wrapper()
         try:
@@ -138,11 +236,17 @@ class Bridge(QObject):
             raise
         if task is not None:
             task._inner_coro = coro
+            if request_id:
+                self._active_bg_tasks[request_id] = task
+                task.add_done_callback(lambda _t, rid=request_id: self._active_bg_tasks.pop(rid, None))
             task.add_done_callback(lambda _t: _close_unstarted_coro(coro))
         return task
 
     def _wait_for_async(self, coro):
         """Synchronously waits for an async coroutine using a local event loop."""
+        if self._detached:
+            _close_unstarted_coro(coro)
+            return {"success": False, "error_code": ErrorCode.CANCELLED}
         if self._is_busy:
             _close_unstarted_coro(coro)
             logger.warning("BUSY: Rejected overlapping critical operation.")
@@ -300,6 +404,7 @@ class Bridge(QObject):
 
     @Slot()
     def notify_logout_complete(self):
+        self._pending_share_link = None
         self.logout_completed.emit()
 
     @Slot(result=dict)
@@ -350,7 +455,7 @@ class Bridge(QObject):
         async def task_wrapper():
             try:
                 payload = await self._service.play_video(file_id)
-                if payload.get("success") and "stream_url" in payload:
+                if payload.get("success") and not payload.get("stale") and "stream_url" in payload:
                     file_name = payload.get("file_name", "Unknown Video")
                     self.play_video_requested.emit(payload["stream_url"], file_name)
                 
@@ -799,10 +904,16 @@ class Bridge(QObject):
         """Cancel an active share create, preview, or import operation by request_id."""
         task = self._active_share_tasks.get(request_id)
         if task is not None and not task.done():
-            if self._loop and self._loop.is_running():
-                self._loop.call_soon_threadsafe(task.cancel)
-            else:
-                task.cancel()
+            self._cancel_task_handle(task)
+            return True
+        return False
+
+    @Slot(str, result=bool)
+    def cancel_request(self, request_id: str) -> bool:
+        """Cancel any active background bridge request by request_id (e.g. on JS timeout)."""
+        task = self._active_bg_tasks.get(request_id) or self._active_share_tasks.get(request_id)
+        if task is not None and not task.done():
+            self._cancel_task_handle(task)
             return True
         return False
 

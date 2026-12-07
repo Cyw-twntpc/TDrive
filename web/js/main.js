@@ -736,6 +736,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (typeof AudioPlayerHandler !== 'undefined') AudioPlayerHandler.reset();
                 if (typeof ShareController !== 'undefined') ShareController.reset();
                 if (typeof OnboardingTour !== 'undefined') OnboardingTour.reset();
+                if (typeof TransferManager !== 'undefined' && typeof TransferManager.reset === 'function') {
+                    TransferManager.reset();
+                }
+                if (typeof ApiService !== 'undefined' && typeof ApiService.resetPendingOperations === 'function') {
+                    ApiService.resetPendingOperations();
+                }
             });
         }
         UIManager.setupPopovers();

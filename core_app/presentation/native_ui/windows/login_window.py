@@ -53,14 +53,19 @@ class LoginWindow(QMainWindow):
         self.setGeometry(x, y, window_width, window_height)
         self.setFixedSize(window_width, window_height)
 
-        self.bridge = Bridge(self.tdrive_service, self._loop)
+        self.bridge = Bridge(
+            self.tdrive_service,
+            self._loop,
+            parent=self,
+            attach_runtime_callbacks=False,
+        )
         self.bridge.login_and_initialization_complete.connect(self.on_login_complete)
         self.bridge.window_action.connect(self.handle_window_action)
         self.bridge.drag_window.connect(self.handle_drag_window)
         self.bridge.drag_start.connect(self.handle_drag_start)
         self.bridge.drag_end.connect(self.handle_drag_end)
 
-        self.channel = QWebChannel()
+        self.channel = QWebChannel(self)
         self.channel.registerObject("tdrive_bridge", self.bridge)
 
         self.web_view = QWebEngineView()
@@ -124,8 +129,25 @@ class LoginWindow(QMainWindow):
             if app is not None:
                 app.quit()
 
+    def _detach_web_channel(self) -> None:
+        """Detach web channel and cancel pending bridge tasks before LoginWindow closes."""
+        try:
+            web_view = getattr(self, "web_view", None)
+            page = web_view.page() if web_view is not None else None
+            if page is not None:
+                page.setWebChannel(None)
+            channel = getattr(self, "channel", None)
+            bridge = getattr(self, "bridge", None)
+            if channel is not None and bridge is not None:
+                channel.deregisterObject(bridge)
+            if bridge is not None and hasattr(bridge, "detach"):
+                bridge.detach()
+        except RuntimeError:
+            pass
+
     def closeEvent(self, event: QCloseEvent):
         if self._is_ready_to_close:
+            self._detach_web_channel()
             event.accept()
             return
 
@@ -134,6 +156,7 @@ class LoginWindow(QMainWindow):
             return
 
         logger.info("Login not complete. Closing the application.")
+        self._detach_web_channel()
         if self._loop and self._loop.is_running():
             self._is_shutting_down = True
             self.hide()

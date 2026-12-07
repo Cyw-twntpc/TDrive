@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import shutil
+import time
 import aiohttp
 from telethon import TelegramClient
 from telethon.errors import (
@@ -615,6 +616,66 @@ class AuthService:
             logger.error(f"Failed to get user avatar: {e}", exc_info=True)
             return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
+    @staticmethod
+    def _is_sensitive_auth_file(path: str) -> bool:
+        """Return True if path points to saved credentials or an encrypted session file."""
+        name = os.path.basename(str(path or "")).lower()
+        return name == "info.json" or name.endswith(".session.enc")
+
+    def _cleanup_local_user_data(self, user_data_dir: str = "./file/user_data") -> tuple[bool, list[str]]:
+        """Remove local user_data cache with retries and best-effort fallback for non-sensitive files."""
+        if not os.path.exists(user_data_dir):
+            return True, []
+
+        retry_delays = (0.1, 0.25)
+        last_err: Optional[Exception] = None
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                shutil.rmtree(user_data_dir)
+                logger.info("Successfully cleaned up local file cache.")
+                return True, []
+            except FileNotFoundError:
+                return True, []
+            except OSError as exc:
+                last_err = exc
+                if attempt < len(retry_delays):
+                    time.sleep(retry_delays[attempt])
+
+        failed_paths: list[str] = []
+
+        def _on_exc(_func, path: str, exc: BaseException) -> None:
+            if isinstance(exc, FileNotFoundError):
+                return
+            failed_paths.append(path)
+            logger.warning("Failed to remove local cache path %s during logout: %s", path, exc)
+
+        try:
+            shutil.rmtree(user_data_dir, onexc=_on_exc)
+        except FileNotFoundError:
+            return True, []
+        except Exception as exc:
+            logger.error("Error during local file cleanup on logout: %s", exc, exc_info=True)
+            return False, failed_paths or [user_data_dir]
+
+        sensitive_failures = [p for p in failed_paths if self._is_sensitive_auth_file(p)]
+        if sensitive_failures:
+            logger.error(
+                "Logout cleanup failed to remove sensitive auth files %s (last retry error: %s)",
+                sensitive_failures,
+                last_err,
+            )
+            return False, failed_paths
+
+        if failed_paths:
+            logger.warning(
+                "Logout cleanup completed with %d locked non-sensitive path(s) remaining: %s",
+                len(failed_paths),
+                failed_paths,
+            )
+        else:
+            logger.info("Successfully cleaned up local file cache.")
+        return True, failed_paths
+
     async def perform_logout(self) -> Dict[str, Any]:
         async with self._get_client_lock():
             await self._cancel_qr_wait_task()
@@ -631,15 +692,23 @@ class AuthService:
 
             client = self.shared_state.client
             if client and client.is_connected():
-                await client.disconnect()
-                logger.info("Successfully disconnected the client.")
-            
-            try:
-                if os.path.exists('./file/user_data'):
-                    shutil.rmtree('./file/user_data')
-                    logger.info("Successfully cleaned up local file cache.")
-            except Exception as e:
-                logger.error(f"Error during local file cleanup on logout: {e}", exc_info=True)
+                try:
+                    if self.shared_state.is_logged_in and hasattr(client, "log_out"):
+                        try:
+                            await asyncio.wait_for(client.log_out(), timeout=5.0)
+                            logger.info("Successfully revoked Telegram session via log_out.")
+                        except Exception as log_out_err:
+                            logger.warning(f"Failed to revoke Telegram session via log_out: {log_out_err}")
+                finally:
+                    try:
+                        if client.is_connected():
+                            await client.disconnect()
+                            logger.info("Successfully disconnected the client.")
+                    except Exception as disc_err:
+                        logger.warning(f"Failed to disconnect client during logout: {disc_err}")
+
+            cleanup_ok, _failed = await asyncio.to_thread(self._cleanup_local_user_data)
+
             self.shared_state.client = None
             self.shared_state.api_id = None
             self.shared_state.api_hash = None
@@ -652,4 +721,6 @@ class AuthService:
             self.shared_state.relay_invite_link = None
             self.shared_state.relay_invite_hash = None
             logger.info("In-memory session state has been cleared.")
+            if not cleanup_ok:
+                return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
             return {"success": True}

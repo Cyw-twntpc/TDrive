@@ -45,6 +45,17 @@ const ApiService = {
         }
     },
 
+    _pendingOperationCleanups: new Set(),
+
+    resetPendingOperations() {
+        const cleanups = Array.from(ApiService._pendingOperationCleanups);
+        ApiService._pendingOperationCleanups.clear();
+        for (const abortFn of cleanups) {
+            try { abortFn(); } catch (e) { /* ignore */ }
+        }
+        ApiService._mediaServerInfo = null;
+    },
+
     _callBridgeSignal(functionName, signalName, ...args) {
         return ApiService._callBridgeSignalWithTimeout(functionName, signalName, 30000, ...args);
     },
@@ -56,10 +67,24 @@ const ApiService = {
                 const requestId = Date.now().toString(36) + Math.random().toString(36).substr(2);
                 const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30000;
                 let settled = false;
+                const cleanup = () => {
+                    clearTimeout(timeout);
+                    ApiService._pendingOperationCleanups.delete(abortPending);
+                    try { window.tdrive_bridge[signalName].disconnect(handler); } catch (e) { /* ignore */ }
+                };
+                const abortPending = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve({ success: false, error_code: 'CANCELLED' });
+                };
                 const timeout = setTimeout(() => {
                     if (settled) return;
                     settled = true;
-                    try { window.tdrive_bridge[signalName].disconnect(handler); } catch (e) { /* ignore */ }
+                    cleanup();
+                    if (typeof window.tdrive_bridge.cancel_request === 'function') {
+                        try { window.tdrive_bridge.cancel_request(requestId); } catch (e) { /* ignore */ }
+                    }
                     console.warn(`Bridge call '${functionName}' timed out after ${effectiveTimeout}ms`);
                     resolve({ success: false, error_code: 'TIMEOUT' });
                 }, effectiveTimeout);
@@ -67,14 +92,14 @@ const ApiService = {
                     if (result && result.request_id === requestId) {
                         if (settled) return;
                         settled = true;
-                        clearTimeout(timeout);
-                        try { window.tdrive_bridge[signalName].disconnect(handler); } catch (e) { /* ignore */ }
+                        cleanup();
                         if (result.data && result.data.success === false) {
                             console.warn(`Bridge call '${functionName}' reported a failure:`, result.data.error_code);
                         }
                         resolve(result.data);
                     }
                 };
+                ApiService._pendingOperationCleanups.add(abortPending);
                 window.tdrive_bridge[signalName].connect(handler);
                 window.tdrive_bridge[functionName](...args, requestId);
             } else {
@@ -86,7 +111,17 @@ const ApiService = {
 
     getUserInfo: () => ApiService._callBridgePreferSignal('get_user_info_async', 'get_user_info'),
     getUserAvatar: () => ApiService._callBridgePreferSignal('get_user_avatar_async', 'get_user_avatar'),
-    logout: () => ApiService._callBridgePreferSignal('logout_async', 'logout'),
+    logout: () => {
+        // Logout drains background tasks and syncs both DBs (up to ~35s), so use a 60s timeout.
+        if (
+            window.tdrive_bridge &&
+            typeof window.tdrive_bridge.logout_async === 'function' &&
+            window.tdrive_bridge.queryResultReady
+        ) {
+            return ApiService._callBridgeSignalWithTimeout('logout_async', 'queryResultReady', 60000);
+        }
+        return ApiService._callBridge('logout');
+    },
     getSettings: async () => {
         const raw = await ApiService._callBridgePreferSignal('get_settings_async', 'get_settings');
         if (typeof raw === 'string') {
@@ -305,10 +340,18 @@ const ApiService = {
             let settled = false;
 
             const cleanup = () => {
+                ApiService._pendingOperationCleanups.delete(abortPending);
                 try { bridge.share_operation_finished.disconnect(onFinished); } catch (e) { /* ignore */ }
                 if (bridge.share_progress_updated && onProgressHandler) {
                     try { bridge.share_progress_updated.disconnect(onProgressHandler); } catch (e) { /* ignore */ }
                 }
+            };
+
+            const abortPending = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve({ success: false, error_code: 'CANCELLED' });
             };
 
             const onProgressHandler = (payload) => {
@@ -324,6 +367,7 @@ const ApiService = {
                 resolve(payload.data || { success: false, error_code: 'INTERNAL_ERROR' });
             };
 
+            ApiService._pendingOperationCleanups.add(abortPending);
             if (bridge.share_progress_updated) {
                 bridge.share_progress_updated.connect(onProgressHandler);
             }
@@ -406,10 +450,18 @@ const ApiService = {
             let settled = false;
 
             const cleanup = () => {
+                ApiService._pendingOperationCleanups.delete(abortPending);
                 try { bridge[finishedSignalName].disconnect(onFinished); } catch (e) { /* ignore */ }
                 if (progressSignalName && bridge[progressSignalName] && onProgressHandler) {
                     try { bridge[progressSignalName].disconnect(onProgressHandler); } catch (e) { /* ignore */ }
                 }
+            };
+
+            const abortPending = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve({ success: false, error_code: 'CANCELLED' });
             };
 
             const onProgressHandler = (payload) => {
@@ -425,6 +477,7 @@ const ApiService = {
                 resolve(payload.data || { success: false, error_code: 'INTERNAL_ERROR' });
             };
 
+            ApiService._pendingOperationCleanups.add(abortPending);
             if (progressSignalName && bridge[progressSignalName]) {
                 bridge[progressSignalName].connect(onProgressHandler);
             }

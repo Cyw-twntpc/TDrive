@@ -12,6 +12,7 @@ if sys.platform == 'win32':
 
 import ctypes
 import asyncio
+import json
 import logging
 
 from PySide6.QtCore import QObject, Qt
@@ -27,6 +28,7 @@ from core_app.core import logger_config
 from core_app.core.settings_manager import SettingsManager
 from core_app.core.utils import get_app_data_dir
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
+from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.presentation.native_ui.link_handler import (
     ClipboardLinkMonitor,
     SingleInstanceBridge,
@@ -75,6 +77,8 @@ class AppController(QObject):
             self._clipboard_monitor.share_link_detected.connect(self.handle_clipboard_share_link)
         if self._tray_manager is not None:
             self._tray_manager.set_state_provider(self._collect_tray_state)
+            if hasattr(self._tray_manager, "menu_about_to_show"):
+                self._tray_manager.menu_about_to_show.connect(self._on_tray_menu_about_to_show)
             self._tray_manager.open_requested.connect(self.show_or_activate_window)
             self._tray_manager.view_transfers_requested.connect(self.handle_tray_view_transfers)
             self._tray_manager.toggle_transfers_requested.connect(self.handle_tray_toggle_transfers)
@@ -133,6 +137,11 @@ class AppController(QObject):
         """Raise logged-in main window and pre-fill Import modal when a valid link is copied."""
         if not share_link or self.main_window is None or self.main_window.bridge is None:
             return
+        if (
+            getattr(self.main_window, "_is_logging_out", False)
+            or getattr(self.tdrive_service, "_is_logging_out", False)
+        ):
+            return
         self.main_window.bring_to_front()
         self.main_window.bridge.deliver_share_link(share_link)
 
@@ -154,13 +163,19 @@ class AppController(QObject):
         """Refresh tray menu only when audio playback state or track identity actually changes."""
         if self._tray_manager is None:
             return
+        parsed = payload
+        if isinstance(payload, str):
+            try:
+                parsed = json.loads(payload)
+            except (TypeError, ValueError):
+                parsed = None
         sig = (
             (
-                str(payload.get("state") or "").lower(),
-                payload.get("file_id"),
-                str(payload.get("file_name") or ""),
+                str(parsed.get("state") or "").lower(),
+                parsed.get("file_id"),
+                str(parsed.get("file_name") or ""),
             )
-            if isinstance(payload, dict)
+            if isinstance(parsed, dict)
             else None
         )
         if sig == self._last_tray_audio_sig and sig is not None:
@@ -246,6 +261,7 @@ class AppController(QObject):
     def show_main_window(self, service_instance: TDriveService, start_hidden: bool = False):
         if self.login_window:
             self.login_window.close()
+            self.login_window.deleteLater()
             self.login_window = None
 
         self.main_window = MainWindow(service_instance, self.loop, tray_manager=self._tray_manager)
@@ -261,8 +277,6 @@ class AppController(QObject):
             self.main_window.bridge.clipboard_monitor_toggled.connect(self._clipboard_monitor.set_enabled)
 
         if self._tray_manager is not None and self.main_window.bridge is not None:
-            if hasattr(self._tray_manager, "menu_about_to_show"):
-                self._tray_manager.menu_about_to_show.connect(self._on_tray_menu_about_to_show)
             self.main_window.bridge.language_changed.connect(lambda _lang: self._tray_manager.refresh_labels())
             if hasattr(service_instance, "audio_player") and service_instance.audio_player is not None:
                 self.main_window.bridge.audio_state_changed.connect(self._on_audio_state_changed_for_tray)
@@ -287,14 +301,18 @@ class AppController(QObject):
         self.show_main_window(service_instance)
 
     def on_logout(self):
-        """Close main window, reset DB singleton and service, and show LoginWindow."""
+        """Close main window, reset DB singletons and service, and show LoginWindow."""
         if self.main_window:
             self.main_window.close()
             self.main_window.deleteLater()
             self.main_window = None
 
+        self._last_tray_audio_sig = None
         DatabaseConnection._instance = None
+        ShareDatabaseConnection._instance = None
         self.tdrive_service = TDriveService(loop=self.loop)
+        if self._tray_manager is not None:
+            self._tray_manager.refresh_labels()
         self.show_login_window()
 
 
@@ -311,7 +329,7 @@ def _has_live_clients(service: TDriveService) -> bool:
 async def _shutdown_remaining_resources(controller: AppController, loop: asyncio.AbstractEventLoop) -> None:
     """Close any remaining active service connections and cancel leftover asyncio tasks before loop exit."""
     service = getattr(controller, "tdrive_service", None)
-    if service is not None and _has_live_clients(service):
+    if service is not None and (not getattr(service, "_closed", False) or _has_live_clients(service)):
         try:
             await service.close()
         except Exception as exc:
@@ -404,15 +422,22 @@ def main():
             controller.start()
             loop.run_forever()
         finally:
-            tray_manager.hide()
-            single_instance.close()
-            service = getattr(controller, "tdrive_service", None)
-            has_pending = any(not task.done() for task in asyncio.all_tasks(loop))
-            if (service is not None and _has_live_clients(service)) or has_pending:
-                try:
-                    loop.run_until_complete(_shutdown_remaining_resources(controller, loop))
-                except Exception as exc:
-                    logger.error(f"Failed to drain pending tasks on shutdown: {exc}", exc_info=True)
+            try:
+                tray_manager.hide()
+                clipboard_monitor.close()
+                service = getattr(controller, "tdrive_service", None)
+                has_pending = any(not task.done() for task in asyncio.all_tasks(loop))
+                needs_service_close = service is not None and (
+                    not getattr(service, "_closed", False) or _has_live_clients(service)
+                )
+                if needs_service_close or has_pending:
+                    try:
+                        loop.run_until_complete(_shutdown_remaining_resources(controller, loop))
+                    except Exception as exc:
+                        logger.error(f"Failed to drain pending tasks on shutdown: {exc}", exc_info=True)
+            finally:
+                # Keep OS single-instance lock active until all DB syncs and task drains complete.
+                single_instance.close()
 
 
 if __name__ == "__main__":

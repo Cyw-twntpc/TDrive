@@ -354,6 +354,24 @@ class DatabaseConnection:
             logger.error(f"Error during database integrity check: {e}")
             return False
 
+    def close(self) -> None:
+        """Flush buffered WAL batches and close the in-memory SQLite connection."""
+        with self._db_lock:
+            if hasattr(self, "transaction_logger") and self.transaction_logger and hasattr(self.transaction_logger, "flush_batch"):
+                try:
+                    self.transaction_logger.flush_batch()
+                except Exception as exc:
+                    logger.warning(f"Failed flushing WAL batch during DB close: {exc}")
+            if self._connection is not None:
+                try:
+                    self._connection.close()
+                except Exception as exc:
+                    logger.warning(f"Error closing in-memory database connection: {exc}")
+                self._connection = None
+            self._initialized = False
+            if type(self)._instance is self:
+                type(self)._instance = None
+
     def reset_in_memory_db(self) -> None:
         """Reset the in-memory database and clear WAL logs for account isolation on logout."""
         with self._db_lock:

@@ -1,5 +1,6 @@
-import logging
 import asyncio
+import inspect
+import logging
 import os
 import platform
 import time
@@ -73,7 +74,15 @@ class TDriveService:
         self.video_player = VideoStreamer(self.buffer, self.db_handler)
         self.audio_player = AudioPlayerManager()
         self._audio_play_seq: int = 0
+        self._video_play_seq: int = 0
+        self._active_video_content_id: Optional[int] = None
+        self._video_prewarm_task: Optional[asyncio.Task] = None
+        self._active_audio_content_id: Optional[int] = None
+        self._audio_prewarm_task: Optional[asyncio.Task] = None
         self._memory_cache_cleanup_task: Optional[asyncio.Task] = None
+        self._is_logging_out: bool = False
+        self._is_closing: bool = False
+        self._closed: bool = False
         self.playlist_manager = PlaylistManager(
             db_handler=self.db_handler,
             account_scope_getter=lambda: getattr(self._shared_state, "api_id", None),
@@ -147,6 +156,9 @@ class TDriveService:
                     
                     if args[2] >= 0:
                         data["transferred"] = args[2]
+                        accumulated_deltas.pop(task_id, None)
+                    elif status not in ['completed', 'failed', 'cancelled'] and accumulated_deltas.get(task_id, 0) > 0:
+                        data["delta"] = accumulated_deltas.pop(task_id)
                     
                     if args[3] > 0:
                         data["total"] = args[3]
@@ -318,10 +330,26 @@ class TDriveService:
             _collect_pending_task(getattr(defrag_worker, "timer_task", None))
             defrag_worker.stop()
 
-        if hasattr(self, "db_handler") and getattr(self.db_handler, "sync_manager", None):
-            self.db_handler.sync_manager.stop()
-        if hasattr(self, "share_db_handler") and getattr(self.share_db_handler, "sync_manager", None):
-            self.share_db_handler.sync_manager.stop()
+        for handler_attr in ("db_handler", "share_db_handler"):
+            handler = getattr(self, handler_attr, None)
+            sync_mgr = getattr(handler, "sync_manager", None) if handler is not None else None
+            if sync_mgr is not None:
+                get_futs = getattr(sync_mgr, "get_active_sync_futures", None)
+                if callable(get_futs):
+                    active_futs = get_futs()
+                    if isinstance(active_futs, (list, tuple, set)):
+                        for fut in active_futs:
+                            if not fut.done():
+                                try:
+                                    fut.cancel()
+                                except Exception as exc:
+                                    logger.debug(f"Failed cancelling active sync future: {exc}")
+                                if running_loop is not None:
+                                    try:
+                                        _collect_pending_task(asyncio.wrap_future(fut, loop=running_loop))
+                                    except Exception as exc:
+                                        logger.debug(f"Failed wrapping active sync future: {exc}")
+                sync_mgr.stop()
 
         transfer_service = getattr(self, "_transfer_service", None)
         if transfer_service is not None:
@@ -329,10 +357,19 @@ class TDriveService:
             if watcher is not None:
                 _collect_pending_task(getattr(watcher, "_loop_task", None))
 
+        if self._shared_state and self._shared_state.db_upload_timer:
+            self._shared_state.db_upload_timer.cancel()
+            self._shared_state.db_upload_timer = None
+
+        # Shutdown TransferService before collecting background/active tasks so any cleanup or
+        # pause tasks spawned during shutdown are captured, cancelled, and drained together.
+        if transfer_service is not None:
+            transfer_service.shutdown()
+
+        self.stop_audio_stream()
+        self.stop_video_stream()
+
         if self._shared_state:
-            if self._shared_state.db_upload_timer:
-                self._shared_state.db_upload_timer.cancel()
-                self._shared_state.db_upload_timer = None
             for task in list(getattr(self._shared_state, "background_tasks", []) or []):
                 if task is not current_task and not task.done():
                     _collect_pending_task(task)
@@ -344,7 +381,6 @@ class TDriveService:
                         _collect_pending_task(task)
                         task.cancel()
 
-        self._transfer_service.shutdown()
         self._memory_cache_cleanup_task = None
 
         # Drain cancelled background tasks before disconnecting clients or wiping user_data
@@ -382,74 +418,129 @@ class TDriveService:
         has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
         return has_sync_dirty or has_wal_ops
 
+    CLOSE_SYNC_TIMEOUT_SECONDS = 15.0
+    CLOSE_DISCONNECT_TIMEOUT_SECONDS = 5.0
+
+    @staticmethod
+    def _has_wal_pending_ops(db_handler) -> bool:
+        """Return True if TransactionLogger still holds buffered or persisted WAL mutations."""
+        if db_handler is None:
+            return False
+        txn_logger = getattr(db_handler, "transaction_logger", None)
+        if txn_logger is not None and callable(getattr(txn_logger, "has_pending_ops", None)):
+            return bool(txn_logger.has_pending_ops())
+        return False
+
     async def close(self):
         """Gracefully stop background workers, timers, clients, and local storage."""
-        if getattr(self, "vendor_manager", None):
-            self.vendor_manager.cancel_all()
-        if getattr(self, "update_manager", None):
-            self.update_manager.cancel_download()
+        if getattr(self, "_is_closing", False) or getattr(self, "_closed", False):
+            logger.debug("Skipping duplicate TDriveService.close() invocation.")
+            return
 
-        needs_db_sync = self._has_unsynced_db_changes()
-        needs_share_db_sync = self._has_unsynced_share_db_changes()
-        await self._cancel_and_drain_tasks()
+        self._is_closing = True
+        try:
+            if getattr(self, "vendor_manager", None):
+                self.vendor_manager.cancel_all()
+            if getattr(self, "update_manager", None):
+                self.update_manager.cancel_download()
 
-        if getattr(self, "audio_player", None):
-            await asyncio.to_thread(self.audio_player.cleanup)
+            needs_db_sync_before = self._has_unsynced_db_changes()
+            needs_share_db_sync_before = self._has_unsynced_share_db_changes()
+            await self._cancel_and_drain_tasks()
+            needs_db_sync = needs_db_sync_before or self._has_wal_pending_ops(getattr(self, "db_handler", None))
+            needs_share_db_sync = needs_share_db_sync_before or self._has_wal_pending_ops(
+                getattr(self, "share_db_handler", None)
+            )
 
-        if getattr(self, "video_player", None):
-            await self.video_player.stop()
+            if getattr(self, "audio_player", None):
+                await asyncio.to_thread(self.audio_player.cleanup)
 
-        await asyncio.to_thread(release_shared_video_instance)
+            if getattr(self, "video_player", None):
+                await self.video_player.stop()
 
-        if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
-            self.buffer.clear()
+            await asyncio.to_thread(release_shared_video_instance)
 
-        if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
-            self._file_service.clear_memory_caches()
+            if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
+                self.buffer.clear()
 
-        preview_cache = getattr(self, "_preview_cache", None)
-        if preview_cache and hasattr(preview_cache, "close"):
-            preview_cache.close()
+            if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
+                self._file_service.clear_memory_caches()
 
-        thumb_mgr = getattr(self, "thumb_manager", None)
-        if thumb_mgr and hasattr(thumb_mgr, "close"):
-            thumb_mgr.close()
+            preview_cache = getattr(self, "_preview_cache", None)
+            if preview_cache and hasattr(preview_cache, "close"):
+                preview_cache.close()
 
-        self._transfer_service.controller.save_pending_traffic_stats()
+            thumb_mgr = getattr(self, "thumb_manager", None)
+            if thumb_mgr and hasattr(thumb_mgr, "close"):
+                thumb_mgr.close()
 
-        if self._shared_state and self._shared_state.client and self._shared_state.client.is_connected() and self._shared_state.is_logged_in:
+            self._transfer_service.controller.save_pending_traffic_stats()
+
+            if self._shared_state and self._shared_state.client and self._shared_state.client.is_connected() and self._shared_state.is_logged_in:
+                try:
+                    SessionManager.save_session(self._shared_state.client.session, self._shared_state.api_id)
+                    if needs_db_sync:
+                        logger.info("Syncing database to cloud before shutdown...")
+                        await asyncio.wait_for(
+                            self.metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
+                        )
+                    else:
+                        logger.info("No pending DB changes; skipping shutdown cloud sync.")
+                    if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
+                        logger.info("Syncing share database to cloud before shutdown...")
+                        await asyncio.wait_for(
+                            self.share_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
+                        )
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out syncing database to cloud during shutdown.")
+                except Exception as e:
+                    logger.error(f"Failed to sync DB on exit: {e}")
+
+            TransferDatabaseConnection.close_all()
+            for handler_attr in ("db_handler", "share_db_handler"):
+                handler = getattr(self, handler_attr, None)
+                close_fn = getattr(handler, "close", None) if handler is not None else None
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as exc:
+                        logger.warning(f"Failed closing {handler_attr} on exit: {exc}")
+
             try:
-                SessionManager.save_session(self._shared_state.client.session, self._shared_state.api_id)
-                if needs_db_sync:
-                    logger.info("Syncing database to cloud before shutdown...")
-                    await self.metadata_manager.sync_db_to_cloud(
-                        self._shared_state.client,
-                        self._shared_state.group_id,
-                        self._shared_state.api_id
+                await asyncio.wait_for(
+                    self._disconnect_worker_bots(),
+                    timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Timed out disconnecting worker bots during shutdown.")
+
+            client = self._shared_state.client if self._shared_state else None
+            if client and client.is_connected():
+                logger.info("Disconnecting from Telegram...")
+                try:
+                    await asyncio.wait_for(
+                        client.disconnect(),
+                        timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
                     )
-                else:
-                    logger.info("No pending DB changes; skipping shutdown cloud sync.")
-                if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
-                    logger.info("Syncing share database to cloud before shutdown...")
-                    await self.share_metadata_manager.sync_db_to_cloud(
-                        self._shared_state.client,
-                        self._shared_state.group_id,
-                        self._shared_state.api_id,
-                    )
-            except Exception as e:
-                logger.error(f"Failed to sync DB on exit: {e}")
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out disconnecting main Telegram client during shutdown.")
+                except Exception as e:
+                    logger.error(f"Error during Telegram client disconnection: {e}", exc_info=True)
 
-        await self._disconnect_worker_bots()
-
-        client = self._shared_state.client if self._shared_state else None
-        if client and client.is_connected():
-            logger.info("Disconnecting from Telegram...")
-            try:
-                await client.disconnect()
-            except Exception as e:
-                logger.error(f"Error during Telegram client disconnection: {e}", exc_info=True)
-
-        logger.info("TDriveService has been closed.")
+            logger.info("TDriveService has been closed.")
+        finally:
+            self._is_closing = False
+            self._closed = True
 
     @property
     def defrag_worker(self):
@@ -463,9 +554,45 @@ class TDriveService:
             row = cur.fetchone()
             return row['name'] if row else default_name
 
+    def stop_video_stream(self) -> None:
+        """Cancel any in-flight video prewarm or readahead tasks for the active video."""
+        prewarm_task = getattr(self, "_video_prewarm_task", None)
+        if prewarm_task is not None and hasattr(prewarm_task, "done") and not prewarm_task.done():
+            prewarm_task.cancel()
+        self._video_prewarm_task = None
+
+        content_id = getattr(self, "_active_video_content_id", None)
+        self._active_video_content_id = None
+        buf = getattr(self, "buffer", None)
+        if (
+            content_id is not None
+            and content_id != getattr(self, "_active_audio_content_id", None)
+            and buf is not None
+            and hasattr(buf, "cancel_readaheads")
+        ):
+            buf.cancel_readaheads(content_id)
+
+    def stop_audio_stream(self) -> None:
+        """Cancel any in-flight audio prewarm or readahead tasks for the active track."""
+        prewarm_task = getattr(self, "_audio_prewarm_task", None)
+        if prewarm_task is not None and hasattr(prewarm_task, "done") and not prewarm_task.done():
+            prewarm_task.cancel()
+        self._audio_prewarm_task = None
+
+        content_id = getattr(self, "_active_audio_content_id", None)
+        self._active_audio_content_id = None
+        buf = getattr(self, "buffer", None)
+        if (
+            content_id is not None
+            and content_id != getattr(self, "_active_video_content_id", None)
+            and buf is not None
+            and hasattr(buf, "cancel_readaheads")
+        ):
+            buf.cancel_readaheads(content_id)
+
     async def play_video(self, file_id: int) -> Dict[str, Any]:
         """
-        Starts the streaming proxy (if needed) and returns the stream URL.
+        Validates the active video file, starts the streaming proxy if needed, and returns the stream URL.
         """
         if getattr(self, "vendor_manager", None) and not self.vendor_manager.is_installed("vlc"):
             logger.info("VLC runtime missing when requesting play_video for file_id=%s", file_id)
@@ -474,6 +601,18 @@ class TDriveService:
                 "error_code": ErrorCode.COMPONENT_MISSING,
                 "missing_component": "vlc",
             }
+
+        self._video_play_seq = getattr(self, "_video_play_seq", 0) + 1
+        req_seq = self._video_play_seq
+
+        loop = asyncio.get_running_loop()
+        file_info = await loop.run_in_executor(
+            None,
+            lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id),
+        )
+        if not file_info or int(file_info.get("size") or 0) <= 0:
+            logger.warning("Video file not found, empty, or in trash for file_id=%s", file_id)
+            return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
 
         if getattr(self, "audio_player", None):
             state = self.audio_player.get_state().get("state")
@@ -491,20 +630,20 @@ class TDriveService:
         if not url:
             logger.error("Failed to generate stream URL")
             return {"success": False}
-            
-        # Fetch file metadata and prewarm head/tail chunks while launching the player
-        loop = asyncio.get_running_loop()
-        file_info = await loop.run_in_executor(
-            None,
-            lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id),
-        )
+
+        # Ignore stale request if a newer play_video call superseded it while awaiting setup
+        if req_seq != self._video_play_seq:
+            return {"success": True, "stale": True}
+
         file_name = (
             file_info["name"]
-            if (file_info and file_info.get("name"))
+            if file_info.get("name")
             else await loop.run_in_executor(None, self._get_file_name_by_id, file_id)
         )
-        if file_info and int(file_info.get("size") or 0) > 0 and hasattr(self.buffer, "prewarm_stream"):
-            self._schedule_background_task(
+        self.stop_video_stream()
+        self._active_video_content_id = int(file_info["content_id"])
+        if hasattr(self.buffer, "prewarm_stream"):
+            self._video_prewarm_task = self._schedule_background_task(
                 self.buffer.prewarm_stream(
                     int(file_info["content_id"]),
                     int(file_info["size"]),
@@ -558,8 +697,10 @@ class TDriveService:
                 "state": self.audio_player.get_state(),
             }
 
+        self.stop_audio_stream()
+        self._active_audio_content_id = int(file_info["content_id"])
         if hasattr(self.buffer, "prewarm_stream"):
-            self._schedule_background_task(
+            self._audio_prewarm_task = self._schedule_background_task(
                 self.buffer.prewarm_stream(
                     int(file_info["content_id"]),
                     int(file_info["size"]),
@@ -585,14 +726,15 @@ class TDriveService:
     def control_audio(self, action: str, value: int = 0) -> Dict[str, Any]:
         """Dispatch non-blocking audio transport/volume commands."""
         if action == "stop":
-            # Invalidate any in-flight play_audio request before stopping playback.
+            # Invalidate any in-flight play_audio request and cancel active prewarm/readahead before stopping.
             self._audio_play_seq += 1
+            self.stop_audio_stream()
         if hasattr(self.audio_player, "dispatch_control"):
             return self.audio_player.dispatch_control(action, value)
         return self.audio_player.control(action, value)
 
     async def preload_audio(self, file_id: int) -> None:
-        """Warm the initial stream chunk in StreamBuffer for an upcoming active track."""
+        """Warm the initial stream chunk (and EOF trailer chunk for M4A containers) in StreamBuffer."""
         try:
             row = await asyncio.to_thread(
                 lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id)
@@ -600,9 +742,18 @@ class TDriveService:
             if not row or not row.get("size") or int(row["size"]) <= 0:
                 return
             size = int(row["size"])
+            content_id = int(row["content_id"])
             await self.buffer.read(
-                int(row["content_id"]), 0, min(65536, size), size, row["hash"], category="audio_chunk", readahead=False
+                content_id, 0, min(65536, size), size, row["hash"], category="audio_chunk", readahead=False
             )
+            ext = os.path.splitext(row.get("name") or "")[1].lower()
+            chunk_size = int(getattr(self.buffer, "chunk_size", 8 * 1024 * 1024) or (8 * 1024 * 1024))
+            if ext in (".m4a", ".mp4", ".mov", ".m4v") and size > chunk_size:
+                tail_len = min(65536, size)
+                tail_offset = max(0, size - tail_len)
+                await self.buffer.read(
+                    content_id, tail_offset, tail_len, size, row["hash"], category="audio_chunk", readahead=False
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -763,6 +914,7 @@ class TDriveService:
         
     async def perform_post_login_initialization(self) -> Dict[str, Any]:
         # Reopen local caches and re-bind SyncManager callback if coming from a same-process logout
+        self._closed = False
         preview_cache = getattr(self, "_preview_cache", None)
         if preview_cache and hasattr(preview_cache, "reopen"):
             preview_cache.reopen()
@@ -793,72 +945,86 @@ class TDriveService:
         return await self._auth_service.get_user_avatar()
 
     async def logout(self) -> Dict[str, Any]:
-        logger.info("Logging out, shutting down services...")
-        needs_db_sync = self._has_unsynced_db_changes()
-        needs_share_db_sync = self._has_unsynced_share_db_changes()
-        if getattr(self, "_transfer_service", None) and getattr(self._transfer_service, "controller", None):
-            self._transfer_service.controller.save_pending_traffic_stats()
+        if getattr(self, "_is_logging_out", False):
+            logger.warning("Logout already in progress; rejecting duplicate logout request.")
+            return {"success": False, "error_code": ErrorCode.BUSY}
 
-        await self._cancel_and_drain_tasks()
+        self._is_logging_out = True
+        try:
+            logger.info("Logging out, shutting down services...")
+            if getattr(self, "vendor_manager", None):
+                self.vendor_manager.cancel_all()
+            if getattr(self, "update_manager", None):
+                self.update_manager.cancel_download()
 
-        if self._shared_state and self._shared_state.client and self._shared_state.client.is_connected() and self._shared_state.is_logged_in:
-            try:
-                if needs_db_sync and getattr(self, "metadata_manager", None):
-                    logger.info("Syncing main database to cloud before logout...")
-                    await asyncio.wait_for(
-                        self.metadata_manager.sync_db_to_cloud(
-                            self._shared_state.client,
-                            self._shared_state.group_id,
-                            self._shared_state.api_id,
-                        ),
-                        timeout=15.0,
-                    )
-                if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
-                    logger.info("Syncing share database to cloud before logout...")
-                    await asyncio.wait_for(
-                        self.share_metadata_manager.sync_db_to_cloud(
-                            self._shared_state.client,
-                            self._shared_state.group_id,
-                            self._shared_state.api_id,
-                        ),
-                        timeout=15.0,
-                    )
-            except Exception as exc:
-                logger.warning("Failed to sync databases to cloud during logout: %s", exc)
+            needs_db_sync = self._has_unsynced_db_changes()
+            needs_share_db_sync = self._has_unsynced_share_db_changes()
 
-        if getattr(self, 'audio_player', None):
-            await asyncio.to_thread(self.audio_player.cleanup)
+            await self._cancel_and_drain_tasks()
 
-        if getattr(self, 'video_player', None):
-            await self.video_player.stop()
+            if self._shared_state and self._shared_state.client and self._shared_state.client.is_connected() and self._shared_state.is_logged_in:
+                try:
+                    if needs_db_sync and getattr(self, "metadata_manager", None):
+                        logger.info("Syncing main database to cloud before logout...")
+                        await asyncio.wait_for(
+                            self.metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=15.0,
+                        )
+                    if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
+                        logger.info("Syncing share database to cloud before logout...")
+                        await asyncio.wait_for(
+                            self.share_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=15.0,
+                        )
+                except Exception as exc:
+                    logger.warning("Failed to sync databases to cloud during logout: %s", exc)
 
-        if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
-            self.buffer.clear()
+            if getattr(self, 'audio_player', None):
+                await asyncio.to_thread(self.audio_player.cleanup)
 
-        if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
-            self._file_service.clear_memory_caches()
+            if getattr(self, 'video_player', None):
+                await self.video_player.stop()
 
-        if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "close"):
-            self._preview_cache.close()
+            if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
+                self.buffer.clear()
 
-        if hasattr(self, 'thumb_manager') and hasattr(self.thumb_manager, 'close'):
-            self.thumb_manager.close()
+            if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
+                self._file_service.clear_memory_caches()
 
-        if getattr(self, "metadata_manager", None) and hasattr(self.metadata_manager, "reset_state"):
-            self.metadata_manager.reset_state()
+            if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "close"):
+                self._preview_cache.close()
 
-        if getattr(self, "db_handler", None) and hasattr(self.db_handler, "reset_in_memory_db"):
-            self.db_handler.reset_in_memory_db()
+            if hasattr(self, 'thumb_manager') and hasattr(self.thumb_manager, 'close'):
+                self.thumb_manager.close()
 
-        if getattr(self, "share_metadata_manager", None) and hasattr(self.share_metadata_manager, "reset_state"):
-            self.share_metadata_manager.reset_state()
+            if getattr(self, "metadata_manager", None) and hasattr(self.metadata_manager, "reset_state"):
+                self.metadata_manager.reset_state()
 
-        if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
-            self.share_db_handler.reset_in_memory_db()
+            if getattr(self, "db_handler", None) and hasattr(self.db_handler, "reset_in_memory_db"):
+                self.db_handler.reset_in_memory_db()
 
-        TransferDatabaseConnection.close_all()
+            if getattr(self, "share_metadata_manager", None) and hasattr(self.share_metadata_manager, "reset_state"):
+                self.share_metadata_manager.reset_state()
 
-        return await self._auth_service.perform_logout()
+            if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
+                self.share_db_handler.reset_in_memory_db()
+
+            if getattr(self, "_share_service", None) and hasattr(self._share_service, "reset_caches"):
+                self._share_service.reset_caches()
+
+            TransferDatabaseConnection.close_all()
+
+            return await self._auth_service.perform_logout()
+        finally:
+            self._is_logging_out = False
 
     async def reset_client_for_new_login_method(self) -> Dict[str, bool]:
         return await self._auth_service.reset_client_for_new_login_method()
@@ -974,8 +1140,8 @@ class TDriveService:
     def resume_transfer(self, task_id: str, progress_callback: Callable) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)
         
-        # Immediately notify 'queued'
-        adapter(task_id, '', 0, 0, 'queued', 0)
+        # Preserve existing UI progress instead of resetting bar to 0 B before resume runs
+        adapter(task_id, '', -1, -1, 'queued', 0)
         
         # Schedule the actual resume operation
         task_coro = self._transfer_service.resume_transfer(task_id, adapter)
@@ -1131,7 +1297,15 @@ class TDriveService:
         """Download, verify SHA-256, and extract a runtime component."""
         if component_name == "vlc" and reinstall:
             if getattr(self, "audio_player", None) and hasattr(self.audio_player, "cleanup"):
-                await asyncio.to_thread(self.audio_player.cleanup)
+                cleanup_fn = self.audio_player.cleanup
+                try:
+                    sig_params = inspect.signature(cleanup_fn).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                if "release_timer" in sig_params:
+                    await asyncio.to_thread(cleanup_fn, False)
+                else:
+                    await asyncio.to_thread(cleanup_fn)
             await asyncio.to_thread(release_shared_video_instance)
         return await self.vendor_manager.ensure_component(
             component_name,

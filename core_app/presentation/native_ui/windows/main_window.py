@@ -1,5 +1,6 @@
 import asyncio
 import ctypes
+import json
 import logging
 import sys
 import time
@@ -522,10 +523,10 @@ class MainWindow(QMainWindow):
         if sys.platform != "win32":
             self.setMouseTracking(True)
 
-        self.bridge = Bridge(self.tdrive_service, self._loop)
+        self.bridge = Bridge(self.tdrive_service, self._loop, parent=self)
         self.bridge.theme_changed.connect(self.apply_theme)
 
-        self.channel = QWebChannel()
+        self.channel = QWebChannel(self)
         self.channel.registerObject("tdrive_bridge", self.bridge)
 
         # Frameless shell container with custom title bar and stacked content
@@ -567,6 +568,7 @@ class MainWindow(QMainWindow):
 
         # Connect bridge signals
         self.bridge.play_video_requested.connect(self.handle_play_video)
+        self.bridge.audio_state_changed.connect(self._on_audio_state_changed)
         self.bridge.logout_completed.connect(self.on_logout_complete)
         self.bridge.update_install_requested.connect(self.handle_update_install_exit)
 
@@ -613,6 +615,8 @@ class MainWindow(QMainWindow):
                 paused_video = self.player_widget.pause_for_background()
                 if paused_video:
                     logger.debug("Auto-paused video playback on background (%s).", reason)
+        elif self.player_widget is not None and hasattr(self.player_widget, "hide_overlays"):
+            self.player_widget.hide_overlays()
 
         if bool(settings.get("autoPauseAudioInBackground", False)):
             audio_player = getattr(self.tdrive_service, "audio_player", None)
@@ -859,6 +863,23 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._setup_win32_frameless()
+        if self.player_widget is not None and hasattr(self.player_widget, "sync_overlay_positions"):
+            self.player_widget.sync_overlay_positions()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if self.player_widget is not None and hasattr(self.player_widget, "sync_overlay_positions"):
+            self.player_widget.sync_overlay_positions()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.player_widget is not None and hasattr(self.player_widget, "sync_overlay_positions"):
+            self.player_widget.sync_overlay_positions()
+
+    def hideEvent(self, event) -> None:
+        if self.player_widget is not None and hasattr(self.player_widget, "hide_overlays"):
+            self.player_widget.hide_overlays()
+        super().hideEvent(event)
 
     def bring_to_front(self) -> None:
         """Restore if hidden or minimized and pulse foreground activation so TDrive surfaces cleanly."""
@@ -919,6 +940,8 @@ class MainWindow(QMainWindow):
             bridge = getattr(self, "bridge", None)
             if channel is not None and bridge is not None:
                 channel.deregisterObject(bridge)
+            if bridge is not None and hasattr(bridge, "detach"):
+                bridge.detach()
         except RuntimeError:
             pass
 
@@ -933,22 +956,55 @@ class MainWindow(QMainWindow):
             self.player_widget.close_player()
         self.logged_out.emit()
 
+    def _on_audio_state_changed(self, raw_state: str) -> None:
+        """Pause any active embedded video player when background audio begins playing."""
+        player_widget = getattr(self, "player_widget", None)
+        if player_widget is None:
+            return
+        try:
+            payload = json.loads(raw_state)
+        except (TypeError, ValueError):
+            return
+        if isinstance(payload, dict) and payload.get("state") in ("playing", "buffering"):
+            if hasattr(player_widget, "pause_for_background"):
+                player_widget.pause_for_background()
+
     def handle_play_video(self, stream_url: str, file_name: str):
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
         logger.info(f"Embedding video player for URL: {stream_url}")
 
         if self.player_widget:
-            self.player_widget.close_player()
+            old_player = self.player_widget
+            self.player_widget = None
+            try:
+                old_player.closed.disconnect(self.close_player)
+            except (RuntimeError, TypeError):
+                pass
+            old_player.close_player()
+            self.stacked_widget.removeWidget(old_player)
+            old_player.deleteLater()
 
         self._apply_chrome_theme("dark")
-        self.player_widget = VideoPlayerWidget(stream_url, file_name)
-        self.player_widget.closed.connect(self.close_player)
-
-        self.stacked_widget.addWidget(self.player_widget)
-        self.stacked_widget.setCurrentWidget(self.player_widget)
+        try:
+            player_widget = VideoPlayerWidget(stream_url, file_name, auto_start=False)
+            player_widget.closed.connect(self.close_player)
+            self.player_widget = player_widget
+            self.stacked_widget.addWidget(player_widget)
+            self.stacked_widget.setCurrentWidget(player_widget)
+            player_widget.start_playback()
+        except Exception as exc:
+            logger.error("Failed to initialize embedded video player: %s", exc, exc_info=True)
+            if self.player_widget is not None:
+                self.stacked_widget.removeWidget(self.player_widget)
+                self.player_widget.deleteLater()
+                self.player_widget = None
+            self.stacked_widget.setCurrentWidget(self.web_view)
+            self._apply_chrome_theme(self._current_theme)
 
     def close_player(self):
         logger.info("Closing embedded video player")
+        if hasattr(self.tdrive_service, "stop_video_stream"):
+            self.tdrive_service.stop_video_stream()
         self.stacked_widget.setCurrentWidget(self.web_view)
         if self.player_widget:
             self.stacked_widget.removeWidget(self.player_widget)
@@ -990,6 +1046,13 @@ class MainWindow(QMainWindow):
             self._detach_request_interceptor()
             self._detach_web_channel()
             event.accept()
+            return
+
+        if getattr(self.tdrive_service, "_is_logging_out", False):
+            logger.debug("Ignoring closeEvent while logout is in progress.")
+            self._force_quit = False
+            self._force_quit_no_prompt = False
+            event.ignore()
             return
 
         existing_task = getattr(self, "_shutdown_task", None)
@@ -1040,8 +1103,10 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
 
-        # Hide window and tray icon immediately for cleaner shutdown UX
+        # Hide window and detach bridge/channel immediately for clean shutdown
         self._disconnect_app_state_signal()
+        self._detach_request_interceptor()
+        self._detach_web_channel()
         if self._tray_manager is not None:
             self._tray_manager.hide()
         self.hide()
@@ -1058,6 +1123,8 @@ class MainWindow(QMainWindow):
 
     def handle_update_install_exit(self) -> None:
         """Gracefully sync cloud metadata and exit so the verified update installer launches after teardown."""
+        if self._is_logging_out or getattr(self.tdrive_service, "_is_logging_out", False):
+            return
         existing_task = getattr(self, "_shutdown_task", None)
         if isinstance(existing_task, asyncio.Future) and not existing_task.done():
             return
@@ -1066,6 +1133,8 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self._force_quit_no_prompt = True
         self._disconnect_app_state_signal()
+        self._detach_request_interceptor()
+        self._detach_web_channel()
         if self._tray_manager is not None:
             self._tray_manager.hide()
         self.hide()

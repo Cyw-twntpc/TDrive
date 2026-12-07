@@ -27,6 +27,7 @@ class SyncManager:
         self._sync_callback: Optional[Callable] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._busy_count = 0 # Changed from boolean to counter
+        self._active_sync_futures: set = set()
 
     def set_callback(self, callback: Callable, loop: asyncio.AbstractEventLoop):
         """
@@ -124,12 +125,21 @@ class SyncManager:
             # Schedule the coroutine on the event loop
             if loop.is_running():
                 fut = asyncio.run_coroutine_threadsafe(callback(), loop)
+                with self._lock:
+                    self._active_sync_futures.add(fut)
                 fut.add_done_callback(lambda f: self._on_sync_done(f, dispatched_score, trigger_seq))
             else:
                 logger.warning("Event loop is not running, cannot trigger sync.")
 
+    def get_active_sync_futures(self) -> list:
+        """Return currently running concurrent.futures sync futures tracked by SyncManager."""
+        with self._lock:
+            return [f for f in self._active_sync_futures if not f.done()]
+
     def _on_sync_done(self, fut, dispatched_score: int, trigger_seq: int) -> None:
         """Handle sync Future outcome and schedule exponential backoff retries on failure."""
+        with self._lock:
+            self._active_sync_futures.discard(fut)
         if fut.cancelled():
             return
         try:
@@ -169,7 +179,7 @@ class SyncManager:
 
     def stop(self):
         """
-        Stops the SyncManager, cancelling any active debounce timers and resetting state.
+        Stops the SyncManager, cancelling any active debounce timers, futures, and resetting state.
         """
         with self._lock:
             if self._timer:
@@ -178,11 +188,19 @@ class SyncManager:
             if self._retry_timer:
                 self._retry_timer.cancel()
                 self._retry_timer = None
+            active_futures = list(self._active_sync_futures)
+            self._active_sync_futures.clear()
             self._score = 0
             self._dirty = False
             self._retry_count = 0
             self._sync_callback = None
             self._loop = None
+        for fut in active_futures:
+            if not fut.done():
+                try:
+                    fut.cancel()
+                except Exception as exc:
+                    logger.debug(f"Failed cancelling active sync future: {exc}")
 
     def shutdown(self):
         """Alias for stop()."""

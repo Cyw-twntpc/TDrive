@@ -405,6 +405,17 @@ class ClipboardLinkMonitor(QObject):
             self._ignored_link = link
             self._last_seen_link = link
 
+    def close(self) -> None:
+        """Stop monitoring OS clipboard and disconnect signal listeners safely."""
+        self._enabled = False
+        clipboard = getattr(self, "_clipboard", None)
+        self._clipboard = None
+        if clipboard is not None:
+            try:
+                clipboard.dataChanged.disconnect(self._on_clipboard_changed)
+            except (RuntimeError, TypeError):
+                pass
+
     def _on_clipboard_changed(self) -> None:
         if not self._enabled:
             return
