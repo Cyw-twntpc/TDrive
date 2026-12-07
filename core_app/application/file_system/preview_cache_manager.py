@@ -10,6 +10,7 @@ from typing import Optional
 
 from core_app.core import crypto_handler
 from core_app.core.settings_manager import SettingsManager
+from core_app.migrations import decrypt_with_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,8 @@ class PreviewCacheManager:
         self._conn: Optional[sqlite3.Connection] = None
         self._pending_touches: dict[str, tuple[float, int]] = {}
         self._last_touch_flush: float = time.monotonic()
+        self._in_flight_paths: set[str] = set()
+        self._mutation_epoch: int = 0
         try:
             limit_gb = int(SettingsManager().get("previewCacheLimitGb", 3) or 3)
         except (TypeError, ValueError):
@@ -144,9 +147,9 @@ class PreviewCacheManager:
     def _abs_blob_path(self, rel_path: str) -> str:
         return os.path.join(self._blob_dir, rel_path)
 
-    def _write_blob_atomic(self, abs_path: str, payload: bytes) -> None:
+    def _write_blob_atomic(self, abs_path: str, payload: bytes, tmp_path: Optional[str] = None) -> None:
         os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-        tmp_path = f"{abs_path}.{threading.get_ident()}.tmp"
+        tmp_path = tmp_path or f"{abs_path}.{threading.get_ident()}.tmp"
         try:
             with open(tmp_path, "wb") as f:
                 f.write(payload)
@@ -165,6 +168,8 @@ class PreviewCacheManager:
             for root, _, filenames in os.walk(self._blob_dir):
                 for fname in filenames:
                     full_path = os.path.normpath(os.path.join(root, fname))
+                    if full_path in self._in_flight_paths:
+                        continue
                     if fname.endswith(".tmp") or full_path not in referenced:
                         self._safe_unlink(full_path)
         except OSError as exc:
@@ -180,10 +185,13 @@ class PreviewCacheManager:
                 os.path.normpath(self._abs_blob_path(row[0]))
                 for row in conn.execute("SELECT rel_path FROM preview_cache").fetchall()
             }
+            in_flight = set(self._in_flight_paths)
         try:
             for root, _, filenames in os.walk(self._blob_dir):
                 for fname in filenames:
                     full_path = os.path.normpath(os.path.join(root, fname))
+                    if full_path in in_flight:
+                        continue
                     if fname.endswith(".tmp") or full_path not in referenced:
                         self._safe_unlink(full_path)
         except OSError as exc:
@@ -383,77 +391,92 @@ class PreviewCacheManager:
         cache_key = f"file:{content_id}"
         rel_path = os.path.join(category, f"file_{content_id}.enc")
         abs_path = self._abs_blob_path(rel_path)
+        tmp_path = f"{abs_path}.{threading.get_ident()}.tmp"
+        norm_abs = os.path.normpath(abs_path)
+        norm_tmp = os.path.normpath(tmp_path)
         digest = _hash_digest(source_hash) if source_hash else ""
         now = time.time()
+        registered = False
+        write_epoch = 0
 
-        with self._lock:
-            if self._closed:
-                return False
-            conn = self._ensure_conn()
-            try:
-                if not self._evict_for_write(conn, len(stored_payload), category, cache_key):
-                    conn.commit()
-                    return False
-                old_row = conn.execute(
-                    "SELECT rel_path FROM preview_cache WHERE cache_key = ?", (cache_key,)
-                ).fetchone()
-                conn.commit()
-            except (OSError, sqlite3.OperationalError) as exc:
-                logger.warning("Preview disk cache prepare skipped (fail-open) for %s: %s", cache_key, exc)
-                try:
-                    conn.rollback()
-                except sqlite3.Error as rb_exc:
-                    logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
-                return False
-
-        # Perform blocking disk write outside SQLite lock
         try:
-            self._write_blob_atomic(abs_path, stored_payload)
-        except OSError as exc:
-            logger.warning("Preview disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
-            self._safe_unlink(abs_path)
-            return False
-
-        with self._lock:
-            if self._closed:
-                self._safe_unlink(abs_path)
-                return False
-            conn = self._ensure_conn()
-            try:
-                if old_row and os.path.normpath(old_row["rel_path"]) != os.path.normpath(rel_path):
-                    self._safe_unlink(self._abs_blob_path(old_row["rel_path"]))
-                self._pending_touches.pop(cache_key, None)
-                conn.execute(
-                    """INSERT OR REPLACE INTO preview_cache
-                       (cache_key, content_id, chunk_index, category, content_type,
-                        source_hash_digest, rel_path, stored_size, orig_size,
-                        is_compressed, is_encrypted, created_at, last_accessed_at, access_count)
-                       VALUES (?, ?, -1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
-                    (
-                        cache_key,
-                        content_id,
-                        category,
-                        content_type,
-                        digest,
-                        rel_path,
-                        len(stored_payload),
-                        int(orig_size),
-                        1 if use_gzip else 0,
-                        is_encrypted,
-                        now,
-                        now,
-                    ),
-                )
-                conn.commit()
-                return True
-            except (OSError, sqlite3.OperationalError) as exc:
-                logger.warning("Preview disk cache metadata commit failed for %s: %s", cache_key, exc)
+            with self._lock:
+                if self._closed:
+                    return False
+                conn = self._ensure_conn()
                 try:
-                    conn.rollback()
-                except sqlite3.Error as rb_exc:
-                    logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                    if not self._evict_for_write(conn, len(stored_payload), category, cache_key):
+                        conn.commit()
+                        return False
+                    old_row = conn.execute(
+                        "SELECT rel_path FROM preview_cache WHERE cache_key = ?", (cache_key,)
+                    ).fetchone()
+                    conn.commit()
+                    write_epoch = self._mutation_epoch
+                    self._in_flight_paths.add(norm_abs)
+                    self._in_flight_paths.add(norm_tmp)
+                    registered = True
+                except (OSError, sqlite3.OperationalError) as exc:
+                    logger.warning("Preview disk cache prepare skipped (fail-open) for %s: %s", cache_key, exc)
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error as rb_exc:
+                        logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                    return False
+
+            # Perform blocking disk write outside SQLite lock
+            try:
+                self._write_blob_atomic(abs_path, stored_payload, tmp_path=tmp_path)
+            except OSError as exc:
+                logger.warning("Preview disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
                 self._safe_unlink(abs_path)
                 return False
+
+            with self._lock:
+                if self._closed or self._mutation_epoch != write_epoch:
+                    self._safe_unlink(abs_path)
+                    return False
+                conn = self._ensure_conn()
+                try:
+                    if old_row and os.path.normpath(old_row["rel_path"]) != os.path.normpath(rel_path):
+                        self._safe_unlink(self._abs_blob_path(old_row["rel_path"]))
+                    self._pending_touches.pop(cache_key, None)
+                    conn.execute(
+                        """INSERT OR REPLACE INTO preview_cache
+                           (cache_key, content_id, chunk_index, category, content_type,
+                            source_hash_digest, rel_path, stored_size, orig_size,
+                            is_compressed, is_encrypted, created_at, last_accessed_at, access_count)
+                           VALUES (?, ?, -1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                        (
+                            cache_key,
+                            content_id,
+                            category,
+                            content_type,
+                            digest,
+                            rel_path,
+                            len(stored_payload),
+                            int(orig_size),
+                            1 if use_gzip else 0,
+                            is_encrypted,
+                            now,
+                            now,
+                        ),
+                    )
+                    conn.commit()
+                    return True
+                except (OSError, sqlite3.OperationalError) as exc:
+                    logger.warning("Preview disk cache metadata commit failed for %s: %s", cache_key, exc)
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error as rb_exc:
+                        logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                    self._safe_unlink(abs_path)
+                    return False
+        finally:
+            if registered:
+                with self._lock:
+                    self._in_flight_paths.discard(norm_abs)
+                    self._in_flight_paths.discard(norm_tmp)
 
     def put_chunk(
         self,
@@ -473,70 +496,85 @@ class PreviewCacheManager:
         cache_key = f"chunk:{content_id}:{chunk_index}"
         rel_path = os.path.join(category, f"chunk_{content_id}_{chunk_index}.enc")
         abs_path = self._abs_blob_path(rel_path)
+        tmp_path = f"{abs_path}.{threading.get_ident()}.tmp"
+        norm_abs = os.path.normpath(abs_path)
+        norm_tmp = os.path.normpath(tmp_path)
         digest = _hash_digest(source_hash) if source_hash else ""
         now = time.time()
-
-        with self._lock:
-            if self._closed:
-                return False
-            conn = self._ensure_conn()
-            try:
-                if not self._evict_for_write(conn, len(encrypted_data), category, cache_key):
-                    conn.commit()
-                    return False
-                conn.commit()
-            except (OSError, sqlite3.OperationalError) as exc:
-                logger.warning("Chunk disk cache prepare skipped (fail-open) for %s: %s", cache_key, exc)
-                try:
-                    conn.rollback()
-                except sqlite3.Error as rb_exc:
-                    logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
-                return False
+        registered = False
+        write_epoch = 0
 
         try:
-            self._write_blob_atomic(abs_path, encrypted_data)
-        except OSError as exc:
-            logger.warning("Chunk disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
-            self._safe_unlink(abs_path)
-            return False
-
-        with self._lock:
-            if self._closed:
-                self._safe_unlink(abs_path)
-                return False
-            conn = self._ensure_conn()
-            try:
-                self._pending_touches.pop(cache_key, None)
-                conn.execute(
-                    """INSERT OR REPLACE INTO preview_cache
-                       (cache_key, content_id, chunk_index, category, content_type,
-                        source_hash_digest, rel_path, stored_size, orig_size,
-                        is_compressed, is_encrypted, created_at, last_accessed_at, access_count)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, 0)""",
-                    (
-                        cache_key,
-                        content_id,
-                        int(chunk_index),
-                        category,
-                        category,
-                        digest,
-                        rel_path,
-                        len(encrypted_data),
-                        int(orig_size),
-                        now,
-                        now,
-                    ),
-                )
-                conn.commit()
-                return True
-            except (OSError, sqlite3.OperationalError) as exc:
-                logger.warning("Chunk disk cache metadata commit failed for %s: %s", cache_key, exc)
+            with self._lock:
+                if self._closed:
+                    return False
+                conn = self._ensure_conn()
                 try:
-                    conn.rollback()
-                except sqlite3.Error as rb_exc:
-                    logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                    if not self._evict_for_write(conn, len(encrypted_data), category, cache_key):
+                        conn.commit()
+                        return False
+                    conn.commit()
+                    write_epoch = self._mutation_epoch
+                    self._in_flight_paths.add(norm_abs)
+                    self._in_flight_paths.add(norm_tmp)
+                    registered = True
+                except (OSError, sqlite3.OperationalError) as exc:
+                    logger.warning("Chunk disk cache prepare skipped (fail-open) for %s: %s", cache_key, exc)
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error as rb_exc:
+                        logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                    return False
+
+            try:
+                self._write_blob_atomic(abs_path, encrypted_data, tmp_path=tmp_path)
+            except OSError as exc:
+                logger.warning("Chunk disk cache write skipped (fail-open) for %s: %s", cache_key, exc)
                 self._safe_unlink(abs_path)
                 return False
+
+            with self._lock:
+                if self._closed or self._mutation_epoch != write_epoch:
+                    self._safe_unlink(abs_path)
+                    return False
+                conn = self._ensure_conn()
+                try:
+                    self._pending_touches.pop(cache_key, None)
+                    conn.execute(
+                        """INSERT OR REPLACE INTO preview_cache
+                           (cache_key, content_id, chunk_index, category, content_type,
+                            source_hash_digest, rel_path, stored_size, orig_size,
+                            is_compressed, is_encrypted, created_at, last_accessed_at, access_count)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, 0)""",
+                        (
+                            cache_key,
+                            content_id,
+                            int(chunk_index),
+                            category,
+                            category,
+                            digest,
+                            rel_path,
+                            len(encrypted_data),
+                            int(orig_size),
+                            now,
+                            now,
+                        ),
+                    )
+                    conn.commit()
+                    return True
+                except (OSError, sqlite3.OperationalError) as exc:
+                    logger.warning("Chunk disk cache metadata commit failed for %s: %s", cache_key, exc)
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error as rb_exc:
+                        logger.debug("Preview cache rollback skipped for %s: %s", cache_key, rb_exc)
+                    self._safe_unlink(abs_path)
+                    return False
+        finally:
+            if registered:
+                with self._lock:
+                    self._in_flight_paths.discard(norm_abs)
+                    self._in_flight_paths.discard(norm_tmp)
 
     def get(
         self,
@@ -574,7 +612,13 @@ class PreviewCacheManager:
                 raw_bytes = f.read()
             if expected_hash:
                 payload = (
-                    crypto_handler.decrypt(raw_bytes, _derive_key(expected_hash))
+                    decrypt_with_migrations(
+                        raw_bytes,
+                        _derive_key(expected_hash),
+                        "file_chunk",
+                        expected_hash[:32],
+                        expected_hash[-32:],
+                    )
                     if row_dict["is_encrypted"]
                     else raw_bytes
                 )
@@ -648,7 +692,13 @@ class PreviewCacheManager:
             with open(abs_path, "rb") as f:
                 encrypted_bytes = f.read()
             plaintext = (
-                crypto_handler.decrypt(encrypted_bytes, _derive_key(expected_hash))
+                decrypt_with_migrations(
+                    encrypted_bytes,
+                    _derive_key(expected_hash),
+                    "file_chunk",
+                    expected_hash[:32],
+                    expected_hash[-32:],
+                )
                 if is_encrypted
                 else encrypted_bytes
             )
@@ -706,6 +756,7 @@ class PreviewCacheManager:
                     batch,
                 )
                 deleted += cur.rowcount or 0
+            self._mutation_epoch += 1
             if deleted > 0:
                 conn.execute("PRAGMA incremental_vacuum(32)")
             conn.commit()
@@ -730,6 +781,7 @@ class PreviewCacheManager:
             if self._closed:
                 return {"cleared_entries": 0, "freed_bytes": 0}
             conn = self._ensure_conn()
+            self._mutation_epoch += 1
             self._pending_touches.clear()
             rows = conn.execute(
                 "SELECT cache_key, rel_path, stored_size FROM preview_cache"

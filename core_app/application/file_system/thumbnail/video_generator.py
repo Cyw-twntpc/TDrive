@@ -43,7 +43,8 @@ class VideoThumbnailGenerator:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             h, w, ch = frame.shape
             bytes_per_line = ch * w
-            qimg = QImage(frame.data, w, h, bytes_per_line, QImage.Format_RGB888)
+            # Detach QImage from the OpenCV numpy buffer via .copy() before scaling/saving
+            qimg = QImage(frame.data, w, h, bytes_per_line, QImage.Format_RGB888).copy()
 
             return ImageThumbnailGenerator._generate_thumbnail(qimg)
 

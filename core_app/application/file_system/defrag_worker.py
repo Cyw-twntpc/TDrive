@@ -42,6 +42,7 @@ class DefragWorker:
                 self.timer_task.cancel()
             self.timer_task = None
 
+        self.queued_folders.clear()
         logger.info("DefragWorker stopped.")
 
     def evaluate_folders(self, folder_ids: list[int]):
@@ -58,6 +59,8 @@ class DefragWorker:
         async def _eval():
             try:
                 fragmented = await asyncio.to_thread(self.folder_repo.get_fragmented_folders, valid_ids)
+                if not self.is_running:
+                    return
                 for f_id in fragmented:
                     if f_id not in self.queued_folders:
                         self.queued_folders.add(f_id)
@@ -88,6 +91,7 @@ class DefragWorker:
     async def _process_queue(self):
         while self.is_running:
             folder_id = None
+            discard_on_exit = True
             try:
                 # Wait for a folder to process
                 folder_id = await self.queue.get()
@@ -95,6 +99,8 @@ class DefragWorker:
                 # Check if system is idle
                 # We wait until transfer manager has no active tasks
                 while await self._check_system_busy_async():
+                    if not self.is_running:
+                        return
                     await asyncio.sleep(10) # Check every 10 seconds if busy
                 
                 logger.info(f"DefragWorker starting defragmentation for folder {folder_id}...")
@@ -109,42 +115,44 @@ class DefragWorker:
                     # Convert base64 back to bytes
                     binary_thumbs_map = {int(k): base64.b64decode(v) for k, v in new_thumbs_map.items()}
                     
-                    if binary_thumbs_map:
-                        client = self.shared_state.client
-                        if client:
-                            # Step 2: Push new package and clear thumb_src_folder_id
-                            await self.shared_state.metadata_manager.update_folder_thumbnails(
-                                client,
-                                self.shared_state.group_id,
-                                folder_id,
-                                binary_thumbs_map,
-                                self.file_service.thumb_manager
-                            )
-                            logger.info(f"DefragWorker successfully defragmented folder {folder_id}.")
-                
-                # Remove from queued set
-                if folder_id in self.queued_folders:
-                    self.queued_folders.remove(folder_id)
-                    
-                self.queue.task_done()
+                    client = self.shared_state.client
+                    mm = getattr(self.shared_state, "metadata_manager", None)
+                    client_connected = bool(client and (not hasattr(client, "is_connected") or client.is_connected()))
+                    if binary_thumbs_map and client_connected and mm is not None:
+                        # Step 2: Push new package and clear thumb_src_folder_id ONLY for verified packaged file IDs
+                        await mm.update_folder_thumbnails(
+                            client,
+                            self.shared_state.group_id,
+                            folder_id,
+                            binary_thumbs_map,
+                            self.file_service.thumb_manager,
+                            updated_file_ids=list(binary_thumbs_map.keys()),
+                        )
+                        logger.info(f"DefragWorker successfully defragmented folder {folder_id}.")
                 
             except (asyncio.CancelledError, RuntimeError):
+                discard_on_exit = False
                 break
             except Exception as e:
                 logger.error(f"DefragWorker error processing folder {folder_id}: {e}", exc_info=True)
-                # Remove from queued set on error so it can be retried later
+            finally:
                 if folder_id is not None:
-                    if folder_id in self.queued_folders:
-                        self.queued_folders.remove(folder_id)
-                    self.queue.task_done()
+                    if discard_on_exit:
+                        self.queued_folders.discard(folder_id)
+                    if self.queue is not None:
+                        try:
+                            self.queue.task_done()
+                        except ValueError:
+                            pass
 
     async def _check_system_busy_async(self) -> bool:
-        """Non-blocking busy check with O(1) active_tasks fast-path."""
+        """Non-blocking busy check with O(1) active_tasks fast-path (excluding daemon bg_task_* entries)."""
         if getattr(self._is_system_busy, "__func__", None) is not DefragWorker._is_system_busy:
             return bool(self._is_system_busy())
         active_tasks = getattr(self.shared_state, 'active_tasks', None)
-        if isinstance(active_tasks, dict) and active_tasks:
-            return True
+        if isinstance(active_tasks, dict):
+            if any(not str(k).startswith("bg_task_") for k in active_tasks.keys()):
+                return True
         return await asyncio.to_thread(self._is_system_busy)
 
     def _is_system_busy(self) -> bool:

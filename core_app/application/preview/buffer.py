@@ -15,6 +15,7 @@ from core_app.infrastructure.database.main_db.repositories.file_repository impor
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
 from core_app.core import crypto_handler as cr, utils
+from core_app.migrations import decrypt_with_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,9 @@ class StreamBuffer:
 
         # Track active downloads to prevent duplicate requests and memory leaks
         self._active_downloads: Dict[str, asyncio.Future] = {}
+        self._active_map_fetches: Dict[int, asyncio.Future] = {}
+        self._clear_epoch = 0
+        self._file_epochs: Dict[int, int] = {}
 
         # Tracking for dynamic readahead
         self._active_readaheads: Dict[Tuple[int, int], asyncio.Task] = {}
@@ -233,7 +237,9 @@ class StreamBuffer:
                         last_exc = None
                         raise IOError(f"Empty encrypted chunk from {client_name}")
                     key = cr.generate_key(file_hash[:32], file_hash[-32:])
-                    decrypted_data = await asyncio.to_thread(cr.decrypt, encrypted_data, key)
+                    decrypted_data = await asyncio.to_thread(
+                        decrypt_with_migrations, encrypted_data, key, "file_chunk", file_hash[:32], file_hash[-32:]
+                    )
                     # Store raw Telegram ciphertext directly on disk asynchronously (zero re-encryption)
                     cache_ref = self._preview_cache
 
@@ -305,14 +311,20 @@ class StreamBuffer:
 
         # Use a Future to prevent multiple downloads of the same chunk without leaking memory
         lock_key = f"{file_id}_{chunk_idx}"
-        if lock_key in self._active_downloads:
+        while lock_key in self._active_downloads:
+            existing_fut = self._active_downloads[lock_key]
             try:
-                data = await self._active_downloads[lock_key]
+                data = await existing_fut
                 if data:
                     return data
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.debug(f"In-flight chunk download wait failed for {lock_key}: {e}")
+                if existing_fut.done():
+                    break
 
+        chunk_epoch = (self._clear_epoch, self._file_epochs.get(file_id, 0))
         loop = asyncio.get_running_loop()
         download_future = loop.create_future()
         # Prevent "Future exception was never retrieved" warnings when waiters cancel or exit early
@@ -326,7 +338,8 @@ class StreamBuffer:
                     self._preview_cache.get_chunk, file_id, chunk_idx, file_hash
                 )
                 if disk_data is not None:
-                    await self._add_to_cache(cache_key, disk_data)
+                    if (self._clear_epoch, self._file_epochs.get(file_id, 0)) == chunk_epoch:
+                        await self._add_to_cache(cache_key, disk_data)
                     if not download_future.done():
                         download_future.set_result(disk_data)
                     return disk_data
@@ -336,8 +349,9 @@ class StreamBuffer:
                 file_id, chunk_idx, file_hash, chunk_map, category
             )
 
-            # 4. Update Memory Cache
-            await self._add_to_cache(cache_key, decrypted_data)
+            # 4. Update Memory Cache only if the buffer/file has not been invalidated mid-flight
+            if (self._clear_epoch, self._file_epochs.get(file_id, 0)) == chunk_epoch:
+                await self._add_to_cache(cache_key, decrypted_data)
             if not download_future.done():
                 download_future.set_result(decrypted_data)
             return decrypted_data
@@ -352,7 +366,8 @@ class StreamBuffer:
             raise
 
         finally:
-            self._active_downloads.pop(lock_key, None)
+            if self._active_downloads.get(lock_key) is download_future:
+                self._active_downloads.pop(lock_key, None)
 
     async def _add_to_cache(self, key, data):
         async with self._state_lock:
@@ -373,6 +388,7 @@ class StreamBuffer:
 
     def invalidate_file(self, file_id: int) -> None:
         """Evict cached chunks and cancel active readahead tasks for a deleted file."""
+        self._file_epochs[file_id] = self._file_epochs.get(file_id, 0) + 1
         for key in [k for k in self._active_readaheads.keys() if k[0] == file_id]:
             task = self._active_readaheads.pop(key, None)
             if task and not task.done():
@@ -400,26 +416,39 @@ class StreamBuffer:
         return bool(res)
 
     def _select_stream_clients(self) -> list:
-        """Select up to 3 healthy candidate clients for streaming, skipping cooled-down bots when possible."""
-        ordered = []
+        """Select up to 3 healthy candidate clients for streaming, preserving main_client fallback."""
+        bot_ordered = []
         raw_pool = getattr(self.shared_state, 'clients_pool', None)
         if isinstance(raw_pool, (list, tuple)):
             worker_bots = [bot for bot in raw_pool if self._is_client_usable(bot)]
             if worker_bots:
                 offset = next(self._client_rr_counter) % len(worker_bots)
-                ordered.extend(worker_bots[offset:] + worker_bots[:offset])
+                bot_ordered.extend(worker_bots[offset:] + worker_bots[:offset])
 
         main_client = getattr(self.shared_state, 'client', None)
-        if self._is_client_usable(main_client) and main_client not in ordered:
-            ordered.append(main_client)
+        main_usable = self._is_client_usable(main_client)
 
         cooldowns = getattr(self.shared_state, "bot_cooldown_until", None)
-        if isinstance(cooldowns, dict) and cooldowns:
-            now = time.monotonic()
-            healthy = [c for c in ordered if cooldowns.get(id(c), 0.0) <= now]
-            if healthy:
-                return healthy[:3]
-        return ordered[:3]
+        now = time.monotonic()
+
+        def _is_healthy(candidate) -> bool:
+            return not isinstance(cooldowns, dict) or cooldowns.get(id(candidate), 0.0) <= now
+
+        healthy_bots = [c for c in bot_ordered if _is_healthy(c)]
+        selected = healthy_bots[:2]
+        if main_usable and _is_healthy(main_client) and main_client not in selected:
+            selected.append(main_client)
+        elif len(healthy_bots) > 2:
+            selected.extend(healthy_bots[2:3])
+        if selected:
+            return selected
+
+        fallback = bot_ordered[:2]
+        if main_usable and main_client not in fallback:
+            fallback.append(main_client)
+        elif len(bot_ordered) > 2:
+            fallback.extend(bot_ordered[2:3])
+        return fallback
 
     def evict_idle(self, max_idle_seconds: float = 300.0) -> int:
         """Evict buffered chunks not accessed within max_idle_seconds from memory."""
@@ -445,11 +474,16 @@ class StreamBuffer:
 
     def clear(self) -> None:
         """Cancel all readahead tasks, fail pending downloads, and release buffered chunks from memory."""
+        self._clear_epoch += 1
         self.cancel_readaheads()
         for fut in list(self._active_downloads.values()):
             if fut and not fut.done():
                 fut.set_exception(RuntimeError("StreamBuffer cleared"))
         self._active_downloads.clear()
+        for fut in list(self._active_map_fetches.values()):
+            if fut and not fut.done():
+                fut.set_exception(RuntimeError("StreamBuffer cleared"))
+        self._active_map_fetches.clear()
         self._cache.clear()
         self._cache_timestamps.clear()
         self._last_chunk_requested.clear()
@@ -466,16 +500,19 @@ class StreamBuffer:
     ):
         """Preloads the next chunk in background."""
         cache_key = (file_id, chunk_idx)
+        current_task = asyncio.current_task()
         async with self._state_lock:
             if cache_key in self._cache:
-                self._active_readaheads.pop(cache_key, None)
+                if self._active_readaheads.get(cache_key) is current_task:
+                    self._active_readaheads.pop(cache_key, None)
                 return # Already cached
 
         try:
             # Check if this chunk actually exists
             if (chunk_idx + 1) not in chunk_map:
                 async with self._state_lock:
-                    self._active_readaheads.pop(cache_key, None)
+                    if self._active_readaheads.get(cache_key) is current_task:
+                        self._active_readaheads.pop(cache_key, None)
                 return
 
             await self._get_chunk(file_id, chunk_idx, file_hash, chunk_map, category=category)
@@ -485,7 +522,8 @@ class StreamBuffer:
             logger.debug(f"Readahead task skipped for chunk {chunk_idx} of file {file_id}: {e}")
         finally:
             async with self._state_lock:
-                self._active_readaheads.pop(cache_key, None)
+                if self._active_readaheads.get(cache_key) is current_task:
+                    self._active_readaheads.pop(cache_key, None)
 
     async def _get_chunk_map(self, file_id: int) -> Dict[int, int]:
         """
@@ -495,16 +533,35 @@ class StreamBuffer:
             self._chunk_map_cache.move_to_end(file_id)
             return self._chunk_map_cache[file_id]
 
+        while file_id in self._active_map_fetches:
+            existing_fut = self._active_map_fetches[file_id]
+            try:
+                return await existing_fut
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(f"In-flight chunk map fetch wait failed for file {file_id}: {exc}")
+                if existing_fut.done():
+                    break
+
         if not self.shared_state.metadata_manager:
             logger.error("MetadataManager not initialized in SharedState.")
             return {}
 
-        client = self.shared_state.client
-        if not client:
-            logger.warning(f"_get_chunk_map: client not connected for file_id={file_id}")
-            return {}
+        loop = asyncio.get_running_loop()
+        fetch_future = loop.create_future()
+        fetch_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        self._active_map_fetches[file_id] = fetch_future
+        fetch_epoch = (self._clear_epoch, self._file_epochs.get(file_id, 0))
 
         try:
+            client = await utils.ensure_client_connected(self.shared_state)
+            if not client:
+                logger.warning(f"_get_chunk_map: client not connected for file_id={file_id}")
+                if not fetch_future.done():
+                    fetch_future.set_result({})
+                return {}
+
             chunks = await self.shared_state.metadata_manager.get_file_chunks(
                 client, self.shared_state.api_id, file_id
             )
@@ -513,11 +570,22 @@ class StreamBuffer:
 
             # chunks is list of [part_num, message_id, part_hash]
             result = {c[0]: c[1] for c in chunks}
-            if result:
+            if result and (self._clear_epoch, self._file_epochs.get(file_id, 0)) == fetch_epoch:
                 if len(self._chunk_map_cache) >= self._chunk_map_cache_limit:
                     self._chunk_map_cache.popitem(last=False)
                 self._chunk_map_cache[file_id] = result
+            if not fetch_future.done():
+                fetch_future.set_result(result)
             return result
+        except asyncio.CancelledError:
+            if not fetch_future.done():
+                fetch_future.set_exception(RuntimeError(f"Chunk map fetch cancelled for file {file_id}"))
+            raise
         except Exception as e:
             logger.error(f"Failed to get chunk map for file {file_id}: {e}")
+            if not fetch_future.done():
+                fetch_future.set_result({})
             return {}
+        finally:
+            if self._active_map_fetches.get(file_id) is fetch_future:
+                self._active_map_fetches.pop(file_id, None)

@@ -1,6 +1,7 @@
 import logging
 import gzip
 import asyncio
+import os
 import time
 from collections import OrderedDict
 
@@ -25,8 +26,26 @@ WINDOW_SIZE = 256 * 1024       # 256 KB per window
 
 
 def _detect_language(file_name: str) -> str:
-    ext = file_name.rsplit('.', 1)[-1].lower() if '.' in file_name else ''
+    base_lower = os.path.basename(file_name or '').lower()
+    if base_lower in LANGUAGE_MAP:
+        return LANGUAGE_MAP[base_lower]
+    ext = base_lower.rsplit('.', 1)[-1] if '.' in base_lower else ''
     return LANGUAGE_MAP.get(ext, 'plaintext')
+
+
+def _trim_utf8_boundary(sample: bytes) -> bytes:
+    """Trim trailing incomplete UTF-8 multi-byte sequence if sliced mid-character."""
+    cut = len(sample)
+    for back in range(1, min(4, cut) + 1):
+        b = sample[cut - back]
+        if (b & 0xC0) == 0xC0:
+            expected_len = 2 if (b & 0xE0) == 0xC0 else (3 if (b & 0xF0) == 0xE0 else 4)
+            if back < expected_len:
+                return sample[:cut - back]
+            break
+        if (b & 0x80) == 0:
+            break
+    return sample
 
 
 def _decode_window(data: bytes) -> str:
@@ -38,7 +57,8 @@ def _decode_window(data: bytes) -> str:
             pass
     try:
         import chardet
-        enc = chardet.detect(data[:65536])['encoding']
+        sample = _trim_utf8_boundary(data[:65536]) if len(data) > 65536 else data
+        enc = chardet.detect(sample)['encoding']
         if enc:
             return data.decode(enc, errors='replace')
     except Exception as e:
@@ -161,13 +181,18 @@ class TextPreviewer:
             return data
 
         # Tier 3: Download full file from Telegram with in-flight deduplication
-        if content_id in self._active_downloads:
+        while content_id in self._active_downloads:
+            existing_fut = self._active_downloads[content_id]
             try:
-                existing_data = await self._active_downloads[content_id]
+                existing_data = await existing_fut
                 if existing_data is not None:
                     return existing_data
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.debug(f"In-flight text download wait failed for content_id={content_id}: {e}")
+                if existing_fut.done():
+                    break
 
         loop = asyncio.get_running_loop()
         download_future = loop.create_future()
@@ -193,7 +218,8 @@ class TextPreviewer:
                 download_future.set_exception(exc)
             raise
         finally:
-            self._active_downloads.pop(content_id, None)
+            if self._active_downloads.get(content_id) is download_future:
+                self._active_downloads.pop(content_id, None)
 
     async def _build_page_index(self, content_id: int, data: bytes):
         if content_id in self._page_indexes and content_id in self._encodings:
@@ -201,7 +227,7 @@ class TextPreviewer:
 
         def _compute():
             enc = 'utf-8'
-            sample = data[:65536]
+            sample = _trim_utf8_boundary(data[:65536]) if len(data) > 65536 else data
             utf8_valid = False
             if not sample.startswith((b'\xff\xfe', b'\xfe\xff', b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
                 try:
@@ -329,9 +355,10 @@ class TextPreviewer:
         
         if is_code and file_size > MB:
             pos = full_data.rfind(b'\n', 0, MB)
-            if pos == -1: pos = MB
-            else: pos += 1
-            window_data = full_data[:pos]
+            if pos == -1:
+                window_data = _trim_utf8_boundary(full_data[:MB])
+            else:
+                window_data = full_data[:pos + 1]
             text = await asyncio.to_thread(_decode_window, window_data)
             return {
                 'url': None,

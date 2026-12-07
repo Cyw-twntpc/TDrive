@@ -1,5 +1,6 @@
 import asyncio
 from collections import OrderedDict
+import hmac
 import logging
 import mimetypes
 import os
@@ -191,35 +192,40 @@ class VideoStreamer:
             try:
                 unit, ranges = range_header.split('=', 1)
                 if unit.strip().lower() == 'bytes':
-                    r_start, r_end = ranges.split('-', 1)
-                    r_start = r_start.strip()
-                    r_end = r_end.strip()
-                    if r_start and r_end:
-                        start_byte = int(r_start)
-                        end_byte = min(int(r_end), file_size - 1)
-                    elif r_start:
-                        start_byte = int(r_start)
-                        end_byte = file_size - 1
-                    elif r_end:
-                        suffix_length = int(r_end)
-                        if suffix_length <= 0:
-                            invalid_range = True
-                        else:
-                            start_byte = max(0, file_size - suffix_length)
-                            end_byte = file_size - 1
+                    if '-' not in ranges:
+                        invalid_range = True
                     else:
-                        invalid_range = True
-                    if not invalid_range and (start_byte < 0 or start_byte >= file_size or end_byte < start_byte):
-                        invalid_range = True
+                        r_start, r_end = ranges.split('-', 1)
+                        r_start = r_start.strip()
+                        r_end = r_end.strip()
+                        if r_start and r_end:
+                            start_byte = int(r_start)
+                            end_byte = min(int(r_end), file_size - 1)
+                        elif r_start:
+                            start_byte = int(r_start)
+                            end_byte = file_size - 1
+                        elif r_end:
+                            suffix_length = int(r_end)
+                            if suffix_length <= 0:
+                                invalid_range = True
+                            else:
+                                start_byte = max(0, file_size - suffix_length)
+                                end_byte = file_size - 1
+                        else:
+                            invalid_range = True
+                        if not invalid_range and (start_byte < 0 or start_byte >= file_size or end_byte < start_byte):
+                            invalid_range = True
             except ValueError as e:
                 logger.debug(f"Invalid HTTP Range header '{range_header}': {e}")
+                if range_header.strip().lower().startswith('bytes='):
+                    invalid_range = True
 
         return start_byte, end_byte, invalid_range
 
     async def handle_stream(self, request: web.Request):
         """Serve HTTP 200/206 byte-range media streams backed by encrypted StreamBuffer chunks."""
-        token = request.query.get('token')
-        if token != self.session_token:
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
             return web.Response(status=403, text="Forbidden")
 
         response = None
@@ -311,7 +317,8 @@ class VideoStreamer:
 
     async def handle_thumb(self, request: web.Request):
         """Serve raw JPEG thumbnail bytes for map_id over localhost HTTP with long browser cache TTL."""
-        if request.query.get('token') != self.session_token:
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
             return web.Response(status=403, text="Forbidden")
         fs = getattr(self, '_file_service', None)
         thumb_mgr = getattr(fs, 'thumb_manager', None) if fs else None
@@ -353,7 +360,8 @@ class VideoStreamer:
 
     async def handle_preview_image(self, request: web.Request):
         """Serve raw image preview bytes for map_id directly to WebEngine <img> elements."""
-        if request.query.get('token') != self.session_token:
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
             return web.Response(status=403, text="Forbidden")
         fs = getattr(self, '_file_service', None)
         preview_svc = getattr(fs, 'preview_service', None) if fs else None
@@ -393,7 +401,8 @@ class VideoStreamer:
 
     async def handle_preview_document(self, request: web.Request):
         """Serve raw PDF preview/full document bytes with HTTP Range support for PDF.js."""
-        if request.query.get('token') != self.session_token:
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
             return web.Response(status=403, text="Forbidden")
         fs = getattr(self, '_file_service', None)
         if not fs:

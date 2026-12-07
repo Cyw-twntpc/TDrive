@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List
 from telethon import errors as telethon_errors
 
 from core_app.core import errors, utils
+from core_app.infrastructure.telegram import telegram_comms
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
@@ -153,8 +154,10 @@ class TrashService:
                 for target_gid, raw_ids in msgs_by_group.items():
                     raw_list = list(raw_ids)
                     logger.info(f"{log_prefix}: deleting {len(raw_list)} extra chunks (previews/thumbs) from Telegram group {target_gid}.")
-                    for i in range(0, len(raw_list), 100):
-                        await client.delete_messages(target_gid, raw_list[i:i + 100])
+                    try:
+                        await telegram_comms.delete_messages_batched(client, target_gid, raw_list)
+                    except Exception as exc:
+                        logger.error(f"{log_prefix}: failed deleting {len(raw_list)} chunks in group {target_gid}: {exc}")
         finally:
             await self._invalidate_caches_cb(deletion_results)
 

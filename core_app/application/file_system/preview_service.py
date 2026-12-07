@@ -59,7 +59,9 @@ class PreviewService:
                 return {"success": True, "thumbnails": {}}
 
             file_ids = [row['file_id'] for row in files_info]
-            id_map = {row['file_id']: row['map_id'] for row in files_info}
+            id_map: Dict[int, list[int]] = {}
+            for row in files_info:
+                id_map.setdefault(row['file_id'], []).append(row['map_id'])
             thumbs = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
 
             expecting_thumb_file_ids = {row['file_id'] for row in files_info if row['has_thumb'] == 1}
@@ -162,20 +164,25 @@ class PreviewService:
                     logger.warning(f"Failed downloading thumbnail package: {res}")
 
     @staticmethod
-    def _map_thumbnails_to_map_ids(thumbs: Dict[str, str], id_map: Dict[int, int]) -> Dict[str, str]:
+    def _map_thumbnails_to_map_ids(thumbs: Dict[str, str], id_map: Dict[int, Any]) -> Dict[str, str]:
         """Translate content file_id thumbnail map into frontend file_folder_map.id keys."""
         mapped_thumbs: Dict[str, str] = {}
         for content_id_str, b64_data in thumbs.items():
             try:
                 content_id = int(content_id_str)
                 if content_id in id_map:
-                    mapped_thumbs[str(id_map[content_id])] = b64_data
+                    target_ids = id_map[content_id]
+                    if isinstance(target_ids, (list, tuple, set)):
+                        for mid in target_ids:
+                            mapped_thumbs[str(mid)] = b64_data
+                    else:
+                        mapped_thumbs[str(target_ids)] = b64_data
             except ValueError:
                 logger.debug("Skipping invalid content_id: %s", content_id_str)
         return mapped_thumbs
 
     def _get_file_preview_info_sync(self, map_id: int):
-        """Read file preview message coordinates and content hash synchronously from main_db."""
+        """Read active (non-trashed) file preview coordinates and content hash synchronously from main_db."""
         db = DatabaseConnection()
         FileRepository(db)
         FolderRepository(db)
@@ -183,11 +190,33 @@ class PreviewService:
         with db.locked_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
+                WITH RECURSIVE ancestors(id, parent_id, name) AS (
+                    SELECT fd.id, fd.parent_id, fd.name
+                    FROM file_folder_map m
+                    JOIN folders fd ON m.folder_id = fd.id
+                    WHERE m.id = ?
+                    UNION ALL
+                    SELECT p.id, p.parent_id, p.name
+                    FROM folders p
+                    JOIN ancestors a ON a.parent_id = p.id
+                )
                 SELECT f.preview_msg_id, f.preview_hash, f.id as content_id, f.hash as file_hash, f.size
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id = ?
-            """, (map_id,))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trash_metadata tm
+                      WHERE tm.item_id = m.id AND tm.item_type = 'file'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ancestors a
+                      WHERE a.name = 'Recycle Bin'
+                         OR EXISTS (
+                             SELECT 1 FROM trash_metadata tm
+                             WHERE tm.item_id = a.id AND tm.item_type = 'folder'
+                         )
+                  )
+            """, (map_id, map_id))
             return cur.fetchone()
 
     async def _download_preview_payload(self, client, map_id: int, info) -> Optional[bytes]:
@@ -255,13 +284,19 @@ class PreviewService:
                     self.previewer.cache_preview(content_id, cached['data'])
                     return cached['data']
 
-            if content_id in self._active_preview_downloads:
+            while content_id in self._active_preview_downloads:
+                existing_fut = self._active_preview_downloads[content_id]
                 try:
-                    return await self._active_preview_downloads[content_id]
+                    return await existing_fut
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     logger.debug(f"In-flight preview download wait failed for content_id={content_id}: {e}")
+                    if getattr(existing_fut, 'done', lambda: True)():
+                        break
 
             download_future = asyncio.get_running_loop().create_future()
+            download_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
             self._active_preview_downloads[content_id] = download_future
 
             try:
@@ -294,12 +329,17 @@ class PreviewService:
                 if not download_future.done():
                     download_future.set_result(None)
                 return None
+            except asyncio.CancelledError:
+                if not download_future.done():
+                    download_future.set_exception(RuntimeError(f"In-flight preview download cancelled for content_id={content_id}"))
+                raise
             except Exception as exc:
                 if not download_future.done():
                     download_future.set_exception(exc)
                 raise
             finally:
-                self._active_preview_downloads.pop(content_id, None)
+                if self._active_preview_downloads.get(content_id) is download_future:
+                    self._active_preview_downloads.pop(content_id, None)
         except Exception as e:
             logger.error(f"Error fetching preview bytes: {e}", exc_info=True)
             return None
@@ -360,17 +400,39 @@ class PreviewService:
         return bytes(final_bytes)
 
     async def get_file_info(self, map_id: int) -> dict:
-        """Resolve content_id, size, hash, and filename for a file_folder_map row."""
+        """Resolve content_id, size, hash, and filename for an active (non-trashed) file_folder_map row."""
         def _sync_query():
             db = DatabaseConnection()
             with db.locked_connection() as conn:
                 cur = conn.cursor()
                 cur.execute('''
+                    WITH RECURSIVE ancestors(id, parent_id, name) AS (
+                        SELECT fd.id, fd.parent_id, fd.name
+                        FROM file_folder_map m
+                        JOIN folders fd ON m.folder_id = fd.id
+                        WHERE m.id = ?
+                        UNION ALL
+                        SELECT p.id, p.parent_id, p.name
+                        FROM folders p
+                        JOIN ancestors a ON a.parent_id = p.id
+                    )
                     SELECT f.id as content_id, f.size, f.hash, m.name
                     FROM file_folder_map m
                     JOIN files f ON m.file_id = f.id
                     WHERE m.id = ?
-                ''', (map_id,))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM trash_metadata tm
+                          WHERE tm.item_id = m.id AND tm.item_type = 'file'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM ancestors a
+                          WHERE a.name = 'Recycle Bin'
+                             OR EXISTS (
+                                 SELECT 1 FROM trash_metadata tm
+                                 WHERE tm.item_id = a.id AND tm.item_type = 'folder'
+                             )
+                      )
+                ''', (map_id, map_id))
                 row = cur.fetchone()
                 if not row:
                     raise FileNotFoundError(f"File map_id={map_id} not found")

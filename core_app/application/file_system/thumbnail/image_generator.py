@@ -55,15 +55,23 @@ class ImageThumbnailGenerator:
             else:
                 thumb_img = image
 
+            if thumb_img.format() not in (QImage.Format_RGB32, QImage.Format_RGB888):
+                thumb_img = thumb_img.convertToFormat(QImage.Format_RGB888)
+
             return ImageThumbnailGenerator._qimage_to_bytes(thumb_img, "JPG", quality=80)
         except Exception as e:
             logger.error(f"Thumbnail generation failed: {e}")
             return None
 
     @staticmethod
-    def _qimage_to_bytes(image: QImage, format_str: str, quality: int = -1) -> bytes:
+    def _qimage_to_bytes(image: QImage, format_str: str, quality: int = -1) -> Optional[bytes]:
         byte_array = QByteArray()
         buffer = QBuffer(byte_array)
         buffer.open(QIODevice.WriteOnly)
-        image.save(buffer, format_str, quality)
-        return byte_array.data()
+        try:
+            saved = image.save(buffer, format_str, quality)
+        finally:
+            buffer.close()
+        if not saved or byte_array.isEmpty():
+            return None
+        return bytes(byte_array.data())

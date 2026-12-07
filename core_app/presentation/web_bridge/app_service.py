@@ -32,24 +32,25 @@ from core_app.application.auth.session_manager import SessionManager
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
 from core_app.application.system.vendor_manager import VendorComponentManager
 from core_app.application.system.update_manager import UpdateManager
+from core_app.presentation.web_bridge.media_playback_coordinator import MediaPlaybackCoordinator
 
 logger = logging.getLogger(__name__)
 
 class TDriveService:
     def __init__(self, loop: asyncio.AbstractEventLoop = None):
         logger.info("Initializing TDriveService...")
-        self._shared_state = SharedState()
-        
-        if loop:
-            self._shared_state.loop = loop
-            logger.info(f"TDriveService is using the provided event loop: {loop}")
+        resolved_loop = loop
+        if resolved_loop:
+            logger.info(f"TDriveService is using the provided event loop: {resolved_loop}")
         else:
             try:
-                self._shared_state.loop = asyncio.get_running_loop()
+                resolved_loop = asyncio.get_running_loop()
             except RuntimeError:
                 logger.warning("No running event loop found. Creating a new one.")
-                self._shared_state.loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(self._shared_state.loop)
+                resolved_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(resolved_loop)
+
+        self._shared_state = SharedState(loop=resolved_loop)
 
         # Initialize Data Layer
         self.db_handler = DatabaseConnection()
@@ -104,6 +105,7 @@ class TDriveService:
         )
         self.vendor_manager = VendorComponentManager()
         self.update_manager = UpdateManager()
+        self._media_coordinator = MediaPlaybackCoordinator(self)
 
     # --- Helper: Progress Adapter ---
     
@@ -268,9 +270,12 @@ class TDriveService:
             self._schedule_background_task(asyncio.to_thread(self._preview_cache.cleanup_orphan_blobs))
         existing_cleanup = getattr(self, "_memory_cache_cleanup_task", None)
         if not (isinstance(existing_cleanup, asyncio.Future) and not existing_cleanup.done()):
-            cleanup_task = self._schedule_background_task(self._memory_cache_cleanup_loop())
+            cleanup_coro = self._memory_cache_cleanup_loop()
+            cleanup_task = self._shared_state.create_background_task(cleanup_coro)
             if isinstance(cleanup_task, asyncio.Future):
                 self._memory_cache_cleanup_task = cleanup_task
+            elif cleanup_task is not None and inspect.iscoroutine(cleanup_coro) and getattr(cleanup_coro, "cr_frame", None) is not None:
+                cleanup_coro.close()
         
         # --- Start Bot Token Pool provisioning in background ---
         try:
@@ -554,210 +559,37 @@ class TDriveService:
             row = cur.fetchone()
             return row['name'] if row else default_name
 
+    def _media(self) -> MediaPlaybackCoordinator:
+        """Lazily initialize the media coordinator so __new__-constructed test stubs still work."""
+        coord = getattr(self, "_media_coordinator", None)
+        if coord is None:
+            coord = MediaPlaybackCoordinator(self)
+            self._media_coordinator = coord
+        return coord
+
     def stop_video_stream(self) -> None:
         """Cancel any in-flight video prewarm or readahead tasks for the active video."""
-        prewarm_task = getattr(self, "_video_prewarm_task", None)
-        if prewarm_task is not None and hasattr(prewarm_task, "done") and not prewarm_task.done():
-            prewarm_task.cancel()
-        self._video_prewarm_task = None
-
-        content_id = getattr(self, "_active_video_content_id", None)
-        self._active_video_content_id = None
-        buf = getattr(self, "buffer", None)
-        if (
-            content_id is not None
-            and content_id != getattr(self, "_active_audio_content_id", None)
-            and buf is not None
-            and hasattr(buf, "cancel_readaheads")
-        ):
-            buf.cancel_readaheads(content_id)
+        self._media().stop_video_stream()
 
     def stop_audio_stream(self) -> None:
         """Cancel any in-flight audio prewarm or readahead tasks for the active track."""
-        prewarm_task = getattr(self, "_audio_prewarm_task", None)
-        if prewarm_task is not None and hasattr(prewarm_task, "done") and not prewarm_task.done():
-            prewarm_task.cancel()
-        self._audio_prewarm_task = None
-
-        content_id = getattr(self, "_active_audio_content_id", None)
-        self._active_audio_content_id = None
-        buf = getattr(self, "buffer", None)
-        if (
-            content_id is not None
-            and content_id != getattr(self, "_active_video_content_id", None)
-            and buf is not None
-            and hasattr(buf, "cancel_readaheads")
-        ):
-            buf.cancel_readaheads(content_id)
+        self._media().stop_audio_stream()
 
     async def play_video(self, file_id: int) -> Dict[str, Any]:
-        """
-        Validates the active video file, starts the streaming proxy if needed, and returns the stream URL.
-        """
-        if getattr(self, "vendor_manager", None) and not self.vendor_manager.is_installed("vlc"):
-            logger.info("VLC runtime missing when requesting play_video for file_id=%s", file_id)
-            return {
-                "success": False,
-                "error_code": ErrorCode.COMPONENT_MISSING,
-                "missing_component": "vlc",
-            }
-
-        self._video_play_seq = getattr(self, "_video_play_seq", 0) + 1
-        req_seq = self._video_play_seq
-
-        loop = asyncio.get_running_loop()
-        file_info = await loop.run_in_executor(
-            None,
-            lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id),
-        )
-        if not file_info or int(file_info.get("size") or 0) <= 0:
-            logger.warning("Video file not found, empty, or in trash for file_id=%s", file_id)
-            return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
-
-        if getattr(self, "audio_player", None):
-            state = self.audio_player.get_state().get("state")
-            if state in ("playing", "buffering"):
-                if hasattr(self.audio_player, "dispatch_control"):
-                    self.audio_player.dispatch_control("pause", 0)
-                else:
-                    self.audio_player.control("pause")
-
-        # Ensure proxy is running
-        if not self.video_player.runner:
-            await self.video_player.start()
-            
-        url = self.video_player.get_stream_url(file_id)
-        if not url:
-            logger.error("Failed to generate stream URL")
-            return {"success": False}
-
-        # Ignore stale request if a newer play_video call superseded it while awaiting setup
-        if req_seq != self._video_play_seq:
-            return {"success": True, "stale": True}
-
-        file_name = (
-            file_info["name"]
-            if file_info.get("name")
-            else await loop.run_in_executor(None, self._get_file_name_by_id, file_id)
-        )
-        self.stop_video_stream()
-        self._active_video_content_id = int(file_info["content_id"])
-        if hasattr(self.buffer, "prewarm_stream"):
-            self._video_prewarm_task = self._schedule_background_task(
-                self.buffer.prewarm_stream(
-                    int(file_info["content_id"]),
-                    int(file_info["size"]),
-                    file_info["hash"],
-                    file_name=file_name,
-                    category="video_chunk",
-                )
-            )
-
-        return {"success": True, "stream_url": url, "file_name": file_name}
+        """Validates the active video file, starts the streaming proxy if needed, and returns the stream URL."""
+        return await self._media().play_video(file_id)
 
     async def play_audio(self, file_id: int) -> Dict[str, Any]:
         """Start streaming proxy if needed and begin headless VLC audio playback on its worker."""
-        if getattr(self, "vendor_manager", None) and not self.vendor_manager.is_installed("vlc"):
-            logger.info("VLC runtime missing when requesting play_audio for file_id=%s", file_id)
-            return {
-                "success": False,
-                "error_code": ErrorCode.COMPONENT_MISSING,
-                "missing_component": "vlc",
-            }
-
-        self._audio_play_seq += 1
-        req_seq = self._audio_play_seq
-
-        loop = asyncio.get_running_loop()
-        file_info = await loop.run_in_executor(
-            None,
-            lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id),
-        )
-        if not file_info or int(file_info.get("size") or 0) <= 0:
-            logger.warning("Audio track not found or in trash for file_id=%s", file_id)
-            return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
-
-        if not self.video_player.runner:
-            await self.video_player.start()
-
-        url = self.video_player.get_stream_url(file_id)
-        if not url:
-            logger.error("Failed to generate audio stream URL for file_id=%s", file_id)
-            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
-
-        file_name = file_info.get("name") or "Unknown Audio"
-        # Ignore stale async setup if a newer track or stop superseded this request.
-        if req_seq != self._audio_play_seq:
-            return {
-                "success": True,
-                "stale": True,
-                "file_id": file_id,
-                "file_name": file_name,
-                "stream_url": url,
-                "state": self.audio_player.get_state(),
-            }
-
-        self.stop_audio_stream()
-        self._active_audio_content_id = int(file_info["content_id"])
-        if hasattr(self.buffer, "prewarm_stream"):
-            self._audio_prewarm_task = self._schedule_background_task(
-                self.buffer.prewarm_stream(
-                    int(file_info["content_id"]),
-                    int(file_info["size"]),
-                    file_info["hash"],
-                    file_name=file_name,
-                    category="audio_chunk",
-                )
-            )
-
-        vlc_executor = getattr(self.audio_player, "vlc_executor", None)
-        res = await loop.run_in_executor(
-            vlc_executor,
-            lambda: self.audio_player.play_url(file_id, url, file_name=file_name),
-        )
-        return {
-            "success": bool(res.get("success")),
-            "file_id": file_id,
-            "file_name": file_name,
-            "stream_url": url,
-            "state": res.get("state", self.audio_player.get_state()),
-        }
+        return await self._media().play_audio(file_id)
 
     def control_audio(self, action: str, value: int = 0) -> Dict[str, Any]:
         """Dispatch non-blocking audio transport/volume commands."""
-        if action == "stop":
-            # Invalidate any in-flight play_audio request and cancel active prewarm/readahead before stopping.
-            self._audio_play_seq += 1
-            self.stop_audio_stream()
-        if hasattr(self.audio_player, "dispatch_control"):
-            return self.audio_player.dispatch_control(action, value)
-        return self.audio_player.control(action, value)
+        return self._media().control_audio(action, value)
 
     async def preload_audio(self, file_id: int) -> None:
         """Warm the initial stream chunk (and EOF trailer chunk for M4A containers) in StreamBuffer."""
-        try:
-            row = await asyncio.to_thread(
-                lambda: FileRepository(self.db_handler).get_active_stream_file_info(file_id)
-            )
-            if not row or not row.get("size") or int(row["size"]) <= 0:
-                return
-            size = int(row["size"])
-            content_id = int(row["content_id"])
-            await self.buffer.read(
-                content_id, 0, min(65536, size), size, row["hash"], category="audio_chunk", readahead=False
-            )
-            ext = os.path.splitext(row.get("name") or "")[1].lower()
-            chunk_size = int(getattr(self.buffer, "chunk_size", 8 * 1024 * 1024) or (8 * 1024 * 1024))
-            if ext in (".m4a", ".mp4", ".mov", ".m4v") and size > chunk_size:
-                tail_len = min(65536, size)
-                tail_offset = max(0, size - tail_len)
-                await self.buffer.read(
-                    content_id, tail_offset, tail_len, size, row["hash"], category="audio_chunk", readahead=False
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("Audio preload skipped for file_id=%s: %s", file_id, exc)
+        await self._media().preload_audio(file_id)
 
     def get_all_audio_files(self) -> Dict[str, Any]:
         """Return all non-trashed cloud audio files."""

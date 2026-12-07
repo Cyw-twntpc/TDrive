@@ -145,6 +145,7 @@ class ThumbnailManager:
         self._flush_access_updates_locked()
         cache_dir = os.path.dirname(os.path.abspath(self.db_path))
         evicted = 0
+        stalled_passes = 0
         while True:
             try:
                 free_bytes = shutil.disk_usage(cache_dir).free
@@ -174,6 +175,26 @@ class ThumbnailManager:
             self.conn.execute(f"DELETE FROM local_thumbs WHERE file_id IN ({placeholders})", del_ids)
             self._cached_total_bytes = max(0, self._cached_total_bytes - reclaimed)
             evicted += len(del_ids)
+            self.conn.commit()
+            try:
+                self.conn.execute("PRAGMA incremental_vacuum(64)")
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError as e:
+                logger.debug("Thumbnail WAL checkpoint skipped during disk cleanup: %s", e)
+            try:
+                new_free_bytes = shutil.disk_usage(cache_dir).free
+            except OSError:
+                return True
+            if new_free_bytes <= free_bytes:
+                stalled_passes += 1
+                if stalled_passes >= 2:
+                    logger.warning(
+                        "Disk free space (%d bytes) did not increase after thumbnail eviction; aborting cache write.",
+                        new_free_bytes,
+                    )
+                    return False
+            else:
+                stalled_passes = 0
 
     # --- Cloud Package Import / Export ---
 

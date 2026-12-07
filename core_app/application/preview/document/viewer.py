@@ -120,39 +120,50 @@ class DocumentPreviewer:
 
     @staticmethod
     def _process_full_document(original_bytes: bytes, ext: str):
-        import tempfile
         import subprocess
+        import sys
+        import tempfile
         from core_app.core.utils import ensure_extracted
-        
-        fd, tmp_path = tempfile.mkstemp(suffix=ext)
-        with os.fdopen(fd, 'wb') as f:
+
+        work_dir = tempfile.mkdtemp(prefix="tdrive_doc_")
+        tmp_path = os.path.join(work_dir, f"input{ext}")
+        profile_dir = os.path.join(work_dir, "lo_profile")
+        os.makedirs(profile_dir, exist_ok=True)
+        with open(tmp_path, 'wb') as f:
             f.write(original_bytes)
-        profile_dir = tempfile.mkdtemp(prefix="tdrive_lo_")
-        pdf_path = None
         try:
             soffice = ensure_extracted('LibreOffice')
             soffice_exe = os.path.join(soffice, 'App', 'libreoffice', 'program', 'soffice.exe')
-            outdir = os.path.dirname(tmp_path)
+            outdir = work_dir
             user_install_arg = f"-env:UserInstallation={Path(profile_dir).as_uri()}"
             creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             with _SOFFICE_SEM:
+                proc = subprocess.Popen(
+                    [soffice_exe, user_install_arg, '--headless', '--convert-to', 'pdf',
+                     '--outdir', outdir, tmp_path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=creationflags,
+                )
                 try:
-                    subprocess.run(
-                        [soffice_exe, user_install_arg, '--headless', '--convert-to', 'pdf',
-                         '--outdir', outdir, tmp_path],
-                        check=True,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        timeout=SOFFICE_TIMEOUT_SECONDS,
-                        creationflags=creationflags,
-                    )
+                    _stdout_data, stderr_data = proc.communicate(timeout=SOFFICE_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired as exc:
+                    if sys.platform.startswith('win'):
+                        subprocess.run(
+                            ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            creationflags=creationflags,
+                        )
+                    proc.kill()
+                    proc.communicate()
                     logger.warning("LibreOffice conversion timed out after %ss for %s", SOFFICE_TIMEOUT_SECONDS, ext)
                     raise TimeoutError(f"LibreOffice conversion timed out after {SOFFICE_TIMEOUT_SECONDS}s") from exc
-                except subprocess.CalledProcessError as exc:
-                    err_detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
-                    logger.error("LibreOffice conversion failed (%s): %s", ext, err_detail or exc)
-                    raise RuntimeError(f"LibreOffice conversion failed: {err_detail or exc}") from exc
+                if proc.returncode != 0:
+                    err_detail = (stderr_data or b"").decode("utf-8", errors="replace").strip()
+                    logger.error("LibreOffice conversion failed (%s): %s", ext, err_detail or f"exit={proc.returncode}")
+                    raise RuntimeError(f"LibreOffice conversion failed: {err_detail or f'exit={proc.returncode}'}")
             base_name = os.path.splitext(os.path.basename(tmp_path))[0]
             pdf_path = os.path.join(outdir, f"{base_name}.pdf")
             if not os.path.isfile(pdf_path) or os.path.getsize(pdf_path) <= 0:
@@ -160,11 +171,7 @@ class DocumentPreviewer:
             with open(pdf_path, 'rb') as f:
                 return f.read()
         finally:
-            shutil.rmtree(profile_dir, ignore_errors=True)
-            if pdf_path and os.path.exists(pdf_path):
-                os.unlink(pdf_path)
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     @staticmethod
     def _read_cache(file_service, content_id: int, expected_hash: str, allowed_types: tuple[str, ...]):
@@ -213,20 +220,28 @@ class DocumentPreviewer:
 
         active_map = getattr(file_service, '_active_doc_downloads', None)
         dedup_key = (file_info['content_id'], 'preview')
-        if isinstance(active_map, dict) and dedup_key in active_map:
+        while isinstance(active_map, dict) and dedup_key in active_map:
+            existing_fut = active_map[dedup_key]
             try:
-                shared_res = await active_map[dedup_key]
+                shared_res = await existing_fut
                 return {**shared_res, 'file_name': file_info['name']}
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.debug(f"In-flight document download wait failed for {dedup_key}: {e}")
+                if getattr(existing_fut, 'done', lambda: True)():
+                    break
 
         download_future = None
         if isinstance(active_map, dict):
             download_future = asyncio.get_running_loop().create_future()
+            download_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
             active_map[dedup_key] = download_future
 
         try:
             client = await file_service._ensure_client()
+            if not client:
+                raise ConnectionError("Telegram client not connected.")
             row = await asyncio.to_thread(DocumentPreviewer._get_preview_msg_id, map_id)
             preview_existed = row and row[0] is not None
 
@@ -322,12 +337,16 @@ class DocumentPreviewer:
             if download_future is not None and not download_future.done():
                 download_future.set_result(result)
             return result
+        except asyncio.CancelledError:
+            if download_future is not None and not download_future.done():
+                download_future.set_exception(RuntimeError(f"In-flight document preview cancelled for {dedup_key}"))
+            raise
         except Exception as exc:
             if download_future is not None and not download_future.done():
                 download_future.set_exception(exc)
             raise
         finally:
-            if isinstance(active_map, dict):
+            if isinstance(active_map, dict) and active_map.get(dedup_key) is download_future:
                 active_map.pop(dedup_key, None)
 
     @staticmethod
@@ -350,19 +369,28 @@ class DocumentPreviewer:
 
         active_map = getattr(file_service, '_active_doc_downloads', None)
         dedup_key = (file_info['content_id'], 'full')
-        if isinstance(active_map, dict) and dedup_key in active_map:
+        while isinstance(active_map, dict) and dedup_key in active_map:
+            existing_fut = active_map[dedup_key]
             try:
-                shared_res = await active_map[dedup_key]
+                shared_res = await existing_fut
                 return {**shared_res, 'file_name': file_info['name']}
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.debug(f"In-flight document download wait failed for {dedup_key}: {e}")
+                if getattr(existing_fut, 'done', lambda: True)():
+                    break
 
         download_future = None
         if isinstance(active_map, dict):
             download_future = asyncio.get_running_loop().create_future()
+            download_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
             active_map[dedup_key] = download_future
 
         try:
+            client = await file_service._ensure_client()
+            if not client:
+                raise ConnectionError("Telegram client not connected.")
             original_bytes = await file_service._download_full_file(
                 file_info['content_id'], file_info['size'], file_info['file_hash']
             )
@@ -388,12 +416,16 @@ class DocumentPreviewer:
             if download_future is not None and not download_future.done():
                 download_future.set_result(result)
             return result
+        except asyncio.CancelledError:
+            if download_future is not None and not download_future.done():
+                download_future.set_exception(RuntimeError(f"In-flight document download cancelled for {dedup_key}"))
+            raise
         except Exception as exc:
             if download_future is not None and not download_future.done():
                 download_future.set_exception(exc)
             raise
         finally:
-            if isinstance(active_map, dict):
+            if isinstance(active_map, dict) and active_map.get(dedup_key) is download_future:
                 active_map.pop(dedup_key, None)
 
     @staticmethod
