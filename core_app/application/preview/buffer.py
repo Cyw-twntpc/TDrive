@@ -5,7 +5,7 @@ import io
 import os
 import time
 from collections import OrderedDict
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 from telethon.errors import FloodWaitError
 
 from core_app.infrastructure.telegram import telegram_comms
@@ -435,12 +435,21 @@ class StreamBuffer:
                 self.current_cache_size = max(0, self.current_cache_size - len(val))
         return len(stale_keys)
 
+    def cancel_readaheads(self, file_id: Optional[int] = None) -> None:
+        """Cancel active readahead tasks for a specific file_id (or all) without evicting cached chunks."""
+        for key in list(self._active_readaheads.keys()):
+            if file_id is None or key[0] == file_id:
+                task = self._active_readaheads.pop(key, None)
+                if task and not task.done():
+                    task.cancel()
+
     def clear(self) -> None:
-        """Cancel all readahead tasks and release all buffered chunks from memory."""
-        for task in list(self._active_readaheads.values()):
-            if task and not task.done():
-                task.cancel()
-        self._active_readaheads.clear()
+        """Cancel all readahead tasks, fail pending downloads, and release buffered chunks from memory."""
+        self.cancel_readaheads()
+        for fut in list(self._active_downloads.values()):
+            if fut and not fut.done():
+                fut.set_exception(RuntimeError("StreamBuffer cleared"))
+        self._active_downloads.clear()
         self._cache.clear()
         self._cache_timestamps.clear()
         self._last_chunk_requested.clear()

@@ -21,6 +21,8 @@ class AudioPlayerManager:
     """Headless VLC-backed audio player for HTTP Range streams from VideoStreamer."""
 
     SEEK_HOLD_SECONDS: float = 1.5
+    # Delay before treating VLC NothingSpecial/Stopped as stopped during cold stream startup.
+    STARTUP_GRACE_SECONDS: float = 2.5
 
     def __init__(self, state_callback: Optional[Callable[[dict[str, Any]], None]] = None):
         self._lock = threading.RLock()
@@ -42,6 +44,8 @@ class AudioPlayerManager:
         self._duration_ms: int = 0
         self._pending_seek_ms: Optional[int] = None
         self._pending_seek_until: float = 0.0
+        self._pending_seek_apply: bool = False
+        self._startup_grace_until: float = 0.0
         self._last_emitted_poll_key: Optional[tuple] = None
 
         self._init_timer()
@@ -156,17 +160,37 @@ class AudioPlayerManager:
                 mapped_state = self._map_vlc_state(player.get_state())
                 raw_time = player.get_time()
                 raw_len = player.get_length()
+                now = time.monotonic()
 
-                # Windows libVLC often ignores volume/mute before audio output opens; re-apply once playing.
                 with self._lock:
+                    if mapped_state == "stopped" and now < self._startup_grace_until:
+                        mapped_state = "buffering"
+                    elif mapped_state in ("playing", "paused", "ended", "error"):
+                        self._startup_grace_until = 0.0
+
+                    # Windows libVLC often ignores volume/mute before audio output opens; re-apply once playing.
                     apply_audio_settings = mapped_state == "playing" and self._volume_dirty
                     vol = self._volume
                     muted = self._muted
+                    apply_pending_seek = (
+                        mapped_state == "playing"
+                        and self._pending_seek_apply
+                        and self._pending_seek_ms is not None
+                    )
+                    seek_target_ms = self._pending_seek_ms if apply_pending_seek else 0
+
                 if apply_audio_settings:
                     player.audio_set_volume(vol)
                     player.audio_set_mute(muted)
                     with self._lock:
                         self._volume_dirty = False
+
+                if apply_pending_seek:
+                    # Re-apply seek once libVLC reaches Playing so restarts from ended/stopped/error land at target_ms.
+                    player.set_time(seek_target_ms)
+                    with self._lock:
+                        self._pending_seek_apply = False
+                        self._pending_seek_until = time.monotonic() + self.SEEK_HOLD_SECONDS
 
                 now = time.monotonic()
                 with self._lock:
@@ -174,9 +198,11 @@ class AudioPlayerManager:
                         self._duration_ms = raw_len
                     if isinstance(raw_time, int) and raw_time >= 0:
                         if self._pending_seek_ms is not None:
-                            if now < self._pending_seek_until and abs(raw_time - self._pending_seek_ms) > 2000:
+                            if apply_pending_seek or (
+                                now < self._pending_seek_until and abs(raw_time - self._pending_seek_ms) > 2000
+                            ):
                                 self._current_ms = self._pending_seek_ms
-                            else:
+                            elif not self._pending_seek_apply:
                                 self._pending_seek_ms = None
                                 self._current_ms = raw_time
                         else:
@@ -185,6 +211,8 @@ class AudioPlayerManager:
 
                     if mapped_state in ("ended", "error", "stopped"):
                         self._pending_seek_ms = None
+                        self._pending_seek_apply = False
+                        self._startup_grace_until = 0.0
                         if mapped_state == "ended" and self._duration_ms > 0:
                             self._current_ms = self._duration_ms
                         self._control_timer(False)
@@ -251,12 +279,16 @@ class AudioPlayerManager:
                     self._volume_dirty = True
                     self._pending_seek_ms = None
                     self._pending_seek_until = 0.0
+                    self._pending_seek_apply = False
+                    self._startup_grace_until = time.monotonic() + self.STARTUP_GRACE_SECONDS
                     self._control_timer(True)
             except Exception as exc:
                 logger.error("Failed to start audio stream %s: %s", stream_url, exc, exc_info=True)
                 with self._lock:
                     self._state = "error"
                     self._pending_seek_ms = None
+                    self._pending_seek_apply = False
+                    self._startup_grace_until = 0.0
                     self._control_timer(False)
                 self._emit_state()
                 return {"success": False, "state": self.get_state()}
@@ -284,31 +316,37 @@ class AudioPlayerManager:
                 self._current_name = ""
                 self._pending_seek_ms = None
                 self._pending_seek_until = 0.0
+                self._pending_seek_apply = False
+                self._startup_grace_until = 0.0
                 self._control_timer(False)
                 return True, {"action": "stop"}
             if action == "pause":
                 self._state = "paused"
+                self._startup_grace_until = 0.0
                 self._control_timer(False)
                 return True, {"action": "pause"}
             if action == "resume":
                 if self._current_file_id is not None:
-                    restart = self._state in ("ended", "stopped")
+                    restart = self._state in ("ended", "stopped", "error")
                     self._state = "playing"
                     if restart:
                         self._volume_dirty = True
+                        self._startup_grace_until = time.monotonic() + self.STARTUP_GRACE_SECONDS
                     self._control_timer(True)
                     return True, {"action": "resume", "restart": restart}
                 return True, None
             if action == "toggle":
                 if self._state in ("playing", "buffering"):
                     self._state = "paused"
+                    self._startup_grace_until = 0.0
                     self._control_timer(False)
                     return True, {"action": "pause"}
                 if self._current_file_id is not None:
-                    restart = self._state in ("ended", "stopped")
+                    restart = self._state in ("ended", "stopped", "error")
                     self._state = "playing"
                     if restart:
                         self._volume_dirty = True
+                        self._startup_grace_until = time.monotonic() + self.STARTUP_GRACE_SECONDS
                     self._control_timer(True)
                     return True, {"action": "toggle_play", "restart": restart}
                 return True, None
@@ -316,14 +354,16 @@ class AudioPlayerManager:
                 target_ms = max(0, int(value))
                 if self._duration_ms > 0:
                     target_ms = min(target_ms, self._duration_ms)
-                was_ended = self._state in ("ended", "stopped")
+                was_ended = self._state in ("ended", "stopped", "error")
                 self._current_ms = target_ms
                 if self._current_file_id is not None:
                     self._pending_seek_ms = target_ms
                     self._pending_seek_until = time.monotonic() + self.SEEK_HOLD_SECONDS
+                    self._pending_seek_apply = was_ended
                     if was_ended:
                         self._state = "playing"
                         self._volume_dirty = True
+                        self._startup_grace_until = time.monotonic() + self.STARTUP_GRACE_SECONDS
                         self._control_timer(True)
                     return True, {"action": "seek", "target_ms": target_ms, "restart": was_ended}
                 return True, None
@@ -385,9 +425,25 @@ class AudioPlayerManager:
                 logger.warning("Failed to dispatch VLC control '%s': %s", action, exc)
         return {"success": True, "state": self.get_state()}
 
-    def cleanup(self) -> None:
+    def cleanup(self, release_timer: bool = True) -> None:
         """Stop playback, drain queued VLC commands, and release VLC resources safely."""
         self._control_timer(False)
+        if release_timer:
+            with self._lock:
+                timer = self._timer
+                self._timer = None
+                self._state_callback = None
+            if timer is not None:
+                try:
+                    timer.timeout.disconnect(self.poll_state)
+                except (RuntimeError, TypeError):
+                    pass
+                app = QCoreApplication.instance()
+                if app is not None and QThread.currentThread() != timer.thread():
+                    QMetaObject.invokeMethod(timer, "deleteLater", Qt.ConnectionType.QueuedConnection)
+                else:
+                    timer.deleteLater()
+
         with self._lock:
             executor = self._vlc_executor
             self._vlc_executor = None
@@ -423,3 +479,5 @@ class AudioPlayerManager:
             self._volume_dirty = False
             self._pending_seek_ms = None
             self._pending_seek_until = 0.0
+            self._pending_seek_apply = False
+            self._startup_grace_until = 0.0

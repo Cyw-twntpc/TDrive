@@ -15,7 +15,7 @@ def _load_vlc_module():
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                                QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
-                               QStyle, QStyleOptionSlider)
+                               QStyle, QStyleOptionSlider, QSizePolicy)
 from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QRectF, QPropertyAnimation, QVariantAnimation, QParallelAnimationGroup, QPauseAnimation, QSequentialAnimationGroup
 from PySide6.QtGui import QCursor, QPainter, QColor, QPen, QPalette
 
@@ -51,9 +51,10 @@ class LoadingSpinner(QWidget):
 
 class LoadingOverlay(QWidget):
     def __init__(self, target_widget):
-        super().__init__(None)
+        parent_win = target_widget.window() if target_widget is not None else None
+        super().__init__(parent_win)
         self.target_widget = target_widget
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFixedSize(172, 138)
@@ -74,9 +75,15 @@ class LoadingOverlay(QWidget):
         layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignHCenter)
 
     def update_position(self):
-        if self.target_widget.isVisible() and self.target_widget.window().isVisible():
-            center = self.target_widget.mapToGlobal(self.target_widget.rect().center())
-            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+        if not self.target_widget:
+            return
+        win = self.target_widget.window()
+        if not self.target_widget.isVisible() or win is None or not win.isVisible() or win.isMinimized():
+            if not self.isHidden():
+                self.hide()
+            return
+        center = self.target_widget.mapToGlobal(self.target_widget.rect().center())
+        self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
         
     def showEvent(self, event):
         self.spinner.timer.start()
@@ -89,9 +96,10 @@ class LoadingOverlay(QWidget):
 
 class StateOverlay(QWidget):
     def __init__(self, target_widget):
-        super().__init__(None)
+        parent_win = target_widget.window() if target_widget is not None else None
+        super().__init__(parent_win)
         self.target_widget = target_widget
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFixedSize(140, 140)
@@ -133,11 +141,22 @@ class StateOverlay(QWidget):
         )
 
     def update_position(self):
-        if self.target_widget.isVisible() and self.target_widget.window().isVisible():
-            center = self.target_widget.mapToGlobal(self.target_widget.rect().center())
-            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+        if not self.target_widget:
+            return
+        win = self.target_widget.window()
+        if not self.target_widget.isVisible() or win is None or not win.isVisible() or win.isMinimized():
+            if not self.isHidden():
+                self.hide()
+            return
+        center = self.target_widget.mapToGlobal(self.target_widget.rect().center())
+        self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
 
     def show_state(self, is_playing):
+        if not self.target_widget:
+            return
+        win = self.target_widget.window()
+        if not self.target_widget.isVisible() or win is None or not win.isVisible() or win.isMinimized():
+            return
         if is_playing:
             self.icon_label.setText("►")
         else:
@@ -152,9 +171,24 @@ class StateOverlay(QWidget):
 
 class VideoPlayerWidget(QWidget):
     closed = Signal()
+    _saved_volume: int = 100
+    _saved_muted: bool = False
 
-    def __init__(self, stream_url: str, file_name: str = "Video"):
+    def __init__(self, stream_url: str, file_name: str = "Video", auto_start: bool = True):
         super().__init__()
+        self._is_closed = False
+        self._has_ended = False
+        self._has_error = False
+        self._volume_dirty = True
+        self._target_volume = int(self._saved_volume)
+        self.is_muted = bool(self._saved_muted)
+        self.previous_volume = max(1, self._target_volume) if self._target_volume > 0 else 100
+        self._pending_seek_pos = None
+        self._seek_debounce_timer = QTimer(self)
+        self._seek_debounce_timer.setSingleShot(True)
+        self._seek_debounce_timer.setInterval(150)
+        self._seek_debounce_timer.timeout.connect(self._commit_pending_seek)
+
         self._apply_base_styles()
         self._init_video_surface()
         self._build_top_bar(file_name)
@@ -162,7 +196,7 @@ class VideoPlayerWidget(QWidget):
         self.layout.addWidget(self.top_bar, 0, 0, Qt.AlignmentFlag.AlignTop)
         self.layout.addWidget(self.bottom_bar, 0, 0, Qt.AlignmentFlag.AlignBottom)
         self._install_interaction_filters()
-        self._init_vlc_player(stream_url)
+        self._init_vlc_player(stream_url, auto_start=auto_start)
 
     def _apply_base_styles(self) -> None:
         """Apply root Obsidian Slate cinema surface and tooltip stylesheets."""
@@ -221,7 +255,17 @@ class VideoPlayerWidget(QWidget):
         self.top_layout.setContentsMargins(20, 10, 20, 10)
 
         self.title_label = QLabel(file_name)
+        self.title_label.setToolTip(file_name)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.title_label.setStyleSheet("color: #C6CDD8; font-weight: 600; font-size: 14px; background: transparent; border: none;")
+
+        self.error_label = QLabel()
+        self.error_label.setStyleSheet(
+            "color: #FECACA; background: rgba(225, 29, 72, 0.25); "
+            "border: 1px solid rgba(251, 113, 133, 0.45); border-radius: 6px; "
+            "padding: 3px 10px; font-size: 12px; font-weight: 600;"
+        )
+        self.error_label.hide()
 
         self.close_button = QPushButton("✕")
         self.close_button.setToolTip(get_localized_text("native.video_back", "Back"))
@@ -242,8 +286,8 @@ class VideoPlayerWidget(QWidget):
             }
         """)
         self.close_button.clicked.connect(self.close_player)
-        self.top_layout.addWidget(self.title_label)
-        self.top_layout.addStretch(1)
+        self.top_layout.addWidget(self.title_label, 1)
+        self.top_layout.addWidget(self.error_label)
         self.top_layout.addWidget(self.close_button)
 
     def _build_bottom_bar(self) -> None:
@@ -297,6 +341,7 @@ class VideoPlayerWidget(QWidget):
             }
         """)
         self.position_slider.sliderMoved.connect(self.handle_time_drag)
+        self.position_slider.sliderReleased.connect(self._commit_pending_seek)
         self.bottom_layout.addWidget(self.position_slider)
 
         self.time_label = QLabel("00:00 / 00:00")
@@ -305,7 +350,7 @@ class VideoPlayerWidget(QWidget):
         self.time_label.setStyleSheet("color: #909AA8; font-family: 'Consolas', monospace; font-size: 12.5px; background: transparent; border: none;")
         self.bottom_layout.addWidget(self.time_label)
 
-        self.volume_button = QPushButton("🔊")
+        self.volume_button = QPushButton("🔇" if self.is_muted else "🔊")
         self.volume_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.volume_button.setFixedSize(32, 32)
         self.volume_button.setStyleSheet("""
@@ -326,7 +371,7 @@ class VideoPlayerWidget(QWidget):
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
         self.volume_slider.setFixedWidth(84)
         self.volume_slider.setRange(0, 100)
-        self.volume_slider.setValue(100)
+        self.volume_slider.setValue(0 if self.is_muted else self._target_volume)
         self.volume_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self.volume_slider.setStyleSheet("""
             QSlider { background: transparent; border: none; height: 22px; }
@@ -366,8 +411,8 @@ class VideoPlayerWidget(QWidget):
         self.hide_timer.timeout.connect(self.hide_controls)
         self.hide_timer.start()
 
-    def _init_vlc_player(self, stream_url: str) -> None:
-        """Bind libVLC instance to the native window surface and start playback."""
+    def _init_vlc_player(self, stream_url: str, auto_start: bool = True) -> None:
+        """Bind libVLC instance to the native window surface and optionally start playback."""
         vlc = _load_vlc_module()
         if not hasattr(self, 'instance') or self.instance is None:
             self.instance = vlc_runtime.get_shared_video_instance(vlc)
@@ -376,26 +421,46 @@ class VideoPlayerWidget(QWidget):
         self.player.video_set_mouse_input(False)
         self.player.video_set_key_input(False)
 
-        if sys.platform.startswith('linux'):
-            self.player.set_xwindow(self.video_frame.winId())
-        elif sys.platform == "win32":
-            self.player.set_hwnd(int(self.video_frame.winId()))
-        elif sys.platform == "darwin":
-            self.player.set_nsobject(int(self.video_frame.winId()))
-
         self.media = self.instance.media_new(stream_url)
         self.player.set_media(self.media)
-
-        self.player.audio_set_volume(100)
-        self.is_muted = False
-        self.previous_volume = 100
 
         self.ui_timer = QTimer(self)
         self.ui_timer.setInterval(200)
         self.ui_timer.timeout.connect(self.update_ui)
 
         self.is_playing = False
+        if auto_start:
+            self.start_playback()
+
+    def start_playback(self) -> None:
+        """Attach native window handle and start playback once parented inside MainWindow."""
+        if getattr(self, "_is_closed", False) or not getattr(self, "player", None):
+            return
+        if sys.platform.startswith('linux'):
+            self.player.set_xwindow(self.video_frame.winId())
+        elif sys.platform == "win32":
+            self.player.set_hwnd(int(self.video_frame.winId()))
+        elif sys.platform == "darwin":
+            self.player.set_nsobject(int(self.video_frame.winId()))
+        self._apply_audio_settings()
         self.play()
+
+    def sync_overlay_positions(self) -> None:
+        """Re-align floating loading/state overlays to the current video frame geometry."""
+        for overlay_attr in ("loading_overlay", "state_overlay"):
+            overlay = getattr(self, overlay_attr, None)
+            if overlay is not None and hasattr(overlay, "update_position"):
+                overlay.update_position()
+
+    def hide_overlays(self) -> None:
+        """Hide any floating loading or state overlays."""
+        for overlay_attr in ("loading_overlay", "state_overlay"):
+            overlay = getattr(self, overlay_attr, None)
+            if overlay is not None:
+                try:
+                    overlay.hide()
+                except Exception as exc:
+                    logger.debug("Failed hiding video %s: %s", overlay_attr, exc)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -419,45 +484,107 @@ class VideoPlayerWidget(QWidget):
         ):
             self.loading_overlay.show()
 
+    def _apply_audio_settings(self) -> None:
+        """Apply target mute and volume levels to the libVLC player safely."""
+        player = getattr(self, "player", None)
+        if not player:
+            return
+        muted = bool(getattr(self, "is_muted", False))
+        vol = 0 if muted else int(getattr(self, "_target_volume", 100))
+        if hasattr(player, "audio_set_mute"):
+            try:
+                player.audio_set_mute(muted)
+            except Exception as exc:
+                logger.debug("audio_set_mute skipped: %s", exc)
+        if hasattr(player, "audio_set_volume"):
+            try:
+                player.audio_set_volume(vol)
+            except Exception as exc:
+                logger.debug("audio_set_volume skipped: %s", exc)
+        self._volume_dirty = False
+
+    def adjust_volume(self, delta: int) -> None:
+        """Adjust playback volume by delta steps within [0, 100]."""
+        current = 0 if getattr(self, "is_muted", False) else int(getattr(self, "_target_volume", self.volume_slider.value()))
+        new_val = max(0, min(100, current + int(delta)))
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(new_val)
+        self.volume_slider.blockSignals(False)
+        self.handle_volume_drag(new_val)
+
     def toggle_mute(self):
         if self.is_muted:
             self.is_muted = False
-            self.player.audio_set_volume(self.previous_volume)
+            restore_vol = max(1, int(getattr(self, "previous_volume", 100) or 100))
+            self._target_volume = restore_vol
+            VideoPlayerWidget._saved_muted = False
+            VideoPlayerWidget._saved_volume = restore_vol
+            self._apply_audio_settings()
             self.volume_slider.blockSignals(True)
-            self.volume_slider.setValue(self.previous_volume)
+            self.volume_slider.setValue(restore_vol)
             self.volume_slider.blockSignals(False)
             self.volume_button.setText("🔊")
         else:
             self.is_muted = True
-            self.previous_volume = self.volume_slider.value()
-            self.player.audio_set_volume(0)
+            curr_vol = self.volume_slider.value()
+            if curr_vol > 0:
+                self.previous_volume = curr_vol
+                self._target_volume = curr_vol
+                VideoPlayerWidget._saved_volume = curr_vol
+            VideoPlayerWidget._saved_muted = True
+            self._apply_audio_settings()
             self.volume_slider.blockSignals(True)
             self.volume_slider.setValue(0)
             self.volume_slider.blockSignals(False)
             self.volume_button.setText("🔇")
 
     def handle_volume_drag(self, value):
-        self.player.audio_set_volume(value)
-        if value > 0 and self.is_muted:
-            self.is_muted = False
-            self.volume_button.setText("🔊")
-        elif value == 0 and not self.is_muted:
+        clamped = max(0, min(100, int(value)))
+        self._target_volume = clamped
+        VideoPlayerWidget._saved_volume = clamped
+        if clamped > 0:
+            self.previous_volume = clamped
+            if self.is_muted:
+                self.is_muted = False
+                VideoPlayerWidget._saved_muted = False
+                self.volume_button.setText("🔊")
+        elif not self.is_muted:
             self.is_muted = True
+            VideoPlayerWidget._saved_muted = True
             self.volume_button.setText("🔇")
+        self._apply_audio_settings()
         QToolTip.showText(
             QCursor.pos(),
-            get_localized_text("native.video_volume", "Volume: {value}%").format(value=value),
+            get_localized_text("native.video_volume", "Volume: {value}%").format(value=clamped),
             self.volume_slider,
         )
         self.show_controls()
 
+    def _commit_pending_seek(self):
+        """Commit the latest debounced slider drag seek to libVLC."""
+        pos = getattr(self, "_pending_seek_pos", None)
+        if pos is None:
+            return
+        self._pending_seek_pos = None
+        timer = getattr(self, "_seek_debounce_timer", None)
+        if timer is not None:
+            timer.stop()
+        if getattr(self, "player", None) and not getattr(self, "_is_closed", False):
+            self.set_position(pos)
+
     def handle_time_drag(self, position):
-        self.set_position(position)
-        length_ms = self.player.get_length()
+        self._pending_seek_pos = position
+        length_ms = self.player.get_length() if self.player else -1
         if length_ms > 0:
             target_time_ms = int(length_ms * (position / 1000.0))
             time_str = self.format_time(target_time_ms)
+            if hasattr(self, "time_label"):
+                self.time_label.setText(f"{time_str} / {self.format_time(length_ms)}")
             QToolTip.showText(QCursor.pos(), time_str, self.position_slider)
+        self.show_controls()
+        timer = getattr(self, "_seek_debounce_timer", None)
+        if timer is not None:
+            timer.start()
 
     def get_slider_value_from_pos(self, x):
         opt = QStyleOptionSlider()
@@ -483,7 +610,14 @@ class VideoPlayerWidget(QWidget):
                 if event.button() == Qt.MouseButton.LeftButton:
                     val = self.get_slider_value_from_pos(event.position().x())
                     self.position_slider.setValue(val)
-                    self.handle_time_drag(val)
+                    self._pending_seek_pos = None
+                    if getattr(self, "_seek_debounce_timer", None) is not None:
+                        self._seek_debounce_timer.stop()
+                    self.set_position(val)
+                    length_ms = self.player.get_length() if self.player else -1
+                    if length_ms > 0:
+                        target_time_ms = int(length_ms * (val / 1000.0))
+                        self.time_label.setText(f"{self.format_time(target_time_ms)} / {self.format_time(length_ms)}")
             elif event.type() == QEvent.Type.MouseMove:
                 if self.player and self.player.get_length() > 0:
                     val = self.get_slider_value_from_pos(event.position().x())
@@ -500,9 +634,12 @@ class VideoPlayerWidget(QWidget):
                 
         if obj == self.volume_slider and event.type() == QEvent.Type.MouseButtonPress:
             if event.button() == Qt.MouseButton.LeftButton:
-                val = int((event.position().x() / self.volume_slider.width()) * self.volume_slider.maximum())
-                self.volume_slider.setValue(val)
-                self.handle_volume_drag(val)
+                w = self.volume_slider.width()
+                if w > 0:
+                    raw = int((event.position().x() / w) * self.volume_slider.maximum())
+                    val = max(0, min(self.volume_slider.maximum(), raw))
+                    self.volume_slider.setValue(val)
+                    self.handle_volume_drag(val)
 
         if obj == self.video_frame and event.type() == QEvent.Type.MouseButtonPress:
             if event.button() == Qt.MouseButton.LeftButton:
@@ -527,6 +664,18 @@ class VideoPlayerWidget(QWidget):
                 return True
             elif event.key() == Qt.Key.Key_Left:
                 self.seek_relative(-5000)
+                return True
+            elif event.key() == Qt.Key.Key_Escape:
+                self.close_player()
+                return True
+            elif event.key() == Qt.Key.Key_M:
+                self.toggle_mute()
+                return True
+            elif event.key() == Qt.Key.Key_Up:
+                self.adjust_volume(5)
+                return True
+            elif event.key() == Qt.Key.Key_Down:
+                self.adjust_volume(-5)
                 return True
             
         return super().eventFilter(obj, event)
@@ -555,13 +704,46 @@ class VideoPlayerWidget(QWidget):
         self.hide_timer.start()
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
+    def _is_cursor_over_controls(self) -> bool:
+        """Return True if the pointer hovers over the top/bottom bars or a slider is pressed."""
+        pos = QCursor.pos()
+        for bar_attr in ("top_bar", "bottom_bar"):
+            bar = getattr(self, bar_attr, None)
+            if bar is not None and bar.isVisible():
+                if bar.rect().contains(bar.mapFromGlobal(pos)):
+                    return True
+        for slider_attr in ("position_slider", "volume_slider"):
+            slider = getattr(self, slider_attr, None)
+            if slider is not None and slider.isSliderDown():
+                return True
+        return False
+
     def hide_controls(self):
-        if self.is_playing:
+        if getattr(self, "is_playing", False):
+            if self._is_cursor_over_controls():
+                if getattr(self, "hide_timer", None) is not None:
+                    self.hide_timer.start()
+                return
             self.top_bar.hide()
             self.bottom_bar.hide()
             self.setCursor(Qt.CursorShape.BlankCursor)
 
     def play(self):
+        if not getattr(self, "player", None) or getattr(self, "_is_closed", False):
+            return
+        if getattr(self, "_has_ended", False) or getattr(self, "_has_error", False):
+            try:
+                self.player.stop()
+            except Exception as exc:
+                logger.debug("Player stop before replay skipped: %s", exc)
+            self._has_ended = False
+            self._has_error = False
+            self.stuck_ticks = 0
+            self.last_time = -1
+            self._volume_dirty = True
+            err_lbl = getattr(self, "error_label", None)
+            if err_lbl is not None:
+                err_lbl.hide()
         self.player.play()
         self.ui_timer.start()
         self.play_button.setText(self.pause_icon)
@@ -582,13 +764,7 @@ class VideoPlayerWidget(QWidget):
         was_playing = bool(getattr(self, "is_playing", False))
         if was_playing:
             self.pause()
-        for overlay_attr in ("loading_overlay", "state_overlay"):
-            overlay = getattr(self, overlay_attr, None)
-            if overlay is not None:
-                try:
-                    overlay.hide()
-                except Exception as exc:
-                    logger.debug("Failed hiding video %s: %s", overlay_attr, exc)
+        self.hide_overlays()
         return was_playing
 
     def toggle_play(self):
@@ -607,7 +783,64 @@ class VideoPlayerWidget(QWidget):
         self.seek_wait_ticks = 0
 
     def update_ui(self):
+        if not getattr(self, "player", None) or getattr(self, "_is_closed", False):
+            return
         state = self.player.get_state()
+        vlc = _load_vlc_module()
+
+        if state == vlc.State.Ended:
+            self.is_playing = False
+            self._has_ended = True
+            self.is_seeking = False
+            self.stuck_ticks = 0
+            if getattr(self, "loading_overlay", None) is not None and not self.loading_overlay.isHidden():
+                self.loading_overlay.hide()
+            self.show_controls()
+            if getattr(self, "hide_timer", None) is not None:
+                self.hide_timer.stop()
+            self.play_button.setText(self.play_icon)
+            length_ms = self.player.get_length()
+            if length_ms > 0:
+                self.position_slider.blockSignals(True)
+                self.position_slider.setValue(self.position_slider.maximum())
+                self.position_slider.blockSignals(False)
+                total_str = self.format_time(length_ms)
+                self.time_label.setText(f"{total_str} / {total_str}")
+            return
+
+        if state == vlc.State.Error:
+            self.is_playing = False
+            self._has_error = True
+            self.is_seeking = False
+            self.stuck_ticks = 0
+            if getattr(self, "loading_overlay", None) is not None and not self.loading_overlay.isHidden():
+                self.loading_overlay.hide()
+            self.show_controls()
+            if getattr(self, "hide_timer", None) is not None:
+                self.hide_timer.stop()
+            self.play_button.setText(self.play_icon)
+            err_lbl = getattr(self, "error_label", None)
+            if err_lbl is not None:
+                err_lbl.setText(
+                    get_localized_text("native.video_error", "Video playback failed. Please try again.")
+                )
+                err_lbl.show()
+            return
+
+        if state == vlc.State.Stopped and getattr(self, "is_playing", False) and not getattr(self, "is_seeking", False):
+            self.is_playing = False
+            self.stuck_ticks = 0
+            if getattr(self, "loading_overlay", None) is not None and not self.loading_overlay.isHidden():
+                self.loading_overlay.hide()
+            self.show_controls()
+            if getattr(self, "hide_timer", None) is not None:
+                self.hide_timer.stop()
+            self.play_button.setText(self.play_icon)
+            return
+
+        if state == vlc.State.Playing and getattr(self, "_volume_dirty", False):
+            self._apply_audio_settings()
+
         current_time = self.player.get_time()
         
         time_changed = (current_time != getattr(self, 'last_time', -1))
@@ -623,7 +856,6 @@ class VideoPlayerWidget(QWidget):
         # If stuck for > 2 ticks (400ms) and playing, it's buffering!
         is_stuck = self.is_playing and self.stuck_ticks > 2
         
-        vlc = _load_vlc_module()
         if getattr(self, 'is_seeking', False):
             self.seek_wait_ticks = getattr(self, 'seek_wait_ticks', 0) + 1
             # Must wait at least 400ms (2 ticks), must not be stuck, must be Playing, and time must actually advance
@@ -660,7 +892,7 @@ class VideoPlayerWidget(QWidget):
         
         time_ms = self.player.get_time()
         length_ms = self.player.get_length()
-        if time_ms >= 0 and length_ms > 0:
+        if time_ms >= 0 and length_ms > 0 and not self.position_slider.isSliderDown():
             self.time_label.setText(f"{self.format_time(time_ms)} / {self.format_time(length_ms)}")
 
     def format_time(self, ms):
@@ -672,16 +904,28 @@ class VideoPlayerWidget(QWidget):
         return f"{m:02d}:{s:02d}"
 
     def close_player(self):
-        from PySide6.QtWidgets import QApplication
-        if QApplication.instance():
-            QApplication.instance().removeEventFilter(self)
+        if getattr(self, "_is_closed", False):
+            return
+        self._is_closed = True
+
+        app = QApplication.instance()
+        if app:
+            app.removeEventFilter(self)
             
-        self.ui_timer.stop()
-        self.hide_timer.stop()
-        self.loading_overlay.close()
-        self.loading_overlay.deleteLater()
-        self.state_overlay.close()
-        self.state_overlay.deleteLater()
+        for timer_attr in ("ui_timer", "hide_timer", "_seek_debounce_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+
+        for overlay_attr in ("loading_overlay", "state_overlay"):
+            overlay = getattr(self, overlay_attr, None)
+            if overlay is not None:
+                setattr(self, overlay_attr, None)
+                try:
+                    overlay.close()
+                    overlay.deleteLater()
+                except RuntimeError:
+                    pass
         
         player = self.player
         instance = self.instance
@@ -716,5 +960,6 @@ class VideoPlayerWidget(QWidget):
         cleanup_thread = threading.Thread(target=_cleanup_vlc, args=(player, instance, media, owns_instance))
         cleanup_thread.daemon = True
         cleanup_thread.start()
-        
+        vlc_runtime.register_video_cleanup_thread(cleanup_thread)
+
         self.closed.emit()

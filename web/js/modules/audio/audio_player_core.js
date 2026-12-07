@@ -129,8 +129,10 @@ const AudioPlayerHandler = {
                     console.error('Failed to parse audio_state_changed payload:', err);
                 }
             });
-            ApiService.controlAudio('volume', AudioPlayerHandler._volume).catch(() => {});
-            ApiService.controlAudio('mute', AudioPlayerHandler._muted ? 1 : 0).catch(() => {});
+            AudioPlayerHandler._volumeGuardUntil = Date.now() + AudioPlayerHandler.VOLUME_GUARD_MS;
+            ApiService.controlAudio('volume', AudioPlayerHandler._volume)
+                .then(() => ApiService.controlAudio('mute', AudioPlayerHandler._muted ? 1 : 0))
+                .catch(() => {});
         }
     },
 
@@ -425,9 +427,23 @@ const AudioPlayerHandler = {
             }
             return;
         }
+        if (
+            AudioPlayerHandler._currentIndex < 0
+            && (AudioPlayerHandler._playbackState === 'error' || AudioPlayerHandler._playbackState === 'ended')
+        ) {
+            if (AudioPlayerHandler._queue.length > 0) {
+                await AudioPlayerHandler._playTrackAtIndex(0, { pushHistory: false });
+            } else {
+                await AudioPlayerHandler.stopPlayback();
+            }
+            return;
+        }
         if (AudioPlayerHandler._playbackState === 'error' && AudioPlayerHandler._currentIndex >= 0) {
             await AudioPlayerHandler._playTrackAtIndex(AudioPlayerHandler._currentIndex, { pushHistory: false });
             return;
+        }
+        if (AudioPlayerHandler._playbackState === 'ended' || AudioPlayerHandler._playbackState === 'stopped') {
+            AudioPlayerHandler._lastEndedTriggerKey = null;
         }
         try {
             const res = await ApiService.controlAudio('toggle', 0);
@@ -442,6 +458,7 @@ const AudioPlayerHandler = {
         AudioPlayerHandler._currentMs = target;
         AudioPlayerHandler._seekGuardTargetMs = target;
         AudioPlayerHandler._seekGuardUntil = Date.now() + AudioPlayerHandler.SEEK_GUARD_MS;
+        AudioPlayerHandler._lastEndedTriggerKey = null;
         AudioPlayerHandler._renderProgressOnly();
         try {
             const res = await ApiService.controlAudio('seek', target);
@@ -501,7 +518,7 @@ const AudioPlayerHandler = {
         }
     },
 
-    async stopPlayback() {
+    async stopPlayback(options = {}) {
         AudioPlayerHandler._playRequestSeq += 1;
         AudioPlayerHandler._queue = [];
         AudioPlayerHandler._currentTrack = null;
@@ -521,6 +538,9 @@ const AudioPlayerHandler = {
         AudioPlayerHandler.setMode('mini', { skipLoad: true });
         AudioPlayerHandler._renderTransportUI();
         AudioPlayerHandler._renderStudioTrackList();
+        if (options && options.notifyBackend === false) {
+            return;
+        }
         try {
             await ApiService.controlAudio('stop', 0);
         } catch (err) {
@@ -529,7 +549,7 @@ const AudioPlayerHandler = {
     },
 
     reset() {
-        AudioPlayerHandler.stopPlayback();
+        AudioPlayerHandler.stopPlayback({ notifyBackend: false });
         AudioPlayerHandler._playRequestSeq += 1;
         if (AudioPlayerHandler._volumeSyncTimer) {
             clearTimeout(AudioPlayerHandler._volumeSyncTimer);
@@ -569,7 +589,11 @@ const AudioPlayerHandler = {
     handleBackendState(state) {
         if (!state || typeof state !== 'object') return;
         const activeId = AudioPlayerHandler._currentTrack ? Number(AudioPlayerHandler._currentTrack.id) : null;
-        if (state.file_id && activeId !== null && Number(state.file_id) !== activeId) {
+        if (activeId === null) {
+            if (state.file_id && state.state && state.state !== 'stopped') {
+                return;
+            }
+        } else if (state.file_id && Number(state.file_id) !== activeId) {
             return;
         }
 
@@ -580,6 +604,9 @@ const AudioPlayerHandler = {
 
         const now = Date.now();
         AudioPlayerHandler._playbackState = state.state || 'stopped';
+        if (AudioPlayerHandler._playbackState === 'playing' || AudioPlayerHandler._playbackState === 'buffering') {
+            AudioPlayerHandler._lastEndedTriggerKey = null;
+        }
         if (!AudioPlayerHandler._isSeeking && typeof state.current_ms === 'number') {
             const seekGuardActive = AudioPlayerHandler._seekGuardTargetMs !== null
                 && now < AudioPlayerHandler._seekGuardUntil;
@@ -627,10 +654,12 @@ const AudioPlayerHandler = {
         }
 
         if (AudioPlayerHandler._playbackState === 'ended' && AudioPlayerHandler._currentTrack) {
-            const endKey = `${AudioPlayerHandler._currentIndex}:${AudioPlayerHandler._currentTrack.id}`;
+            const endKey = `${AudioPlayerHandler._playRequestSeq}:${AudioPlayerHandler._currentIndex}:${AudioPlayerHandler._currentTrack.id}`;
             if (AudioPlayerHandler._lastEndedTriggerKey !== endKey) {
                 AudioPlayerHandler._lastEndedTriggerKey = endKey;
-                if (AudioPlayerHandler._loopMode === 'loop-one') {
+                if (AudioPlayerHandler._queue.length === 0) {
+                    AudioPlayerHandler.stopPlayback();
+                } else if (AudioPlayerHandler._loopMode === 'loop-one' && AudioPlayerHandler._currentIndex >= 0) {
                     AudioPlayerHandler._playTrackAtIndex(AudioPlayerHandler._currentIndex, { pushHistory: false });
                 } else {
                     AudioPlayerHandler.playNext(true);
@@ -796,7 +825,7 @@ const AudioPlayerHandler = {
         const miniPlayIcon = document.querySelector('#audio-mini-play-btn i');
         const miniPlayLabel = document.getElementById('audio-mini-play-label');
         const barPlayIcon = document.querySelector('#audio-play-pause-btn i');
-        if (miniPlayIcon) miniPlayIcon.className = isPlaying ? 'fas fa-pause' : 'fas fa-play';
+        if (miniPlayIcon) miniPlayIcon.className = playIconClass;
         if (miniPlayLabel) {
             miniPlayLabel.textContent = isPlaying
                 ? AudioPlayerHandler._t('music.btn_pause_short', 'Pause')

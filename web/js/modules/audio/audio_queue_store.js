@@ -176,7 +176,7 @@ Object.assign(AudioPlayerHandler, {
 
         if (AudioPlayerHandler._loopMode === 'shuffle') {
             if (len === 1) {
-                if (autoTriggered) return;
+                if (autoTriggered && AudioPlayerHandler._currentIndex === 0) return;
                 await AudioPlayerHandler._playTrackAtIndex(0, { pushHistory: false, shufflePos: 0 });
                 return;
             }

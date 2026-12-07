@@ -46,7 +46,9 @@ class PlaylistManager:
         self._lock = threading.RLock()
         self._cache_sig: Optional[tuple[str, int, int]] = None
         self._cached_data: Optional[dict[str, Any]] = None
-        self._ensure_file_exists(self._get_active_playlists_file())
+        # Avoid creating an unused unscoped playlists.json before an account scope is active.
+        if self._account_scope_getter is None or self._account_scope_getter() is not None:
+            self._ensure_file_exists(self._get_active_playlists_file())
 
     def _get_db(self):
         return self._db_handler or DatabaseConnection()
@@ -304,6 +306,17 @@ class PlaylistManager:
 
     def remove_item_from_playlist(self, playlist_id: str, map_id: int) -> dict[str, Any]:
         """Remove an audio track from a local playlist by its map ID."""
+        try:
+            target_map_id = int(map_id)
+        except (TypeError, ValueError):
+            return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+
+        def _matches_target(item: dict[str, Any]) -> bool:
+            try:
+                return int(item.get("map_id")) == target_map_id
+            except (TypeError, ValueError):
+                return False
+
         with self._lock:
             data = self._read_data()
             target = next((pl for pl in data["playlists"] if pl["id"] == playlist_id), None)
@@ -311,7 +324,7 @@ class PlaylistManager:
                 return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
 
             before = len(target["items"])
-            target["items"] = [item for item in target["items"] if item.get("map_id") != map_id]
+            target["items"] = [item for item in target["items"] if not _matches_target(item)]
             if len(target["items"]) != before:
                 target["updated_at"] = time.time()
                 self._write_data(data)

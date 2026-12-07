@@ -3,6 +3,7 @@
 import logging
 import os
 import threading
+import time
 from typing import Any, Optional
 
 from core_app.core.utils import ensure_extracted
@@ -17,6 +18,9 @@ _vlc_module: Optional[Any] = None
 
 _video_instance_lock = threading.Lock()
 _shared_video_instance: Optional[Any] = None
+
+_cleanup_threads_lock = threading.Lock()
+_pending_cleanup_threads: list[threading.Thread] = []
 
 
 def load_vlc_module():
@@ -73,9 +77,41 @@ def prewarm_vlc_runtime() -> bool:
         return False
 
 
+def register_video_cleanup_thread(thread: Optional[threading.Thread]) -> None:
+    """Register an async VideoPlayerWidget cleanup thread so shutdown waits before releasing libVLC."""
+    if thread is None:
+        return
+    with _cleanup_threads_lock:
+        alive = [t for t in _pending_cleanup_threads if t.is_alive()]
+        alive.append(thread)
+        _pending_cleanup_threads[:] = alive
+
+
+def wait_for_video_cleanup_threads(timeout: float = 3.0) -> None:
+    """Wait up to timeout seconds for active video player cleanup threads to finish releasing handles."""
+    with _cleanup_threads_lock:
+        pending = [t for t in _pending_cleanup_threads if t.is_alive()]
+    if not pending:
+        return
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    for thread in pending:
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0.0:
+            break
+        try:
+            thread.join(timeout=remaining)
+        except Exception as exc:
+            logger.debug("Failed joining video cleanup thread: %s", exc)
+
+    with _cleanup_threads_lock:
+        _pending_cleanup_threads[:] = [t for t in _pending_cleanup_threads if t.is_alive()]
+
+
 def release_shared_video_instance() -> None:
-    """Release the shared video libVLC Instance safely during application shutdown."""
+    """Release the shared video libVLC Instance safely after child players finish releasing."""
     global _shared_video_instance
+    wait_for_video_cleanup_threads(timeout=3.0)
     with _video_instance_lock:
         instance = _shared_video_instance
         _shared_video_instance = None

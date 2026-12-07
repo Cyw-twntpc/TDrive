@@ -28,6 +28,20 @@ AUDIO_MIME_TYPES = {
     ".aac": "audio/aac",
 }
 
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+    ".mov": "video/quicktime",
+    ".wmv": "video/x-ms-wmv",
+    ".flv": "video/x-flv",
+    ".ts": "video/mp2t",
+    ".mts": "video/mp2t",
+    ".m2ts": "video/mp2t",
+}
+
 
 class VideoStreamer:
     def __init__(self, stream_buffer: 'StreamBuffer', db_handler: 'DatabaseConnection'):
@@ -159,9 +173,9 @@ class VideoStreamer:
 
     @staticmethod
     def _resolve_mime_type(file_name: str | None) -> str:
-        """Resolve explicit audio MIME type or standard OS guess for the streamed filename."""
+        """Resolve explicit audio/video MIME type or standard OS guess for the streamed filename."""
         ext = os.path.splitext(file_name or '')[1].lower()
-        mime_type = AUDIO_MIME_TYPES.get(ext)
+        mime_type = AUDIO_MIME_TYPES.get(ext) or VIDEO_MIME_TYPES.get(ext)
         if not mime_type:
             mime_type, _ = mimetypes.guess_type(file_name)
         return mime_type or 'application/octet-stream'
@@ -208,6 +222,8 @@ class VideoStreamer:
         if token != self.session_token:
             return web.Response(status=403, text="Forbidden")
 
+        response = None
+        prepared = False
         try:
             map_id = int(request.match_info['file_id'])
             file_info = await self._get_file_info(map_id)
@@ -243,6 +259,7 @@ class VideoStreamer:
 
             response = web.StreamResponse(status=status_code, headers=headers)
             await response.prepare(request)
+            prepared = True
 
             offset = start_byte
             remaining = chunk_length
@@ -258,12 +275,18 @@ class VideoStreamer:
                 offset += len(data)
                 remaining -= len(data)
 
+            if remaining <= 0 and hasattr(response, "write_eof"):
+                await response.write_eof()
             return response
 
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ConnectionError, asyncio.CancelledError):
-            return web.Response()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, asyncio.CancelledError):
+            return response if prepared else web.Response()
         except Exception as e:
             logger.error(f"Streaming error: {e}", exc_info=True)
+            if prepared:
+                if request.transport and not request.transport.is_closing():
+                    request.transport.close()
+                return response
             return web.Response(status=500)
 
     async def _get_file_info(self, map_id: int):

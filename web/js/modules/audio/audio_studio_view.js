@@ -672,47 +672,6 @@ const AudioStudioView = {
             .forEach(el => el.classList.remove('drop-target'));
     },
 
-    _bindRowDragReorder(row, track) {
-        row.addEventListener('dragover', (e) => {
-            const dragged = AudioPlayerHandler._draggingTrack;
-            const movingSet = new Set((dragged?.ids || [dragged?.id]).map(Number));
-            if (!dragged || movingSet.has(Number(track.id))) return;
-            e.preventDefault();
-            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-            const rect = row.getBoundingClientRect();
-            const insertAfter = e.clientY > (rect.top + rect.height / 2);
-            row.classList.toggle('drag-over-after', insertAfter);
-            row.classList.toggle('drag-over-before', !insertAfter);
-        });
-        row.addEventListener('dragleave', () => {
-            row.classList.remove('drag-over-before', 'drag-over-after');
-        });
-        row.addEventListener('drop', async (e) => {
-            e.preventDefault();
-            const insertAfter = row.classList.contains('drag-over-after');
-            row.classList.remove('drag-over-before', 'drag-over-after');
-            const detail = AudioPlayerHandler._activePlaylistDetail;
-            const dragged = AudioPlayerHandler._draggingTrack;
-            const movingIds = dragged ? (dragged.ids || [dragged.id]) : [];
-            AudioPlayerHandler._draggingTrack = null;
-            AudioPlayerHandler._clearRowDragIndicators();
-            if (!detail || !Array.isArray(detail.items) || movingIds.length === 0) return;
-            const orderedIds = AudioPlayerHandler._computeReorderedTrackIds(
-                detail.items.map(i => i.id),
-                movingIds,
-                track.id,
-                insertAfter
-            );
-            AudioPlayerHandler._studioSort = { key: 'custom', order: 'asc' };
-            const res = await ApiService.reorderPlaylistItems(detail.id, orderedIds);
-            if (!res || !res.success) {
-                UIManager.handleBackendError(res);
-                return;
-            }
-            await AudioPlayerHandler.refreshStudioData();
-        });
-    },
-
     _buildTrackRowMarkup(track, displayIdx, isCurrent, isCustomPlaylist) {
         const ext = AudioPlayerHandler._extractTrackExt(track.name);
         const folderLabel = track.missing
