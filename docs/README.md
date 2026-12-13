@@ -17,10 +17,12 @@ Welcome to the developer and architecture documentation for **TDrive** — a des
 
 ### Planned Design Specifications
 
+> Planned technical design specifications are stored in [`design/`](design/).
+
 | Document | Scope |
 | :--- | :--- |
-| [**VCS, Folder Sync & CLI Design**](VCS_AND_SYNC_DESIGN.md) | Git-like project versioning, 3-mode folder sync, basic file version history, `.tdrive/` workspaces, CLI over local IPC, and Control-Plane/Data-Plane Telegram Collab Hub |
-| [**Web Media Ingest & Resource Browser Design**](MEDIA_INGEST_AND_BROWSER_DESIGN.md) | Multi-tab `QWebEngineView` Resource Browser Workspace, smart URL routing, `yt-dlp` + `FFmpeg` lossless muxing, virtual-hash memory streaming, isolated stream sniffing, pinned Telegram Special Tab, dedicated `forward_db` + unencrypted forward channel, and P1–P3 roadmap |
+| [**VCS, Folder Sync & CLI Design**](design/VCS_AND_SYNC_DESIGN.md) | Tier 1 `file_versions` + collision overwrite policies, Pull-Before-Push UUID-reconciled `main_db`, Git-style Merkle Subtrees + `blob_ref_counts`, native `ReadDirectoryChangesW` + Windows File ID sync with encrypted local cache, interactive hunk-level 3-way merge editor, Zero-Copy Mode A Collab Hub + sharded `tdrive://fork/` Mode B, and zero-Qt `< 50 ms` `tdrive.exe` CLI over authenticated NDJSON Named Pipe with `--daemon` |
+| [**Web Media Ingest & Resource Browser Design**](design/MEDIA_INGEST_AND_BROWSER_DESIGN.md) | `QWebEngineView` Resource Browser Workspace, decoupled Telegram Resource Browser, smart URL routing, `yt-dlp` + `FFmpeg` lossless muxing, unbounded zero-disk HTTP Range chunk-resumable streaming, isolated QtWebEngine sniffing + EME DRM limits, `ingestProxy`, default zero-traffic `forward_db` with channel rotation, and Share Package v2 |
 
 ---
 
@@ -74,5 +76,5 @@ TDrive/
 │   └── TDrive.iss                       # Inno Setup 6 installer script (core + optional verified VLC/LibreOffice downloads)
 ├── scripts/
 │   └── build_installer.py               # End-to-end Onedir + checksum + Inno Setup build script
-└── docs/                                # Technical documentation & README visual assets
+└── docs/                                # Technical documentation, design specs (design/), & README visual assets
 ```
