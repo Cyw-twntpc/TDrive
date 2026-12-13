@@ -281,7 +281,15 @@ class BotManager:
             logger.error(f"[recover] Could not get token for @{username}")
             return next_bf_msg_id
 
-        bot_id = int(token.split(':')[0])
+        try:
+            bot_id_part, secret_part = token.split(':', 1)
+            bot_id = int(bot_id_part)
+            if bot_id <= 0 or not secret_part.strip():
+                raise ValueError("Malformed bot token payload")
+        except (ValueError, IndexError, AttributeError, TypeError) as exc:
+            logger.error(f"[recover] Invalid bot token format for @{username}: {exc}")
+            return next_bf_msg_id
+
         if self.add_bot(bot_id, token, username):
             logger.info(f"[recover] Added @{username} (bot_id={bot_id}) to DB")
             await self._boot_and_invite_bot(shared_state, username, token)

@@ -625,8 +625,48 @@ class TransferService:
 
     # --- Other Methods ---
 
+    async def _cleanup_orphan_upload_messages(self, orphan_msg_ids: List[int]) -> None:
+        """Delete orphaned upload chunk/preview messages when Telegram client is available."""
+        try:
+            client = await utils.ensure_client_connected(self.shared_state)
+            if not client:
+                return
+            await self.uploader.delete_orphan_messages(client, orphan_msg_ids)
+        except Exception as exc:
+            logger.error(f"Error cleaning up orphan upload messages: {exc}", exc_info=True)
+
     def remove_transfer_history(self, task_id: str) -> Dict[str, Any]:
+        task_info = self.controller.get_task(task_id)
         self.controller.remove_task(task_id)
+        self.watcher.remove_watch(task_id)
+        if isinstance(task_info, dict) and task_info.get('type') == 'upload' and task_info.get('status') != 'completed':
+            orphan_msg_ids = self.uploader.collect_unreferenced_orphan_msg_ids(task_info)
+            if orphan_msg_ids:
+                coro = self._cleanup_orphan_upload_messages(orphan_msg_ids)
+                if self.shared_state and getattr(self.shared_state, "loop", None) and self.shared_state.loop.is_running():
+                    self.shared_state.create_background_task(coro)
+                else:
+                    try:
+                        coro.close()
+                    except Exception as e:
+                        logger.debug(f"Failed to close unscheduled orphan cleanup coroutine: {e}")
+        return {"success": True}
+
+    async def remove_transfer_history_async(self, task_id: str) -> Dict[str, Any]:
+        """Remove a transfer history entry and delete unreferenced Telegram chunks for incomplete uploads."""
+        task_info = await asyncio.to_thread(self.controller.get_task, task_id)
+        if isinstance(task_info, dict) and task_info.get('type') == 'upload' and task_info.get('status') != 'completed':
+            orphan_msg_ids = await asyncio.to_thread(
+                self.uploader.collect_unreferenced_orphan_msg_ids, task_info
+            )
+            if orphan_msg_ids:
+                client = await utils.ensure_client_connected(self.shared_state)
+                if not client:
+                    return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+                deleted_ok = await self.uploader.delete_orphan_messages(client, orphan_msg_ids)
+                if not deleted_ok:
+                    return {"success": False, "error_code": ErrorCode.TASK_FAILED}
+        await asyncio.to_thread(self.controller.remove_task, task_id)
         self.watcher.remove_watch(task_id)
         return {"success": True}
 

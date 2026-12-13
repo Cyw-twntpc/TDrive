@@ -998,7 +998,9 @@ class ShareService:
                 )
                 try:
                     await asyncio.wait_for(asyncio.shield(del_task), timeout=8.0)
-                except BaseException as exc:
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
                     logger.warning("Failed to delete rolled-back import messages in %s: %s", tg_gid, exc)
 
     async def _forward_import_files(

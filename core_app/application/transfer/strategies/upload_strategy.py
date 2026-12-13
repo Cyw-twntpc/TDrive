@@ -15,13 +15,26 @@ from core_app.core import crypto_handler
 from core_app.core import errors
 from core_app.core.settings_manager import get_localized_text
 from core_app.infrastructure.local_fs import file_processor as fp
-from core_app.application.file_system.thumbnail.image_generator import ImageThumbnailGenerator
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
 from core_app.application.transfer.metadata_extractor import extract_metadata
 from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 logger = logging.getLogger(__name__)
+
+
+def _to_extended_path(path: str) -> str:
+    """Convert a Windows local or UNC path to extended-length \\\\?\\ form without double-prefixing."""
+    if os.name != 'nt':
+        return path
+    if path.startswith('\\\\?\\'):
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith('\\\\?\\'):
+        return absolute
+    if absolute.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + absolute[2:]
+    return '\\\\?\\' + absolute
 
 class UploadStrategy(TransferStrategy):
     
@@ -52,9 +65,11 @@ class UploadStrategy(TransferStrategy):
                 try:
                     total_size = await loop.run_in_executor(None, os.path.getsize, file_path)
                     meta = await loop.run_in_executor(None, extract_metadata, file_path)
-                except OSError:
-                    total_size = 0
-                    meta = None
+                except OSError as exc:
+                    logger.warning(f"Skipping upload for '{file_path}': {exc}")
+                    err_code = ErrorCode.PATH_NOT_FOUND if isinstance(exc, FileNotFoundError) else ErrorCode.TASK_FAILED
+                    progress_callback(task_id, file_name, 0, 0, 'failed', 0, is_folder=False, error_code=err_code)
+                    continue
 
                 await self.context.controller.add_upload_task_async(
                     task_id, file_path, parent_id, total_size, is_folder=False, file_hash=None, file_details=meta
@@ -76,9 +91,8 @@ class UploadStrategy(TransferStrategy):
                 tasks_to_run.append(task)
                 
             await asyncio.gather(*tasks_to_run, return_exceptions=True)
-            
-            for item in upload_items:
-                await self._finalize_thumbnails(client, item['task_id'])
+
+            await self._finalize_thumbnails_batch(client, [item['task_id'] for item in upload_items])
 
             await self.context.metadata_manager.sync_db_to_cloud(
                 client, self.context.shared_state.group_id, self.context.shared_state.api_id
@@ -96,9 +110,7 @@ class UploadStrategy(TransferStrategy):
         total = 0
         files_list = []
         dir_walk_entries: list[tuple[str, list[str]]] = []
-        scan_path = local_folder_path
-        if os.name == 'nt' and not scan_path.startswith(r'\\?\\'):
-            scan_path = r'\\?\\' + os.path.abspath(scan_path)
+        scan_path = _to_extended_path(local_folder_path)
         for root, dirs, files in os.walk(scan_path):
             dir_walk_entries.append((root, list(dirs)))
             for f in files:
@@ -128,9 +140,7 @@ class UploadStrategy(TransferStrategy):
         """Create root and nested remote folders idempotently inside one WAL batch."""
         loop = asyncio.get_running_loop()
         if dir_walk_entries is None:
-            scan_path_structure = os.path.abspath(local_folder_path)
-            if os.name == 'nt' and not scan_path_structure.startswith(r'\\?\\'):
-                scan_path_structure = r'\\?\\' + scan_path_structure
+            scan_path_structure = _to_extended_path(local_folder_path)
             dir_walk_entries = await loop.run_in_executor(
                 None, lambda: [(root, list(dirs)) for root, dirs, _ in os.walk(scan_path_structure)]
             )
@@ -825,7 +835,7 @@ class UploadStrategy(TransferStrategy):
                 except Exception as e:
                     logger.error(f"File upload error '{file_name}': {e}", exc_info=True)
                     await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
-                    progress_callback(main_task_id, file_name, 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+                    progress_callback(main_task_id, file_name, 0, total_size, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
                     if main_task_id != sub_task_id:
                         cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
                         if callable(cancel_fn):
@@ -867,6 +877,132 @@ class UploadStrategy(TransferStrategy):
                 
         except Exception as e:
             logger.error(f"Error during thumbnail DB sync for task {main_task_id}: {e}", exc_info=True)
+
+    async def _finalize_thumbnails_batch(self, client, main_task_ids: List[str]) -> None:
+        """Merge pending thumbnails across tasks by target folder and update folders concurrently."""
+        if not main_task_ids:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+
+            def _load_all_thumbs():
+                loaded: list[tuple[str, list[dict]]] = []
+                for tid in main_task_ids:
+                    rows = self.context.controller.queue_repo.get_task_thumbnails(tid)
+                    if rows:
+                        loaded.append((tid, rows))
+                return loaded
+
+            task_thumbs = await loop.run_in_executor(None, _load_all_thumbs)
+            if not task_thumbs:
+                return
+
+            thumbs_by_folder: Dict[int, Dict[int, bytes]] = defaultdict(dict)
+            folders_by_task: Dict[str, set[int]] = {}
+            for tid, rows in task_thumbs:
+                folder_set: set[int] = set()
+                for item in rows:
+                    f_id = item['target_folder_id']
+                    thumbs_by_folder[f_id][item['file_id']] = item['thumbnail_blob']
+                    folder_set.add(f_id)
+                folders_by_task[tid] = folder_set
+
+            sem = asyncio.Semaphore(4)
+
+            async def _update_folder(f_id: int, new_thumbs_map: dict):
+                async with sem:
+                    await self.context.metadata_manager.update_folder_thumbnails(
+                        client,
+                        self.context.shared_state.group_id,
+                        f_id,
+                        new_thumbs_map,
+                        self.context.thumb_manager,
+                    )
+
+            folder_items = list(thumbs_by_folder.items())
+            results = await asyncio.gather(
+                *(_update_folder(f_id, tmap) for f_id, tmap in folder_items),
+                return_exceptions=True,
+            )
+            failed_folders: set[int] = set()
+            for (f_id, _), res in zip(folder_items, results):
+                if isinstance(res, BaseException):
+                    failed_folders.add(f_id)
+                    logger.error(f"Error updating folder thumbnails for folder {f_id}: {res}")
+
+            succeeded_task_ids = [
+                tid for tid, f_ids in folders_by_task.items() if f_ids.isdisjoint(failed_folders)
+            ]
+            if succeeded_task_ids:
+                def _delete_succeeded():
+                    for tid in succeeded_task_ids:
+                        self.context.controller.queue_repo.delete_task_thumbnails(tid)
+
+                await loop.run_in_executor(None, _delete_succeeded)
+        except Exception as e:
+            logger.error(f"Error during batched thumbnail DB sync: {e}", exc_info=True)
+
+    def collect_unreferenced_orphan_msg_ids(self, task_info: Dict[str, Any]) -> List[int]:
+        """Collect Telegram chunk/preview message IDs for incomplete uploads not referenced in main_db."""
+        orphan_ids: List[int] = []
+        referenced_hashes: dict[str, bool] = {}
+
+        def _is_hash_referenced(file_hash: Optional[str]) -> bool:
+            if not file_hash:
+                return False
+            if file_hash not in referenced_hashes:
+                referenced_hashes[file_hash] = bool(self.context.file_repo.find_file_by_hash(file_hash))
+            return referenced_hashes[file_hash]
+
+        def _collect_from_item(info: Dict[str, Any]) -> None:
+            if not isinstance(info, dict):
+                return
+            if info.get('status') == 'completed':
+                return
+            if _is_hash_referenced(info.get('file_hash')):
+                return
+            if info.get('split_files_info'):
+                for item in info['split_files_info']:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1]:
+                        orphan_ids.append(item[1])
+            if info.get('preview_msg_id'):
+                orphan_ids.append(info['preview_msg_id'])
+
+        if task_info.get('is_folder'):
+            for child in (task_info.get('child_tasks') or {}).values():
+                _collect_from_item(child)
+        else:
+            _collect_from_item(task_info)
+
+        return list(dict.fromkeys(orphan_ids))
+
+    async def delete_orphan_messages(self, client, message_ids: List[int]) -> bool:
+        """Delete orphaned Telegram messages in 100-message batches per storage group."""
+        if not client or not message_ids:
+            return True
+
+        msgs_by_group = defaultdict(set)
+        for global_msg_id in message_ids:
+            try:
+                g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
+                target_gid = self.context.shared_state.get_telegram_group_id(g_idx)
+                if target_gid and raw_id:
+                    msgs_by_group[target_gid].add(raw_id)
+            except Exception as exc:
+                logger.debug(f"Skipping invalid global message ID during orphan cleanup ({global_msg_id}): {exc}")
+
+        logger.debug(f"Cleanup: decoded {len(message_ids)} global IDs into {len(msgs_by_group)} groups")
+        all_ok = True
+        for target_gid, raw_ids in msgs_by_group.items():
+            raw_list = list(raw_ids)
+            for i in range(0, len(raw_list), 100):
+                batch = raw_list[i:i + 100]
+                try:
+                    await client.delete_messages(target_gid, batch)
+                except Exception as del_err:
+                    all_ok = False
+                    logger.error(f"Failed to delete messages in cleanup: {del_err}")
+        return all_ok
 
     async def cleanup(self, task_info: Dict[str, Any]):
         client = await utils.ensure_client_connected(self.context.shared_state)
@@ -914,57 +1050,13 @@ class UploadStrategy(TransferStrategy):
                     if res.get('msg_ids_to_delete'):
                         message_ids_to_delete.extend(res['msg_ids_to_delete'])
 
-            def _collect_unreferenced_cleanup_msgs():
-                referenced_hashes: dict[str, bool] = {}
-
-                def _is_hash_referenced(file_hash: Optional[str]) -> bool:
-                    if not file_hash:
-                        return False
-                    if file_hash not in referenced_hashes:
-                        referenced_hashes[file_hash] = bool(self.context.file_repo.find_file_by_hash(file_hash))
-                    return referenced_hashes[file_hash]
-
-                def collect_cleanup_info(info):
-                    # Completed items or hashes still referenced in main_db are managed by handle_deletion refcounts.
-                    if info.get('status') == 'completed':
-                        return
-                    if _is_hash_referenced(info.get('file_hash')):
-                        return
-                    # Collect Chunk Message IDs
-                    if info.get('split_files_info'):
-                        for item in info['split_files_info']:
-                            if len(item) >= 2:
-                                message_ids_to_delete.append(item[1])
-                    # Collect Preview Message ID
-                    if info.get('preview_msg_id'):
-                        message_ids_to_delete.append(info['preview_msg_id'])
-
-                if task_info.get('is_folder'):
-                    child_tasks = task_info.get('child_tasks', {})
-                    for child in child_tasks.values():
-                        collect_cleanup_info(child)
-                else:
-                    collect_cleanup_info(task_info)
-
-            await self.context.shared_state.loop.run_in_executor(None, _collect_unreferenced_cleanup_msgs)
+            orphan_ids = await self.context.shared_state.loop.run_in_executor(
+                None, self.collect_unreferenced_orphan_msg_ids, task_info
+            )
+            message_ids_to_delete.extend(orphan_ids)
 
             if message_ids_to_delete:
-                msgs_by_group = defaultdict(set)
-                for global_msg_id in message_ids_to_delete:
-                    g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
-                    target_gid = self.context.shared_state.get_telegram_group_id(g_idx)
-                    msgs_by_group[target_gid].add(raw_id)
-
-                logger.debug(f"Cleanup: decoded {len(message_ids_to_delete)} global IDs into {len(msgs_by_group)} groups")
-                for target_gid, raw_ids in msgs_by_group.items():
-                    raw_list = list(raw_ids)
-                    batch_size = 100
-                    for i in range(0, len(raw_list), batch_size):
-                        batch = raw_list[i:i + batch_size]
-                        try:
-                            await client.delete_messages(target_gid, batch)
-                        except Exception as del_err:
-                            logger.error(f"Failed to delete messages in cleanup: {del_err}")
+                await self.delete_orphan_messages(client, message_ids_to_delete)
         finally:
             self.context.db.sync_manager.set_busy(False) # Release and trigger ONE sync
                     
