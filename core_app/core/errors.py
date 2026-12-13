@@ -27,6 +27,7 @@ class ErrorCode:
     SEARCH_FAILED = "SEARCH_FAILED"
     BUSY = "BUSY"
     CANCELLED = "CANCELLED"
+    TIMEOUT = "TIMEOUT"
     
     # Auth & Initialization
     INVALID_API_CREDENTIALS = "INVALID_API_CREDENTIALS"

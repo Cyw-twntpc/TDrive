@@ -27,12 +27,16 @@ const ApiService = {
     },
 
     _callBridgePreferSignal(asyncSlotName, syncSlotName, ...args) {
+        return ApiService._callBridgePreferSignalWithOptions(asyncSlotName, syncSlotName, {}, ...args);
+    },
+
+    _callBridgePreferSignalWithOptions(asyncSlotName, syncSlotName, options = {}, ...args) {
         if (
             window.tdrive_bridge &&
             typeof window.tdrive_bridge[asyncSlotName] === 'function' &&
             window.tdrive_bridge.queryResultReady
         ) {
-            return ApiService._callBridgeSignal(asyncSlotName, 'queryResultReady', ...args);
+            return ApiService._callBridgeSignalWithOptions(asyncSlotName, 'queryResultReady', options, ...args);
         }
         return ApiService._callBridge(syncSlotName, ...args);
     },
@@ -62,10 +66,17 @@ const ApiService = {
 
     /** Call a background signal-based bridge slot with an explicit JS-side timeout in milliseconds. */
     _callBridgeSignalWithTimeout(functionName, signalName, timeoutMs, ...args) {
+        return ApiService._callBridgeSignalWithOptions(functionName, signalName, { timeoutMs }, ...args);
+    },
+
+    /** Call a background signal-based bridge slot with configurable timeout and cancellation policy. */
+    _callBridgeSignalWithOptions(functionName, signalName, options = {}, ...args) {
         return new Promise((resolve, reject) => {
             if (window.tdrive_bridge && window.tdrive_bridge[functionName] && window.tdrive_bridge[signalName]) {
                 const requestId = Date.now().toString(36) + Math.random().toString(36).substr(2);
+                const timeoutMs = options?.timeoutMs;
                 const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30000;
+                const cancelOnTimeout = options?.cancelOnTimeout !== false;
                 let settled = false;
                 const cleanup = () => {
                     clearTimeout(timeout);
@@ -82,7 +93,7 @@ const ApiService = {
                     if (settled) return;
                     settled = true;
                     cleanup();
-                    if (typeof window.tdrive_bridge.cancel_request === 'function') {
+                    if (cancelOnTimeout && typeof window.tdrive_bridge.cancel_request === 'function') {
                         try { window.tdrive_bridge.cancel_request(requestId); } catch (e) { /* ignore */ }
                     }
                     console.warn(`Bridge call '${functionName}' timed out after ${effectiveTimeout}ms`);
@@ -169,6 +180,9 @@ const ApiService = {
                         if (settled) return;
                         settled = true;
                         cleanup();
+                        if (typeof window.tdrive_bridge.cancel_request === 'function') {
+                            try { window.tdrive_bridge.cancel_request(requestId); } catch (e) { /* ignore */ }
+                        }
                         console.warn(`Bridge search_db_items timed out after ${timeoutMs}ms`);
                         resolve({ success: false, error_code: 'TIMEOUT' });
                     }, timeoutMs);
@@ -210,21 +224,35 @@ const ApiService = {
     },
 
     renameItem: (id, newName, type) =>
-        ApiService._callBridgePreferSignal('rename_item_async', 'rename_item', id, newName, type),
+        ApiService._callBridgePreferSignalWithOptions(
+            'rename_item_async', 'rename_item', { timeoutMs: 120000, cancelOnTimeout: false }, id, newName, type
+        ),
     deleteItems: (items) =>
-        ApiService._callBridgePreferSignal('delete_items_async', 'delete_items', items),
+        ApiService._callBridgePreferSignalWithOptions(
+            'delete_items_async', 'delete_items', { timeoutMs: 120000, cancelOnTimeout: false }, items
+        ),
     restoreItems: (items) =>
-        ApiService._callBridgePreferSignal('restore_items_async', 'restore_items', items),
+        ApiService._callBridgePreferSignalWithOptions(
+            'restore_items_async', 'restore_items', { timeoutMs: 120000, cancelOnTimeout: false }, items
+        ),
     deleteItemsPermanently: (items) =>
-        ApiService._callBridgePreferSignal('delete_items_permanently_async', 'delete_items_permanently', items),
+        ApiService._callBridgePreferSignalWithOptions(
+            'delete_items_permanently_async', 'delete_items_permanently', { timeoutMs: 120000, cancelOnTimeout: false }, items
+        ),
     emptyTrash: () =>
-        ApiService._callBridgePreferSignal('empty_trash_async', 'empty_trash'),
+        ApiService._callBridgePreferSignalWithOptions(
+            'empty_trash_async', 'empty_trash', { timeoutMs: 120000, cancelOnTimeout: false }
+        ),
     getTrashItems: () =>
         ApiService._callBridgePreferSignal('get_trash_items_async', 'get_trash_items'),
     moveItems: (items, targetFolderId) =>
-        ApiService._callBridgePreferSignal('move_items_async', 'move_items', items, targetFolderId),
+        ApiService._callBridgePreferSignalWithOptions(
+            'move_items_async', 'move_items', { timeoutMs: 120000, cancelOnTimeout: false }, items, targetFolderId
+        ),
     createFolder: (parentId, folderName) =>
-        ApiService._callBridgePreferSignal('create_folder_async', 'create_folder', parentId, folderName),
+        ApiService._callBridgePreferSignalWithOptions(
+            'create_folder_async', 'create_folder', { timeoutMs: 120000, cancelOnTimeout: false }, parentId, folderName
+        ),
     getFileExtendedDetails: async (mapId) => {
         if (window.tdrive_bridge && typeof window.tdrive_bridge.get_file_extended_details_async === 'function' && window.tdrive_bridge.queryResultReady) {
             return ApiService._callBridgeSignal('get_file_extended_details_async', 'queryResultReady', mapId);
@@ -471,6 +499,8 @@ const ApiService = {
     clearPreviewCache: () => ApiService._callBridgeSignal('clear_preview_cache_async', 'queryResultReady'),
     openLogsFolder: () => ApiService._callBridge('open_logs_folder'),
 
+    _longOpTimeoutMs: 120000,
+
     // --- Runtime Components & Auto-Update API ---
     _callLongOperation(functionName, progressSignalName, finishedSignalName, onProgress, ...args) {
         return new Promise((resolve, reject) => {
@@ -480,9 +510,15 @@ const ApiService = {
                 return;
             }
             const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            const timeoutMs = Number(ApiService._longOpTimeoutMs) > 0 ? Number(ApiService._longOpTimeoutMs) : 120000;
             let settled = false;
+            let timeoutTimer = null;
 
             const cleanup = () => {
+                if (timeoutTimer) {
+                    clearTimeout(timeoutTimer);
+                    timeoutTimer = null;
+                }
                 ApiService._pendingOperationCleanups.delete(abortPending);
                 try { bridge[finishedSignalName].disconnect(onFinished); } catch (e) { /* ignore */ }
                 if (progressSignalName && bridge[progressSignalName] && onProgressHandler) {
@@ -497,9 +533,26 @@ const ApiService = {
                 resolve({ success: false, error_code: 'CANCELLED' });
             };
 
+            const resetTimeout = () => {
+                if (timeoutTimer) clearTimeout(timeoutTimer);
+                timeoutTimer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (typeof bridge.cancel_request === 'function') {
+                        try { bridge.cancel_request(requestId); } catch (e) { /* ignore */ }
+                    }
+                    console.warn(`Bridge long operation '${functionName}' timed out after ${timeoutMs}ms`);
+                    resolve({ success: false, error_code: 'TIMEOUT' });
+                }, timeoutMs);
+            };
+
             const onProgressHandler = (payload) => {
-                if (!settled && payload && payload.request_id === requestId && typeof onProgress === 'function') {
-                    onProgress(payload);
+                if (!settled && payload && payload.request_id === requestId) {
+                    resetTimeout();
+                    if (typeof onProgress === 'function') {
+                        onProgress(payload);
+                    }
                 }
             };
 
@@ -510,12 +563,21 @@ const ApiService = {
                 resolve(payload.data || { success: false, error_code: 'INTERNAL_ERROR' });
             };
 
+            resetTimeout();
             ApiService._pendingOperationCleanups.add(abortPending);
             if (progressSignalName && bridge[progressSignalName]) {
                 bridge[progressSignalName].connect(onProgressHandler);
             }
             bridge[finishedSignalName].connect(onFinished);
-            bridge[functionName](...args, requestId);
+            try {
+                bridge[functionName](...args, requestId);
+            } catch (err) {
+                if (!settled) {
+                    settled = true;
+                    cleanup();
+                    reject(err);
+                }
+            }
         });
     },
 

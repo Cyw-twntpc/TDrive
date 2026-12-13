@@ -242,8 +242,8 @@ class Bridge(QObject):
             task.add_done_callback(lambda _t: _close_unstarted_coro(coro))
         return task
 
-    def _wait_for_async(self, coro):
-        """Synchronously waits for an async coroutine using a local event loop."""
+    def _wait_for_async(self, coro, timeout: float = 60.0):
+        """Synchronously waits for an async coroutine using a local event loop with timeout guard."""
         if self._detached:
             _close_unstarted_coro(coro)
             return {"success": False, "error_code": ErrorCode.CANCELLED}
@@ -252,17 +252,20 @@ class Bridge(QObject):
             logger.warning("BUSY: Rejected overlapping critical operation.")
             return {"success": False, "error_code": ErrorCode.BUSY}
 
+        bounded_coro = asyncio.wait_for(coro, timeout=timeout) if timeout and timeout > 0 else coro
+
         # If the main asyncio loop isn't running, we can run the coroutine directly.
         if not self._loop.is_running():
             try:
-                return self._loop.run_until_complete(coro)
+                return self._loop.run_until_complete(bounded_coro)
             except BaseException:
+                _close_unstarted_coro(bounded_coro)
                 _close_unstarted_coro(coro)
                 raise
 
         self._is_busy = True
         try:
-            task = asyncio.create_task(coro)
+            task = asyncio.create_task(bounded_coro)
             self._active_sync_tasks.add(task)
             
             local_qt_loop = QtEventLoop()
@@ -278,6 +281,7 @@ class Bridge(QObject):
 
             return task.result()
         except BaseException:
+            _close_unstarted_coro(bounded_coro)
             _close_unstarted_coro(coro)
             raise
         finally:
@@ -286,6 +290,9 @@ class Bridge(QObject):
     def _async_call(self, coro):
         try:
             return self._wait_for_async(coro)
+        except asyncio.TimeoutError:
+            logger.error("Error during async call: Operation timed out.")
+            return {"success": False, "error_code": ErrorCode.TIMEOUT}
         except asyncio.CancelledError:
             logger.error("Error during async call: Operation was cancelled.")
             return {"success": False, "error_code": ErrorCode.CANCELLED}
@@ -552,7 +559,10 @@ class Bridge(QObject):
     def search_db_items(self, base_folder_id, search_term, request_id):
         emitter = self.queryResultReady.emit
         coro = self._service.search_db_items(base_folder_id, search_term, emitter, request_id)
-        self._fire_and_forget(coro)
+        task = self._fire_and_forget(coro)
+        if task is not None and request_id:
+            self._active_bg_tasks[request_id] = task
+            task.add_done_callback(lambda _t, rid=request_id: self._active_bg_tasks.pop(rid, None))
 
     # --- File and Folder Service Slots (Async with return) ---
     @Slot(result=list)
@@ -1142,7 +1152,7 @@ class Bridge(QObject):
 
     @Slot(str, str)
     def remove_transfer_history_async(self, task_id: str, request_id: str):
-        coro = asyncio.to_thread(self._service.remove_transfer_history, task_id)
+        coro = self._service.remove_transfer_history_async(task_id)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
     @Slot(str, str)
