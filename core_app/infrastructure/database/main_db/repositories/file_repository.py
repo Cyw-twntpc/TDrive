@@ -1,6 +1,8 @@
 import sqlite3
 import logging
+import threading
 import time
+from typing import Optional
 from core_app.core import errors
 from core_app.core.settings_manager import get_localized_text
 from .base_repository import BaseRepository
@@ -231,7 +233,15 @@ class FileRepository(BaseRepository):
         with self.db.transaction() as conn:
             self._execute_write(conn, "UPDATE files SET preview_msg_id = ?, preview_hash = ? WHERE id = ?", (msg_id, hash_val, file_id), score=1)
 
-    def search_db_items(self, search_term: str, base_folder_id: int, progress_callback: callable):
+    def search_db_items(
+        self,
+        search_term: str,
+        base_folder_id: int,
+        progress_callback: callable,
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        if cancel_event and cancel_event.is_set():
+            return
         clean_term = search_term.replace('"', '""')
         fts_query = f'"{clean_term}" *'
         with self._db_lock:
@@ -317,6 +327,8 @@ class FileRepository(BaseRepository):
             am_pm = self._get_time_period_labels()
             count = 0
             for row in rows:
+                if cancel_event and cancel_event.is_set():
+                    return
                 if row['type'] == 'folder':
                     folders_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
@@ -340,7 +352,7 @@ class FileRepository(BaseRepository):
             
         except sqlite3.OperationalError as e:
             logger.error(f"FTS5 Search failed: {e}")
-            # Fallback or empty results
+            raise
 
     def _format_audio_row(self, row: sqlite3.Row, am_pm: tuple[str, str] | None = None) -> dict:
         """Convert a database audio file row into a frontend-ready dictionary."""

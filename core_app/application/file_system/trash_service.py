@@ -34,11 +34,7 @@ class TrashService:
 
     async def delete_items(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Soft-delete files/folders to the Recycle Bin and schedule defragmentation evaluation."""
-        client = await utils.ensure_client_connected(self.shared_state)
-        if not client:
-            logger.error("Connection failed. Please check network or log in again.")
-            return {"success": False, "error_code": errors.ErrorCode.CONNECTION_FAILED}
-
+        folders_to_evaluate: List[int] | None = None
         try:
             def _sync_soft_delete():
                 db = DatabaseConnection()
@@ -64,11 +60,10 @@ class TrashService:
                     rb_id = rb_row['id'] if rb_row else None
                 return list(old_parent_ids), rb_id
 
-            old_parent_ids, recycle_bin_id = await asyncio.to_thread(_sync_soft_delete)
+            old_parent_ids, recycle_bin_id = await asyncio.shield(asyncio.to_thread(_sync_soft_delete))
             folders_to_evaluate = list(old_parent_ids)
             if recycle_bin_id:
                 folders_to_evaluate.append(recycle_bin_id)
-            self.defrag_worker.evaluate_folders(folders_to_evaluate)
 
             logger.info(f"Successfully moved {len(items)} items to Recycle Bin.")
             return {"success": True}
@@ -81,14 +76,13 @@ class TrashService:
         except Exception as e:
             logger.error(f"Error soft deleting items: {e}", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
+        finally:
+            if folders_to_evaluate is not None:
+                self.defrag_worker.evaluate_folders(folders_to_evaluate)
 
     async def restore_items(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Restore files/folders from Recycle Bin and evaluate affected folders for defrag."""
-        client = await utils.ensure_client_connected(self.shared_state)
-        if not client:
-            logger.error("Connection failed. Please check network or log in again.")
-            return {"success": False, "error_code": errors.ErrorCode.CONNECTION_FAILED}
-
+        folders_to_evaluate: List[int] | None = None
         try:
             def _sync_restore():
                 db = DatabaseConnection()
@@ -115,11 +109,10 @@ class TrashService:
                     rb_id = rb_row['id'] if rb_row else None
                 return restored_names, list(new_parent_ids), rb_id
 
-            _restored_names, new_parent_ids, recycle_bin_id = await asyncio.to_thread(_sync_restore)
+            _restored_names, new_parent_ids, recycle_bin_id = await asyncio.shield(asyncio.to_thread(_sync_restore))
             folders_to_evaluate = list(new_parent_ids)
             if recycle_bin_id:
                 folders_to_evaluate.append(recycle_bin_id)
-            self.defrag_worker.evaluate_folders(folders_to_evaluate)
 
             logger.info(f"Successfully restored {len(items)} items.")
             return {"success": True}
@@ -129,6 +122,9 @@ class TrashService:
         except Exception as e:
             logger.error(f"Error restoring items: {e}", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
+        finally:
+            if folders_to_evaluate is not None:
+                self.defrag_worker.evaluate_folders(folders_to_evaluate)
 
     async def _finalize_permanent_deletion(
         self, client, deletion_results: List[Dict[str, Any]], log_prefix: str
@@ -200,7 +196,7 @@ class TrashService:
         except telethon_errors.FloodWaitError as e:
             logger.warning(f"Delete operation hit a flood wait for {e.seconds} seconds.")
             return {"success": False, "error_code": errors.ErrorCode.FLOOD_WAIT_ERROR}
-        except Exception as e:
+        except Exception:
             logger.error(f"An unknown error occurred while deleting {len(items)} items", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
 

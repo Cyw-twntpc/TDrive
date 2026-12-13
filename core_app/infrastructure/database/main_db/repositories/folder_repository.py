@@ -14,7 +14,9 @@ from .base_repository import BaseRepository
 logger = logging.getLogger(__name__)
 
 class FolderRepository(BaseRepository):
-    def get_folder_contents(self, folder_id: int) -> dict:
+    def get_folder_contents(
+        self, folder_id: int, limit: Optional[int] = None, offset: int = 0
+    ) -> dict:
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
@@ -42,8 +44,15 @@ class FolderRepository(BaseRepository):
             ancestor_rows = cursor.fetchall()
 
             cursor.execute(
-                "SELECT id, name, total_size, modif_date, thumbs_db_msg_id, COALESCE(folder_type, 'normal') as folder_type, icon_data FROM folders WHERE parent_id = ?",
-                (folder_id,),
+                """
+                SELECT id, name, total_size, modif_date, thumbs_db_msg_id,
+                       COALESCE(folder_type, 'normal') as folder_type, icon_data
+                FROM folders
+                WHERE parent_id = ?
+                ORDER BY CASE WHEN COALESCE(folder_type, 'normal') = ? THEN 1 ELSE 0 END ASC,
+                         name COLLATE NOCASE ASC, id ASC
+                """,
+                (folder_id, FOLDER_TYPE_SHARED_ROOT),
             )
             folder_rows = cursor.fetchall()
 
@@ -52,8 +61,21 @@ class FolderRepository(BaseRepository):
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.folder_id = ?
+                ORDER BY m.name COLLATE NOCASE ASC, m.id ASC
             """, (folder_id,))
             file_rows = cursor.fetchall()
+
+        if limit is not None:
+            safe_limit = max(0, int(limit))
+            safe_offset = max(0, int(offset))
+            total_folders = len(folder_rows)
+            folder_start = min(safe_offset, total_folders)
+            folder_end = min(safe_offset + safe_limit, total_folders)
+            folder_rows = folder_rows[folder_start:folder_end]
+
+            remaining_limit = max(0, safe_limit - len(folder_rows))
+            file_offset = max(0, safe_offset - total_folders)
+            file_rows = file_rows[file_offset:file_offset + remaining_limit]
 
         # Resolve AM/PM labels once and format rows outside _db_lock
         am_pm = self._get_time_period_labels()

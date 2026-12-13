@@ -106,26 +106,50 @@ class ShareDatabaseConnection:
         with self._db_lock:
             is_outer = self._batch_depth == 0
             conn = self._get_conn()
+            own_transaction = False
+            sp_name: str | None = None
+            prev_score = self._pending_batch_score
             if is_outer:
                 self.sync_manager.set_busy(True)
                 self._pending_batch_score = 0
+                prev_score = 0
                 if not conn.in_transaction:
-                    conn.execute("BEGIN")
+                    conn.execute("BEGIN IMMEDIATE")
+                    own_transaction = True
+                else:
+                    logger.error("share batch_write entered with an active external transaction; isolating with SAVEPOINT.")
+                    self._savepoint_seq = getattr(self, '_savepoint_seq', 0) + 1
+                    sp_name = f"tdrive_share_batch_sp_{self._savepoint_seq}"
+                    conn.execute(f"SAVEPOINT {sp_name}")
+            else:
+                self._savepoint_seq = getattr(self, '_savepoint_seq', 0) + 1
+                sp_name = f"tdrive_share_batch_sp_{self._savepoint_seq}"
+                conn.execute(f"SAVEPOINT {sp_name}")
             self._batch_depth += 1
             succeeded = False
             try:
                 with self.transaction_logger.batch():
                     yield
-                if is_outer:
+                if is_outer and own_transaction:
                     self._get_conn().commit()
+                elif sp_name is not None:
+                    self._get_conn().execute(f"RELEASE SAVEPOINT {sp_name}")
                 succeeded = True
             except BaseException:
-                if is_outer:
+                if is_outer and own_transaction:
                     self._pending_batch_score = 0
                     try:
                         self._get_conn().rollback()
                     except sqlite3.Error as rb_err:
                         logger.warning(f"Rollback failed in share batch_write: {rb_err}")
+                elif sp_name is not None:
+                    self._pending_batch_score = prev_score
+                    try:
+                        c = self._get_conn()
+                        c.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        c.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    except sqlite3.Error as rb_err:
+                        logger.warning(f"Savepoint rollback failed in share batch_write: {rb_err}")
                 raise
             finally:
                 self._batch_depth = max(0, self._batch_depth - 1)

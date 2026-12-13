@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import sqlite3
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List
 
@@ -9,7 +11,6 @@ if TYPE_CHECKING:
     from ..thumbnail.manager import ThumbnailManager
 
 from core_app.core import errors, utils
-from core_app.infrastructure.telegram import telegram_comms
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
@@ -246,8 +247,11 @@ class FileService:
     async def search_db_items(self, base_folder_id: int, search_term: str, result_signal_emitter: Callable, request_id: str):
         """Stream FTS5 folder/file search batches asynchronously via callback signal."""
         logger.debug(f"Starting streaming search from base_id: {base_folder_id} for term: '{search_term}'")
+        cancel_event = threading.Event()
 
         def progress_callback(batch_results: dict):
+            if cancel_event.is_set():
+                return
             try:
                 result_signal_emitter({'request_id': request_id, 'type': 'batch', 'data': batch_results})
             except Exception as e:
@@ -257,26 +261,33 @@ class FileService:
             try:
                 thread_local_db = DatabaseConnection()
                 file_repo = FileRepository(thread_local_db)
-                file_repo.search_db_items(search_term, base_folder_id, progress_callback)
-                result_signal_emitter({'request_id': request_id, 'type': 'done'})
-                logger.debug(f"Streaming search completed for request_id: {request_id}.")
+                file_repo.search_db_items(
+                    search_term, base_folder_id, progress_callback, cancel_event=cancel_event
+                )
+                if not cancel_event.is_set():
+                    result_signal_emitter({'request_id': request_id, 'type': 'done'})
+                    logger.debug(f"Streaming search completed for request_id: {request_id}.")
+            except sqlite3.OperationalError as e:
+                logger.error(f"Database FTS5 search failed for request_id {request_id}: {e}")
+                if not cancel_event.is_set():
+                    result_signal_emitter({'request_id': request_id, 'type': 'error', 'data': {'error_code': errors.ErrorCode.SEARCH_FAILED}})
             except Exception as e:
                 logger.error(f"Critical error in background search thread: {e}", exc_info=True)
-                result_signal_emitter({'request_id': request_id, 'type': 'error', 'data': {'error_code': errors.ErrorCode.INTERNAL_ERROR}})
+                if not cancel_event.is_set():
+                    result_signal_emitter({'request_id': request_id, 'type': 'error', 'data': {'error_code': errors.ErrorCode.INTERNAL_ERROR}})
 
         try:
             await asyncio.to_thread(db_search_sync)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            logger.debug(f"Streaming search cancelled for request_id: {request_id}.")
+            raise
         except Exception as e:
             logger.error(f"Failed to start background search thread: {e}", exc_info=True)
             result_signal_emitter({'request_id': request_id, 'type': 'error', 'data': {'error_code': errors.ErrorCode.ASYNC_CALL_FAILED}})
 
     async def create_folder(self, parent_id: int, folder_name: str) -> Dict[str, Any]:
-        """Create a new cloud folder under parent_id."""
-        client = await utils.ensure_client_connected(self.shared_state)
-        if not client:
-            logger.error("Connection failed. Please check network or log in again.")
-            return {"success": False, "error_code": errors.ErrorCode.CONNECTION_FAILED}
-
+        """Create a new cloud folder under parent_id (local-first; cloud sync queued via SyncManager)."""
         try:
             def _sync_create():
                 db = DatabaseConnection()
@@ -285,7 +296,7 @@ class FileService:
                 TrashRepository(db)
                 folder_repo.add_folder(parent_id, folder_name)
 
-            await asyncio.to_thread(_sync_create)
+            await asyncio.shield(asyncio.to_thread(_sync_create))
             logger.info(f"Successfully created folder '{folder_name}' under parent_id {parent_id}.")
             return {"success": True}
         except errors.ItemAlreadyExistsError as e:
@@ -294,17 +305,12 @@ class FileService:
         except errors.InvalidNameError as e:
             logger.warning(f"Invalid folder name '{folder_name}': {e}")
             return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
-        except Exception as e:
+        except Exception:
             logger.error(f"Unknown error creating folder '{folder_name}'.", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
 
     async def rename_item(self, item_id: int, new_name: str, item_type: str) -> Dict[str, Any]:
-        """Rename a folder or file entry."""
-        client = await utils.ensure_client_connected(self.shared_state)
-        if not client:
-            logger.error("Connection failed. Please check network or log in again.")
-            return {"success": False, "error_code": errors.ErrorCode.CONNECTION_FAILED}
-
+        """Rename a folder or file entry (local-first; cloud sync queued via SyncManager)."""
         try:
             def _sync_rename():
                 db = DatabaseConnection()
@@ -316,7 +322,7 @@ class FileService:
                 else:
                     file_repo.rename_file(item_id, new_name)
 
-            await asyncio.to_thread(_sync_rename)
+            await asyncio.shield(asyncio.to_thread(_sync_rename))
             logger.info(f"Successfully renamed {item_type} with id {item_id} to '{new_name}'.")
             return {"success": True}
         except errors.PathNotFoundError as e:
@@ -328,23 +334,19 @@ class FileService:
         except (errors.InvalidNameError, errors.InvalidOperationError) as e:
             logger.warning(f"Invalid rename operation for item {item_id}: {e}")
             return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
-        except Exception as e:
+        except Exception:
             logger.error(f"Unknown error renaming item {item_id}.", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
 
     async def move_items(self, items: List[Dict[str, Any]], target_folder_id: int) -> Dict[str, Any]:
         """Move files/folders into target_folder_id and trigger defragmentation checks."""
-        client = await utils.ensure_client_connected(self.shared_state)
-        if not client:
-            logger.error("Connection failed. Please check network or log in again.")
-            return {"success": False, "error_code": errors.ErrorCode.CONNECTION_FAILED}
-
+        old_parent_ids = None
         try:
             def _sync_move():
                 db = DatabaseConnection()
                 file_repo = FileRepository(db)
                 folder_repo = FolderRepository(db)
-                old_parent_ids = set()
+                old_parents = set()
                 with db.batch_write():
                     conn = db._get_conn()
                     cursor = conn.cursor()
@@ -355,15 +357,14 @@ class FileService:
                         cursor.execute(f"SELECT {parent_col} FROM {table_name} WHERE id = ?", (item_id,))
                         row = cursor.fetchone()
                         if row and row[parent_col] is not None:
-                            old_parent_ids.add(row[parent_col])
+                            old_parents.add(row[parent_col])
                         if item_type == 'folder':
                             folder_repo.move_folder(item_id, target_folder_id)
                         else:
                             file_repo.move_file(item_id, target_folder_id)
-                return list(old_parent_ids)
+                return list(old_parents)
 
-            old_parent_ids = await asyncio.to_thread(_sync_move)
-            self.defrag_worker.evaluate_folders(old_parent_ids + [target_folder_id])
+            old_parent_ids = await asyncio.shield(asyncio.to_thread(_sync_move))
             return {"success": True}
         except errors.PathNotFoundError as e:
             logger.error(f"Exception: {e}")
@@ -377,6 +378,9 @@ class FileService:
         except Exception as e:
             logger.error(f"Unknown error moving items: {e}", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
+        finally:
+            if old_parent_ids is not None:
+                self.defrag_worker.evaluate_folders(old_parent_ids + [target_folder_id])
 
     def get_all_audio_files_sync(self) -> Dict[str, Any]:
         """Synchronously return all active cloud audio files with folder metadata."""
