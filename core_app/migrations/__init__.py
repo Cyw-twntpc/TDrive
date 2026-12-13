@@ -1,9 +1,19 @@
 """Dedicated TDrive migration and backward-compatibility package (v2 minimum floor)."""
 
 from core_app.migrations.crypto_migrations import (
+    clear_legacy_key_caches,
     clear_legacy_key_providers,
+    decrypt_secure_data_compat,
+    decrypt_secure_payload_with_status,
     decrypt_with_migrations,
+    derive_v200_cloud_db_key,
+    derive_v200_file_chunk_key,
+    derive_v200_local_key,
+    ensure_v200_legacy_key_providers_registered,
+    migrate_info_json_if_legacy,
+    migrate_secure_file_if_legacy,
     register_legacy_key_provider,
+    register_v200_legacy_key_providers,
     try_decrypt_legacy_secure_payload,
 )
 from core_app.migrations.registry import (
@@ -21,19 +31,33 @@ from core_app.migrations.schema_migrations import (
     migrate_share_db,
 )
 
+# Register v2.0.0 legacy key providers at import time so existing decrypt hooks
+# (decrypt_with_migrations / secure payload fallback) can read old data seamlessly.
+ensure_v200_legacy_key_providers_registered()
+
 __all__ = [
     "CURRENT_DATA_VERSION",
     "MIN_SUPPORTED_DATA_VERSION",
     "MAIN_DB_MIGRATIONS",
     "SHARE_DB_MIGRATIONS",
     "SchemaMigration",
+    "clear_legacy_key_caches",
     "clear_legacy_key_providers",
     "clear_runtime_schema_migrations",
+    "decrypt_secure_data_compat",
+    "decrypt_secure_payload_with_status",
     "decrypt_with_migrations",
+    "derive_v200_cloud_db_key",
+    "derive_v200_file_chunk_key",
+    "derive_v200_local_key",
+    "ensure_v200_legacy_key_providers_registered",
+    "migrate_info_json_if_legacy",
     "migrate_main_db",
+    "migrate_secure_file_if_legacy",
     "migrate_share_db",
     "register_legacy_key_provider",
     "register_schema_migration",
+    "register_v200_legacy_key_providers",
     "run_schema_migrations",
     "try_decrypt_legacy_secure_payload",
 ]

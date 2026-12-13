@@ -222,6 +222,7 @@ class TransferDispatcher:
         worker_msg_maps: dict | None = None,
         file_handle=None,
         write_lock=None,
+        file_hash: str | None = None,
     ) -> None:
         """Download, verify hash, and write one chunk using prefetched Message handles and bot failover."""
         candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=part_num - 1)
@@ -286,10 +287,20 @@ class TransferDispatcher:
                             offset,
                             file_handle=file_handle,
                             write_lock=write_lock,
+                            file_hash=file_hash,
                         ),
                     )
                 else:
-                    await loop.run_in_executor(None, fp.decrypt_bytes_and_write, encrypted_bytes, final_path, key, offset)
+                    await loop.run_in_executor(
+                        None,
+                        lambda: fp.decrypt_bytes_and_write(
+                            encrypted_bytes,
+                            final_path,
+                            key,
+                            offset,
+                            file_hash=file_hash,
+                        ),
+                    )
                 return
             except asyncio.CancelledError:
                 raise
@@ -468,7 +479,8 @@ class TransferDispatcher:
 
         chunks = file_details['chunks']
         total_size = int(file_details['size'])
-        key = cr.generate_key(file_details['hash'][:32], file_details['hash'][-32:])
+        file_hash = file_details['hash']
+        key = cr.generate_key(file_hash[:32], file_hash[-32:])
         part_path = f"{save_path}{PART_SUFFIX}"
 
         loop = asyncio.get_running_loop()
@@ -592,6 +604,7 @@ class TransferDispatcher:
                             part_num, part_hash, get_progress_cb(part_num),
                             msg_map=msg_map, worker_msg_maps=worker_msg_maps,
                             file_handle=download_handle, write_lock=write_lock,
+                            file_hash=file_hash,
                         )
                     active_chunk_progress.pop(part_num, None)
                     completed_bytes_ref[0] = min(total_size, completed_bytes_ref[0] + fp.CHUNK_SIZE)

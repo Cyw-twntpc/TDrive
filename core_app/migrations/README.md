@@ -1,43 +1,54 @@
-# TDrive 資料遷移與向下相容說明（`core_app/migrations/`）
+# TDrive Data Migrations & Backward Compatibility (`core_app/migrations/`)
 
-本資料夾集中管理 TDrive 的資料結構遷移（Schema Migration）與金鑰／加密格式向下相容（Cryptographic Migration）邏輯。**應用程式主體禁止直接內嵌舊版相容程式碼**；所有跨版本相容邏輯均須定義於此處，並由主體透過公開介面呼叫。
-
----
-
-## 1. 相容性政策與最低支援版本
-
-- **最低支援資料版本（`MIN_SUPPORTED_DATA_VERSION`）：`v2`**
-- **目前資料格式版本（`CURRENT_DATA_VERSION`）：`v2`**
-- **v1 資料處理原則：** 所有 `v1` 舊格式（本地 `500,000` 次迭代憑證、雲端 `100,000` 次迭代與固定鹽 `b"TDRIVE_FIXED_SALT_V1"` 快照／Map 檔、單純字串串接 `SHA-256(password + salt)` 檔案區塊與快取、早期缺少 `folder_type`／`icon_data`／`thumb_src_folder_id` 等欄位的 SQLite 快照）**已正式停止支援**，不再保留於主體程式或遷移清單中。
+This package centralizes TDrive data-structure migrations (schema migrations) and cryptographic/key-format backward compatibility logic. **Application modules must not embed legacy compatibility code directly.** All cross-version compatibility logic must be defined here and invoked by the application through public hooks.
 
 ---
 
-## 2. `v2` 基準格式規格（Current Baseline）
+## 1. Compatibility Policy & Minimum Supported Version
 
-| 資料類別 | 現行 (`v2`) 規格 | 主體呼叫入口 |
+- **Minimum supported data version (`MIN_SUPPORTED_DATA_VERSION`): `v2`**
+- **Current data format version (`CURRENT_DATA_VERSION`): `v2`**
+- **v1 data policy:** All `v1` formats are no longer supported and are not retained in application code or migration lists. This includes non-bit-packed 32-bit message IDs (`group_index < 1` / unencoded IDs), early SQLite snapshots missing `v2` columns (`folder_type`, `icon_data`, `thumb_src_folder_id`, etc.), and pre-epoch WAL logs without `.bak.epoch`.
+- **v2.0.0 crypto compatibility:** Early `v2.0.0` key-derivation formats (local `500,000`-iteration PBKDF2, cloud DB `100,000`-iteration PBKDF2 with fixed salt `b"TDRIVE_FIXED_SALT_V1"`, and `SHA-256(password + salt)` file chunks/caches) remain readable through external migration providers in `crypto_migrations.py` and are seamlessly upgraded to `v2.2+` on write/rewrap.
+
+---
+
+## 2. `v2` Baseline Format (Current `v2.2+`)
+
+| Data Category | Current (`v2.2+`) Spec | Application Entry Point |
 | :--- | :--- | :--- |
-| **本地憑證與 Session** (`local`) | `PBKDF2-HMAC-SHA256`、`600,000` 次迭代、Salt = `SHA-256("tdrive-salt-{api_id}")`、Pepper + HWID、`AES-256-GCM` | `crypto_handler.decrypt_secure_data` -> `try_decrypt_legacy_secure_payload()` |
-| **雲端資料庫快照與 Map 檔** (`cloud_db`) | `PBKDF2-HMAC-SHA256`、`600,000` 次迭代、Per-account domain salt `SHA-256("tdrive-cloud-db-v2:{api_id}")`、`AES-256-GCM` | `MetadataManager` / `ShareMetadataManager` -> `decrypt_with_migrations(..., scope="cloud_db")` |
-| **檔案區塊與加密快取** (`file_chunk`) | `HMAC-SHA256(key=salt, msg=b"tdrive-file-key-v2:" + password)`、`AES-256-GCM`；`PreviewCacheManager` 雜湊索引 `SHA-256("tdrive-cache-v2:" + hash)` | `telegram_comms` / `file_processor` / `StreamBuffer` / `PreviewCacheManager` -> `decrypt_with_migrations(..., scope="file_chunk")` |
-| **全域訊息 ID** | 64-bit `(group_index << 32) | raw_msg_id`（`group_index >= 1`） | `core_app/core/utils.py` |
-| **SQLite Schema** (`main_db` / `share_db`) | 包含 `folders.folder_type`、`folders.icon_data`、`folders.thumbs_db_*`、`files.thumb_src_folder_id`、`files.has_thumb` 與 `idx_trash_type_item` | `DatabaseConnection._create_tables` -> `migrate_main_db(cursor)`；`ShareDatabaseConnection._create_tables` -> `migrate_share_db(cursor)` |
-| **WAL 備份日誌** | 二進位長度＋CRC32 幀格式，搭配 `PRAGMA user_version` 與 `.bak.epoch` | `TransactionLogger.replay()` |
+| **Local credentials & session** (`local`) | `PBKDF2-HMAC-SHA256`, `600,000` iterations, salt = `SHA-256("tdrive-salt-{api_id}")`, pepper + HWID, `AES-256-GCM` | `AuthService` -> `migrate_info_json_if_legacy()` / `decrypt_secure_data_compat()`; `SessionManager` -> `migrate_secure_file_if_legacy()`; `crypto_handler.decrypt_secure_data` -> `try_decrypt_legacy_secure_payload()` |
+| **Cloud DB snapshots & map files** (`cloud_db`) | `PBKDF2-HMAC-SHA256`, `600,000` iterations, per-account domain salt `SHA-256("tdrive-cloud-db-v2:{api_id}")`, `AES-256-GCM` | `MetadataManager` / `ShareMetadataManager` -> `decrypt_with_migrations(..., scope="cloud_db")` |
+| **File chunks & encrypted cache** (`file_chunk`) | `HMAC-SHA256(key=salt, msg=b"tdrive-file-key-v2:" + password)`, `AES-256-GCM`; `PreviewCacheManager` hash index `SHA-256("tdrive-cache-v2:" + hash)` | `file_processor.decrypt_bytes_and_write(..., file_hash=...)` / `telegram_comms` / `StreamBuffer` / `PreviewCacheManager` -> `decrypt_with_migrations(..., scope="file_chunk", ...)` |
+| **Global message ID** | 64-bit `(group_index << 32) \| raw_msg_id` (`group_index >= 1`) | `core_app/core/utils.py` |
+| **SQLite schema** (`main_db` / `share_db`) | Includes `folders.folder_type`, `folders.icon_data`, `folders.thumbs_db_*`, `files.thumb_src_folder_id`, `files.has_thumb`, and `idx_trash_type_item` | `DatabaseConnection._create_tables` -> `migrate_main_db(cursor)`; `ShareDatabaseConnection._create_tables` -> `migrate_share_db(cursor)` |
+| **WAL backup log** | Binary length + CRC32 frame format, with `PRAGMA user_version` and `.bak.epoch` | `TransactionLogger.replay()` |
 
 ---
 
-## 3. 模組結構與擴充規範（未來 `v2 -> v3+`）
+## 3. Module Structure & Extension Rules (for future `v2 -> v3+`)
 
-- [registry.py](file:///d:/python_project/TDrive/core_app/migrations/registry.py)：定義 `MIN_SUPPORTED_DATA_VERSION`、`CURRENT_DATA_VERSION`、`SchemaMigration` 資料結構與執行器 `run_schema_migrations()`（僅執行 `version > MIN_SUPPORTED_DATA_VERSION` 之步驟）。
-- [schema_migrations.py](file:///d:/python_project/TDrive/core_app/migrations/schema_migrations.py)：存放 `MAIN_DB_MIGRATIONS` 與 `SHARE_DB_MIGRATIONS`，所有 SQL 遷移函式皆須具**冪等性（idempotent）**（例如先檢查 `PRAGMA table_info` 再執行 `ALTER TABLE`）。
-- [crypto_migrations.py](file:///d:/python_project/TDrive/core_app/migrations/crypto_migrations.py)：依領域（`local`、`cloud_db`、`file_chunk`）管理舊金鑰派生提供者。未來若將演算法升級至 `v3` 時，須將現行 `v2` 金鑰派生函式移入此處註冊為 fallback provider，嚴禁直接把 fallback 分支寫進 `crypto_handler.py`、`metadata_manager.py` 或 `dispatcher.py`。
+- `registry.py`: Defines `MIN_SUPPORTED_DATA_VERSION`, `CURRENT_DATA_VERSION`, the `SchemaMigration` data structure, and `run_schema_migrations()` (runs only steps where `version > MIN_SUPPORTED_DATA_VERSION`).
+- `schema_migrations.py`: Holds `MAIN_DB_MIGRATIONS` and `SHARE_DB_MIGRATIONS`. All SQL migration functions must be **idempotent** (for example, check `PRAGMA table_info` before running `ALTER TABLE`).
+- `crypto_migrations.py`: Manages legacy key-derivation providers by domain (`local`, `cloud_db`, `file_chunk`). When upgrading algorithms to a future `v3`, move the current `v2` key-derivation logic here and register it as a fallback provider. Do not add fallback branches directly to `crypto_handler.py`, `metadata_manager.py`, or `dispatcher.py`.
 
-> 每次新增遷移函式或調整 `MIN_SUPPORTED_DATA_VERSION` 時，請同步更新下方「兼容歷程紀錄」。
+> When adding a migration function or changing `MIN_SUPPORTED_DATA_VERSION`, update the compatibility history below in the same change.
 
 ---
 
-## 4. 兼容歷程紀錄（Compatibility & Migration History）
+## 4. Compatibility & Migration History
 
-| 資料版本 | 發布／異動日期 | 相容範圍與核心格式 | 狀態 | 備註 |
+| Data Version | Release / Change Date | Compatibility Scope & Core Format | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`v1`** | 2025 – 2026-12 | 本地 PBKDF2 `500,000` 次迭代；雲端 PBKDF2 `100,000` 次迭代 ＋ 固定鹽 `b"TDRIVE_FIXED_SALT_V1"`；區塊 `SHA-256(password + salt)`；無 `folder_type`／`thumb_src_folder_id` 欄位之早期快照與無 `.bak.epoch` 舊 WAL | **已退役／停止支援（Dropped）** | 自 2026-12-08 專案最低相容基準調整為 `v2` 起移除所有 `v1` 兼容實作。 |
-| **`v2`** | 2026-12-08 | 本地／雲端均採 PBKDF2 `600,000` 次迭代、雲端改用 `tdrive-cloud-db-v2:{api_id}` 帳號網域鹽、區塊／快取改用 `HMAC-SHA256`（`tdrive-file-key-v2:`）、完整 `folders`/`files`/`trash_metadata` 索引與 `VACUUM` + WAL epoch 機制 | **現行基準暨最低相容版本（Current Floor）** | 主體統一透過 `core_app/migrations/` 掛鉤呼叫，為未來 `v3+` 保留擴充介面。 |
+| **`v1`** | 2025 - 2026-12 | Non-bit-packed 32-bit message IDs; early SQLite snapshots without `folder_type` / `thumb_src_folder_id` columns and without `.bak.epoch` WAL | **Dropped / unsupported** | Removed after the project minimum compatibility baseline was raised to `v2` on 2026-12-08. |
+| **`v2`** | 2026-12-08 | 64-bit global message IDs (`group_index >= 1`); complete `folders`/`files`/`trash_metadata` indexes and `VACUUM` + WAL epoch mechanism; `v2.2+` strengthened KDFs (`600,000` iterations, domain-separated cloud salt `tdrive-cloud-db-v2:{api_id}`, `HMAC-SHA256` chunks) | **Current baseline & minimum supported version** | Application code uses hooks in `core_app/migrations/`, preserving an extension surface for future `v3+`. |
+
+### 4.1 v2.0.0 -> v2.2+ Seamless Crypto Migration (2026-12-09)
+
+| Data | v2.0.0 Legacy Format (readable) | v2.2+ Current Format (new writes) | Migration Behavior |
+| :--- | :--- | :--- | :--- |
+| Local secure payload (`info.json` / `*.session.enc`) | PBKDF2-HMAC-SHA256 `500,000` iterations, salt = `SHA-256("tdrive-salt-{api_id}")`, pepper + HWID | PBKDF2-HMAC-SHA256 `600,000` iterations (same salt/pepper/HWID inputs) | `migrate_info_json_if_legacy()` (for `info.json`) and `migrate_secure_file_if_legacy()` (for `*.session.enc`) use `decrypt_secure_payload_with_status()`: when a legacy payload is decrypted successfully, it is atomically rewritten in the current format (seamless replacement). |
+| Cloud DB / Share DB snapshots and maps (`cloud_db`) | PBKDF2-HMAC-SHA256 `100,000` iterations, fixed salt `b"TDRIVE_FIXED_SALT_V1"` | PBKDF2-HMAC-SHA256 `600,000` iterations, salt = `SHA-256("tdrive-cloud-db-v2:{api_id}")` | `decrypt_with_migrations(..., "cloud_db", api_id)` reads legacy data; new snapshots/maps are always written with the current key (naturally replaced on next sync). Existing Telegram messages are immutable, so legacy and new formats may coexist. |
+| File chunks / preview cache blobs (`file_chunk`) | `SHA-256(password + salt)` | `HMAC-SHA256(key=salt, msg=b"tdrive-file-key-v2:" + password)` | `file_processor.decrypt_bytes_and_write(..., file_hash=...)`, `telegram_comms`, `StreamBuffer`, and `PreviewCacheManager` invoke `decrypt_with_migrations(..., "file_chunk", password, salt)` to read legacy data; newly uploaded chunks and newly written cache blobs use the current key. Existing remote chunks are immutable, so legacy and new formats may coexist. |
+
+Implementation location: `crypto_migrations.py` (`derive_v200_*` + `register_v200_legacy_key_providers()` + `decrypt_secure_payload_with_status()` + `migrate_info_json_if_legacy()` + `migrate_secure_file_if_legacy()`); `__init__.py` registers providers idempotently on import. Application modules only call public migration hooks.

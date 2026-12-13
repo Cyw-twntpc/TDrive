@@ -1,10 +1,9 @@
 import logging
 import os
 import threading
-import uuid
 from telethon.sessions import StringSession
-from core_app.core import crypto_handler
 from core_app.core.settings_manager import SettingsManager
+from core_app.migrations import migrate_secure_file_if_legacy
 
 logger = logging.getLogger(__name__)
 _SESSION_LOCK = threading.RLock()
@@ -45,11 +44,8 @@ class SessionManager:
                 return StringSession()
 
             try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    encrypted_data = f.read()
-
-                # Decrypt using hardware-bound key
-                data = crypto_handler.decrypt_secure_data(encrypted_data, str(api_id))
+                # Migration hook handles v2.0.0 legacy decrypt + seamless rewrap to current format.
+                data = migrate_secure_file_if_legacy(path, str(api_id))
                 if data and 'session_string' in data:
                     logger.info("Session loaded and decrypted successfully.")
                     return StringSession(data['session_string'])
@@ -65,6 +61,9 @@ class SessionManager:
     @staticmethod
     def save_session(session, api_id: int) -> bool:
         """Encrypt and atomically persist the current session state to disk."""
+        from core_app.core import crypto_handler
+        import uuid
+
         with _SESSION_LOCK:
             tmp_path = None
             try:

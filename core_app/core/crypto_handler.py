@@ -5,13 +5,13 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.exceptions import InvalidTag
 import functools
 import base64
-import functools
 import hashlib
 import hmac
 import json
 import logging
 import os
 import secrets
+import sys
 import threading
 import machineid
 import keyring
@@ -40,6 +40,9 @@ def clear_key_caches() -> None:
         _cached_hwid = None
     _derive_pbkdf2_key.cache_clear()
     generate_key_from_api_id.cache_clear()
+    mig = sys.modules.get("core_app.migrations.crypto_migrations")
+    if mig is not None and hasattr(mig, "clear_legacy_key_caches"):
+        mig.clear_legacy_key_caches()
 
 
 def _is_real_keyring() -> bool:
@@ -89,8 +92,8 @@ def _derive_pbkdf2_key(salt: bytes, machine_specific_pepper: bytes) -> bytes:
     return kdf.derive(machine_specific_pepper)
 
 
-def _get_encryption_key(api_id: str) -> bytes:
-    """Generates a deterministic 32-byte key from api_id, pepper, and hardware ID."""
+def get_local_kdf_inputs(api_id: str) -> tuple[bytes, bytes]:
+    """Return (salt, machine_specific_pepper) for local PBKDF2 key derivation."""
     global _cached_hwid
     salt = hashlib.sha256(f"tdrive-salt-{api_id}".encode()).digest()
 
@@ -114,6 +117,12 @@ def _get_encryption_key(api_id: str) -> bytes:
                     hwid = _cached_hwid
 
     machine_specific_pepper = _get_pepper() + hwid
+    return salt, machine_specific_pepper
+
+
+def _get_encryption_key(api_id: str) -> bytes:
+    """Generates a deterministic 32-byte key from api_id, pepper, and hardware ID."""
+    salt, machine_specific_pepper = get_local_kdf_inputs(api_id)
     return _derive_pbkdf2_key(salt, machine_specific_pepper)
 
 @functools.lru_cache(maxsize=32)

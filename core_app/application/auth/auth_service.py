@@ -28,6 +28,7 @@ from core_app.core import utils
 from core_app.core import crypto_handler
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.application.auth.session_manager import SessionManager
+from core_app.migrations import decrypt_secure_data_compat, migrate_info_json_if_legacy
 
 
 logger = logging.getLogger(__name__)
@@ -93,20 +94,12 @@ class AuthService:
             if not os.path.exists(info_path):
                 logger.info("Local credentials file 'info.json' not found.")
                 return None, None
-            
-            with open(info_path, 'r') as f:
-                info = json.load(f)
-            
-            api_id = info.get("api_id")
-            encrypted_blob = info.get("secure_data_blob")
-            if not (api_id and encrypted_blob):
-                logger.warning("Credentials file 'info.json' is incomplete.")
-                return None, None
 
-            decrypted_data = crypto_handler.decrypt_secure_data(encrypted_blob, str(api_id))
-            if decrypted_data:
+            # Migration hook: decrypt (with v2.0.0 fallback) and atomically rewrap legacy payloads.
+            api_id, decrypted_data = migrate_info_json_if_legacy(info_path)
+            if api_id is not None and decrypted_data:
                 logger.info("Successfully loaded and decrypted API credentials from local storage.")
-                return int(api_id), decrypted_data.get("api_hash")
+                return api_id, decrypted_data.get("api_hash")
             else:
                 logger.warning("Failed to decrypt local API credentials.")
                 return None, None
@@ -123,9 +116,14 @@ class AuthService:
             
             if os.path.exists('./file/user_data/info.json'):
                 try:
-                    with open('./file/user_data/info.json', 'r') as f:
+                    with open('./file/user_data/info.json', 'r', encoding='utf-8') as f:
                         current_info = json.load(f)
-                    decrypted_blob = crypto_handler.decrypt_secure_data(current_info.get("secure_data_blob"), api_id_str)
+                    existing_blob = current_info.get("secure_data_blob")
+                    decrypted_blob = (
+                        decrypt_secure_data_compat(existing_blob, api_id_str)
+                        if existing_blob
+                        else None
+                    )
                     if decrypted_blob and 'group_id' in decrypted_blob:
                         secure_data['group_id'] = decrypted_blob['group_id']
                 except (json.JSONDecodeError, TypeError):
@@ -134,7 +132,7 @@ class AuthService:
             encrypted_blob = crypto_handler.encrypt_secure_data(secure_data, api_id_str)
             final_info = { "api_id": self.shared_state.api_id, "secure_data_blob": encrypted_blob }
 
-            with open('./file/user_data/info.json', 'w') as f:
+            with open('./file/user_data/info.json', 'w', encoding='utf-8') as f:
                 json.dump(final_info, f)
             logger.info("API credentials have been successfully encrypted and saved.")
             
@@ -273,7 +271,7 @@ class AuthService:
 
                 return {"success": True, "qr_url": f"data:image/png;base64,{img_str}"}
             except ApiIdInvalidError:
-                logger.warning(f"QR code generation failed due to invalid API credentials.")
+                logger.warning("QR code generation failed due to invalid API credentials.")
                 return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
             except Exception as e:
                 logger.error(f"QR code generation failed: {e}", exc_info=True)

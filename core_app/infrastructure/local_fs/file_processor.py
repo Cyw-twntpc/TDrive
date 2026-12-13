@@ -56,10 +56,12 @@ def decrypt_bytes_and_write(
     offset: int,
     file_handle: Optional[Any] = None,
     write_lock: Optional[threading.Lock] = None,
+    file_hash: Optional[str] = None,
 ):
     """Decrypts bytes (via centralized migration hooks) and writes to offset in output_file."""
     try:
-        decrypted_content = decrypt_with_migrations(encrypted_bytes, key, "file_chunk")
+        key_args = (file_hash[:32], file_hash[-32:]) if file_hash else ()
+        decrypted_content = decrypt_with_migrations(encrypted_bytes, key, "file_chunk", *key_args)
 
         if file_handle is not None:
             if write_lock is not None:
