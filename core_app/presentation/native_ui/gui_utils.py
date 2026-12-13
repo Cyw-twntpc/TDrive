@@ -65,7 +65,7 @@ def reveal_in_explorer(path: str) -> bool:
     # --- Method 2: Command Line (Fallback) ---
     try:
         cmd = ['explorer', '/select,', abs_path]
-        logger.debug(f"Executing fallback command: explorer /select,...")
+        logger.debug("Executing fallback command: explorer /select,...")
         subprocess.Popen(cmd)
         return True
     except Exception as e:

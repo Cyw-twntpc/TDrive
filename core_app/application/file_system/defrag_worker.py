@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import logging
-import time
 
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository

@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QUrl, Qt, QPoint, Signal
 from PySide6.QtWebChannel import QWebChannel

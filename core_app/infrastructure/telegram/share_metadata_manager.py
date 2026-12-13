@@ -4,10 +4,9 @@ import asyncio
 import gzip
 import io
 import logging
-import os
 import sqlite3
 import time
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 from core_app.core import crypto_handler as cr
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection

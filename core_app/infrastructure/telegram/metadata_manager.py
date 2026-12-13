@@ -6,7 +6,6 @@ import logging
 import asyncio
 import io
 import itertools
-import os
 import re
 import time
 import sqlite3

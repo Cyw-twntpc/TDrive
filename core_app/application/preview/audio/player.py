@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
-import os
 import threading
 import time
 from typing import Any, Callable, Optional

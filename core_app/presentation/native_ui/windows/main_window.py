@@ -5,7 +5,6 @@ import logging
 import re
 import sys
 import time
-from pathlib import Path
 
 if sys.platform == "win32":
     import ctypes.wintypes as wt
