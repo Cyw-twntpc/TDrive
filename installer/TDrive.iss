@@ -285,8 +285,10 @@ begin
     if DirExists(StageDir) then
       DelTree(StageDir, True, True, True);
     ForceDirectories(StageDir);
-    QuotedZipPath := StringChange(ZipPath, '''', '''''');
-    QuotedStageDir := StringChange(StageDir, '''', '''''');
+    QuotedZipPath := ZipPath;
+    StringChange(QuotedZipPath, '''', '''''');
+    QuotedStageDir := StageDir;
+    StringChange(QuotedStageDir, '''', '''''');
     PsCmd := '-NoLogo -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath ''' +
              QuotedZipPath + ''' -DestinationPath ''' + QuotedStageDir + ''' -Force"';
     Exec(
