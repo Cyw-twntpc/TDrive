@@ -14,6 +14,7 @@ import ctypes
 import asyncio
 import json
 import logging
+import time
 
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import QApplication, QWidget
@@ -27,11 +28,13 @@ from core_app.application.system.autostart_manager import (
 from core_app.core import logger_config
 from core_app.core.settings_manager import SettingsManager
 from core_app.core.utils import get_app_data_dir
+from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.presentation.native_ui.link_handler import (
     ClipboardLinkMonitor,
     SingleInstanceBridge,
+    extract_ingest_link_from_argv,
     extract_share_link_from_argv,
     register_windows_url_protocol,
 )
@@ -54,6 +57,7 @@ class AppController(QObject):
         clipboard_monitor: ClipboardLinkMonitor = None,
         tray_manager: SystemTrayManager = None,
         initial_share_link: str = None,
+        initial_ingest_payload: dict = None,
         autostart_launch: bool = False,
     ):
         super().__init__()
@@ -66,6 +70,7 @@ class AppController(QObject):
         self._clipboard_monitor = clipboard_monitor
         self._tray_manager = tray_manager
         self._pending_share_link = initial_share_link
+        self._pending_ingest_payload = initial_ingest_payload
         self._autostart_launch = bool(autostart_launch)
         self._pending_external_activation = False
         self._last_tray_audio_sig = None
@@ -73,8 +78,12 @@ class AppController(QObject):
 
         if self._single_instance is not None:
             self._single_instance.activation_received.connect(self.handle_external_activation)
+            if hasattr(self._single_instance, "ingest_activation_received"):
+                self._single_instance.ingest_activation_received.connect(self.handle_ingest_activation)
         if self._clipboard_monitor is not None:
             self._clipboard_monitor.share_link_detected.connect(self.handle_clipboard_share_link)
+            if hasattr(self._clipboard_monitor, "media_url_detected"):
+                self._clipboard_monitor.media_url_detected.connect(self.handle_clipboard_media_url)
         if self._tray_manager is not None:
             self._tray_manager.set_state_provider(self._collect_tray_state)
             if hasattr(self._tray_manager, "menu_about_to_show"):
@@ -132,6 +141,32 @@ class AppController(QObject):
                 self.main_window.bridge.deliver_share_link(share_link)
             else:
                 self._pending_share_link = share_link
+
+    def handle_ingest_activation(self, payload_json: str) -> None:
+        """Bring active TDrive window to front and route an external tdrive://ingest payload."""
+        try:
+            payload = json.loads(payload_json) if isinstance(payload_json, str) else payload_json
+        except (TypeError, ValueError):
+            payload = None
+        if not isinstance(payload, dict) or not payload.get("url"):
+            return
+        self.show_or_activate_window()
+        if self.main_window is not None and hasattr(self.main_window, "open_ingest_url"):
+            self.main_window.open_ingest_url(str(payload["url"]), str(payload.get("title") or ""))
+        else:
+            self._pending_ingest_payload = payload
+
+    def handle_clipboard_media_url(self, url: str) -> None:
+        """Display the in-window lower-right prompt card for copied media URLs (never sends an OS tray toast)."""
+        if not url or self.main_window is None:
+            return
+        if (
+            getattr(self.main_window, "_is_logging_out", False)
+            or getattr(self.tdrive_service, "_is_logging_out", False)
+        ):
+            return
+        if hasattr(self.main_window, "show_clipboard_prompt"):
+            self.main_window.show_clipboard_prompt(url)
 
     def handle_clipboard_share_link(self, share_link: str) -> None:
         """Raise logged-in main window and pre-fill Import modal when a valid link is copied."""
@@ -275,6 +310,12 @@ class AppController(QObject):
         if self._clipboard_monitor is not None and self.main_window.bridge is not None:
             self.main_window.bridge.clipboard_copied_by_app.connect(self._clipboard_monitor.ignore_link)
             self.main_window.bridge.clipboard_monitor_toggled.connect(self._clipboard_monitor.set_enabled)
+            if hasattr(self.main_window.bridge, "clipboard_media_watch_toggled"):
+                self.main_window.bridge.clipboard_media_watch_toggled.connect(
+                    self._clipboard_monitor.set_media_watch_enabled
+                )
+            if hasattr(self.main_window, "clipboard_media_ignored"):
+                self.main_window.clipboard_media_ignored.connect(self._clipboard_monitor.ignore_media_url)
 
         if self._tray_manager is not None and self.main_window.bridge is not None:
             self.main_window.bridge.language_changed.connect(lambda _lang: self._tray_manager.refresh_labels())
@@ -284,6 +325,13 @@ class AppController(QObject):
         if self._pending_share_link and self.main_window.bridge is not None:
             self.main_window.bridge.set_pending_share_link(self._pending_share_link)
             self._pending_share_link = None
+
+        if self._pending_ingest_payload and hasattr(self.main_window, "open_ingest_url"):
+            pending_url = str(self._pending_ingest_payload.get("url") or "")
+            pending_title = str(self._pending_ingest_payload.get("title") or "")
+            self._pending_ingest_payload = None
+            if pending_url:
+                self.main_window.open_ingest_url(pending_url, pending_title)
 
         if self._tray_manager is not None:
             self._tray_manager.show()
@@ -310,6 +358,7 @@ class AppController(QObject):
         self._last_tray_audio_sig = None
         DatabaseConnection._instance = None
         ShareDatabaseConnection._instance = None
+        ForwardDatabaseConnection._instance = None
         self.tdrive_service = TDriveService(loop=self.loop)
         if self._tray_manager is not None:
             self._tray_manager.refresh_labels()
@@ -324,6 +373,49 @@ def _has_live_clients(service: TDriveService) -> bool:
     if shared_state.client and shared_state.client.is_connected():
         return True
     return any(bot and bot.is_connected() for bot in (getattr(shared_state, "clients_pool", None) or []))
+
+
+def _has_pending_proactor_handles(loop: asyncio.AbstractEventLoop) -> bool:
+    """Return True if the Windows IOCP proactor still holds pending I/O handles."""
+    proactor = getattr(loop, "_proactor", None)
+    cache = getattr(proactor, "_cache", None)
+    return bool(isinstance(cache, dict) and len(cache) > 0)
+
+
+def _drain_stale_proactor_handles(loop: asyncio.AbstractEventLoop, max_wait_sec: float = 2.0) -> int:
+    """Cancel and bound-poll leftover Windows IOCP handles so IocpProactor.close() never hangs."""
+    proactor = getattr(loop, "_proactor", None)
+    cache = getattr(proactor, "_cache", None)
+    if not isinstance(cache, dict) or not cache:
+        return 0
+
+    for entry in list(cache.values()):
+        fut = entry[0] if isinstance(entry, tuple) and entry else entry
+        if getattr(type(fut), "__name__", "") == "_WaitCancelFuture":
+            continue
+        if callable(getattr(fut, "cancel", None)):
+            try:
+                fut.cancel()
+            except OSError:
+                pass
+
+    poll_fn = getattr(proactor, "_poll", None)
+    deadline = time.monotonic() + max(0.0, float(max_wait_sec))
+    while cache and callable(poll_fn) and time.monotonic() < deadline:
+        try:
+            poll_fn(0.05)
+        except OSError:
+            break
+
+    stale_count = len(cache)
+    if stale_count:
+        logger.warning(
+            "Force-clearing %d stale Windows IOCP proactor handle(s) after %.1fs shutdown timeout.",
+            stale_count,
+            float(max_wait_sec),
+        )
+        cache.clear()
+    return stale_count
 
 
 async def _shutdown_remaining_resources(controller: AppController, loop: asyncio.AbstractEventLoop) -> None:
@@ -346,6 +438,15 @@ async def _shutdown_remaining_resources(controller: AppController, loop: asyncio
         except asyncio.TimeoutError:
             logger.warning("Timed out waiting for pending asyncio tasks to finish during exit.")
 
+    if hasattr(loop, "shutdown_asyncgens"):
+        try:
+            await asyncio.wait_for(loop.shutdown_asyncgens(), timeout=2.0)
+        except Exception as exc:
+            logger.debug(f"Async generator shutdown finished with warning: {exc}")
+
+    # Allow recently closed TCP/TLS/pipe transports a brief window to flush final IOCP completions.
+    await asyncio.sleep(0.15)
+
 
 def _resolve_app_root() -> str:
     """Return the writable application data root (%LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
@@ -365,11 +466,15 @@ def main():
     app = QApplication(sys.argv)
 
     initial_share_link = extract_share_link_from_argv(sys.argv)
+    initial_ingest_payload = extract_ingest_link_from_argv(sys.argv)
     autostart_launch = is_autostart_launch(sys.argv)
 
     single_instance = SingleInstanceBridge()
     if not single_instance.acquire_instance_lock():
-        SingleInstanceBridge.try_forward_with_retry(initial_share_link or "")
+        SingleInstanceBridge.try_forward_with_retry(
+            share_link=initial_share_link or "",
+            payload=initial_ingest_payload,
+        )
         return
 
     logger_config.setup_logging()
@@ -386,10 +491,15 @@ def main():
     settings_manager = SettingsManager()
     resolve_initial_autostart_setting(settings_manager)
 
+    from core_app.presentation.native_ui.workspace.isolated_profile import apply_ingest_proxy
+
+    apply_ingest_proxy(str(settings_manager.get("ingestProxy", "") or ""))
+
     single_instance.start_server()
     clipboard_monitor = ClipboardLinkMonitor(
         app,
         enabled=bool(settings_manager.get("autoDetectClipboardShare", True)),
+        media_watch_enabled=bool(settings_manager.get("clipboardWatchMediaUrls", False)),
     )
     tray_manager = SystemTrayManager()
 
@@ -411,6 +521,7 @@ def main():
         clipboard_monitor=clipboard_monitor,
         tray_manager=tray_manager,
         initial_share_link=initial_share_link,
+        initial_ingest_payload=initial_ingest_payload,
         autostart_launch=autostart_launch,
     )
     app.commitDataRequest.connect(lambda _mgr: controller.request_exit(force_no_prompt=True))
@@ -431,7 +542,7 @@ def main():
                 needs_service_close = service is not None and (
                     not getattr(service, "_closed", False) or _has_live_clients(service)
                 )
-                if needs_service_close or has_pending:
+                if needs_service_close or has_pending or _has_pending_proactor_handles(loop):
                     try:
                         loop.run_until_complete(_shutdown_remaining_resources(controller, loop))
                     except Exception as exc:
@@ -439,6 +550,7 @@ def main():
             finally:
                 # Keep OS single-instance lock active until all DB syncs and task drains complete.
                 single_instance.close()
+                _drain_stale_proactor_handles(loop, max_wait_sec=2.0)
 
 
 if __name__ == "__main__":

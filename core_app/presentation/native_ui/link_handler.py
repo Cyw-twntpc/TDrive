@@ -1,5 +1,6 @@
 """System-wide TDrive share link capture: HKCU protocol registration, single-instance IPC, and clipboard monitor."""
 
+import collections
 import ctypes
 import getpass
 import hashlib
@@ -10,8 +11,8 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
-from urllib.parse import unquote
+from typing import Any, Dict, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
 
 from PySide6.QtCore import QLockFile, QObject, QStandardPaths, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -69,6 +70,42 @@ def extract_share_link_from_argv(argv: Sequence[str]) -> Optional[str]:
         link = extract_valid_share_link(arg)
         if link:
             return link
+    return None
+
+
+def extract_ingest_link(text: Optional[str]) -> Optional[Dict[str, str]]:
+    """Parse a validated tdrive://ingest?url=...&title=... activation URI."""
+    if not isinstance(text, str) or not text or len(text) > 16384:
+        return None
+    candidate = text.strip()
+    if not candidate.lower().startswith("tdrive://ingest"):
+        return None
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() != "tdrive" or parsed.netloc.lower() != "ingest":
+        return None
+    params = parse_qs(parsed.query, keep_blank_values=False)
+    raw_url = (params.get("url") or [""])[0].strip()
+    if not raw_url:
+        return None
+    target = urlparse(raw_url)
+    if target.scheme.lower() not in ("http", "https") or not target.netloc:
+        return None
+    raw_title = (params.get("title") or [""])[0].strip()
+    return {
+        "action": "ingest",
+        "url": raw_url,
+        "title": raw_title,
+    }
+
+
+def extract_ingest_link_from_argv(argv: Sequence[str]) -> Optional[Dict[str, str]]:
+    """Scan CLI arguments (excluding program name) for a valid tdrive://ingest URI."""
+    if not argv or len(argv) < 2:
+        return None
+    for arg in argv[1:]:
+        payload = extract_ingest_link(arg)
+        if payload:
+            return payload
     return None
 
 
@@ -132,6 +169,7 @@ class SingleInstanceBridge(QObject):
     """Single-instance OS mutex + QLocalServer/QLocalSocket IPC for duplicate launch protection and link forwarding."""
 
     activation_received = Signal(str)
+    ingest_activation_received = Signal(str)
 
     def __init__(self, server_name: str = SERVER_NAME, mutex_name: str = MUTEX_NAME, parent=None):
         super().__init__(parent)
@@ -183,8 +221,9 @@ class SingleInstanceBridge(QObject):
         share_link: str = "",
         server_name: str = SERVER_NAME,
         timeout_ms: int = 500,
+        payload: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Connect to an already-running instance and forward optional share link; returns True if delivered."""
+        """Connect to an already-running instance and forward optional link or JSON payload; returns True if delivered."""
         socket = QLocalSocket()
         socket.connectToServer(server_name)
         if not socket.waitForConnected(timeout_ms):
@@ -192,8 +231,9 @@ class SingleInstanceBridge(QObject):
             return False
 
         try:
-            payload = (json.dumps({"share_link": share_link or ""}) + "\n").encode("utf-8")
-            written = socket.write(payload)
+            body_dict: Dict[str, Any] = dict(payload) if isinstance(payload, dict) else {"share_link": share_link or ""}
+            encoded = (json.dumps(body_dict) + "\n").encode("utf-8")
+            written = socket.write(encoded)
             if written < 0 or not socket.waitForBytesWritten(timeout_ms):
                 logger.warning("Timed out or failed writing activation payload to existing instance.")
                 return False
@@ -225,11 +265,22 @@ class SingleInstanceBridge(QObject):
         timeout_ms: int = 500,
         max_wait_ms: int = 3000,
         retry_interval_ms: int = 150,
+        payload: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Retry forwarding activation briefly while a newly launched primary instance starts its IPC server."""
+        """Retry forwarding activation briefly while a newly launched primary instance starts its IPC server.
+
+        Invoked only by a secondary instance before QEventLoop starts (main.py:474) and
+        exits immediately afterward, so synchronous time.sleep is deliberate and QTimer
+        cannot be used here.
+        """
         deadline = time.monotonic() + (max_wait_ms / 1000.0)
         while True:
-            if cls.try_forward_to_existing(share_link=share_link, server_name=server_name, timeout_ms=timeout_ms):
+            if cls.try_forward_to_existing(
+                share_link=share_link,
+                server_name=server_name,
+                timeout_ms=timeout_ms,
+                payload=payload,
+            ):
                 return True
             if time.monotonic() >= deadline:
                 return False
@@ -299,14 +350,27 @@ class SingleInstanceBridge(QObject):
             self._pending_sockets.discard(socket)
             raw_text = bytes(buffer).decode("utf-8", errors="ignore").strip()
             validated_link = ""
+            ingest_payload_json: Optional[str] = None
             if raw_text:
+                data = None
                 try:
                     data = json.loads(raw_text)
-                    candidate = data.get("share_link", "") if isinstance(data, dict) else ""
                 except json.JSONDecodeError:
-                    candidate = raw_text
-                validated_link = extract_valid_share_link(candidate) or ""
-            # Acknowledge receipt before emitting activation_received so the
+                    data = None
+
+                if isinstance(data, dict) and data.get("action") == "ingest":
+                    raw_url = str(data.get("url") or "").strip()
+                    parsed_url = urlparse(raw_url)
+                    if parsed_url.scheme.lower() in ("http", "https") and parsed_url.netloc:
+                        ingest_payload_json = json.dumps({
+                            "action": "ingest",
+                            "url": raw_url,
+                            "title": str(data.get("title") or "").strip(),
+                        })
+                else:
+                    candidate = data.get("share_link", "") if isinstance(data, dict) else raw_text
+                    validated_link = extract_valid_share_link(candidate) or ""
+            # Acknowledge receipt before emitting activation signal so the
             # secondary instance can close its pipe handle without losing payload.
             try:
                 socket.write(b"OK\n")
@@ -315,7 +379,10 @@ class SingleInstanceBridge(QObject):
             except Exception as exc:
                 logger.debug("Failed writing single-instance IPC ACK: %s", exc)
             socket.disconnectFromServer()
-            self.activation_received.emit(validated_link)
+            if ingest_payload_json is not None:
+                self.ingest_activation_received.emit(ingest_payload_json)
+            else:
+                self.activation_received.emit(validated_link)
             socket.deleteLater()
 
         def _drain_and_maybe_process(force: bool = False) -> None:
@@ -374,32 +441,70 @@ class SingleInstanceBridge(QObject):
 
 
 class ClipboardLinkMonitor(QObject):
-    """Watches the OS clipboard for newly copied, HMAC-authenticated TDrive share links."""
+    """Watches the OS clipboard for newly copied share links and opt-in high-confidence media URLs."""
 
     share_link_detected = Signal(str)
+    media_url_detected = Signal(str)
 
-    def __init__(self, app: Optional[QApplication] = None, enabled: bool = True, parent=None):
+    def __init__(
+        self,
+        app: Optional[QApplication] = None,
+        enabled: bool = True,
+        media_watch_enabled: bool = False,
+        parent=None,
+    ):
         super().__init__(parent)
         self._app = app or QApplication.instance()
         self._clipboard = self._app.clipboard() if self._app is not None else None
         self._enabled = bool(enabled)
+        self._media_watch_enabled = bool(media_watch_enabled)
         self._ignored_link: Optional[str] = None
         self._last_seen_link: Optional[str] = self._snapshot_current_link()
+        self._ignored_media_urls: collections.deque = collections.deque(maxlen=64)
+        self._last_seen_media_url: Optional[str] = (
+            self._snapshot_current_media_url() if self._media_watch_enabled else None
+        )
 
         if self._clipboard is not None:
             self._clipboard.dataChanged.connect(self._on_clipboard_changed)
 
-    def _snapshot_current_link(self) -> Optional[str]:
+    def _read_clipboard_text(self) -> str:
         if self._clipboard is None:
-            return None
+            return ""
         try:
-            return extract_valid_share_link(self._clipboard.text())
+            return str(self._clipboard.text() or "")
         except Exception as exc:
             logger.debug("Clipboard read skipped: %s", exc)
+            return ""
+
+    def _snapshot_current_link(self) -> Optional[str]:
+        text = self._read_clipboard_text()
+        if not text:
             return None
+        return extract_valid_share_link(text)
+
+    @staticmethod
+    def _extract_watchable_media_url(text: str) -> Optional[str]:
+        clean = str(text or "").strip()
+        if not clean or len(clean) > 4096 or "\n" in clean or "\r" in clean:
+            return None
+        from core_app.application.ingest.url_router import IngestUrlRouter
+
+        classified = IngestUrlRouter.classify(clean)
+        if classified.get("route") != "direct_ingest":
+            return None
+        url = classified.get("url") or ""
+        scheme = urlparse(url).scheme.lower()
+        return url if scheme in ("http", "https") else None
+
+    def _snapshot_current_media_url(self) -> Optional[str]:
+        text = self._read_clipboard_text()
+        if not text:
+            return None
+        return self._extract_watchable_media_url(text)
 
     def set_enabled(self, enabled: bool) -> None:
-        """Enable or disable clipboard monitoring; snapshots existing text when re-enabled."""
+        """Enable or disable share-link clipboard monitoring; snapshots existing text when re-enabled."""
         next_state = bool(enabled)
         if next_state and not self._enabled:
             current = self._snapshot_current_link()
@@ -408,6 +513,13 @@ class ClipboardLinkMonitor(QObject):
                 self._ignored_link = None
         self._enabled = next_state
 
+    def set_media_watch_enabled(self, enabled: bool) -> None:
+        """Enable or disable opt-in media URL clipboard detection; snapshots current text on enable."""
+        next_state = bool(enabled)
+        if next_state and not self._media_watch_enabled:
+            self._last_seen_media_url = self._snapshot_current_media_url()
+        self._media_watch_enabled = next_state
+
     def ignore_link(self, text: str) -> None:
         """Suppress auto-detection for a share link copied by TDrive itself."""
         link = extract_valid_share_link(text)
@@ -415,9 +527,23 @@ class ClipboardLinkMonitor(QObject):
             self._ignored_link = link
             self._last_seen_link = link
 
+    def ignore_media_url(self, url: str) -> None:
+        """Record a user-dismissed or already-handled media URL in the bounded recent ignore list."""
+        clean = str(url or "").strip()
+        if not clean:
+            return
+        from core_app.application.ingest.url_router import IngestUrlRouter
+
+        normalized = IngestUrlRouter.normalize_url(clean)
+        for token in (clean, normalized):
+            if token and token not in self._ignored_media_urls:
+                self._ignored_media_urls.append(token)
+        self._last_seen_media_url = clean
+
     def close(self) -> None:
         """Stop monitoring OS clipboard and disconnect signal listeners safely."""
         self._enabled = False
+        self._media_watch_enabled = False
         clipboard = getattr(self, "_clipboard", None)
         self._clipboard = None
         if clipboard is not None:
@@ -427,17 +553,32 @@ class ClipboardLinkMonitor(QObject):
                 pass
 
     def _on_clipboard_changed(self) -> None:
-        if not self._enabled:
-            return
-        link = self._snapshot_current_link()
-        if not link:
+        text = self._read_clipboard_text()
+        if self._enabled:
+            link = extract_valid_share_link(text) if text else None
+            if link:
+                if link == self._ignored_link:
+                    return
+                self._ignored_link = None
+                if link == self._last_seen_link:
+                    return
+                self._last_seen_link = link
+                self.share_link_detected.emit(link)
+                return
             self._last_seen_link = None
             self._ignored_link = None
-            return
-        if link == self._ignored_link:
-            return
-        self._ignored_link = None
-        if link == self._last_seen_link:
-            return
-        self._last_seen_link = link
-        self.share_link_detected.emit(link)
+
+        if self._media_watch_enabled and text:
+            media_url = self._extract_watchable_media_url(text)
+            if not media_url:
+                self._last_seen_media_url = None
+                return
+            from core_app.application.ingest.url_router import IngestUrlRouter
+
+            normalized = IngestUrlRouter.normalize_url(media_url)
+            if media_url in self._ignored_media_urls or normalized in self._ignored_media_urls:
+                return
+            if media_url == self._last_seen_media_url:
+                return
+            self._last_seen_media_url = media_url
+            self.media_url_detected.emit(media_url)

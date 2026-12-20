@@ -14,9 +14,9 @@ def _load_vlc_module():
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                                QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
-                               QStyle, QStyleOptionSlider, QSizePolicy)
+                               QStyle, QStyleOptionSlider, QSizePolicy, QMenu)
 from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QRectF, QPropertyAnimation, QVariantAnimation, QParallelAnimationGroup, QPauseAnimation, QSequentialAnimationGroup
-from PySide6.QtGui import QCursor, QPainter, QColor, QPen, QPalette
+from PySide6.QtGui import QAction, QCursor, QPainter, QColor, QPen, QPalette
 
 class LoadingSpinner(QWidget):
     def __init__(self, parent=None):
@@ -390,6 +390,138 @@ class VideoPlayerWidget(QWidget):
         self.volume_slider.sliderMoved.connect(self.handle_volume_drag)
         self.bottom_layout.addWidget(self.volume_slider)
 
+        track_btn_style = """
+            QPushButton {
+                background: rgba(210, 220, 238, 0.08);
+                color: #C6CDD8;
+                font-size: 11.5px;
+                font-weight: 600;
+                border: 1px solid rgba(210, 220, 238, 0.14);
+                border-radius: 7px;
+                padding: 3px 8px;
+            }
+            QPushButton:hover {
+                background: rgba(79, 134, 232, 0.25);
+                border-color: rgba(79, 134, 232, 0.55);
+                color: #E6ECF5;
+            }
+        """
+        self._track_menu_open = False
+        self.audio_track_button = QPushButton(get_localized_text("native.video_audio_track", "Audio"))
+        self.audio_track_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.audio_track_button.setStyleSheet(track_btn_style)
+        self.audio_track_button.clicked.connect(self._show_audio_track_menu)
+        self.audio_track_button.hide()
+        self.bottom_layout.addWidget(self.audio_track_button)
+
+        self.subtitle_track_button = QPushButton(get_localized_text("native.video_subtitle_track", "CC"))
+        self.subtitle_track_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.subtitle_track_button.setStyleSheet(track_btn_style)
+        self.subtitle_track_button.clicked.connect(self._show_subtitle_track_menu)
+        self.subtitle_track_button.hide()
+        self.bottom_layout.addWidget(self.subtitle_track_button)
+
+    @staticmethod
+    def _decode_track_descriptions(raw_tracks) -> list[tuple[int, str]]:
+        """Normalize libVLC (track_id, name_bytes) tuples into [(id, str_label)]."""
+        tracks: list[tuple[int, str]] = []
+        for entry in raw_tracks or []:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            tid = int(entry[0])
+            raw_label = entry[1]
+            label = raw_label.decode("utf-8", errors="replace") if isinstance(raw_label, (bytes, bytearray)) else str(raw_label or "")
+            tracks.append((tid, label or f"Track {tid}"))
+        return tracks
+
+    def refresh_track_menus(self) -> None:
+        """Update Audio and Subtitle selector button visibility based on active VLC track lists."""
+        player = getattr(self, "player", None)
+        if not player:
+            return
+        try:
+            audio_tracks = self._decode_track_descriptions(player.audio_get_track_description())
+            active_audio = [t for t in audio_tracks if t[0] >= 0]
+            self.audio_track_button.setVisible(len(active_audio) > 1)
+        except Exception:
+            self.audio_track_button.hide()
+
+        try:
+            spu_tracks = self._decode_track_descriptions(player.video_get_spu_description())
+            active_spu = [t for t in spu_tracks if t[0] >= 0]
+            self.subtitle_track_button.setVisible(len(active_spu) > 0)
+        except Exception:
+            self.subtitle_track_button.hide()
+
+    def _build_track_menu(self, tracks: list[tuple[int, str]], current_id: int, on_select) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu {
+                background-color: #1C2029;
+                color: #C6CDD8;
+                border: 1px solid rgba(210, 220, 238, 0.18);
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 14px;
+                border-radius: 5px;
+            }
+            QMenu::item:selected {
+                background-color: rgba(79, 134, 232, 0.28);
+                color: #E6ECF5;
+            }
+        """)
+        for tid, label in tracks:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(tid == current_id)
+            act.triggered.connect(lambda _checked=False, selected_id=tid: on_select(selected_id))
+            menu.addAction(act)
+        return menu
+
+    def _show_audio_track_menu(self) -> None:
+        player = getattr(self, "player", None)
+        if not player:
+            return
+        tracks = self._decode_track_descriptions(player.audio_get_track_description())
+        if not tracks:
+            return
+        current = int(player.audio_get_track()) if hasattr(player, "audio_get_track") else -1
+        menu = self._build_track_menu(tracks, current, self.select_audio_track)
+        self._track_menu_open = True
+        try:
+            menu.exec(self.audio_track_button.mapToGlobal(self.audio_track_button.rect().topLeft()))
+        finally:
+            self._track_menu_open = False
+
+    def _show_subtitle_track_menu(self) -> None:
+        player = getattr(self, "player", None)
+        if not player:
+            return
+        tracks = self._decode_track_descriptions(player.video_get_spu_description())
+        if not tracks:
+            return
+        current = int(player.video_get_spu()) if hasattr(player, "video_get_spu") else -1
+        menu = self._build_track_menu(tracks, current, self.select_subtitle_track)
+        self._track_menu_open = True
+        try:
+            menu.exec(self.subtitle_track_button.mapToGlobal(self.subtitle_track_button.rect().topLeft()))
+        finally:
+            self._track_menu_open = False
+
+    def select_audio_track(self, track_id: int) -> None:
+        """Switch active VLC audio track ID."""
+        player = getattr(self, "player", None)
+        if player and hasattr(player, "audio_set_track"):
+            player.audio_set_track(int(track_id))
+
+    def select_subtitle_track(self, spu_id: int) -> None:
+        """Switch active VLC subtitle SPU track ID."""
+        player = getattr(self, "player", None)
+        if player and hasattr(player, "video_set_spu"):
+            player.video_set_spu(int(spu_id))
+
     def _install_interaction_filters(self) -> None:
         """Enable mouse tracking, Qt event filters, and control auto-hide timer."""
         self.setMouseTracking(True)
@@ -718,6 +850,8 @@ class VideoPlayerWidget(QWidget):
         return False
 
     def hide_controls(self):
+        if getattr(self, "_track_menu_open", False):
+            return
         if getattr(self, "is_playing", False):
             if self._is_cursor_over_controls():
                 if getattr(self, "hide_timer", None) is not None:
@@ -839,6 +973,9 @@ class VideoPlayerWidget(QWidget):
 
         if state == vlc.State.Playing and getattr(self, "_volume_dirty", False):
             self._apply_audio_settings()
+
+        if state == vlc.State.Playing:
+            self.refresh_track_menus()
 
         current_time = self.player.get_time()
         

@@ -1,15 +1,17 @@
 import asyncio
+import base64
 import ctypes
 import json
 import logging
 import re
 import sys
 import time
+from typing import Optional
 
 if sys.platform == "win32":
     import ctypes.wintypes as wt
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,7 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPalette, QPen
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import QWebEngineSettings, QWebEngineUrlRequestInterceptor
 
@@ -458,7 +460,7 @@ class LocalMediaRequestInterceptor(QWebEngineUrlRequestInterceptor):
     """Restrict WebEngine requests to local static schemes and the active localhost media proxy."""
 
     _ALLOWED_LOCAL_SCHEMES = frozenset({"file", "data", "blob", "qrc", "about"})
-    _ALLOWED_MEDIA_PATH_PREFIXES = ("/thumb/", "/preview/", "/stream/")
+    _ALLOWED_MEDIA_PATH_PREFIXES = ("/thumb/", "/preview/", "/stream/", "/tg_thumb/", "/tg_preview/")
 
     def __init__(self, tdrive_service: TDriveService, parent=None):
         super().__init__(parent)
@@ -493,6 +495,7 @@ class LocalMediaRequestInterceptor(QWebEngineUrlRequestInterceptor):
 
 class MainWindow(QMainWindow):
     logged_out = Signal()
+    clipboard_media_ignored = Signal(str)
     _RESIZE_BORDER_PX = 4
 
     def __init__(self, tdrive_service: TDriveService, loop: asyncio.AbstractEventLoop, tray_manager=None):
@@ -527,6 +530,7 @@ class MainWindow(QMainWindow):
 
         self.bridge = Bridge(self.tdrive_service, self._loop, parent=self)
         self.bridge.theme_changed.connect(self.apply_theme)
+        self.bridge.language_changed.connect(self._on_language_changed)
 
         self.channel = QWebChannel(self)
         self.channel.registerObject("tdrive_bridge", self.bridge)
@@ -573,8 +577,32 @@ class MainWindow(QMainWindow):
         self.bridge.audio_state_changed.connect(self._on_audio_state_changed)
         self.bridge.logout_completed.connect(self.on_logout_complete)
         self.bridge.update_install_requested.connect(self.handle_update_install_exit)
+        if hasattr(self.bridge, "nav_rail_state_changed"):
+            self.bridge.nav_rail_state_changed.connect(self._on_nav_rail_state_changed)
+        if hasattr(self.bridge, "open_workspace_requested"):
+            self.bridge.open_workspace_requested.connect(self._on_open_workspace_requested)
+        if hasattr(self.bridge, "page_transition_ready"):
+            self.bridge.page_transition_ready.connect(self._on_page_transition_ready)
+
+        from core_app.presentation.native_ui.widgets.clipboard_prompt_card import ClipboardPromptCard
+        from core_app.presentation.native_ui.workspace.transition_veil import WorkspaceTransitionVeil
 
         self.player_widget = None
+        self._return_widget = self.web_view
+        self.browser_workspace = None
+        self._nav_rail_state: dict = {"theme": self._current_theme}
+        self._browser_utility_overlay_active: bool = False
+        self._transition_veil = WorkspaceTransitionVeil(self.stacked_widget, parent_window=self)
+        self._transition_token = 0
+        self._transition_fade_duration_ms = 140
+        self._pending_web_return_token = None
+        self._transition_fallback_timer = QTimer(self)
+        self._transition_fallback_timer.setSingleShot(True)
+        self._transition_fallback_timer.timeout.connect(self._on_transition_fallback_timeout)
+        self._clipboard_prompt = ClipboardPromptCard(self)
+        self._clipboard_prompt.ingest_requested.connect(lambda u: self.open_ingest_url(u))
+        self._clipboard_prompt.ignore_requested.connect(self.clipboard_media_ignored.emit)
+        self._clipboard_prompt.apply_theme(self._current_theme)
         self._app_state_signal_connected = False
         app = QApplication.instance()
         if app is not None:
@@ -701,6 +729,17 @@ class MainWindow(QMainWindow):
         if self.player_widget is None:
             self._apply_chrome_theme(normalized)
 
+    def _on_language_changed(self, _lang: str) -> None:
+        """Refresh localized strings across native titlebar, clipboard prompt, and browser workspace."""
+        if getattr(self, "title_bar", None) is not None:
+            self.title_bar.min_btn.setToolTip(get_localized_text("window.minimize", "Minimize"))
+            self.title_bar.close_btn.setToolTip(get_localized_text("window.close", "Close"))
+            self.title_bar.set_maximized(self.isMaximized())
+        if getattr(self, "_clipboard_prompt", None) is not None:
+            self._clipboard_prompt.retranslate_ui()
+        if getattr(self, "browser_workspace", None) is not None:
+            self.browser_workspace.retranslate_ui()
+
     def _apply_chrome_theme(self, theme: str) -> None:
         is_dark = theme == "dark"
         shell_hex = "#15181F" if is_dark else "#F3F5F9"
@@ -718,7 +757,307 @@ class MainWindow(QMainWindow):
         self.stacked_widget.setStyleSheet(f"QStackedWidget {{ background-color: {shell_hex}; border: none; }}")
         self.title_bar.apply_theme(theme)
         self.web_view.page().setBackgroundColor(shell_qcolor)
+        if getattr(self, "_clipboard_prompt", None) is not None:
+            self._clipboard_prompt.apply_theme(theme)
+        if getattr(self, "browser_workspace", None) is not None:
+            self.browser_workspace.apply_theme(theme)
+            if getattr(self, "_browser_utility_overlay_active", False):
+                snapshot_url = self._capture_browser_canvas_data_url()
+                page = self.web_view.page() if getattr(self, "web_view", None) else None
+                if page is not None and snapshot_url:
+                    page.runJavaScript(
+                        f"window.updateBrowserOverlaySnapshot && window.updateBrowserOverlaySnapshot({json.dumps(snapshot_url)});"
+                    )
+        if getattr(self, "_transition_veil", None) is not None:
+            self._transition_veil.set_theme(theme)
         self._apply_dwm_theme(is_dark)
+
+    def ensure_browser_workspace(self):
+        """Lazily create and mount WebBrowserWorkspace inside stacked_widget."""
+        if self.browser_workspace is None:
+            from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+            ws = WebBrowserWorkspace(self.tdrive_service, self._loop, parent=self.stacked_widget)
+            ws.return_to_web_nav.connect(self._on_workspace_return_nav)
+            ws.return_to_web_utility.connect(self._on_workspace_return_utility)
+            ws.telegram_link_requested.connect(self._on_workspace_telegram_link)
+            if self._nav_rail_state:
+                ws.update_nav_rail_state(self._nav_rail_state)
+            ws.apply_theme(self._current_theme)
+            self.stacked_widget.addWidget(ws)
+            self.browser_workspace = ws
+        return self.browser_workspace
+
+    def _on_nav_rail_state_changed(self, state: dict) -> None:
+        if isinstance(state, dict):
+            synced = dict(state)
+            # Keep MainWindow._current_theme authoritative so stale JS states cannot invert WorkspaceNavRail
+            synced["theme"] = self._current_theme
+            self._nav_rail_state = synced
+            if self.browser_workspace is not None:
+                self.browser_workspace.update_nav_rail_state(synced)
+
+    def _next_transition_token(self) -> int:
+        self._transition_token += 1
+        self._transition_fallback_timer.stop()
+        self._pending_web_return_token = None
+        return self._transition_token
+
+    def _finish_workspace_transition(self, token: int) -> None:
+        if token != self._transition_token:
+            return
+        self._transition_fallback_timer.stop()
+        self._pending_web_return_token = None
+        if getattr(self, "_transition_veil", None) is not None:
+            self._transition_veil.cancel()
+
+    def _raise_foreground_cards(self) -> None:
+        if getattr(self, "_clipboard_prompt", None) is not None and self._clipboard_prompt.isVisible():
+            self._clipboard_prompt.raise_()
+
+    def _on_page_transition_ready(self, token: int) -> None:
+        self._finish_workspace_transition(int(token))
+
+    def _on_transition_fallback_timeout(self) -> None:
+        token = self._transition_token
+        if self._pending_web_return_token == token and getattr(self, "web_view", None) is not None:
+            self.stacked_widget.setCurrentWidget(self.web_view)
+        self._finish_workspace_transition(token)
+
+    def _cancel_workspace_transition(self, dispose: bool = False) -> None:
+        self._transition_token += 1
+        self._pending_web_return_token = None
+        if getattr(self, "_transition_fallback_timer", None) is not None:
+            self._transition_fallback_timer.stop()
+        veil = getattr(self, "_transition_veil", None)
+        if veil is not None:
+            veil.cancel()
+            if dispose:
+                self._transition_veil = None
+                veil.close()
+                veil.deleteLater()
+
+    def _switch_to_browser_with_transition(self, ws, url: str = "", title: str = "") -> None:
+        resuming_from_overlay = bool(getattr(self, "_browser_utility_overlay_active", False))
+        self._browser_utility_overlay_active = False
+        self._next_transition_token()
+        veil = getattr(self, "_transition_veil", None)
+        if veil is not None:
+            veil.cancel()
+        self.stacked_widget.setCurrentWidget(ws)
+        self._raise_foreground_cards()
+        if resuming_from_overlay:
+            page = self.web_view.page() if getattr(self, "web_view", None) else None
+            if page is not None:
+                page.runJavaScript("window.cleanupBrowserUtilityOverlay && window.cleanupBrowserUtilityOverlay();")
+        if url:
+            ws.route_and_open(url, title=title)
+        elif not resuming_from_overlay and self.isVisible() and not self.isMinimized():
+            ws.play_enter_animation()
+
+    def _grab_browser_canvas_pixmap(self) -> Optional[QPixmap]:
+        """Render the browser canvas widget directly via Qt (never screen.grabWindow, which captures black on Win11)."""
+        ws = getattr(self, "browser_workspace", None)
+        canvas = getattr(ws, "_canvas", None) if ws is not None else None
+        if canvas is None or not self.isVisible() or self.isMinimized():
+            return None
+        try:
+            pixmap = canvas.grab()
+            return pixmap if not pixmap.isNull() else None
+        except Exception as exc:
+            logger.debug("Browser canvas snapshot grab skipped: %s", exc)
+            return None
+
+    def _capture_browser_canvas_data_url(self, pixmap: Optional[QPixmap] = None) -> str:
+        """Encode the browser canvas pixmap as lossless PNG so borders and text match pixel-for-pixel."""
+        pix = pixmap if pixmap is not None else self._grab_browser_canvas_pixmap()
+        if pix is None or pix.isNull():
+            return ""
+        try:
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            ok = pix.save(buf, "PNG")
+            raw = bytes(buf.data())
+            buf.close()
+            if not ok or not raw:
+                return ""
+            return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        except Exception as exc:
+            logger.debug("Browser canvas snapshot encode skipped: %s", exc)
+            return ""
+
+    def _return_to_web_with_transition(self, action: str) -> None:
+        self._browser_utility_overlay_active = False
+        token = self._next_transition_token()
+        page = self.web_view.page() if getattr(self, "web_view", None) else None
+        if not self.isVisible() or self.isMinimized() or page is None:
+            self.stacked_widget.setCurrentWidget(self.web_view)
+            if page is not None:
+                page.runJavaScript(f"window.openNavActionFromNative && window.openNavActionFromNative({json.dumps(action)});")
+            return
+
+        rail_pix = self.browser_workspace.nav_rail.grab() if self.browser_workspace is not None else None
+        canvas_pix = self._grab_browser_canvas_pixmap()
+        self._transition_fade_duration_ms = 0
+        self._transition_veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
+        self._raise_foreground_cards()
+        self._pending_web_return_token = token
+        self._transition_fallback_timer.start(350)
+
+        def _after_dom_prepared(_res=None, t=token) -> None:
+            if t != self._transition_token or self._is_logging_out:
+                return
+            self._pending_web_return_token = None
+            self.stacked_widget.setCurrentWidget(self.web_view)
+            if getattr(self, "_transition_veil", None) is not None and self._transition_veil.isVisible():
+                self._transition_veil.raise_()
+            self._raise_foreground_cards()
+            page.runJavaScript(f"window.commitNativePageReturn && window.commitNativePageReturn({t});")
+
+        page.runJavaScript(
+            f"window.prepareNativePageReturn && window.prepareNativePageReturn({json.dumps(action)}, {token});",
+            _after_dom_prepared,
+        )
+
+    def _on_open_workspace_requested(self, workspace_name: str, payload_json: str) -> None:
+        if workspace_name != "browser":
+            return
+        url = ""
+        try:
+            payload = json.loads(payload_json) if payload_json else {}
+            url = str(payload.get("url") or "").strip()
+        except (TypeError, ValueError):
+            url = ""
+        ws = self.ensure_browser_workspace()
+        self._switch_to_browser_with_transition(ws, url=url)
+
+    def _on_workspace_return_nav(self, page_id: str) -> None:
+        self._return_to_web_with_transition(page_id)
+
+    def _on_workspace_return_utility(self, action: str) -> None:
+        page = self.web_view.page() if getattr(self, "web_view", None) else None
+        if action == "theme":
+            next_theme = "light" if self._current_theme == "dark" else "dark"
+            self.bridge.save_setting("theme", json.dumps(next_theme))
+            if getattr(self, "_transition_veil", None) is not None:
+                self._transition_veil.set_theme(next_theme)
+            if page is not None:
+                page.runJavaScript(
+                    f"window.applyThemeFromNative && window.applyThemeFromNative({json.dumps(next_theme)});"
+                )
+            return
+
+        canvas_pix = self._grab_browser_canvas_pixmap()
+        snapshot_url = self._capture_browser_canvas_data_url(canvas_pix)
+        self._browser_utility_overlay_active = True
+        token = self._next_transition_token()
+        if not self.isVisible() or self.isMinimized() or page is None:
+            self.stacked_widget.setCurrentWidget(self.web_view)
+            if page is not None:
+                page.runJavaScript(
+                    f"window.openBrowserUtilityOverlay && window.openBrowserUtilityOverlay({json.dumps(action)}, {json.dumps(snapshot_url)}, {token});"
+                )
+            return
+
+        rail_pix = self.browser_workspace.nav_rail.grab() if self.browser_workspace is not None else None
+        # Overlay shares the identical canvas_pix backdrop, so drop the veil in 0ms once Chromium paints
+        self._transition_fade_duration_ms = 0
+        self._transition_veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
+        self._raise_foreground_cards()
+        self._pending_web_return_token = token
+        self._transition_fallback_timer.start(350)
+
+        def _after_overlay_prepared(_res=None, t=token) -> None:
+            if t != self._transition_token or self._is_logging_out:
+                return
+            self._pending_web_return_token = None
+            self.stacked_widget.setCurrentWidget(self.web_view)
+            if getattr(self, "_transition_veil", None) is not None and self._transition_veil.isVisible():
+                self._transition_veil.raise_()
+            self._raise_foreground_cards()
+            page.runJavaScript(f"window.commitNativePageReturn && window.commitNativePageReturn({t});")
+
+        page.runJavaScript(
+            f"window.openBrowserUtilityOverlay && window.openBrowserUtilityOverlay({json.dumps(action)}, {json.dumps(snapshot_url)}, {token});",
+            _after_overlay_prepared,
+        )
+
+    def _on_workspace_telegram_link(self, url: str) -> None:
+        self._browser_utility_overlay_active = False
+        token = self._next_transition_token()
+        resolved = None
+        if getattr(self.tdrive_service, "resolve_tg_link", None):
+            resolved = self.tdrive_service.resolve_tg_link(url)
+
+        veil = getattr(self, "_transition_veil", None)
+        rail_pix = self.browser_workspace.nav_rail.grab() if self.browser_workspace is not None else None
+        canvas_pix = self._grab_browser_canvas_pixmap()
+        self._transition_fade_duration_ms = 0
+        shown = (
+            veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
+            if veil is not None
+            else False
+        )
+        page = self.web_view.page() if getattr(self, "web_view", None) else None
+
+        if resolved and (resolved.get("chat_id") is not None or resolved.get("username")):
+            self.stacked_widget.setCurrentWidget(self.web_view)
+            if shown and veil is not None:
+                veil.raise_()
+            self._raise_foreground_cards()
+            if resolved.get("chat_id") is not None:
+                self.bridge.request_telegram_jump(str(resolved["chat_id"]), int(resolved.get("msg_id") or 0))
+            else:
+                # Public t.me/<username> links need a Telegram lookup, which #page-telegram performs.
+                self.bridge.request_telegram_link_jump(url)
+            if shown and page is not None:
+                self._transition_fallback_timer.start(350)
+                page.runJavaScript(f"window.commitNativePageReturn && window.commitNativePageReturn({token});")
+            elif shown:
+                self._finish_workspace_transition(token)
+            return
+
+        self.stacked_widget.setCurrentWidget(self.web_view)
+        if shown and veil is not None:
+            veil.raise_()
+        self._raise_foreground_cards()
+        if page is not None:
+            if shown:
+                self._transition_fallback_timer.start(350)
+                page.runJavaScript(
+                    f"window.prepareNativePageReturn && window.prepareNativePageReturn('telegram', {token});",
+                    lambda _r=None, t=token: page.runJavaScript(
+                        f"window.commitNativePageReturn && window.commitNativePageReturn({t});"
+                    ),
+                )
+            else:
+                page.runJavaScript("window.switchPage && window.switchPage('telegram');")
+        elif shown:
+            self._finish_workspace_transition(token)
+
+    def open_ingest_url(self, url: str, title: str = "") -> None:
+        """Surface WebBrowserWorkspace and route an external or clipboard media URL."""
+        ws = self.ensure_browser_workspace()
+        self._switch_to_browser_with_transition(ws, url=url, title=title)
+
+    def show_clipboard_prompt(self, url: str) -> None:
+        """Display non-activating lower-right floating card over whichever view is active."""
+        if getattr(self, "_clipboard_prompt", None) is not None:
+            self._clipboard_prompt.show_for_url(url)
+
+    def _dispose_browser_workspace(self) -> None:
+        ws = getattr(self, "browser_workspace", None)
+        if ws is None:
+            return
+        self.browser_workspace = None
+        try:
+            if getattr(self, "_return_widget", None) is ws:
+                self._return_widget = self.web_view
+            self.stacked_widget.removeWidget(ws)
+            ws.dispose()
+            ws.deleteLater()
+        except Exception as exc:
+            logger.debug("WebBrowserWorkspace disposal skipped: %s", exc)
 
     def _handle_win32_nccalcsize(self, hwnd: int, lparam: int) -> tuple[bool, int]:
         """Strip OS titlebar chrome while clipping maximized frame overhang inside work area."""
@@ -872,13 +1211,20 @@ class MainWindow(QMainWindow):
         super().moveEvent(event)
         if self.player_widget is not None and hasattr(self.player_widget, "sync_overlay_positions"):
             self.player_widget.sync_overlay_positions()
+        if getattr(self, "_transition_veil", None) is not None and self._transition_veil.isVisible():
+            self._transition_veil.sync_geometry()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self.player_widget is not None and hasattr(self.player_widget, "sync_overlay_positions"):
             self.player_widget.sync_overlay_positions()
+        if getattr(self, "_clipboard_prompt", None) is not None and self._clipboard_prompt.isVisible():
+            self._clipboard_prompt.reposition()
+        if getattr(self, "_transition_veil", None) is not None and self._transition_veil.isVisible():
+            self._transition_veil.sync_geometry()
 
     def hideEvent(self, event) -> None:
+        self._cancel_workspace_transition()
         if self.player_widget is not None and hasattr(self.player_widget, "hide_overlays"):
             self.player_widget.hide_overlays()
         super().hideEvent(event)
@@ -918,6 +1264,7 @@ class MainWindow(QMainWindow):
                 self._root_layout.setContentsMargins(m, m, m, m)
             self._apply_chrome_theme("dark" if self.player_widget is not None else self._current_theme)
             if self.isMinimized():
+                self._cancel_workspace_transition()
                 self._handle_entered_background("minimized")
         super().changeEvent(event)
 
@@ -951,7 +1298,10 @@ class MainWindow(QMainWindow):
         """Handle logout completion by shutting down active player and notifying AppController."""
         logger.info("Logout complete signal received. Returning to login window.")
         self._is_logging_out = True
+        self._browser_utility_overlay_active = False
+        self._cancel_workspace_transition(dispose=True)
         self._disconnect_app_state_signal()
+        self._dispose_browser_workspace()
         self._detach_request_interceptor()
         self._detach_web_channel()
         if self.player_widget:
@@ -975,6 +1325,9 @@ class MainWindow(QMainWindow):
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
         redacted_url = re.sub(r"([?&]token=)[^&]+", r"\1[REDACTED]", str(stream_url))
         logger.info(f"Embedding video player for URL: {redacted_url}")
+
+        current = self.stacked_widget.currentWidget()
+        self._return_widget = current if (current is not None and current is not self.player_widget) else self.web_view
 
         if self.player_widget:
             old_player = self.player_widget
@@ -1008,7 +1361,11 @@ class MainWindow(QMainWindow):
         logger.info("Closing embedded video player")
         if hasattr(self.tdrive_service, "stop_video_stream"):
             self.tdrive_service.stop_video_stream()
-        self.stacked_widget.setCurrentWidget(self.web_view)
+        target = getattr(self, "_return_widget", None)
+        if target is None or self.stacked_widget.indexOf(target) < 0:
+            target = self.web_view
+        self.stacked_widget.setCurrentWidget(target)
+        self._return_widget = self.web_view
         if self.player_widget:
             self.stacked_widget.removeWidget(self.player_widget)
             self.player_widget.deleteLater()
@@ -1046,6 +1403,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent):
         if self._is_logging_out:
+            self._cancel_workspace_transition(dispose=True)
+            self._dispose_browser_workspace()
             self._detach_request_interceptor()
             self._detach_web_channel()
             event.accept()
@@ -1107,7 +1466,9 @@ class MainWindow(QMainWindow):
                 return
 
         # Hide window and detach bridge/channel immediately for clean shutdown
+        self._cancel_workspace_transition(dispose=True)
         self._disconnect_app_state_signal()
+        self._dispose_browser_workspace()
         self._detach_request_interceptor()
         self._detach_web_channel()
         if self._tray_manager is not None:
@@ -1135,7 +1496,9 @@ class MainWindow(QMainWindow):
         self._launch_update_on_exit = True
         self._force_quit = True
         self._force_quit_no_prompt = True
+        self._cancel_workspace_transition(dispose=True)
         self._disconnect_app_state_signal()
+        self._dispose_browser_workspace()
         self._detach_request_interceptor()
         self._detach_web_channel()
         if self._tray_manager is not None:
