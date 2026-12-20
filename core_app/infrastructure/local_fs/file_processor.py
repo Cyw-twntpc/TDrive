@@ -18,6 +18,57 @@ _FSCTL_SET_SPARSE = 0x000900C4
 # The size of each file chunk in bytes.
 CHUNK_SIZE = int(1024 * 1024 * 8)
 
+
+def compute_completed_parts_bytes(
+    completed_parts,
+    total_size: Optional[int] = None,
+    chunk_size: int = CHUNK_SIZE,
+) -> int:
+    """Compute exact transferred byte count for 1-based completed part identifiers.
+
+    Accepts ints, tuples/lists whose first item is ``part_num``, or dicts with a
+    ``part_num`` key. When ``total_size`` is known, the final partial chunk is
+    counted at its actual byte length instead of assuming a full ``chunk_size``.
+    """
+    if not completed_parts or chunk_size <= 0:
+        return 0
+
+    part_nums: Set[int] = set()
+    for item in completed_parts:
+        raw = None
+        if isinstance(item, int) and not isinstance(item, bool):
+            raw = item
+        elif isinstance(item, (list, tuple)) and item:
+            raw = item[0]
+        elif isinstance(item, dict):
+            raw = item.get("part_num")
+        try:
+            num = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            num = 0
+        if num >= 1:
+            part_nums.add(num)
+
+    if not part_nums:
+        return 0
+
+    if total_size is None:
+        return len(part_nums) * chunk_size
+
+    if total_size <= 0:
+        return 0
+
+    total_parts = (total_size + chunk_size - 1) // chunk_size
+    last_chunk_size = (total_size % chunk_size) or chunk_size
+    total = 0
+    for p in part_nums:
+        if p == total_parts:
+            total += last_chunk_size
+        elif 1 <= p < total_parts:
+            total += chunk_size
+    return min(total_size, total)
+
+
 def stream_split_and_encrypt(file_path: str, key: bytes, completed_parts: Optional[Set[int]] = None) -> Generator[tuple[int, bytes], Any, None]:
     """Reads file stream, encrypts chunks, yields (part_num, bytes). Skips completed parts."""
     if completed_parts is None:

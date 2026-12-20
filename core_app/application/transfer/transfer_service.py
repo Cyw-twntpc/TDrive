@@ -492,13 +492,17 @@ class TransferService:
             if task_info.get('status') == 'completed':
                 initial_progress = task_info.get('total_size', 0)
             else:
-                initial_progress = len(task_info.get('transferred_parts', [])) * fp.CHUNK_SIZE
+                initial_progress = fp.compute_completed_parts_bytes(
+                    task_info.get('transferred_parts', []), task_info.get('total_size')
+                )
         else:
             for sub_data in task_info.get("child_tasks", {}).values():
                 if sub_data.get('status') == 'completed':
                     initial_progress += sub_data.get('total_size', 0)
                 else:
-                    initial_progress += len(sub_data.get('transferred_parts', [])) * fp.CHUNK_SIZE
+                    initial_progress += fp.compute_completed_parts_bytes(
+                        sub_data.get('transferred_parts', []), sub_data.get('total_size')
+                    )
         return min(initial_progress, task_info.get('total_size', 0))
 
     def _build_resume_coroutines(
