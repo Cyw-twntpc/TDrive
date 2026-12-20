@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_SHARE_PACKAGE_VERSION = 2
+
 
 class ShareService:
     """Handles creating encrypted share packages, importing links, and deleting shares."""
@@ -485,7 +487,18 @@ class ShareService:
             "file_hashes": [],
         }
         all_hashes = list(unique_files.keys())
-        raw_existing = await asyncio.to_thread(self.share_repo.get_relay_files_by_hashes, all_hashes)
+        chunked_files = {
+            fhash: finfo for fhash, finfo in unique_files.items() if not finfo.get("is_forwarded_native")
+        }
+        native_files = {
+            fhash: finfo for fhash, finfo in unique_files.items() if finfo.get("is_forwarded_native")
+        }
+
+        raw_existing = (
+            await asyncio.to_thread(self.share_repo.get_relay_files_by_hashes, list(chunked_files.keys()))
+            if chunked_files
+            else {}
+        )
         existing_relay = await self._filter_alive_relay_records(client, relay_channel_id, raw_existing)
 
         total_unique = len(all_hashes)
@@ -496,7 +509,7 @@ class ShareService:
         self._emit_progress(progress_cb, "forwarding", 0, total_unique, 0)
         mm = self.shared_state.metadata_manager
         prefetched_maps: Dict[int, Dict[str, Any]] = {}
-        map_msg_ids = [info["map_msg_id"] for info in unique_files.values() if info.get("map_msg_id")]
+        map_msg_ids = [info["map_msg_id"] for info in chunked_files.values() if info.get("map_msg_id")]
         if len(map_msg_ids) > 1 and callable(getattr(type(mm), "_fetch_map_files_batch", None)):
             try:
                 prefetched_maps = await mm._fetch_map_files_batch(client, api_id, map_msg_ids, evict_cache=False)
@@ -505,7 +518,7 @@ class ShareService:
 
         to_forward: List[Dict[str, Any]] = []
         meta_by_hash: Dict[str, Dict[str, Any]] = {}
-        for fhash, finfo in unique_files.items():
+        for fhash, finfo in chunked_files.items():
             mid = finfo["map_msg_id"]
             map_data = prefetched_maps.get(mid)
             if map_data is None:
@@ -558,8 +571,74 @@ class ShareService:
                     "thumb_b64": None,
                 }
 
+        if native_files:
+            from core_app.infrastructure.database.forward_db import ForwardRepository
+
+            fwd_repo = ForwardRepository()
+            raw_native_existing = await asyncio.to_thread(
+                self.share_repo.get_relay_files_by_hashes, list(native_files.keys())
+            )
+            existing_native_relay = await self._filter_alive_relay_records(
+                client, relay_channel_id, raw_native_existing
+            )
+            new_native_relay_records: List[Dict[str, Any]] = []
+            native_done = dedup_count + len(to_forward)
+            for fhash, finfo in native_files.items():
+                media_rec = await asyncio.to_thread(fwd_repo.get_media_by_key, str(finfo["forward_key"]))
+                if not media_rec:
+                    raise ValueError(f"Missing forward_db record for forwarded file hash {fhash}")
+
+                if fhash in existing_native_relay:
+                    dedup_count += 1
+                    relay_rec = existing_native_relay[fhash]
+                    relayed_msg_id = int(relay_rec["relay_chunks"][0][1])
+                else:
+                    relayed_ids = await telegram_comms.forward_messages_batched(
+                        client,
+                        int(media_rec["telegram_channel_id"]),
+                        relay_channel_id,
+                        [int(media_rec["forward_msg_id"])],
+                        batch_size=1,
+                    )
+                    relayed_msg_id = int(relayed_ids[0])
+                    if self._pending_create_rollback is not None:
+                        self._pending_create_rollback["msg_ids"].append(relayed_msg_id)
+                        self._pending_create_rollback["file_hashes"].append(fhash)
+                    new_native_relay_records.append({
+                        "file_hash": fhash,
+                        "size": finfo["size"],
+                        "relay_chunks": [[1, relayed_msg_id, "native"]],
+                        "relay_preview_msg_id": None,
+                        "preview_hash": None,
+                    })
+
+                package_files[fhash] = {
+                    "size": finfo["size"],
+                    "is_forwarded_native": True,
+                    "relay_msg_id": relayed_msg_id,
+                    "media_meta": {
+                        "tg_file_unique_id": media_rec.get("tg_file_unique_id"),
+                        "media_type": media_rec.get("media_type") or "document",
+                        "mime_type": media_rec.get("mime_type"),
+                        "duration_sec": media_rec.get("duration_sec") or 0.0,
+                        "width": media_rec.get("width") or 0,
+                        "height": media_rec.get("height") or 0,
+                        "src_chat_id": media_rec.get("src_chat_id") or 0,
+                        "src_msg_id": media_rec.get("src_msg_id") or 0,
+                    },
+                    "chunks": [],
+                    "meta": {},
+                    "preview": None,
+                    "thumb_b64": None,
+                }
+                native_done += 1
+                self._emit_progress(progress_cb, "forwarding", native_done, total_unique, dedup_count)
+
+            if new_native_relay_records:
+                await asyncio.to_thread(self.share_repo.upsert_relay_files_batch, new_native_relay_records)
+
         self._emit_progress(progress_cb, "packaging", total_unique, total_unique, dedup_count)
-        thumbs_by_hash = await self._resolve_file_thumbnails(client, unique_files)
+        thumbs_by_hash = await self._resolve_file_thumbnails(client, chunked_files)
         for fhash, thumb_b64 in thumbs_by_hash.items():
             if fhash in package_files:
                 package_files[fhash]["thumb_b64"] = thumb_b64
@@ -595,8 +674,11 @@ class ShareService:
                     client, relay_channel_id, unique_files, progress_cb
                 )
                 sharer_profile = await self._fetch_sharer_profile(client)
+                has_native_forwarded = any(
+                    bool(entry.get("is_forwarded_native")) for entry in package_files.values()
+                )
                 package_dict = {
-                    "v": 1,
+                    "v": 2 if has_native_forwarded else 1,
                     "created_at": time.time(),
                     "sharer": sharer_profile,
                     "root_items": root_items,
@@ -826,6 +908,13 @@ class ShareService:
         except Exception as exc:
             logger.warning(f"Failed to decrypt share package msg {pkg_msg_id}: {exc}")
             return None, ErrorCode.SHARE_DECRYPT_FAILED
+        try:
+            pkg_version = int(package_dict.get("v", 1))
+        except (TypeError, ValueError):
+            return None, ErrorCode.SHARE_UNSUPPORTED_VERSION
+        if pkg_version > SUPPORTED_SHARE_PACKAGE_VERSION or pkg_version < 1:
+            logger.warning("Unsupported share package version v=%s (max supported=%s).", pkg_version, SUPPORTED_SHARE_PACKAGE_VERSION)
+            return None, ErrorCode.SHARE_UNSUPPORTED_VERSION
         return package_dict, None
 
     def _compute_existing_file_map(self, files_map: Dict[str, Any]) -> Tuple[Dict[str, int], int]:
@@ -964,8 +1053,9 @@ class ShareService:
         client,
         rollback_msgs_by_group: Dict[int, List[int]],
         inserted_file_ids: List[int],
+        rollback_fwd_keys: Optional[List[str]] = None,
     ) -> None:
-        """Best-effort rollback of unreferenced imported file rows and forwarded/map Telegram messages."""
+        """Best-effort rollback of unreferenced imported file rows, forward_db records, and forwarded/map Telegram messages."""
         if inserted_file_ids:
             def _purge_files():
                 unique_fids = list(dict.fromkeys(inserted_file_ids))
@@ -987,6 +1077,29 @@ class ShareService:
                 await asyncio.to_thread(_purge_files)
             except Exception as exc:
                 logger.warning("Failed to roll back orphan imported file rows: %s", exc)
+
+        if rollback_fwd_keys:
+            def _purge_forward_rows():
+                from core_app.infrastructure.database.forward_db import ForwardDatabaseConnection, ForwardRepository
+
+                file_repo = FileRepository(self.main_db)
+                # Snapshot unreferenced keys before entering fwd_db.batch_write() to avoid cross-DB lock nesting.
+                orphan_keys = [
+                    fwd_key
+                    for fwd_key in dict.fromkeys(str(k) for k in rollback_fwd_keys if k)
+                    if file_repo.count_files_by_forward_key(fwd_key) == 0
+                ]
+                if not orphan_keys:
+                    return
+                fwd_db = ForwardDatabaseConnection()
+                fwd_repo = ForwardRepository(fwd_db)
+                with fwd_db.batch_write():
+                    for fwd_key in orphan_keys:
+                        fwd_repo.delete_media_by_key(fwd_key)
+            try:
+                await asyncio.to_thread(_purge_forward_rows)
+            except Exception as exc:
+                logger.warning("Failed to roll back forward_db records: %s", exc)
 
         if client and rollback_msgs_by_group:
             for tg_gid, mids in rollback_msgs_by_group.items():
@@ -1014,6 +1127,7 @@ class ShareService:
         joined_by_us: bool = False,
         rollback_msgs_by_group: Optional[Dict[int, List[int]]] = None,
         inserted_file_ids: Optional[List[int]] = None,
+        rollback_fwd_keys: Optional[List[str]] = None,
     ) -> Tuple[Dict[str, int], Dict[int, bytes], int, Any, bool]:
         """Deduplicate, super-batch forward missing files, and concurrently upload map files."""
         total_unique = len(files_map)
@@ -1045,7 +1159,10 @@ class ShareService:
         new_preview_by_hash: Dict[str, Optional[int]] = {}
         remaining_ops: Dict[str, int] = {}
 
-        for fhash in missing_hashes:
+        chunked_missing_hashes = [h for h in missing_hashes if not files_map[h].get("is_forwarded_native")]
+        native_missing_hashes = [h for h in missing_hashes if files_map[h].get("is_forwarded_native")]
+
+        for fhash in chunked_missing_hashes:
             fdata = files_map[fhash]
             validated_chunks = self._validate_package_chunks(fhash, fdata.get("chunks"))
             new_chunks_by_hash[fhash] = [None] * len(validated_chunks)
@@ -1095,9 +1212,9 @@ class ShareService:
             await telegram_comms.check_and_rotate_group_if_needed(self.shared_state)
             self._emit_progress(progress_cb, "forwarding", completed_files, total_unique, dedup_count)
 
-        # Decode thumbnails & batch-insert new files rows using per-row SAVEPOINTs to survive concurrent IntegrityError.
+        # Decode thumbnails & batch-insert new chunked files rows using per-row SAVEPOINTs.
         decoded_thumbs: Dict[str, Optional[bytes]] = {}
-        for fhash in missing_hashes:
+        for fhash in chunked_missing_hashes:
             fdata = files_map[fhash]
             if fdata.get("thumb_b64"):
                 try:
@@ -1105,13 +1222,15 @@ class ShareService:
                 except Exception as exc:
                     logger.warning(f"Failed to decode thumbnail bytes for {fhash}: {exc}")
 
-        def _insert_missing_files() -> Tuple[List[Tuple[str, int]], Dict[str, int]]:
+        def _insert_missing_chunked_files() -> Tuple[List[Tuple[str, int]], Dict[str, int]]:
             newly_created: List[Tuple[str, int]] = []
             resolved_existing: Dict[str, int] = {}
+            if not chunked_missing_hashes:
+                return newly_created, resolved_existing
             with self.main_db.batch_write():
                 conn = file_repo._get_conn()
                 cursor = conn.cursor()
-                for fhash in missing_hashes:
+                for fhash in chunked_missing_hashes:
                     fdata = files_map[fhash]
                     preview_info = fdata.get("preview")
                     p_hash = preview_info.get("hash") if isinstance(preview_info, dict) else None
@@ -1143,7 +1262,7 @@ class ShareService:
                         resolved_existing[fhash] = existing_fid
             return newly_created, resolved_existing
 
-        newly_created_files, concurrent_existing = await asyncio.to_thread(_insert_missing_files)
+        newly_created_files, concurrent_existing = await asyncio.to_thread(_insert_missing_chunked_files)
         for fhash, existing_fid in concurrent_existing.items():
             hash_to_file_id[fhash] = existing_fid
             dedup_count += 1
@@ -1183,6 +1302,79 @@ class ShareService:
                     tg.create_task(_upload_one_map(fhash, fid))
             await asyncio.to_thread(file_repo.update_file_map_msg_ids_batch, map_updates)
 
+        # Share Package v2: zero-traffic forward native items into recipient's private forward vault.
+        if native_missing_hashes:
+            from core_app.application.ingest.forward_ingest_service import ForwardIngestService
+            from core_app.infrastructure.database.forward_db import ForwardRepository
+
+            fwd_ingest = ForwardIngestService(self.shared_state, self.main_db)
+            fwd_repo = ForwardRepository()
+
+            for fhash in native_missing_hashes:
+                fdata = files_map[fhash]
+                relay_msg_id = int(fdata["relay_msg_id"])
+                mmeta = fdata.get("media_meta") or {}
+                tg_uid = mmeta.get("tg_file_unique_id")
+
+                existing_fwd = await asyncio.to_thread(fwd_repo.find_by_unique_id, tg_uid) if tg_uid else None
+                if existing_fwd is not None:
+                    fwd_key = str(existing_fwd["forward_key"])
+                else:
+                    active_chan = await fwd_ingest.ensure_active_forward_channel(client)
+                    target_fwd_tg_id = int(active_chan["telegram_channel_id"])
+                    fwd_ids = await telegram_comms.forward_messages_batched(
+                        client, relay_peer, target_fwd_tg_id, [relay_msg_id], batch_size=1
+                    )
+                    if rollback_msgs_by_group is not None:
+                        rollback_msgs_by_group[target_fwd_tg_id].extend(fwd_ids)
+                    fwd_key = await asyncio.to_thread(
+                        fwd_repo.add_forwarded_media,
+                        int(active_chan["channel_index"]),
+                        int(fwd_ids[0]),
+                        int(mmeta.get("src_chat_id") or 0),
+                        int(mmeta.get("src_msg_id") or 0),
+                        str(mmeta.get("media_type") or "document"),
+                        int(fdata.get("size") or 0),
+                        tg_file_unique_id=tg_uid,
+                        mime_type=mmeta.get("mime_type"),
+                        duration_sec=float(mmeta.get("duration_sec") or 0.0),
+                        width=int(mmeta.get("width") or 0),
+                        height=int(mmeta.get("height") or 0),
+                    )
+                    if rollback_fwd_keys is not None:
+                        rollback_fwd_keys.append(fwd_key)
+
+                def _insert_native_file(fh: str = fhash, fk: str = fwd_key, fsz: float = float(fdata.get("size") or 0)) -> int:
+                    with self.main_db.batch_write():
+                        conn = file_repo._get_conn()
+                        cursor = conn.cursor()
+                        cursor.execute("SAVEPOINT sp_import_native")
+                        try:
+                            file_repo._execute_write(
+                                cursor,
+                                "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key) "
+                                "VALUES (?, ?, NULL, NULL, NULL, 0, ?)",
+                                (fh, fsz, fk),
+                                score=1,
+                            )
+                            new_fid = int(cursor.lastrowid)
+                            cursor.execute("RELEASE SAVEPOINT sp_import_native")
+                            return new_fid
+                        except sqlite3.IntegrityError:
+                            cursor.execute("ROLLBACK TO SAVEPOINT sp_import_native")
+                            cursor.execute("RELEASE SAVEPOINT sp_import_native")
+                            existing_fid = file_repo.find_file_by_hash(fh)
+                            if existing_fid is None:
+                                raise
+                            return int(existing_fid)
+
+                fid = await asyncio.to_thread(_insert_native_file)
+                hash_to_file_id[fhash] = fid
+                if inserted_file_ids is not None:
+                    inserted_file_ids.append(fid)
+                completed_files += 1
+                self._emit_progress(progress_cb, "forwarding", completed_files, total_unique, dedup_count)
+
         return hash_to_file_id, new_thumbs_by_file_id, dedup_count, relay_peer, joined_by_us
 
     async def import_share(
@@ -1209,6 +1401,7 @@ class ShareService:
             joined_by_us = False
             rollback_msgs_by_group: Dict[int, List[int]] = defaultdict(list)
             inserted_file_ids: List[int] = []
+            rollback_fwd_keys: List[str] = []
             tree_materialized = False
             try:
                 package_dict, relay_peer, joined_by_us, load_err = await self._load_import_package_and_peer(
@@ -1242,6 +1435,7 @@ class ShareService:
                         joined_by_us=joined_by_us,
                         rollback_msgs_by_group=rollback_msgs_by_group,
                         inserted_file_ids=inserted_file_ids,
+                        rollback_fwd_keys=rollback_fwd_keys,
                     )
                     self._emit_progress(progress_cb, "creating_structure", total_unique, total_unique, dedup_count)
                     (
@@ -1280,12 +1474,16 @@ class ShareService:
                 }
             except asyncio.CancelledError:
                 if not tree_materialized:
-                    await self._rollback_failed_import(client, rollback_msgs_by_group, inserted_file_ids)
+                    await self._rollback_failed_import(
+                        client, rollback_msgs_by_group, inserted_file_ids, rollback_fwd_keys
+                    )
                 raise
             except Exception as exc:
                 logger.error(f"Share import failed unexpectedly: {exc}", exc_info=True)
                 if not tree_materialized:
-                    await self._rollback_failed_import(client, rollback_msgs_by_group, inserted_file_ids)
+                    await self._rollback_failed_import(
+                        client, rollback_msgs_by_group, inserted_file_ids, rollback_fwd_keys
+                    )
                 return {"success": False, "error_code": ErrorCode.TASK_FAILED}
             finally:
                 if joined_by_us and relay_peer is not None:

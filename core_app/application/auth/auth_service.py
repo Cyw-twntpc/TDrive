@@ -532,6 +532,18 @@ class AuthService:
             client, group_id=group_ids_list, api_id=self.shared_state.api_id,
         )
 
+    async def _initialize_forward_subsystem(self, client, group_ids_list) -> None:
+        """Restore the forward_db snapshot in parallel with main/share DB startup."""
+        from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection
+        from core_app.infrastructure.telegram.forward_metadata_manager import ForwardMetadataManager
+
+        forward_db = ForwardDatabaseConnection()
+        if not getattr(self.shared_state, 'forward_metadata_manager', None):
+            self.shared_state.forward_metadata_manager = ForwardMetadataManager(forward_db, self.shared_state)
+        await self.shared_state.forward_metadata_manager.initialize_db(
+            client, group_id=group_ids_list, api_id=self.shared_state.api_id,
+        )
+
     async def initialize_drive(self) -> Dict[str, Any]:
         client = await utils.ensure_client_connected(self.shared_state)
         if not client or not self.shared_state.api_id:
@@ -559,6 +571,7 @@ class AuthService:
                         client, group_id=group_ids_list, api_id=self.shared_state.api_id
                     ),
                     self._initialize_share_subsystem(client, group_ids_list),
+                    self._initialize_forward_subsystem(client, group_ids_list),
                 )
                 self._sync_storage_groups_table(db, groups)
 

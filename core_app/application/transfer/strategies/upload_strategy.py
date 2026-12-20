@@ -447,9 +447,39 @@ class UploadStrategy(TransferStrategy):
                 if callable(cancel_fn):
                     cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
 
-    async def _generate_upload_previews(self, file_path: str):
+    @staticmethod
+    def _encode_external_thumbnail(raw_bytes: bytes) -> Optional[bytes]:
+        """Validate and normalize external source thumbnail bytes into a bounded JPEG thumbnail."""
+        if not raw_bytes:
+            return None
+        import io
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                img = img.convert("RGB")
+                img.thumbnail((480, 480), Image.Resampling.LANCZOS)
+                out = io.BytesIO()
+                img.save(out, format="JPEG", quality=80, optimize=True)
+                return out.getvalue()
+        except Exception as exc:
+            logger.debug(f"Invalid external thumbnail bytes ignored: {exc}")
+            return None
+
+    async def _generate_upload_previews(
+        self,
+        file_path: str,
+        external_thumb_bytes: bytes | None = None,
+        external_only: bool = False,
+    ):
         """Prepare thumbnail bytes, inline preview bytes, or background PDF preview task by extension."""
         loop = asyncio.get_running_loop()
+        if external_thumb_bytes:
+            encoded_thumb = await loop.run_in_executor(None, self._encode_external_thumbnail, external_thumb_bytes)
+            if encoded_thumb:
+                return encoded_thumb, None, None
+        if external_only:
+            return None, None, None
         ext = os.path.splitext(file_path)[1].lower()
         if ext in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.ico', '.tiff'}:
             thumb_bytes, preview_bytes = await loop.run_in_executor(
@@ -643,7 +673,8 @@ class UploadStrategy(TransferStrategy):
                                   known_total_size: int = None,
                                   known_file_details: Dict[str, Any] = None,
                                   is_new_task: bool = False,
-                                  semaphore_override: asyncio.Semaphore = None):
+                                  semaphore_override: asyncio.Semaphore = None,
+                                  external_thumb_bytes: bytes | None = None):
         """Upload one file (with deduplication, preview generation, chunk dispatch, and DB persistence)."""
         file_name = os.path.basename(file_path)
         pending_chunk_writes: List[asyncio.Future] = []
@@ -741,7 +772,9 @@ class UploadStrategy(TransferStrategy):
                         return None
 
                     progress_callback(main_task_id, file_name, -1, -1, 'transferring', 0, is_folder=False)
-                    thumb_bytes, preview_bytes, doc_preview_task = await self._generate_upload_previews(file_path)
+                    thumb_bytes, preview_bytes, doc_preview_task = await self._generate_upload_previews(
+                        file_path, external_thumb_bytes=external_thumb_bytes
+                    )
 
                     preview_msg_id, preview_hash = None, None
                     if preview_bytes:

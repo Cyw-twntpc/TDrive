@@ -55,6 +55,8 @@ class VideoStreamer:
         self.app.router.add_get('/preview/img/{map_id}', self.handle_preview_image)
         self.app.router.add_get('/preview/doc/{map_id}', self.handle_preview_document)
         self.app.router.add_options('/preview/doc/{map_id}', self.handle_preview_document_options)
+        self.app.router.add_get('/tg_thumb/{chat_id}/{msg_id}', self.handle_tg_thumb)
+        self.app.router.add_get('/tg_preview/{chat_id}/{msg_id}', self.handle_tg_preview)
         self.runner = None
         self.site = None
         self.port = None
@@ -65,6 +67,12 @@ class VideoStreamer:
         self._DOC_CACHE_MAX_ENTRIES = 4
         self._DOC_CACHE_MAX_BYTES = 64 * 1024 * 1024
         self._DOC_CACHE_TTL_SEC = 60.0
+        self._tg_rpc_sem = asyncio.Semaphore(4)
+        self._tg_thumb_cache: OrderedDict[tuple[int, int], tuple[float, bytes]] = OrderedDict()
+        self._tg_thumb_cache_bytes = 0
+        self._TG_THUMB_MAX_ENTRIES = 256
+        self._TG_THUMB_MAX_BYTES = 32 * 1024 * 1024
+        self._TG_THUMB_TTL_SEC = 600.0
 
     def cache_doc_bytes(self, map_id: int, full: bool, data: bytes) -> None:
         """Store PDF bytes in short-lived RAM LRU cache to serve rapid PDF.js Range requests."""
@@ -134,6 +142,8 @@ class VideoStreamer:
     async def stop(self):
         self.invalidate_doc_cache()
         self.invalidate_file_info()
+        self._tg_thumb_cache.clear()
+        self._tg_thumb_cache_bytes = 0
         runner = self.runner
         self.runner = None
         self.site = None
@@ -162,6 +172,18 @@ class VideoStreamer:
             return ""
         flag = 1 if full else 0
         return f"http://127.0.0.1:{self.port}/preview/doc/{map_id}?full={flag}&token={self.session_token}"
+
+    def get_tg_thumb_url(self, chat_id: int, msg_id: int) -> str:
+        """Build a session-token-gated localhost URL for Telegram resource thumbnails."""
+        if not self.port:
+            return ""
+        return f"http://127.0.0.1:{self.port}/tg_thumb/{int(chat_id)}/{int(msg_id)}?token={self.session_token}"
+
+    def get_tg_preview_url(self, chat_id: int, msg_id: int) -> str:
+        """Build a session-token-gated localhost URL for zero-ingest Telegram Range streaming."""
+        if not self.port:
+            return ""
+        return f"http://127.0.0.1:{self.port}/tg_preview/{int(chat_id)}/{int(msg_id)}?token={self.session_token}"
 
     def get_server_info(self) -> dict:
         if not self.port:
@@ -240,6 +262,7 @@ class VideoStreamer:
             file_size = int(file_info['size'])
             file_hash = file_info['hash']
             file_name = file_info['name']
+            forward_key = file_info.get('forward_key')
             mime_type = self._resolve_mime_type(file_name)
             range_header = request.headers.get('Range')
 
@@ -274,7 +297,17 @@ class VideoStreamer:
             while remaining > 0:
                 if request.transport and request.transport.is_closing():
                     break
-                data = await self.buffer.read(content_id, offset, min(remaining, 512 * 1024), file_size, file_hash, category=category)
+                read_kwargs = {"category": category}
+                if forward_key:
+                    read_kwargs["forward_key"] = forward_key
+                data = await self.buffer.read(
+                    content_id,
+                    offset,
+                    min(remaining, 512 * 1024),
+                    file_size,
+                    file_hash,
+                    **read_kwargs,
+                )
                 if not data:
                     break
                 await response.write(data)
@@ -450,3 +483,208 @@ class VideoStreamer:
         except Exception as e:
             logger.error(f"HTTP document preview error: {e}", exc_info=True)
             return web.Response(status=500)
+
+    def _get_cached_tg_thumb(self, chat_id: int, msg_id: int) -> bytes | None:
+        key = (int(chat_id), int(msg_id))
+        entry = self._tg_thumb_cache.get(key)
+        if entry is None:
+            return None
+        ts, data = entry
+        if (time.monotonic() - ts) > self._TG_THUMB_TTL_SEC:
+            self._tg_thumb_cache.pop(key, None)
+            self._tg_thumb_cache_bytes = max(0, self._tg_thumb_cache_bytes - len(data))
+            return None
+        self._tg_thumb_cache.move_to_end(key)
+        return data
+
+    def _put_cached_tg_thumb(self, chat_id: int, msg_id: int, data: bytes) -> None:
+        if not data or len(data) > self._TG_THUMB_MAX_BYTES:
+            return
+        key = (int(chat_id), int(msg_id))
+        existing = self._tg_thumb_cache.pop(key, None)
+        if existing is not None:
+            self._tg_thumb_cache_bytes -= len(existing[1])
+        while self._tg_thumb_cache and (
+            len(self._tg_thumb_cache) >= self._TG_THUMB_MAX_ENTRIES
+            or self._tg_thumb_cache_bytes + len(data) > self._TG_THUMB_MAX_BYTES
+        ):
+            _old_key, (_ts, old_data) = self._tg_thumb_cache.popitem(last=False)
+            self._tg_thumb_cache_bytes -= len(old_data)
+        self._tg_thumb_cache[key] = (time.monotonic(), data)
+        self._tg_thumb_cache_bytes += len(data)
+
+    def _resolve_active_tg_client(self):
+        shared_state = getattr(self.buffer, "shared_state", None)
+        client = getattr(shared_state, "client", None) if shared_state else None
+        if client and getattr(client, "is_connected", lambda: False)():
+            return client
+        return None
+
+    async def handle_tg_thumb(self, request: web.Request):
+        """Serve Telegram message thumbnail bytes over localhost HTTP for #page-telegram."""
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
+            return web.Response(status=403, text="Forbidden")
+
+        client = self._resolve_active_tg_client()
+        if client is None:
+            return web.Response(status=503, text="Telegram client unavailable")
+
+        try:
+            chat_id = int(request.match_info['chat_id'])
+            msg_id = int(request.match_info['msg_id'])
+        except (TypeError, ValueError):
+            return web.Response(status=400, text="Invalid chat or message ID")
+
+        cached = self._get_cached_tg_thumb(chat_id, msg_id)
+        if cached is not None:
+            return web.Response(
+                status=200,
+                body=cached,
+                headers={
+                    'Content-Type': self._detect_image_mime(cached),
+                    'Cache-Control': 'private, max-age=3600',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            )
+
+        try:
+            async with self._tg_rpc_sem:
+                msgs = await client.get_messages(chat_id, ids=msg_id)
+                msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+                if not msg:
+                    return web.Response(status=404, text="Message not found")
+                thumb_bytes = await client.download_media(msg, thumb=-1, file=bytes)
+                if not thumb_bytes and getattr(msg, "photo", None):
+                    thumb_bytes = await client.download_media(msg, file=bytes)
+            if not thumb_bytes:
+                return web.Response(status=404, text="Thumbnail unavailable")
+            raw = bytes(thumb_bytes)
+            self._put_cached_tg_thumb(chat_id, msg_id, raw)
+            return web.Response(
+                status=200,
+                body=raw,
+                headers={
+                    'Content-Type': self._detect_image_mime(raw),
+                    'Cache-Control': 'private, max-age=3600',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            )
+        except Exception as e:
+            logger.error(f"Telegram thumbnail error ({chat_id}/{msg_id}): {e}", exc_info=True)
+            return web.Response(status=500)
+
+    @staticmethod
+    def _extract_tg_media_info(msg) -> tuple[int, str]:
+        file_obj = getattr(msg, "file", None)
+        size = int(getattr(file_obj, "size", 0) or 0)
+        mime_type = str(getattr(file_obj, "mime_type", "") or "")
+        file_name = str(getattr(file_obj, "name", "") or "")
+        if not size and getattr(msg, "document", None) is not None:
+            size = int(getattr(msg.document, "size", 0) or 0)
+            mime_type = mime_type or str(getattr(msg.document, "mime_type", "") or "")
+        if not mime_type and file_name:
+            mime_type = VideoStreamer._resolve_mime_type(file_name)
+        return size, (mime_type or "application/octet-stream")
+
+    async def handle_tg_preview(self, request: web.Request):
+        """Serve zero-ingest HTTP 200/206 Range streaming directly from Telegram via Telethon iter_download."""
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
+            return web.Response(status=403, text="Forbidden")
+
+        client = self._resolve_active_tg_client()
+        if client is None:
+            return web.Response(status=503, text="Telegram client unavailable")
+
+        response = None
+        prepared = False
+        stream = None
+        try:
+            chat_id = int(request.match_info['chat_id'])
+            msg_id = int(request.match_info['msg_id'])
+
+            async with self._tg_rpc_sem:
+                msgs = await client.get_messages(chat_id, ids=msg_id)
+            msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+            if not msg or not getattr(msg, "media", None):
+                return web.Response(status=404, text="Telegram media not found")
+
+            file_size, mime_type = self._extract_tg_media_info(msg)
+            range_header = request.headers.get('Range')
+
+            if file_size <= 0:
+                if range_header:
+                    return web.Response(status=416, headers={'Content-Range': 'bytes */0'}, text='Range Not Satisfiable')
+                return web.Response(
+                    status=200,
+                    headers={'Content-Type': mime_type, 'Accept-Ranges': 'bytes', 'Content-Length': '0'},
+                    body=b'',
+                )
+
+            start_byte, end_byte, invalid_range = self._parse_range_header(range_header, file_size)
+            if invalid_range:
+                return web.Response(status=416, headers={'Content-Range': f'bytes */{file_size}'}, text='Range Not Satisfiable')
+
+            chunk_length = end_byte - start_byte + 1
+            headers = {'Content-Type': mime_type, 'Accept-Ranges': 'bytes', 'Content-Length': str(chunk_length)}
+            status_code = 200
+            if range_header:
+                status_code = 206
+                headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{file_size}'
+
+            response = web.StreamResponse(status=status_code, headers=headers)
+            await response.prepare(request)
+            prepared = True
+
+            align = 4096
+            aligned_offset = (start_byte // align) * align
+            skip = start_byte - aligned_offset
+            remaining = chunk_length
+            req_size = min(512 * 1024, max(64 * 1024, ((skip + remaining + align - 1) // align) * align))
+
+            stream = client.iter_download(msg.media, offset=aligned_offset, request_size=req_size)
+            async for chunk in stream:
+                if request.transport and request.transport.is_closing():
+                    break
+                raw = bytes(chunk)
+                if not raw:
+                    continue
+                if skip > 0:
+                    if len(raw) <= skip:
+                        skip -= len(raw)
+                        continue
+                    raw = raw[skip:]
+                    skip = 0
+                to_send = raw[:remaining]
+                if not to_send:
+                    break
+                await response.write(to_send)
+                remaining -= len(to_send)
+                if remaining <= 0:
+                    break
+
+            if remaining <= 0 and hasattr(response, "write_eof"):
+                await response.write_eof()
+            return response
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, asyncio.CancelledError):
+            return response if prepared else web.Response()
+        except Exception as e:
+            logger.error(f"Telegram preview stream error: {e}", exc_info=True)
+            if prepared:
+                if request.transport and not request.transport.is_closing():
+                    request.transport.close()
+                return response
+            return web.Response(status=500)
+        finally:
+            if stream is not None:
+                if hasattr(stream, "aclose"):
+                    try:
+                        await stream.aclose()
+                    except Exception:
+                        pass
+                elif hasattr(stream, "close"):
+                    try:
+                        await stream.close()
+                    except Exception:
+                        pass

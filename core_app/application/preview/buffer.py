@@ -58,6 +58,90 @@ class StreamBuffer:
 
         # Lock to protect shared mutable state across coroutines
         self._state_lock = asyncio.Lock()
+        self._forwarded_msg_cache: OrderedDict[str, object] = OrderedDict()
+
+    async def read_forwarded(
+        self,
+        forward_key: str,
+        offset: int,
+        length: int,
+        file_size: int,
+    ) -> bytes:
+        """Stream a byte range directly from a forwarded Telegram channel message."""
+        from core_app.infrastructure.database.forward_db import ForwardRepository
+
+        file_size = int(file_size or 0)
+        offset = int(offset)
+        length = int(length)
+        if length <= 0 or file_size <= 0 or offset >= file_size:
+            return b""
+
+        end_offset = min(offset + length, file_size)
+        needed = end_offset - offset
+        if needed <= 0:
+            return b""
+
+        candidates = self._select_stream_clients()
+        if not candidates:
+            raise ConnectionError("Telegram client not connected")
+        client = candidates[0]
+
+        key_str = str(forward_key)
+        msg = self._forwarded_msg_cache.get(key_str)
+        if msg is not None:
+            self._forwarded_msg_cache.move_to_end(key_str)
+        else:
+            media_rec = await asyncio.to_thread(ForwardRepository().get_media_by_key, key_str)
+            if not media_rec:
+                raise KeyError(f"Forwarded media record {key_str} not found")
+            msgs = await client.get_messages(
+                int(media_rec["telegram_channel_id"]),
+                ids=int(media_rec["forward_msg_id"]),
+            )
+            msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+            if not msg or not getattr(msg, "media", None):
+                raise IOError(f"Forwarded message missing media for forward_key={key_str}")
+            self._forwarded_msg_cache[key_str] = msg
+            while len(self._forwarded_msg_cache) > 64:
+                self._forwarded_msg_cache.popitem(last=False)
+
+        # Align Telethon offset down to 4 KB boundary for reliable MTProto slice alignment.
+        align = 4096
+        aligned_offset = (offset // align) * align
+        skip = offset - aligned_offset
+        req_size = max(64 * 1024, min(512 * 1024, ((skip + needed + align - 1) // align) * align))
+
+        buf = io.BytesIO()
+        stream = client.iter_download(msg.media, offset=aligned_offset, request_size=req_size)
+        try:
+            async for chunk in stream:
+                raw = bytes(chunk)
+                if not raw:
+                    continue
+                if skip > 0:
+                    if len(raw) <= skip:
+                        skip -= len(raw)
+                        continue
+                    raw = raw[skip:]
+                    skip = 0
+                take = min(len(raw), needed - buf.tell())
+                if take > 0:
+                    buf.write(raw[:take])
+                if buf.tell() >= needed:
+                    break
+        finally:
+            if hasattr(stream, "aclose"):
+                try:
+                    await stream.aclose()
+                except Exception:
+                    pass
+            elif hasattr(stream, "close"):
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
+
+        return buf.getvalue()
 
     async def read(
         self,
@@ -68,11 +152,14 @@ class StreamBuffer:
         file_hash: str,
         category: str = "video_chunk",
         readahead: bool = True,
+        forward_key: str | None = None,
     ) -> bytes:
         """
         Reads a range of bytes from the virtual file.
-        Automatically downloads and decrypts necessary chunks.
+        Automatically downloads and decrypts necessary chunks, or streams from forward channel.
         """
+        if forward_key:
+            return await self.read_forwarded(forward_key, offset, length, file_size)
         # Guard: DB stores size as REAL, ensure int arithmetic
         file_size = int(file_size)
         offset = int(offset)

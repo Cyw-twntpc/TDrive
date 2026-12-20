@@ -98,7 +98,8 @@ def _collect_folder_children(
         """
         SELECT m.id as map_id, m.folder_id, m.name, m.modif_date,
                f.id as file_id, f.hash, f.size, f.map_msg_id,
-               f.preview_msg_id, f.preview_hash, f.has_thumb, f.thumb_src_folder_id
+               f.preview_msg_id, f.preview_hash, f.has_thumb, f.thumb_src_folder_id,
+               f.forward_key
         FROM file_folder_map m
         JOIN files f ON m.file_id = f.id
         WHERE m.folder_id = ?
@@ -120,8 +121,9 @@ def _register_file_row(
     counters: Dict[str, int],
 ) -> Optional[Dict[str, Any]]:
     """Record file metadata into unique_files and return its package tree node."""
-    if not row["map_msg_id"] or not row["hash"]:
-        logger.warning(f"Skipping incomplete file without map_msg_id or hash: {row['name']}")
+    forward_key = row["forward_key"] if "forward_key" in row.keys() else None
+    if not row["hash"] or (not row["map_msg_id"] and not forward_key):
+        logger.warning(f"Skipping incomplete file without map_msg_id/forward_key or hash: {row['name']}")
         return None
 
     fhash = str(row["hash"])
@@ -139,6 +141,8 @@ def _register_file_row(
             "has_thumb": bool(row["has_thumb"]),
             "thumb_src_folder_id": row["thumb_src_folder_id"],
             "folder_id": row["folder_id"],
+            "forward_key": forward_key,
+            "is_forwarded_native": bool(forward_key),
         }
 
     return {
@@ -250,7 +254,8 @@ def collect_selection_tree(
                     """
                     SELECT m.id as map_id, m.folder_id, m.name, m.modif_date,
                            f.id as file_id, f.hash, f.size, f.map_msg_id,
-                           f.preview_msg_id, f.preview_hash, f.has_thumb, f.thumb_src_folder_id
+                           f.preview_msg_id, f.preview_hash, f.has_thumb, f.thumb_src_folder_id,
+                           f.forward_key
                     FROM file_folder_map m
                     JOIN files f ON m.file_id = f.id
                     WHERE m.id = ?

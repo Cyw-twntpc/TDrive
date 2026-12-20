@@ -270,6 +270,21 @@ class VendorComponentManager:
         meta_path = self._get_meta_path(name)
         target_dir = self.vendor_dir / name
         url = get_vendor_download_url(name)
+        part_bytes = part_path.stat().st_size if part_path.is_file() else 0
+        init_pct = min(99.9, round(part_bytes / approx_size * 100.0, 2)) if (part_bytes > 0 and approx_size > 0) else 0.0
+        self._emit_state(
+            {
+                "component": name,
+                "status": "downloading",
+                "progress": init_pct,
+                "downloaded_bytes": part_bytes,
+                "total_bytes": approx_size,
+                "speed_bps": 0,
+                "resumed": False,
+                "resumable": part_bytes > 0,
+            },
+            progress_callback,
+        )
 
         try:
             async with self._build_session() as session:

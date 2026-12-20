@@ -98,11 +98,15 @@ async def fetch_text_with_timeout(
     headers: Optional[Dict[str, str]] = None,
     timeout_seconds: float = 10.0,
     max_bytes: int = 256 * 1024,
+    proxy: str = "",
 ) -> Optional[str]:
     """Fetch a bounded UTF-8 text resource (such as SHA256SUMS.txt), rejecting oversized or downgraded redirects."""
     try:
         req_timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        async with session.get(url, headers=headers, timeout=req_timeout, allow_redirects=True) as resp:
+        req_kwargs: Dict[str, Any] = {"headers": headers, "timeout": req_timeout, "allow_redirects": True}
+        if proxy:
+            req_kwargs["proxy"] = proxy
+        async with session.get(url, **req_kwargs) as resp:
             if url.lower().startswith("https://"):
                 final_url = str(getattr(resp, "url", "") or "")
                 if final_url.lower().startswith("http://"):
@@ -121,11 +125,19 @@ async def fetch_text_with_timeout(
                     pass
             content_stream = getattr(resp, "content", None)
             if content_stream is not None and callable(getattr(content_stream, "read", None)):
-                raw = await content_stream.read(max_bytes + 1)
-                if len(raw) > max_bytes:
+                buf = bytearray()
+                while True:
+                    remaining = (max_bytes + 1) - len(buf)
+                    if remaining <= 0:
+                        break
+                    piece = await content_stream.read(remaining)
+                    if not piece:
+                        break
+                    buf.extend(piece)
+                if len(buf) > max_bytes:
                     logger.warning("Text resource %s exceeded %d byte cap", url, max_bytes)
                     return None
-                return raw.decode("utf-8", errors="replace")
+                return bytes(buf).decode("utf-8", errors="replace")
             text = await resp.text(encoding="utf-8", errors="replace")
             if len(text.encode("utf-8", errors="replace")) > max_bytes:
                 logger.warning("Text resource %s exceeded %d byte cap", url, max_bytes)
@@ -162,6 +174,7 @@ async def download_with_resume(
     max_retries: int = 3,
     chunk_size: int = 262144,
     emit_interval_sec: float = 0.12,
+    proxy: str = "",
 ) -> Dict[str, Any]:
     """Download a file to part_path using HTTP Range resumption and transient-error retries."""
     part_path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,7 +203,10 @@ async def download_with_resume(
 
         try:
             timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=60)
-            async with session.get(url, headers=req_headers, timeout=timeout, allow_redirects=True) as resp:
+            req_kwargs: Dict[str, Any] = {"headers": req_headers, "timeout": timeout, "allow_redirects": True}
+            if proxy:
+                req_kwargs["proxy"] = proxy
+            async with session.get(url, **req_kwargs) as resp:
                 if url.lower().startswith("https://"):
                     final_url = str(getattr(resp, "url", "") or "")
                     if final_url.lower().startswith("http://"):

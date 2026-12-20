@@ -52,14 +52,19 @@ class DownloadStrategy(TransferStrategy):
                     continue
                 single_file_entries.append((item, file_details_basic))
 
+        chunked_entries = [
+            basic['file_id']
+            for _, basic in single_file_entries
+            if basic.get('forward_key') is None
+        ]
         chunks_by_fid = {}
         mm = self.context.metadata_manager
-        if len(single_file_entries) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
+        if len(chunked_entries) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
             try:
                 chunks_by_fid = await mm.get_files_chunks_batch(
                     client,
                     self.context.shared_state.api_id,
-                    [basic['file_id'] for _, basic in single_file_entries],
+                    chunked_entries,
                 )
             except Exception as batch_err:
                 logger.warning(f"Batch chunk lookup failed; falling back to per-file lookup: {batch_err}")
@@ -69,8 +74,11 @@ class DownloadStrategy(TransferStrategy):
             task_id = item['task_id']
             db_id = item['db_id']
             file_id = file_details_basic['file_id']
+            forward_key = file_details_basic.get('forward_key')
             try:
-                if file_id in chunks_by_fid:
+                if forward_key:
+                    chunks = []
+                elif file_id in chunks_by_fid:
                     chunks = chunks_by_fid[file_id]
                 else:
                     chunks = await mm.get_file_chunks(client, self.context.shared_state.api_id, file_id)
@@ -79,6 +87,7 @@ class DownloadStrategy(TransferStrategy):
                     "name": file_details_basic['name'],
                     "size": file_details_basic['size'],
                     "hash": file_details_basic['hash'],
+                    "forward_key": forward_key,
                     "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
                 }
 
@@ -159,7 +168,8 @@ class DownloadStrategy(TransferStrategy):
                         "local_path": full_local_path,
                         "size": item['size'],
                         "hash": item['hash'],
-                        "name": item['name']
+                        "name": item['name'],
+                        "forward_key": item.get('forward_key'),
                     })
 
             await self.context.controller.add_download_task_async(
@@ -175,21 +185,27 @@ class DownloadStrategy(TransferStrategy):
             tasks_to_run = []
 
             mm = self.context.metadata_manager
+            chunked_fids = [
+                f['file_id']
+                for f in file_items
+                if f.get('file_id') is not None and not f.get('forward_key')
+            ]
             chunks_by_fid = {}
-            if len(file_items) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
+            if len(chunked_fids) > 1 and callable(getattr(type(mm), 'get_files_chunks_batch', None)):
                 chunks_by_fid = await mm.get_files_chunks_batch(
                     client,
                     self.context.shared_state.api_id,
-                    [f['file_id'] for f in file_items if f.get('file_id') is not None],
+                    chunked_fids,
                 )
 
             for f in file_items:
                 sub_task_id = str(uuid.uuid4())
-                raw_chunks = chunks_by_fid.get(f['file_id'], [])
+                raw_chunks = [] if f.get('forward_key') else chunks_by_fid.get(f['file_id'], [])
                 file_details = {
                     "name": f['name'],
                     "size": f['size'],
                     "hash": f['hash'],
+                    "forward_key": f.get('forward_key'),
                     "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in raw_chunks],
                     "file_id": f['file_id']
                 }
@@ -282,6 +298,98 @@ class DownloadStrategy(TransferStrategy):
             pass
         os.replace(part_path, save_path)
 
+    async def _download_forwarded_item(
+        self,
+        client,
+        main_task_id: str,
+        sub_task_id: str,
+        save_path: str,
+        file_details: Dict,
+        ui_cb: Callable[[int, int], None],
+        progress_callback: Callable,
+    ) -> None:
+        """Download a native forwarded Telegram media file directly from the forward channel."""
+        from core_app.infrastructure.database.forward_db import ForwardRepository
+
+        forward_key = str(file_details["forward_key"])
+        loop = asyncio.get_running_loop()
+        media_rec = await loop.run_in_executor(None, ForwardRepository().get_media_by_key, forward_key)
+        if not media_rec:
+            raise ValueError(f"Forwarded media record {forward_key} not found.")
+
+        total_size = int(file_details.get("size") or media_rec.get("file_size") or 0)
+        if total_size == 0:
+            await loop.run_in_executor(None, self._create_empty_downloaded_file, save_path)
+            await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
+            if main_task_id == sub_task_id:
+                progress_callback(main_task_id, file_details["name"], 0, 0, "completed", 0)
+                self.context.watcher.add_watch(main_task_id, save_path, "local")
+            return
+
+        msgs = await client.get_messages(
+            int(media_rec["telegram_channel_id"]),
+            ids=int(media_rec["forward_msg_id"]),
+        )
+        msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+        if not msg or not getattr(msg, "media", None):
+            raise ValueError(
+                f"Forwarded message {media_rec['forward_msg_id']} missing media in channel {media_rec['telegram_channel_id']}"
+            )
+
+        parent_dir = os.path.dirname(os.path.abspath(save_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        part_path = f"{save_path}.tdrive.part"
+        progress_callback(main_task_id, file_details["name"], -1, -1, "transferring", 0)
+
+        download_limiter = getattr(self.context.shared_state, "download_rate_limiter", None)
+        downloaded = 0
+        stream = client.iter_download(msg.media)
+        f_handle = None
+        try:
+            f_handle = await loop.run_in_executor(None, lambda: open(part_path, "wb"))
+            async for chunk in stream:
+                cancelled_ids = getattr(self.context, "_cancelled_task_ids", None)
+                if isinstance(cancelled_ids, set) and main_task_id in cancelled_ids:
+                    raise asyncio.CancelledError()
+                chunk_bytes = bytes(chunk)
+                if not chunk_bytes:
+                    continue
+                if download_limiter is not None and download_limiter.is_enabled():
+                    await download_limiter.consume(len(chunk_bytes))
+                await loop.run_in_executor(None, f_handle.write, chunk_bytes)
+                downloaded += len(chunk_bytes)
+                ui_cb(min(downloaded, total_size), total_size)
+        except BaseException:
+            if f_handle is not None:
+                await loop.run_in_executor(None, f_handle.close)
+                f_handle = None
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if f_handle is not None:
+                await loop.run_in_executor(None, f_handle.close)
+            if hasattr(stream, "aclose"):
+                try:
+                    await stream.aclose()
+                except Exception:
+                    pass
+            elif hasattr(stream, "close"):
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
+
+        await loop.run_in_executor(None, os.replace, part_path, save_path)
+        await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
+        if main_task_id == sub_task_id:
+            progress_callback(main_task_id, file_details["name"], total_size, total_size, "completed", 0)
+            self.context.watcher.add_watch(main_task_id, save_path, "local")
+
     async def _download_single_item(self, client, main_task_id: str, sub_task_id: str, 
                                     save_path: str, file_details: Dict,
                                     progress_callback: Callable,
@@ -341,6 +449,18 @@ class DownloadStrategy(TransferStrategy):
 
                 try:
                     self._sync_sleep_inhibition()
+
+                    if file_details.get('forward_key'):
+                        await self._download_forwarded_item(
+                            client,
+                            main_task_id,
+                            sub_task_id,
+                            save_path,
+                            file_details,
+                            ui_cb,
+                            progress_callback,
+                        )
+                        return
 
                     # JIT Chunk Fetching
                     if not file_details.get('chunks') and file_details.get('file_id'):

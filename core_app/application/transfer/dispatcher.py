@@ -463,6 +463,124 @@ class TransferDispatcher:
         return split_files_info
 
     @staticmethod
+    async def dispatch_upload_stream(
+        shared_state: 'SharedState',
+        group_id: int,
+        async_chunk_iter,
+        original_file_hash: str,
+        total_size: int,
+        start_part_num: int = 1,
+        progress_callback: Callable | None = None,
+        resume_context: List = None,
+        chunk_callback: Callable[[int, int, str], None] = None,
+    ) -> list:
+        """Encrypt and upload an unbounded async stream of <=8 MB plaintext chunks without touching local disk."""
+        split_files_info = list(resume_context) if resume_context else []
+        completed_parts = {item[0] for item in split_files_info}
+
+        loop = asyncio.get_running_loop()
+        chunk_buf_sem = TransferDispatcher._get_chunk_buffer_sem(loop)
+        key = cr.generate_key(original_file_hash[:32], original_file_hash[-32:])
+
+        completed_bytes_ref = [min(total_size, sum(fp.CHUNK_SIZE for _ in completed_parts))]
+        active_chunk_progress: dict[int, int] = {}
+        get_progress_cb = TransferDispatcher._make_progress_tracker(
+            total_size, completed_bytes_ref, active_chunk_progress, progress_callback
+        )
+
+        active_bots = [b for b in getattr(shared_state, 'clients_pool', []) if b and b.is_connected()]
+        estimated_parts = max(1, (total_size + fp.CHUNK_SIZE - 1) // fp.CHUNK_SIZE) if total_size > 0 else 1
+        max_workers = min(len(active_bots), estimated_parts) if active_bots else 1
+        queue: asyncio.Queue = asyncio.Queue(maxsize=max(2, max_workers))
+
+        async def producer():
+            part_idx = 0
+            try:
+                async for raw_chunk in async_chunk_iter:
+                    part_num = int(start_part_num) + part_idx
+                    part_idx += 1
+                    if part_num in completed_parts:
+                        continue
+                    await chunk_buf_sem.acquire()
+                    enqueued = False
+                    try:
+                        encrypted_bytes = await loop.run_in_executor(None, cr.encrypt, bytes(raw_chunk), key)
+                        await queue.put((part_num, encrypted_bytes))
+                        enqueued = True
+                    except BaseException:
+                        if not enqueued:
+                            chunk_buf_sem.release()
+                        raise
+
+                for _ in range(max_workers):
+                    await queue.put(None)
+            finally:
+                if hasattr(async_chunk_iter, "aclose"):
+                    try:
+                        await async_chunk_iter.aclose()
+                    except Exception:
+                        pass
+
+        async def worker():
+            while True:
+                item = await queue.get()
+                if item is None:
+                    queue.task_done()
+                    break
+
+                part_num, part_bytes = item
+                active_chunk_progress[part_num] = 0
+                try:
+                    part_hash = await loop.run_in_executor(None, cr.hash_bytes, part_bytes)
+                    global_msg_id = await TransferDispatcher._upload_chunk_with_failover(
+                        shared_state, group_id, part_num, part_bytes, get_progress_cb(part_num)
+                    )
+                    split_files_info.append([part_num, global_msg_id, part_hash])
+
+                    active_chunk_progress.pop(part_num, None)
+                    completed_bytes_ref[0] = min(total_size, completed_bytes_ref[0] + len(part_bytes))
+                    if chunk_callback:
+                        chunk_callback(part_num, global_msg_id, part_hash)
+                except Exception as e:
+                    logger.error(f"Stream worker upload failed for part {part_num}: {e}")
+                    raise
+                finally:
+                    active_chunk_progress.pop(part_num, None)
+                    chunk_buf_sem.release()
+                    queue.task_done()
+
+        prod_task = asyncio.create_task(producer())
+        worker_tasks = [asyncio.create_task(worker()) for _ in range(max_workers)]
+
+        try:
+            await asyncio.gather(prod_task, *worker_tasks)
+        except asyncio.CancelledError:
+            logger.info("Stream upload dispatch cancelled.")
+            await asyncio.gather(prod_task, *worker_tasks, return_exceptions=True)
+            raise
+        except Exception as e:
+            logger.error("Stream upload dispatch failed: %s", e)
+            for task in (prod_task, *worker_tasks):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(prod_task, *worker_tasks, return_exceptions=True)
+            raise
+        finally:
+            pending_tasks = [t for t in (prod_task, *worker_tasks) if not t.done()]
+            if pending_tasks:
+                for task in pending_tasks:
+                    task.cancel()
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            while not queue.empty():
+                leftover = queue.get_nowait()
+                if leftover is not None:
+                    chunk_buf_sem.release()
+                queue.task_done()
+
+        split_files_info.sort(key=lambda x: x[0])
+        return split_files_info
+
+    @staticmethod
     async def dispatch_download(
         shared_state: 'SharedState',
         file_details: dict,

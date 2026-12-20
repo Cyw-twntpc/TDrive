@@ -154,8 +154,57 @@ class TrashService:
                         await telegram_comms.delete_messages_batched(client, target_gid, raw_list)
                     except Exception as exc:
                         logger.error(f"{log_prefix}: failed deleting {len(raw_list)} chunks in group {target_gid}: {exc}")
+
+            fwd_keys = list(
+                dict.fromkeys(
+                    str(fk)
+                    for res in deletion_results
+                    for fk in (res.get('forward_keys_to_delete') or [])
+                    if fk
+                )
+            )
+            if fwd_keys:
+                await self._purge_unreferenced_forward_media(client, fwd_keys, log_prefix)
         finally:
             await self._invalidate_caches_cb(deletion_results)
+
+    async def _purge_unreferenced_forward_media(
+        self, client, forward_keys: List[str], log_prefix: str
+    ) -> None:
+        """Delete orphaned forwarded Telegram messages and forward_db records after ref-count reaches zero."""
+        from core_app.infrastructure.database.forward_db import ForwardDatabaseConnection, ForwardRepository
+
+        fwd_db = ForwardDatabaseConnection()
+        fwd_repo = ForwardRepository(fwd_db)
+
+        def _collect_and_delete_records() -> Dict[int, List[int]]:
+            by_channel: Dict[int, List[int]] = defaultdict(list)
+            with fwd_db.batch_write():
+                for fwd_key in forward_keys:
+                    rec = fwd_repo.delete_media_by_key(fwd_key)
+                    if rec and rec.get("telegram_channel_id") and rec.get("forward_msg_id"):
+                        by_channel[int(rec["telegram_channel_id"])].append(int(rec["forward_msg_id"]))
+            return dict(by_channel)
+
+        msgs_by_channel = await asyncio.to_thread(_collect_and_delete_records)
+        for tg_chan_id, msg_ids in msgs_by_channel.items():
+            unique_ids = list(dict.fromkeys(msg_ids))
+            logger.info(
+                "%s: deleting %d unreferenced forwarded messages from forward channel %s.",
+                log_prefix,
+                len(unique_ids),
+                tg_chan_id,
+            )
+            try:
+                await telegram_comms.delete_messages_batched(client, tg_chan_id, unique_ids)
+            except Exception as exc:
+                logger.error(
+                    "%s: failed deleting %d forwarded messages in channel %s: %s",
+                    log_prefix,
+                    len(unique_ids),
+                    tg_chan_id,
+                    exc,
+                )
 
     async def delete_items_permanently(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Permanently delete selected items from DB, Telegram storage, and preview caches."""
