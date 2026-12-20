@@ -23,11 +23,12 @@ _RUNTIME_SCHEMA_MIGRATIONS: dict[str, list[SchemaMigration]] = {
     "main_db": [],
     "share_db": [],
     "forward_db": [],
+    "transfer_db": [],
 }
 
 
 def register_schema_migration(db_name: str, migration: SchemaMigration) -> None:
-    """Register an extension/test schema migration for main_db, share_db, or forward_db."""
+    """Register an extension/test schema migration for main_db, share_db, forward_db, or transfer_db."""
     if db_name not in _RUNTIME_SCHEMA_MIGRATIONS:
         raise ValueError(f"Unknown migration target database: {db_name!r}")
     _RUNTIME_SCHEMA_MIGRATIONS[db_name].append(migration)

@@ -31,6 +31,8 @@ class ForwardIngestService:
         main_db: Optional[DatabaseConnection] = None,
         forward_db: Optional[ForwardDatabaseConnection] = None,
         rotation_limit: int = DEFAULT_FORWARD_CHANNEL_ROTATION_LIMIT,
+        thumb_manager: Any = None,
+        metadata_manager: Any = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db if main_db is not None else DatabaseConnection()
@@ -38,7 +40,73 @@ class ForwardIngestService:
         self.forward_repo = ForwardRepository(self.forward_db)
         self.file_repo = FileRepository(self.main_db)
         self.rotation_limit = max(1, int(rotation_limit))
+        self.thumb_manager = thumb_manager
+        self.metadata_manager = metadata_manager
         self._channel_lock = asyncio.Lock()
+
+    async def _fetch_normalized_tg_thumbnail(self, client, message) -> Optional[bytes]:
+        """Download and normalize a Telegram photo/video thumbnail bytes payload if available."""
+        if client is None or message is None or not callable(getattr(client, "download_media", None)):
+            return None
+        try:
+            raw_thumb = await client.download_media(message, file=bytes, thumb=-1)
+            if not isinstance(raw_thumb, (bytes, bytearray)) or not raw_thumb:
+                return None
+            from core_app.application.transfer.strategies.upload.previews import UploadPreviewsMixin
+
+            return await asyncio.to_thread(UploadPreviewsMixin._encode_external_thumbnail, bytes(raw_thumb))
+        except Exception as exc:
+            logger.debug("Could not fetch thumbnail for forwarded Telegram message %s: %s", getattr(message, "id", None), exc)
+            return None
+
+    async def _persist_forwarded_thumbnail(
+        self, client, target_folder_id: int, file_id: int, thumb_bytes: bytes
+    ) -> None:
+        """Persist a forwarded message thumbnail locally, mark has_thumb=1, and sync folder thumbs.db."""
+        thumb_mgr = self.thumb_manager or getattr(self.shared_state, "thumb_manager", None)
+        if thumb_mgr is not None and callable(getattr(thumb_mgr, "save_thumbnails", None)):
+            try:
+                await asyncio.to_thread(thumb_mgr.save_thumbnails, {int(file_id): thumb_bytes})
+            except Exception as exc:
+                logger.debug("Failed saving forwarded thumbnail locally for file_id=%s: %s", file_id, exc)
+
+        def _mark_has_thumb() -> None:
+            with self.main_db.batch_write():
+                with self.main_db.transaction() as conn:
+                    cur = conn.cursor()
+                    if hasattr(self.main_db, "_execute_write"):
+                        self.main_db._execute_write(
+                            cur,
+                            "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
+                            (int(file_id),),
+                            score=1,
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
+                            (int(file_id),),
+                        )
+
+        await asyncio.to_thread(_mark_has_thumb)
+        meta_mgr = self.metadata_manager or getattr(self.shared_state, "metadata_manager", None)
+        group_id = getattr(self.shared_state, "group_id", None)
+        if (
+            thumb_mgr is not None
+            and meta_mgr is not None
+            and group_id is not None
+            and callable(getattr(meta_mgr, "update_folder_thumbnails", None))
+        ):
+            try:
+                await meta_mgr.update_folder_thumbnails(
+                    client,
+                    group_id,
+                    int(target_folder_id),
+                    {int(file_id): thumb_bytes},
+                    thumb_mgr,
+                    updated_file_ids=[int(file_id)],
+                )
+            except Exception as exc:
+                logger.debug("Failed uploading forwarded folder thumbs.db for folder=%s: %s", target_folder_id, exc)
 
     async def ensure_active_forward_channel(self, client) -> Dict[str, Any]:
         """Return an active private forward channel, creating or rotating one when needed."""
@@ -284,6 +352,23 @@ class ForwardIngestService:
                 height=meta["height"],
             )
 
+        def _existing_file_needs_thumb() -> bool:
+            existing_fid = self.file_repo.find_file_by_forward_key(forward_key)
+            if existing_fid is None:
+                return True
+            with self.main_db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(has_thumb, 0) FROM files WHERE id = ?",
+                    (existing_fid,),
+                ).fetchone()
+                return bool(row is not None and int(row[0]) == 0)
+
+        thumb_bytes: Optional[bytes] = None
+        if meta["media_type"] in ("photo", "video") and getattr(message, "media", None):
+            should_fetch_thumb = (not deduplicated) or await asyncio.to_thread(_existing_file_needs_thumb)
+            if should_fetch_thumb:
+                thumb_bytes = await self._fetch_normalized_tg_thumbnail(client, message)
+
         def _link_to_main_db() -> tuple[int, int]:
             existing_file_id = self.file_repo.find_file_by_forward_key(forward_key)
             safe_name = self._ensure_unique_filename(int(target_folder_id), meta["file_name"])
@@ -302,11 +387,13 @@ class ForwardIngestService:
                 file_hash=file_hash,
                 size=float(meta["file_size"]),
                 map_msg_id=None,
-                has_thumb=False,
+                has_thumb=bool(thumb_bytes),
                 forward_key=forward_key,
             )
 
         file_id, map_id = await asyncio.to_thread(_link_to_main_db)
+        if thumb_bytes:
+            await self._persist_forwarded_thumbnail(client, int(target_folder_id), int(file_id), thumb_bytes)
         return {
             "success": True,
             "deduplicated": deduplicated,

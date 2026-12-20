@@ -379,6 +379,7 @@ class StreamIngestPipeline:
             preview_msg_id = None
             preview_hash = None
             has_thumb = False
+            local_thumb_bytes = None
             if external_thumb_bytes and self.upload_strategy is not None:
                 thumb_bytes, _, _ = await self.upload_strategy._generate_upload_previews(
                     file_name,
@@ -386,6 +387,7 @@ class StreamIngestPipeline:
                     external_only=True,
                 )
                 if thumb_bytes:
+                    local_thumb_bytes = thumb_bytes
                     preview_hash = crypto_handler.hash_bytes(thumb_bytes)
                     try:
                         preview_msg_id, preview_hash = await self.upload_strategy._upload_preview_payload(
@@ -429,6 +431,24 @@ class StreamIngestPipeline:
                 )
 
             file_id, map_id = await asyncio.to_thread(_commit_main_db)
+            if local_thumb_bytes and has_thumb:
+                thumb_mgr = getattr(getattr(self.upload_strategy, "context", None), "thumb_manager", None)
+                if thumb_mgr is not None:
+                    try:
+                        await asyncio.to_thread(thumb_mgr.save_thumbnails, {file_id: local_thumb_bytes})
+                        if self.metadata_manager is not None and callable(
+                            getattr(self.metadata_manager, "update_folder_thumbnails", None)
+                        ):
+                            await self.metadata_manager.update_folder_thumbnails(
+                                client,
+                                self.shared_state.group_id,
+                                int(target_folder_id),
+                                {file_id: local_thumb_bytes},
+                                thumb_mgr,
+                                updated_file_ids=[file_id],
+                            )
+                    except Exception as thumb_exc:
+                        logger.warning("Stream ingest local/folder thumbnail sync failed for %s: %s", task_id, thumb_exc)
             await self.metadata_manager.process_file_transfer(
                 client,
                 self.shared_state.api_id,

@@ -443,12 +443,17 @@ class DownloadStrategy(TransferStrategy):
                 queue_repo = self.context.controller.queue_repo
                 main_status = await loop.run_in_executor(None, queue_repo.get_main_task_status, main_task_id)
                 if main_status in ('paused', 'cancelled', 'failed'):
+                    progress_callback(main_task_id, file_details.get('name', ''), -1, -1, main_status, 0)
                     return
                 if main_status is None and isinstance(queue_repo, QueueRepository):
                     return
 
                 try:
                     self._sync_sleep_inhibition()
+                    mark_xfer = getattr(queue_repo, "mark_task_transferring", None)
+                    if callable(mark_xfer):
+                        await loop.run_in_executor(None, mark_xfer, main_task_id, sub_task_id, time.time())
+                    progress_callback(main_task_id, file_details.get('name', ''), -1, -1, 'transferring', 0)
 
                     if file_details.get('forward_key'):
                         await self._download_forwarded_item(

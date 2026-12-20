@@ -242,8 +242,8 @@ class UploadFolderMixin:
                         logger.error(f"Sub-task failed: {res}")
 
                 affected_folders = list(set(path_to_remote_id.values())) + [parent_id]
-                self.context._trigger_folder_refresh(affected_folders)
                 await self._finalize_thumbnails(client, main_task_id)
+                self.context._trigger_folder_refresh(affected_folders)
 
                 ctrl = self.context.controller
                 status_fn = getattr(type(ctrl), 'get_main_task_status_async', None)

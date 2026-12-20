@@ -36,7 +36,7 @@ const FileListView = {
     },
 
     PREVIEW_EXTENSIONS: {
-        image: ['jpg', 'jpeg', 'png', 'gif', 'webp'],
+        image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'tiff', 'tif', 'jfif'],
         video: ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'ts', 'mts', 'm2ts'],
         audio: ['mp3', 'wav', 'flac', 'ogg', 'opus', 'm4a', 'wma', 'aac'],
         document: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp'],

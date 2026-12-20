@@ -111,9 +111,12 @@ const GalleryHandler = {
         if (!this.modal) this.init(); // Lazy init if needed
         
         // Filter images from current folder
+        const imageExts = (typeof FileListView !== 'undefined' && Array.isArray(FileListView.PREVIEW_EXTENSIONS?.image))
+            ? FileListView.PREVIEW_EXTENSIONS.image
+            : ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'tiff', 'tif', 'jfif'];
         let images = AppState.currentFolderContents.files.filter(f => {
             const ext = f.name.split('.').pop().toLowerCase();
-            return ['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext);
+            return imageExts.includes(ext);
         });
 
         if (images.length === 0) return;

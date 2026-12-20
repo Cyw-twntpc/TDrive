@@ -1,6 +1,7 @@
 """Telegram forwarding and encrypted fallback ingest runner mixin for IngestService."""
 
 import asyncio
+import inspect
 import logging
 import os
 import secrets
@@ -134,6 +135,11 @@ class TelegramIngestRunnerMixin:
                 )
                 if fallback_cb.error_code:
                     return {"success": False, "error_code": fallback_cb.error_code}
+                finalize_fn = getattr(upload_strategy, "_finalize_thumbnails", None)
+                if callable(finalize_fn):
+                    finalize_res = finalize_fn(_client, sub_id)
+                    if inspect.isawaitable(finalize_res):
+                        await finalize_res
                 await asyncio.to_thread(self.queue_repo.complete_sub_task, sub_id, sub_id, time.time())
                 return {"success": True, "encrypted": True}
             finally:

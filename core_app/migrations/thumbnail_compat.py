@@ -1,0 +1,690 @@
+"""Compatibility recovery and active thumbnail backfill for v2.3.0 uploaded videos."""
+
+import asyncio
+import logging
+import os
+import tempfile
+from collections import defaultdict
+from typing import Any, Callable, Dict, List, Optional, Set
+
+logger = logging.getLogger(__name__)
+
+# Unified image extension set aligned across backend preview/thumbnail generation and frontend gallery.
+IMAGE_THUMBNAIL_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".ico",
+    ".tiff",
+    ".tif",
+    ".jfif",
+})
+
+# Unified video extension set covering previewable containers from v2.3.0+ (aligned with file_list_view.js).
+VIDEO_THUMBNAIL_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4",
+    ".avi",
+    ".mkv",
+    ".mov",
+    ".wmv",
+    ".webm",
+    ".flv",
+    ".m4v",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".mpg",
+    ".mpeg",
+    ".3gp",
+})
+
+_NON_FASTSTART_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".m4v"})
+
+
+def _is_client_connected(client: Any) -> bool:
+    if client is None:
+        return False
+    is_conn = getattr(client, "is_connected", None)
+    if callable(is_conn):
+        try:
+            return bool(is_conn())
+        except Exception:
+            return False
+    return True
+
+
+def _load_pending_task_thumbnails(queue_repo: Any) -> List[Dict[str, Any]]:
+    get_all = getattr(queue_repo, "get_all_task_thumbnails", None)
+    if callable(get_all):
+        return list(get_all() or [])
+    db = getattr(queue_repo, "db", None)
+    if db is None or not hasattr(db, "locked_connection"):
+        return []
+    with db.locked_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT id, task_id, target_folder_id, file_id, thumbnail_blob FROM task_thumbnails ORDER BY id")
+        return [dict(row) for row in cur.fetchall()]
+
+
+def _delete_task_thumbnails_by_ids(queue_repo: Any, row_ids: List[int]) -> None:
+    if not row_ids:
+        return
+    del_fn = getattr(queue_repo, "delete_task_thumbnails_by_ids", None)
+    if callable(del_fn):
+        del_fn(row_ids)
+        return
+    db = getattr(queue_repo, "db", None)
+    if db is None or not hasattr(db, "locked_connection"):
+        return
+    with db.locked_connection() as conn:
+        with conn:
+            for i in range(0, len(row_ids), 900):
+                batch = row_ids[i:i + 900]
+                ph = ",".join("?" for _ in batch)
+                conn.execute(f"DELETE FROM task_thumbnails WHERE id IN ({ph})", batch)
+
+
+def _filter_existing_file_ids(main_db: Any, file_ids: List[int]) -> Set[int]:
+    if not file_ids:
+        return set()
+    existing: Set[int] = set()
+    unique_ids = list(dict.fromkeys(int(fid) for fid in file_ids if fid is not None))
+    with main_db.locked_connection() as conn:
+        cur = conn.cursor()
+        for i in range(0, len(unique_ids), 900):
+            batch = unique_ids[i:i + 900]
+            ph = ",".join("?" for _ in batch)
+            cur.execute(f"SELECT id FROM files WHERE id IN ({ph})", batch)
+            for row in cur.fetchall():
+                existing.add(int(row[0]))
+    return existing
+
+
+def _mark_files_has_thumb(main_db: Any, file_ids: List[int]) -> int:
+    clean_ids = list(dict.fromkeys(int(fid) for fid in file_ids if fid is not None))
+    if not clean_ids:
+        return 0
+    updated = 0
+    with main_db.batch_write():
+        with main_db.transaction() as conn:
+            cur = conn.cursor()
+            for i in range(0, len(clean_ids), 900):
+                batch = clean_ids[i:i + 900]
+                ph = ",".join("?" for _ in batch)
+                if hasattr(main_db, "_execute_write"):
+                    main_db._execute_write(
+                        cur,
+                        f"UPDATE files SET has_thumb = 1 WHERE id IN ({ph}) AND COALESCE(has_thumb, 0) != 1",
+                        tuple(batch),
+                        score=1,
+                    )
+                    updated += int(cur.rowcount or 0)
+                else:
+                    cur.execute(
+                        f"UPDATE files SET has_thumb = 1 WHERE id IN ({ph}) AND COALESCE(has_thumb, 0) != 1",
+                        tuple(batch),
+                    )
+                    updated += int(cur.rowcount or 0)
+    return updated
+
+
+async def recover_orphaned_task_thumbnails(
+    queue_repo: Any,
+    main_db: Any,
+    thumb_manager: Any,
+    metadata_manager: Any,
+    client: Any,
+    shared_state: Any,
+    refresh_callback: Optional[Callable[[List[int]], Any]] = None,
+) -> Dict[str, int]:
+    """Flush pending v2.3.0 ``task_thumbnails`` blobs into local cache and cloud ``thumbs.db``.
+
+    Stale rows whose target ``file_id`` no longer exists in ``main_db.files`` are purged.
+    Rows belonging to a folder whose cloud upload fails are retained for retry on the next run.
+    """
+    rows = await asyncio.to_thread(_load_pending_task_thumbnails, queue_repo)
+    if not rows:
+        return {"recovered_files": 0, "updated_folders": 0, "purged_stale": 0, "failed_folders": 0}
+
+    candidate_fids = [int(r["file_id"]) for r in rows if r.get("file_id") is not None]
+    existing_fids = await asyncio.to_thread(_filter_existing_file_ids, main_db, candidate_fids)
+
+    stale_row_ids: List[int] = []
+    blobs_by_folder: Dict[int, Dict[int, bytes]] = defaultdict(dict)
+    row_ids_by_folder: Dict[int, List[int]] = defaultdict(list)
+
+    for row in rows:
+        row_id = row.get("id")
+        fid = row.get("file_id")
+        folder_id = row.get("target_folder_id")
+        blob = row.get("thumbnail_blob")
+        if fid is None or folder_id is None or not blob or int(fid) not in existing_fids:
+            if row_id is not None:
+                stale_row_ids.append(int(row_id))
+            continue
+        blobs_by_folder[int(folder_id)][int(fid)] = bytes(blob)
+        if row_id is not None:
+            row_ids_by_folder[int(folder_id)].append(int(row_id))
+
+    if stale_row_ids:
+        await asyncio.to_thread(_delete_task_thumbnails_by_ids, queue_repo, stale_row_ids)
+
+    recovered_files = 0
+    updated_folder_ids: List[int] = []
+    failed_folders = 0
+    group_id = getattr(shared_state, "group_id", None)
+
+    for folder_id, thumb_map in blobs_by_folder.items():
+        try:
+            await asyncio.to_thread(thumb_manager.save_thumbnails, thumb_map)
+            await asyncio.to_thread(_mark_files_has_thumb, main_db, list(thumb_map.keys()))
+            if metadata_manager is not None and _is_client_connected(client) and group_id is not None:
+                await metadata_manager.update_folder_thumbnails(
+                    client,
+                    group_id,
+                    folder_id,
+                    thumb_map,
+                    thumb_manager,
+                    updated_file_ids=list(thumb_map.keys()),
+                )
+                await asyncio.to_thread(_delete_task_thumbnails_by_ids, queue_repo, row_ids_by_folder[folder_id])
+            recovered_files += len(thumb_map)
+            updated_folder_ids.append(folder_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failed_folders += 1
+            logger.warning("Failed recovering orphaned thumbnails for folder %s: %s", folder_id, exc)
+
+    if updated_folder_ids and callable(refresh_callback):
+        try:
+            refresh_callback(updated_folder_ids)
+        except Exception as exc:
+            logger.debug("Folder refresh callback failed after thumbnail recovery: %s", exc)
+
+    if recovered_files or stale_row_ids:
+        logger.info(
+            "Recovered %d orphaned task thumbnail(s) across %d folder(s) (purged=%d, failed_folders=%d).",
+            recovered_files,
+            len(updated_folder_ids),
+            len(stale_row_ids),
+            failed_folders,
+        )
+
+    return {
+        "recovered_files": recovered_files,
+        "updated_folders": len(updated_folder_ids),
+        "purged_stale": len(stale_row_ids),
+        "failed_folders": failed_folders,
+    }
+
+
+def repair_cross_folder_dedup_thumb_links(main_db: Any) -> int:
+    """Idempotently backfill ``thumb_src_folder_id`` for files deduplicated across multiple folders.
+
+    Finds ``files`` rows with ``has_thumb = 1`` and ``thumb_src_folder_id IS NULL`` that are
+    mapped into more than one folder, and points ``thumb_src_folder_id`` to the earliest mapped
+    folder that has a cloud ``thumbs_db_msg_id`` (falling back to the earliest mapped folder).
+    """
+    updated = 0
+    with main_db.batch_write():
+        with main_db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT m.file_id, m.folder_id,
+                       CASE WHEN fd.thumbs_db_msg_id IS NOT NULL AND fd.thumbs_db_msg_id != 0 THEN 0 ELSE 1 END AS pkg_rank,
+                       m.id AS map_id
+                FROM file_folder_map m
+                JOIN files f ON m.file_id = f.id
+                JOIN folders fd ON m.folder_id = fd.id
+                WHERE COALESCE(f.has_thumb, 0) = 1
+                  AND f.thumb_src_folder_id IS NULL
+                  AND m.file_id IN (
+                      SELECT file_id FROM file_folder_map
+                      GROUP BY file_id
+                      HAVING COUNT(DISTINCT folder_id) > 1
+                  )
+                ORDER BY m.file_id ASC, pkg_rank ASC, m.id ASC
+                """
+            )
+            chosen_src: Dict[int, int] = {}
+            for row in cur.fetchall():
+                fid = int(row[0])
+                if fid not in chosen_src:
+                    chosen_src[fid] = int(row[1])
+
+            for fid, src_folder_id in chosen_src.items():
+                if hasattr(main_db, "_execute_write"):
+                    main_db._execute_write(
+                        cur,
+                        "UPDATE files SET thumb_src_folder_id = ? WHERE id = ? AND thumb_src_folder_id IS NULL",
+                        (src_folder_id, fid),
+                        score=1,
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE files SET thumb_src_folder_id = ? WHERE id = ? AND thumb_src_folder_id IS NULL",
+                        (src_folder_id, fid),
+                    )
+                updated += int(cur.rowcount or 0)
+
+    if updated:
+        logger.info("Repaired thumb_src_folder_id for %d cross-folder deduplicated file(s).", updated)
+    return updated
+
+
+def _query_active_media_files(main_db: Any, *, include_images: bool = False) -> List[Dict[str, Any]]:
+    """Query active (non-trashed) video (and optionally image) files joined with their folder(s)."""
+    allowed_exts = (
+        VIDEO_THUMBNAIL_EXTENSIONS | IMAGE_THUMBNAIL_EXTENSIONS
+        if include_images
+        else VIDEO_THUMBNAIL_EXTENSIONS
+    )
+    with main_db.locked_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT m.folder_id, m.file_id, m.name, f.size, f.hash,
+                   COALESCE(f.has_thumb, 0) AS has_thumb,
+                   f.thumb_src_folder_id, f.forward_key
+            FROM file_folder_map m
+            JOIN files f ON m.file_id = f.id
+            JOIN folders fd ON m.folder_id = fd.id
+            WHERE f.size > 0
+              AND fd.name != 'Recycle Bin'
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.id AND tm.item_type = 'file'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
+              )
+            ORDER BY m.file_id ASC, m.folder_id ASC
+            """
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+    media: List[Dict[str, Any]] = []
+    for row in rows:
+        ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
+        if ext in allowed_exts:
+            row["ext"] = ext
+            row["media_kind"] = "image" if ext in IMAGE_THUMBNAIL_EXTENSIONS else "video"
+            media.append(row)
+    return media
+
+
+async def _hydrate_missing_cloud_thumb_packages(
+    main_db: Any,
+    thumb_manager: Any,
+    shared_state: Any,
+    client: Any,
+    folder_ids: Set[int],
+) -> None:
+    """Pull cloud ``thumbs.db`` packages for folders with ``has_thumb = 1`` videos missing locally."""
+    if not folder_ids or not _is_client_connected(client):
+        return
+    from core_app.core import utils
+    from core_app.infrastructure.telegram import telegram_comms
+
+    def _load_folder_pkgs():
+        ids = list(folder_ids)
+        pkgs = []
+        with main_db.locked_connection() as conn:
+            cur = conn.cursor()
+            for i in range(0, len(ids), 900):
+                batch = ids[i:i + 900]
+                ph = ",".join("?" for _ in batch)
+                cur.execute(
+                    f"SELECT id, thumbs_db_msg_id, thumbs_db_hash FROM folders WHERE id IN ({ph})",
+                    batch,
+                )
+                pkgs.extend([dict(row) for row in cur.fetchall()])
+        return pkgs
+
+    pkgs = await asyncio.to_thread(_load_folder_pkgs)
+    for pkg in pkgs:
+        msg_id = pkg.get("thumbs_db_msg_id")
+        if not msg_id:
+            continue
+        try:
+            g_idx, raw_id = utils.decode_global_msg_id(msg_id)
+            target_gid = shared_state.get_telegram_group_id(g_idx) if shared_state else None
+            if not target_gid:
+                continue
+            db_bytes = await telegram_comms.download_data_as_bytes(
+                client, target_gid, [raw_id], pkg.get("thumbs_db_hash")
+            )
+            if db_bytes:
+                await asyncio.to_thread(thumb_manager.import_package_bytes, db_bytes)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Skipping cloud thumbs.db hydrate for folder %s: %s", pkg.get("id"), exc)
+
+
+async def _extract_media_thumbnail_from_bytes(data: bytes, ext: str, media_kind: str = "video") -> Optional[bytes]:
+    """Write media bytes to a temporary file with original extension and extract a thumbnail."""
+    if not data:
+        return None
+    tmp_path = None
+    try:
+        def _write_temp():
+            fd, path = tempfile.mkstemp(suffix=ext or (".jpg" if media_kind == "image" else ".mp4"), prefix="tdrive_thumb_bf_")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                return path
+            except Exception:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+
+        tmp_path = await asyncio.to_thread(_write_temp)
+        if media_kind == "image":
+            from core_app.application.preview.image.viewer import ImagePreviewer
+
+            _prev, thumb_bytes = await asyncio.to_thread(ImagePreviewer.generate_preview_and_thumbnail, tmp_path)
+            return thumb_bytes
+        from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
+
+        return await asyncio.to_thread(VideoThumbnailGenerator.generate, tmp_path)
+    finally:
+        if tmp_path:
+            try:
+                await asyncio.to_thread(os.unlink, tmp_path)
+            except OSError:
+                pass
+
+
+async def _wait_while_transfers_busy(transfer_service: Any, poll_seconds: float = 2.0, max_wait_rounds: int = 30) -> None:
+    """Yield background backfill while user transfers are active so foreground bandwidth is preserved."""
+    if transfer_service is None or not callable(getattr(transfer_service, "has_active_transfers", None)):
+        return
+    for _ in range(max_wait_rounds):
+        if not transfer_service.has_active_transfers():
+            return
+        await asyncio.sleep(poll_seconds)
+
+
+async def backfill_missing_video_thumbnails(
+    main_db: Any,
+    thumb_manager: Any,
+    metadata_manager: Any,
+    stream_buffer: Any,
+    shared_state: Any,
+    transfer_service: Any = None,
+    refresh_callback: Optional[Callable[[List[int]], Any]] = None,
+    *,
+    max_prefix_bytes: int = 8 * 1024 * 1024,
+    max_fallback_full_bytes: int = 24 * 1024 * 1024,
+    max_image_bytes: int = 16 * 1024 * 1024,
+    include_images: bool = False,
+    attempted_file_ids: Optional[Set[int]] = None,
+    busy_poll_seconds: float = 2.0,
+) -> Dict[str, int]:
+    """Actively backfill missing thumbnails for existing cloud videos (and optionally images).
+
+    - Checks local cache and hydrates existing cloud ``thumbs.db`` packages first so media
+      that already have cloud thumbnails are never re-downloaded.
+    - Downloads only the leading prefix chunk for videos (with bounded EOF-``moov`` retry for
+      small MP4/MOV/M4V) or full bytes up to ``max_image_bytes`` for images, extracts a thumbnail,
+      saves locally, sets ``files.has_thumb = 1``, and pushes updated folder ``thumbs.db`` packages.
+    """
+    client = getattr(shared_state, "client", None)
+    if not _is_client_connected(client) or stream_buffer is None or thumb_manager is None:
+        return {"scanned": 0, "skipped_existing": 0, "backfilled": 0, "failed": 0}
+
+    attempted = attempted_file_ids if attempted_file_ids is not None else set()
+    media_rows = await asyncio.to_thread(_query_active_media_files, main_db, include_images=include_images)
+    if not media_rows:
+        return {"scanned": 0, "skipped_existing": 0, "backfilled": 0, "failed": 0}
+
+    all_fids = list(dict.fromkeys(int(v["file_id"]) for v in media_rows))
+    existing_ids = await asyncio.to_thread(thumb_manager.get_existing_file_ids, all_fids)
+
+    # Hydrate cloud thumbs.db once for any folder claiming has_thumb=1 items absent from local cache.
+    hydrate_folders: Set[int] = set()
+    for v in media_rows:
+        if int(v["has_thumb"]) == 1 and int(v["file_id"]) not in existing_ids:
+            src_fid = v.get("thumb_src_folder_id") or v["folder_id"]
+            hydrate_folders.add(int(src_fid))
+    if hydrate_folders:
+        await _hydrate_missing_cloud_thumb_packages(main_db, thumb_manager, shared_state, client, hydrate_folders)
+        existing_ids = await asyncio.to_thread(thumb_manager.get_existing_file_ids, all_fids)
+
+    # Deduplicate missing candidates by content file_id while remembering every folder mapping.
+    candidates: Dict[int, Dict[str, Any]] = {}
+    folders_by_fid: Dict[int, Set[int]] = defaultdict(set)
+    for v in media_rows:
+        fid = int(v["file_id"])
+        folders_by_fid[fid].add(int(v["folder_id"]))
+        if fid in existing_ids or fid in attempted:
+            continue
+        if fid not in candidates:
+            candidates[fid] = v
+
+    skipped_existing = len(all_fids) - len(candidates)
+    if not candidates:
+        return {"scanned": len(all_fids), "skipped_existing": skipped_existing, "backfilled": 0, "failed": 0}
+
+    backfilled = 0
+    failed = 0
+    group_id = getattr(shared_state, "group_id", None)
+    api_id = getattr(shared_state, "api_id", None)
+    updated_any_db = False
+
+    for fid, info in candidates.items():
+        if not _is_client_connected(getattr(shared_state, "client", None)):
+            break
+        await _wait_while_transfers_busy(transfer_service, poll_seconds=busy_poll_seconds)
+
+        file_size = int(info.get("size") or 0)
+        file_hash = str(info.get("hash") or "")
+        ext = str(info.get("ext") or ".mp4")
+        media_kind = str(info.get("media_kind") or "video")
+        forward_key = info.get("forward_key")
+        if file_size <= 0 or (not file_hash and not forward_key):
+            attempted.add(fid)
+            failed += 1
+            continue
+        if media_kind == "image" and file_size > int(max_image_bytes):
+            attempted.add(fid)
+            continue
+
+        attempted.add(fid)
+        try:
+            read_len = file_size if media_kind == "image" else min(file_size, int(max_prefix_bytes))
+            category = "image_thumb_backfill" if media_kind == "image" else "video_thumb_backfill"
+            media_bytes = await stream_buffer.read(
+                fid,
+                0,
+                read_len,
+                file_size,
+                file_hash,
+                category=category,
+                readahead=False,
+                forward_key=forward_key,
+            )
+            thumb_bytes = await _extract_media_thumbnail_from_bytes(media_bytes, ext, media_kind=media_kind)
+
+            # Retry once with full file bytes for small non-faststart MP4/MOV/M4V (EOF moov atom).
+            if (
+                not thumb_bytes
+                and media_kind == "video"
+                and ext in _NON_FASTSTART_EXTENSIONS
+                and read_len < file_size <= int(max_fallback_full_bytes)
+            ):
+                full_bytes = await stream_buffer.read(
+                    fid,
+                    0,
+                    file_size,
+                    file_size,
+                    file_hash,
+                    category="video_thumb_backfill",
+                    readahead=False,
+                    forward_key=forward_key,
+                )
+                thumb_bytes = await _extract_media_thumbnail_from_bytes(full_bytes, ext, media_kind="video")
+
+            if not thumb_bytes:
+                failed += 1
+                logger.warning("Media thumbnail backfill could not decode file_id=%s (%s).", fid, info.get("name"))
+                continue
+
+            await asyncio.to_thread(thumb_manager.save_thumbnails, {fid: thumb_bytes})
+            db_changed = await asyncio.to_thread(_mark_files_has_thumb, main_db, [fid])
+            if db_changed:
+                updated_any_db = True
+
+            target_folders = sorted(folders_by_fid[fid])
+            if metadata_manager is not None and _is_client_connected(client) and group_id is not None:
+                for folder_id in target_folders:
+                    await metadata_manager.update_folder_thumbnails(
+                        client,
+                        group_id,
+                        folder_id,
+                        {fid: thumb_bytes},
+                        thumb_manager,
+                        updated_file_ids=[fid],
+                    )
+            if callable(refresh_callback) and target_folders:
+                try:
+                    refresh_callback(target_folders)
+                except Exception as exc:
+                    logger.debug("Folder refresh callback failed after media thumbnail backfill: %s", exc)
+            backfilled += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failed += 1
+            logger.warning("Media thumbnail backfill failed for file_id=%s (%s): %s", fid, info.get("name"), exc)
+
+    if updated_any_db and metadata_manager is not None and _is_client_connected(client) and group_id is not None:
+        sync_fn = getattr(metadata_manager, "sync_db_to_cloud", None)
+        if callable(sync_fn) and api_id is not None:
+            try:
+                await sync_fn(client, group_id, api_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Deferred cloud DB sync after media thumbnail backfill skipped: %s", exc)
+
+    logger.info(
+        "Active media thumbnail backfill finished (include_images=%s): scanned=%d, skipped=%d, backfilled=%d, failed=%d",
+        include_images,
+        len(all_fids),
+        skipped_existing,
+        backfilled,
+        failed,
+    )
+    return {
+        "scanned": len(all_fids),
+        "skipped_existing": skipped_existing,
+        "backfilled": backfilled,
+        "failed": failed,
+    }
+
+
+async def backfill_missing_media_thumbnails(
+    main_db: Any,
+    thumb_manager: Any,
+    metadata_manager: Any,
+    stream_buffer: Any,
+    shared_state: Any,
+    transfer_service: Any = None,
+    refresh_callback: Optional[Callable[[List[int]], Any]] = None,
+    *,
+    max_prefix_bytes: int = 8 * 1024 * 1024,
+    max_fallback_full_bytes: int = 24 * 1024 * 1024,
+    max_image_bytes: int = 16 * 1024 * 1024,
+    attempted_file_ids: Optional[Set[int]] = None,
+    busy_poll_seconds: float = 2.0,
+) -> Dict[str, int]:
+    """Actively backfill missing thumbnails for both existing cloud videos and images."""
+    return await backfill_missing_video_thumbnails(
+        main_db,
+        thumb_manager,
+        metadata_manager,
+        stream_buffer,
+        shared_state,
+        transfer_service=transfer_service,
+        refresh_callback=refresh_callback,
+        max_prefix_bytes=max_prefix_bytes,
+        max_fallback_full_bytes=max_fallback_full_bytes,
+        max_image_bytes=max_image_bytes,
+        include_images=True,
+        attempted_file_ids=attempted_file_ids,
+        busy_poll_seconds=busy_poll_seconds,
+    )
+
+
+async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
+    """Run idempotent v2.3.0 post-login compatibility repairs (dedup links, orphaned thumbs, active backfill)."""
+    if service is None or getattr(service, "_closed", False) or getattr(service, "_is_closing", False):
+        return {"skipped": True}
+
+    shared_state = getattr(service, "_shared_state", None)
+    main_db = getattr(service, "db_handler", None)
+    thumb_manager = getattr(service, "thumb_manager", None)
+    metadata_manager = getattr(service, "metadata_manager", None)
+    stream_buffer = getattr(service, "buffer", None)
+    transfer_service = getattr(service, "_transfer_service", None)
+    client = getattr(shared_state, "client", None) if shared_state is not None else None
+    queue_repo = getattr(getattr(transfer_service, "controller", None), "queue_repo", None)
+
+    if (
+        shared_state is None
+        or main_db is None
+        or thumb_manager is None
+        or metadata_manager is None
+        or stream_buffer is None
+        or not _is_client_connected(client)
+    ):
+        return {"skipped": True}
+
+    refresh_cb = getattr(transfer_service, "_trigger_folder_refresh", None)
+    attempted = getattr(service, "_v230_thumb_backfill_attempted", None)
+    if not isinstance(attempted, set):
+        attempted = set()
+        try:
+            service._v230_thumb_backfill_attempted = attempted
+        except Exception:
+            pass
+
+    repaired_dedup_links = await asyncio.to_thread(repair_cross_folder_dedup_thumb_links, main_db)
+
+    recovery_stats: Dict[str, int] = {}
+    if queue_repo is not None:
+        recovery_stats = await recover_orphaned_task_thumbnails(
+            queue_repo,
+            main_db,
+            thumb_manager,
+            metadata_manager,
+            client,
+            shared_state,
+            refresh_callback=refresh_cb,
+        )
+
+    backfill_stats = await backfill_missing_media_thumbnails(
+        main_db,
+        thumb_manager,
+        metadata_manager,
+        stream_buffer,
+        shared_state,
+        transfer_service=transfer_service,
+        refresh_callback=refresh_cb,
+        attempted_file_ids=attempted,
+    )
+
+    return {
+        "repaired_dedup_links": repaired_dedup_links,
+        "recovered": recovery_stats,
+        "backfilled": backfill_stats,
+    }

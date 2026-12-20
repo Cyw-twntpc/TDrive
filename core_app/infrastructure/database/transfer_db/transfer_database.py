@@ -93,6 +93,9 @@ class TransferDatabaseConnection:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_artifacts_task ON created_artifacts(task_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_thumbs_task ON task_thumbnails(task_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ingest_hist_url ON ingest_history(normalized_url)')
+            from core_app.migrations import migrate_transfer_db
+
+            migrate_transfer_db(cursor)
             conn.commit()
         except Exception as e:
             logger.error(f'Failed to initialize transfer DB: {e}')

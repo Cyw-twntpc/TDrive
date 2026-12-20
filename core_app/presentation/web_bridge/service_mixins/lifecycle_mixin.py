@@ -103,6 +103,23 @@ class LifecycleServiceMixin:
 
             self._schedule_background_task(_ensure_ingest_tools_bg())
 
+        # Schedule idempotent v2.3.0 compatibility repairs (orphaned thumbnails + active video backfill).
+        existing_compat = getattr(self, "_v230_compat_repair_task", None)
+        if not (isinstance(existing_compat, asyncio.Future) and not existing_compat.done()):
+            async def _run_compat_repairs_bg():
+                try:
+                    from core_app.migrations import run_v230_post_login_compat_repairs
+
+                    await run_v230_post_login_compat_repairs(self)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Post-login v2.3.0 compat repairs skipped: %s", exc)
+
+            compat_task = self._schedule_background_task(_run_compat_repairs_bg())
+            if isinstance(compat_task, asyncio.Future):
+                self._v230_compat_repair_task = compat_task
+
     async def _disconnect_worker_bots(self):
         """Disconnect and clear all worker bot clients in the shared pool."""
         pool = getattr(self._shared_state, "clients_pool", None) if self._shared_state else None
@@ -213,6 +230,12 @@ class LifecycleServiceMixin:
                     if task is not current_task and not task.done():
                         _collect_pending_task(task)
                         task.cancel()
+
+        compat_task = getattr(self, "_v230_compat_repair_task", None)
+        if isinstance(compat_task, asyncio.Future) and compat_task is not current_task and not compat_task.done():
+            _collect_pending_task(compat_task)
+            compat_task.cancel()
+        self._v230_compat_repair_task = None
 
         self._memory_cache_cleanup_task = None
 

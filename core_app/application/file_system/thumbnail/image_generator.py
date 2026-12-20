@@ -1,6 +1,6 @@
 import logging
 from typing import Optional
-from PySide6.QtGui import QImage, QImageReader
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,16 @@ class ImageThumbnailGenerator:
             else:
                 thumb_img = image
 
-            if thumb_img.format() not in (QImage.Format_RGB32, QImage.Format_RGB888):
+            if thumb_img.hasAlphaChannel():
+                canvas = QImage(thumb_img.size(), QImage.Format_RGB32)
+                canvas.fill(QColor(255, 255, 255))
+                painter = QPainter(canvas)
+                try:
+                    painter.drawImage(0, 0, thumb_img)
+                finally:
+                    painter.end()
+                thumb_img = canvas
+            elif thumb_img.format() not in (QImage.Format_RGB32, QImage.Format_RGB888):
                 thumb_img = thumb_img.convertToFormat(QImage.Format_RGB888)
 
             return ImageThumbnailGenerator._qimage_to_bytes(thumb_img, "JPG", quality=80)

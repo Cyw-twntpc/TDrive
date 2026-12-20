@@ -28,9 +28,24 @@ from core_app.migrations.schema_migrations import (
     FORWARD_DB_MIGRATIONS,
     MAIN_DB_MIGRATIONS,
     SHARE_DB_MIGRATIONS,
+    TRANSFER_DB_MIGRATIONS,
     migrate_forward_db,
     migrate_main_db,
     migrate_share_db,
+    migrate_transfer_db,
+)
+from core_app.migrations.thumbnail_compat import (
+    IMAGE_THUMBNAIL_EXTENSIONS,
+    VIDEO_THUMBNAIL_EXTENSIONS,
+    backfill_missing_media_thumbnails,
+    backfill_missing_video_thumbnails,
+    recover_orphaned_task_thumbnails,
+    repair_cross_folder_dedup_thumb_links,
+    run_v230_post_login_compat_repairs,
+)
+from core_app.migrations.transfer_compat import (
+    migrate_transfer_db_compat,
+    repair_v230_stalled_transfer_queue,
 )
 
 # Register v2.0.0 legacy key providers at import time so existing decrypt hooks
@@ -43,7 +58,12 @@ __all__ = [
     "MIN_SUPPORTED_DATA_VERSION",
     "MAIN_DB_MIGRATIONS",
     "SHARE_DB_MIGRATIONS",
+    "TRANSFER_DB_MIGRATIONS",
+    "IMAGE_THUMBNAIL_EXTENSIONS",
+    "VIDEO_THUMBNAIL_EXTENSIONS",
     "SchemaMigration",
+    "backfill_missing_media_thumbnails",
+    "backfill_missing_video_thumbnails",
     "clear_legacy_key_caches",
     "clear_legacy_key_providers",
     "clear_runtime_schema_migrations",
@@ -59,9 +79,15 @@ __all__ = [
     "migrate_main_db",
     "migrate_secure_file_if_legacy",
     "migrate_share_db",
+    "migrate_transfer_db",
+    "migrate_transfer_db_compat",
+    "recover_orphaned_task_thumbnails",
     "register_legacy_key_provider",
     "register_schema_migration",
     "register_v200_legacy_key_providers",
+    "repair_cross_folder_dedup_thumb_links",
+    "repair_v230_stalled_transfer_queue",
     "run_schema_migrations",
+    "run_v230_post_login_compat_repairs",
     "try_decrypt_legacy_secure_payload",
 ]

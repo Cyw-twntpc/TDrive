@@ -1,9 +1,10 @@
-"""Declarative SQLite schema migrations for main_db, share_db, and forward_db (v2 baseline)."""
+"""Declarative SQLite schema migrations for main_db, share_db, forward_db, and transfer_db (v2 baseline)."""
 
 import sqlite3
 from typing import List, Tuple
 
 from core_app.migrations.registry import SchemaMigration, run_schema_migrations
+from core_app.migrations.transfer_compat import migrate_transfer_db_compat
 
 
 def _migrate_main_add_files_forward_key(cursor: sqlite3.Cursor) -> None:
@@ -28,6 +29,13 @@ MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
 )
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()
 FORWARD_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()
+TRANSFER_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
+    SchemaMigration(
+        version=3,
+        name="transfer_repair_v230_stalled_queue",
+        apply=migrate_transfer_db_compat,
+    ),
+)
 
 
 def migrate_main_db(cursor: sqlite3.Cursor) -> List[str]:
@@ -43,3 +51,8 @@ def migrate_share_db(cursor: sqlite3.Cursor) -> List[str]:
 def migrate_forward_db(cursor: sqlite3.Cursor) -> List[str]:
     """Apply registered v2+ schema migrations to forward_db prior to index setup."""
     return run_schema_migrations(cursor, FORWARD_DB_MIGRATIONS, db_name="forward_db")
+
+
+def migrate_transfer_db(cursor: sqlite3.Cursor) -> List[str]:
+    """Apply registered v2+ compatibility migrations to transfer_db after schema setup."""
+    return run_schema_migrations(cursor, TRANSFER_DB_MIGRATIONS, db_name="transfer_db")

@@ -423,7 +423,29 @@ class ThumbnailManager:
             return {}
 
     def has_db(self, folder_id: int) -> bool:
-        return True
+        """Return True only when all expected folder thumbnails are already present locally."""
+        try:
+            with self._db_handler.locked_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT f.id
+                    FROM file_folder_map m
+                    JOIN files f ON m.file_id = f.id
+                    WHERE m.folder_id = ?
+                      AND f.has_thumb = 1
+                      AND (f.thumb_src_folder_id IS NULL OR f.thumb_src_folder_id = ?)
+                    """,
+                    (folder_id, folder_id),
+                )
+                expected_ids = {int(row[0]) for row in cur.fetchall()}
+            if not expected_ids:
+                return True
+            existing_ids = self.get_existing_file_ids(list(expected_ids))
+            return expected_ids.issubset(existing_ids)
+        except Exception as e:
+            logger.debug("ThumbnailManager.has_db check failed for folder %s: %s", folder_id, e)
+            return False
 
     def load_thumbs_db_from_bytes(self, folder_id: int, db_bytes: bytes):
         self.import_package_bytes(db_bytes)

@@ -29,8 +29,10 @@ This package centralizes TDrive data-structure migrations (schema migrations) an
 ## 3. Module Structure & Extension Rules (for future `v2 -> v3+`)
 
 - `registry.py`: Defines `MIN_SUPPORTED_DATA_VERSION`, `CURRENT_DATA_VERSION`, the `SchemaMigration` data structure, and `run_schema_migrations()` (runs only steps where `version > MIN_SUPPORTED_DATA_VERSION`).
-- `schema_migrations.py`: Holds `MAIN_DB_MIGRATIONS`, `SHARE_DB_MIGRATIONS`, and `FORWARD_DB_MIGRATIONS`. All SQL migration functions must be **idempotent** (for example, check `PRAGMA table_info` before running `ALTER TABLE`).
+- `schema_migrations.py`: Holds `MAIN_DB_MIGRATIONS`, `SHARE_DB_MIGRATIONS`, `FORWARD_DB_MIGRATIONS`, and `TRANSFER_DB_MIGRATIONS`. All SQL migration functions must be **idempotent** (for example, check `PRAGMA table_info` before running `ALTER TABLE`).
 - `crypto_migrations.py`: Manages legacy key-derivation providers by domain (`local`, `cloud_db`, `file_chunk`). When upgrading algorithms to a future `v3`, move the current `v2` key-derivation logic here and register it as a fallback provider. Do not add fallback branches directly to `crypto_handler.py`, `metadata_manager.py`, or `dispatcher.py`.
+- `transfer_compat.py`: Houses idempotent `transfer_db` queue-state compatibility repair hooks (no schema changes) invoked by `TransferDatabaseConnection` and `QueueRepository.reset_zombie_tasks()`.
+- `thumbnail_compat.py`: Houses orphaned `task_thumbnails` recovery and active post-login missing video-thumbnail backfill invoked by `LifecycleServiceMixin.start_background_services()`.
 
 > When adding a migration function or changing `MIN_SUPPORTED_DATA_VERSION`, update the compatibility history below in the same change.
 
@@ -43,6 +45,7 @@ This package centralizes TDrive data-structure migrations (schema migrations) an
 | **`v1`** | 2025 - 2026-12 | Non-bit-packed 32-bit message IDs; early SQLite snapshots without `folder_type` / `thumb_src_folder_id` columns and without `.bak.epoch` WAL | **Dropped / unsupported** | Removed after the project minimum compatibility baseline was raised to `v2` on 2026-12-08. |
 | **`v2`** | 2026-12-08 | 64-bit global message IDs (`group_index >= 1`); complete `folders`/`files`/`trash_metadata` indexes and `VACUUM` + WAL epoch mechanism; `v2.2+` strengthened KDFs (`600,000` iterations, domain-separated cloud salt `tdrive-cloud-db-v2:{api_id}`, `HMAC-SHA256` chunks) | **Current baseline & minimum supported version** | Application code uses hooks in `core_app/migrations/`, preserving an extension surface for future `v3+`. |
 | **`v2+ (forward_key)`** | 2026-12-20 | Idempotent `main_add_files_forward_key` migration adding immutable `files.forward_key TEXT DEFAULT NULL` + `idx_files_forward_key`, plus `forwarded_media.forward_key TEXT NOT NULL UNIQUE` and `migrate_forward_db` hook for `forward_db` (replaces unreleased `forward_ref_id` autoincrement cross-DB key) | **Active schema extension** | Backward-compatible with existing `v2` snapshots (`forward_key` defaults to `NULL`). |
+| **`v2.3.0 -> v2.4.0+ (queue & thumbnail compat)`** | 2026-12-21 | `transfer_compat.repair_v230_stalled_transfer_queue()` reconciles all-completed parent tasks and normalizes orphaned `queued`/`pending`/`transferring` tasks to `paused` (preserving `task_progress`); `thumbnail_compat` repairs cross-folder dedup `thumb_src_folder_id` links, flushes orphaned `task_thumbnails` rows, and actively backfills missing cloud video & image thumbnails (hydrating cloud `thumbs.db` first, prefix-first video download with bounded EOF-`moov` retry) | **Active compatibility repair** | Idempotent, no schema changes; keeps `transfer_db` compatible with `v2.3.0` snapshots and repairs missing video/image thumbnails automatically post-login. |
 
 ### 4.1 v2.0.0 -> v2.2+ Seamless Crypto Migration (2026-12-09)
 

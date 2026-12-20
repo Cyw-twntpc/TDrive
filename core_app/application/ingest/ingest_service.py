@@ -86,6 +86,8 @@ class IngestService(
             shared_state=self.shared_state,
             main_db=self.main_db,
             forward_db=self.forward_db,
+            thumb_manager=getattr(transfer_service, "thumb_manager", None) if transfer_service else None,
+            metadata_manager=self.metadata_manager,
         )
         self.tg_browser_service = TelegramBrowserService(
             shared_state=self.shared_state,

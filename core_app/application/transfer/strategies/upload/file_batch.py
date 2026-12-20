@@ -240,6 +240,7 @@ class UploadFileBatchMixin:
                 queue_repo = self.context.controller.queue_repo
                 main_status = await loop.run_in_executor(None, queue_repo.get_main_task_status, main_task_id)
                 if main_status in ('paused', 'cancelled', 'failed'):
+                    progress_callback(main_task_id, file_name, -1, -1, main_status, 0, is_folder=False)
                     return
                 if main_status is None and isinstance(queue_repo, QueueRepository):
                     return
@@ -264,9 +265,14 @@ class UploadFileBatchMixin:
                     if not await loop.run_in_executor(None, os.path.exists, file_path):
                         raise FileNotFoundError(f"File not found: {file_path}")
 
-                    await loop.run_in_executor(
-                        None, self.context.controller.queue_repo.update_sub_task_status, sub_task_id, "transferring"
-                    )
+                    mark_xfer = getattr(queue_repo, "mark_task_transferring", None)
+                    if callable(mark_xfer):
+                        await loop.run_in_executor(None, mark_xfer, main_task_id, sub_task_id, time.time())
+                    else:
+                        await loop.run_in_executor(
+                            None, queue_repo.update_sub_task_status, sub_task_id, "transferring"
+                        )
+                    progress_callback(main_task_id, file_name, -1, -1, 'transferring', 0, is_folder=False)
                     if main_task_id == sub_task_id:
                         self.context._trigger_folder_refresh([parent_id])
 
@@ -314,6 +320,7 @@ class UploadFileBatchMixin:
                             client, main_task_id, sub_task_id, parent_id, file_name,
                             existing_file_id, original_file_hash, total_size, split_files_info,
                             last_uploaded, is_new_task, progress_callback,
+                            file_path=file_path,
                         )
                         return None
 
@@ -368,6 +375,12 @@ class UploadFileBatchMixin:
                         )
                     else:
                         if thumb_bytes:
+                            thumb_mgr = getattr(self.context, "thumb_manager", None)
+                            if thumb_mgr is not None and callable(getattr(thumb_mgr, "save_thumbnails", None)):
+                                try:
+                                    await loop.run_in_executor(None, thumb_mgr.save_thumbnails, {fid: thumb_bytes})
+                                except Exception as thumb_exc:
+                                    logger.debug("Immediate local thumbnail save failed for %s: %s", fid, thumb_exc)
                             await loop.run_in_executor(
                                 None, self.context.controller.queue_repo.add_task_thumbnail,
                                 main_task_id, parent_id, fid, thumb_bytes,

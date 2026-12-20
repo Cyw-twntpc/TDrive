@@ -8,6 +8,7 @@ from typing import Callable, Dict, List, Optional
 
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
+from core_app.migrations import IMAGE_THUMBNAIL_EXTENSIONS, VIDEO_THUMBNAIL_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +56,12 @@ class UploadPreviewsMixin:
         if external_only:
             return None, None, None
         ext = os.path.splitext(file_path)[1].lower()
-        if ext in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.ico', '.tiff'}:
+        if ext in IMAGE_THUMBNAIL_EXTENSIONS:
             thumb_bytes, preview_bytes = await loop.run_in_executor(
                 None, lambda p: ImagePreviewer.generate_preview_and_thumbnail(p)[::-1], file_path
             )
             return thumb_bytes, preview_bytes, None
-        if ext in {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.webm', '.flv'}:
+        if ext in VIDEO_THUMBNAIL_EXTENSIONS:
             thumb_bytes = await loop.run_in_executor(None, VideoThumbnailGenerator.generate, file_path)
             return thumb_bytes, None, None
         if ext == '.pdf':

@@ -59,6 +59,27 @@ class QueueRepository:
             with conn:
                 conn.execute('DELETE FROM task_thumbnails WHERE task_id = ?', (task_id,))
 
+    def get_all_task_thumbnails(self) -> List[Dict[str, Any]]:
+        """Return all pending thumbnail blobs persisted in task_thumbnails ordered by row ID."""
+        with self.db.locked_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'SELECT id, task_id, target_folder_id, file_id, thumbnail_blob FROM task_thumbnails ORDER BY id'
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def delete_task_thumbnails_by_ids(self, row_ids: List[int]) -> None:
+        """Delete specific task_thumbnails rows by primary key in safe SQLite batches."""
+        clean_ids = [int(rid) for rid in row_ids if rid is not None]
+        if not clean_ids:
+            return
+        with self.db.locked_connection() as conn:
+            with conn:
+                for i in range(0, len(clean_ids), 900):
+                    batch = clean_ids[i:i + 900]
+                    placeholders = ','.join('?' for _ in batch)
+                    conn.execute(f'DELETE FROM task_thumbnails WHERE id IN ({placeholders})', batch)
+
     def get_traffic_by_date(self, date_str: str) -> int:
         with self.db.locked_connection() as conn:
             cursor = conn.cursor()
@@ -113,6 +134,27 @@ class QueueRepository:
         with self.db.locked_connection() as conn:
             with conn:
                 conn.execute('UPDATE sub_tasks SET status = ? WHERE sub_task_id = ?', (status, sub_task_id))
+
+    def mark_task_transferring(self, main_task_id: str, sub_task_id: str, updated_at: float) -> None:
+        """Atomically promote queued/pending main and sub tasks to transferring without overwriting terminal states."""
+        with self.db.locked_connection() as conn:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE main_tasks
+                    SET status = 'transferring', updated_at = ?
+                    WHERE task_id = ? AND status IN ('queued', 'pending')
+                    """,
+                    (updated_at, main_task_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE sub_tasks
+                    SET status = 'transferring'
+                    WHERE sub_task_id = ? AND status IN ('queued', 'pending')
+                    """,
+                    (sub_task_id,),
+                )
 
     def complete_sub_task(self, main_task_id: str, sub_task_id: str, updated_at: float):
         """Atomically mark a sub-task completed and update its parent main_task row in one transaction."""
@@ -327,10 +369,11 @@ class QueueRepository:
                 return None
 
     def reset_zombie_tasks(self):
+        from core_app.migrations import repair_v230_stalled_transfer_queue
+
         with self.db.locked_connection() as conn:
             with conn:
-                conn.execute("UPDATE main_tasks SET status = 'paused' WHERE status = 'transferring'")
-                conn.execute("UPDATE sub_tasks SET status = 'paused' WHERE status = 'transferring'")
+                return repair_v230_stalled_transfer_queue(conn.cursor())
 
     def get_active_uploads(self, parent_id: int) -> List[Dict[str, Any]]:
         with self.db.locked_connection() as conn:

@@ -1,6 +1,7 @@
 """Web URL parsing, local download, and cloud upload runners for IngestService."""
 
 import asyncio
+import inspect
 import logging
 import os
 import secrets
@@ -433,6 +434,11 @@ class WebIngestRunnerMixin:
         )
         if _upload_cb.error_code:
             raise mod._IngestPipelineError(_upload_cb.error_code)
+        finalize_fn = getattr(upload_strategy, "_finalize_thumbnails", None)
+        if callable(finalize_fn):
+            finalize_res = finalize_fn(client, task_id)
+            if inspect.isawaitable(finalize_res):
+                await finalize_res
         for idx, extra_path in enumerate(raw_outputs[1:], start=2):
             sub_id = f"{task_id}_ch_{idx}"
             sub_now = time.time()
@@ -482,6 +488,11 @@ class WebIngestRunnerMixin:
             )
             if extra_cb.error_code:
                 raise mod._IngestPipelineError(extra_cb.error_code)
+            finalize_fn = getattr(upload_strategy, "_finalize_thumbnails", None)
+            if callable(finalize_fn):
+                finalize_res = finalize_fn(client, sub_id)
+                if inspect.isawaitable(finalize_res):
+                    await finalize_res
             await asyncio.to_thread(self.queue_repo.complete_sub_task, sub_id, sub_id, time.time())
 
         file_hash = await asyncio.to_thread(lambda: (self.queue_repo.get_task(task_id) or {}).get("file_hash"))

@@ -1,6 +1,7 @@
 """MSE capture muxing and upload coordinator mixin for IngestService."""
 
 import asyncio
+import inspect
 import secrets
 import shutil
 import time
@@ -145,6 +146,11 @@ class MseMuxRunnerMixin:
                     )
                     if _upload_cb.error_code:
                         raise mod._IngestPipelineError(_upload_cb.error_code)
+                    finalize_fn = getattr(upload_strategy, "_finalize_thumbnails", None)
+                    if callable(finalize_fn):
+                        finalize_res = finalize_fn(client, task_id)
+                        if inspect.isawaitable(finalize_res):
+                            await finalize_res
 
                 await self._drain_stage_updates()
                 await asyncio.to_thread(self.queue_repo.complete_sub_task, task_id, task_id, time.time())

@@ -533,6 +533,42 @@ class ShareForwardImportMixin:
 
         if dedup_count > 0:
             self._emit_progress(progress_cb, "forwarding", dedup_count, total_unique, dedup_count)
+            # Backfill thumbnails for already-existing files lacking has_thumb when share package carries one.
+            dedup_thumb_candidates: Dict[int, bytes] = {}
+            for fhash, existing_fid in existing_map.items():
+                fdata = files_map.get(fhash) or {}
+                if fdata.get("thumb_b64"):
+                    try:
+                        dedup_thumb_candidates[int(existing_fid)] = base64.b64decode(fdata["thumb_b64"])
+                    except Exception as exc:
+                        logger.warning(f"Failed to decode dedup thumbnail bytes for {fhash}: {exc}")
+            if dedup_thumb_candidates:
+                def _apply_missing_dedup_thumbs() -> Dict[int, bytes]:
+                    applied: Dict[int, bytes] = {}
+                    cand_ids = list(dedup_thumb_candidates.keys())
+                    with self.main_db.batch_write():
+                        with self.main_db.transaction() as conn:
+                            cur = conn.cursor()
+                            for i in range(0, len(cand_ids), 900):
+                                batch = cand_ids[i:i + 900]
+                                ph = ",".join("?" for _ in batch)
+                                cur.execute(
+                                    f"SELECT id FROM files WHERE id IN ({ph}) AND COALESCE(has_thumb, 0) = 0",
+                                    batch,
+                                )
+                                for row in cur.fetchall():
+                                    fid = int(row[0])
+                                    applied[fid] = dedup_thumb_candidates[fid]
+                                    file_repo._execute_write(
+                                        cur,
+                                        "UPDATE files SET has_thumb = 1 WHERE id = ?",
+                                        (fid,),
+                                        score=1,
+                                    )
+                    return applied
+
+                applied_thumbs = await asyncio.to_thread(_apply_missing_dedup_thumbs)
+                new_thumbs_by_file_id.update(applied_thumbs)
 
         if not missing_hashes:
             return hash_to_file_id, new_thumbs_by_file_id, dedup_count, relay_peer, joined_by_us

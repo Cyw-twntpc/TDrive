@@ -120,9 +120,34 @@ class FileRepository(BaseRepository):
                     )
                     target_file_id = cursor.lastrowid
                 else:
-                    cursor.execute("SELECT size FROM files WHERE id = ?", (target_file_id,))
+                    cursor.execute(
+                        "SELECT size, COALESCE(has_thumb, 0) AS has_thumb, thumb_src_folder_id FROM files WHERE id = ?",
+                        (target_file_id,),
+                    )
                     row = cursor.fetchone()
                     target_size = row['size']
+                    # Preserve cross-device thumbnail lookup when linking an existing file into a new folder.
+                    if row['has_thumb'] == 1 and row['thumb_src_folder_id'] is None:
+                        cursor.execute(
+                            """
+                            SELECT m.folder_id
+                            FROM file_folder_map m
+                            JOIN folders fd ON m.folder_id = fd.id
+                            WHERE m.file_id = ? AND m.folder_id != ?
+                            ORDER BY CASE WHEN fd.thumbs_db_msg_id IS NOT NULL AND fd.thumbs_db_msg_id != 0 THEN 0 ELSE 1 END,
+                                     m.id ASC
+                            LIMIT 1
+                            """,
+                            (target_file_id, folder_id),
+                        )
+                        src_row = cursor.fetchone()
+                        if src_row is not None:
+                            self._execute_write(
+                                cursor,
+                                "UPDATE files SET thumb_src_folder_id = ? WHERE id = ?",
+                                (int(src_row['folder_id']), target_file_id),
+                                score=1,
+                            )
 
                 self._execute_write(cursor,
                     "INSERT INTO file_folder_map (folder_id, file_id, name, modif_date) VALUES (?, ?, ?, ?)",

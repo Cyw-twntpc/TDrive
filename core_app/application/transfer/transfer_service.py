@@ -48,7 +48,7 @@ class PrioritySemaphore(asyncio.Semaphore):
 
     def locked(self):
         return self._in_use >= self._limit or (
-            self._waiters is not None and any(not w.cancelled() for w in self._waiters)
+            self._waiters is not None and any(not w.done() for w in self._waiters)
         )
 
     def _wake_up_next(self):
@@ -192,6 +192,14 @@ class TransferService:
         active_ids = list(self._active_sub_tasks.keys())
         for task_id in active_ids:
             self.pause_transfer(task_id, sync_sub_tasks=True)
+
+        # Ensure any queued/transferring rows not tracked in _active_sub_tasks are paused on exit.
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "reset_zombie_tasks", None)):
+            try:
+                ctrl.reset_zombie_tasks()
+            except Exception as exc:
+                logger.debug(f"Failed normalizing queued tasks during shutdown: {exc}")
             
         if self.shared_state:
             try:
@@ -571,6 +579,7 @@ class TransferService:
         try:
             task_info = await self.controller.get_task_async(task_id)
             if not task_info:
+                progress_callback(task_id, '', 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
                 return
 
             await self.controller.mark_resumed_async(task_id)
@@ -584,39 +593,49 @@ class TransferService:
             progress_callback(task_id, task_info.get('name', ''), initial_progress, task_info.get('total_size', 0), 'transferring', 0)
 
             tasks_to_run = self._build_resume_coroutines(client, task_id, task_info, progress_callback)
-            results = await asyncio.gather(*tasks_to_run, return_exceptions=True)
+            is_upload_resume = task_info['type'] == 'upload'
+            sync_mgr = getattr(getattr(self, "db", None), "sync_manager", None) if is_upload_resume else None
+            if sync_mgr is not None and callable(getattr(sync_mgr, "set_busy", None)):
+                sync_mgr.set_busy(True)
+            try:
+                results = await asyncio.gather(*tasks_to_run, return_exceptions=True)
 
-            cancelled_errors = [res for res in results if isinstance(res, asyncio.CancelledError)]
-            if cancelled_errors:
-                status_fn = getattr(type(self.controller), "get_main_task_status_async", None)
-                if callable(status_fn):
-                    latest_status = await self.controller.get_main_task_status_async(task_id)
-                else:
-                    latest_info = await self.controller.get_task_async(task_id)
-                    latest_status = latest_info.get("status") if latest_info else None
-                if latest_status != "failed":
-                    logger.debug(f"Resume task {task_id} caught cancellation signal in child tasks.")
-                    raise cancelled_errors[0]
-                return
+                cancelled_errors = [res for res in results if isinstance(res, asyncio.CancelledError)]
+                if cancelled_errors:
+                    status_fn = getattr(type(self.controller), "get_main_task_status_async", None)
+                    if callable(status_fn):
+                        latest_status = await self.controller.get_main_task_status_async(task_id)
+                    else:
+                        latest_info = await self.controller.get_task_async(task_id)
+                        latest_status = latest_info.get("status") if latest_info else None
+                    if latest_status != "failed":
+                        logger.debug(f"Resume task {task_id} caught cancellation signal in child tasks.")
+                        raise cancelled_errors[0]
+                    return
 
-            failed_exceptions = [res for res in results if isinstance(res, Exception)]
-            if failed_exceptions:
-                logger.error(f"Resume task {task_id} encountered sub-task exceptions: {failed_exceptions}")
-                await self.controller.mark_failed_async(task_id, ErrorCode.TASK_FAILED)
-                progress_callback(task_id, task_info.get('name', ''), 0, task_info.get('total_size', 0), 'failed', 0, error_code=ErrorCode.TASK_FAILED)
-                return
+                failed_exceptions = [res for res in results if isinstance(res, Exception)]
+                if failed_exceptions:
+                    logger.error(f"Resume task {task_id} encountered sub-task exceptions: {failed_exceptions}")
+                    await self.controller.mark_failed_async(task_id, ErrorCode.TASK_FAILED)
+                    progress_callback(task_id, task_info.get('name', ''), 0, task_info.get('total_size', 0), 'failed', 0, error_code=ErrorCode.TASK_FAILED)
+                    return
 
-            latest_info = await self.controller.get_task_async(task_id)
-            if not latest_info or latest_info.get('status') in ('cancelled', 'failed', 'paused'):
-                logger.debug(f"Resume task {task_id} ended with status '{latest_info.get('status') if latest_info else 'missing'}', skipping completion.")
-                return
+                latest_info = await self.controller.get_task_async(task_id)
+                if not latest_info or latest_info.get('status') in ('cancelled', 'failed', 'paused'):
+                    logger.debug(f"Resume task {task_id} ended with status '{latest_info.get('status') if latest_info else 'missing'}', skipping completion.")
+                    return
 
-            if task_info['type'] == 'upload':
-                await self.uploader._finalize_thumbnails(client, task_id)
-                await self.metadata_manager.sync_db_to_cloud(client, self.shared_state.group_id, self.shared_state.api_id)
+                already_completed = (not task_info.get("is_folder")) and latest_info.get("status") == "completed"
+                if is_upload_resume:
+                    await self.uploader._finalize_thumbnails(client, task_id)
+                    await self.metadata_manager.sync_db_to_cloud(client, self.shared_state.group_id, self.shared_state.api_id)
 
-            await self.controller.mark_sub_task_completed_async(task_id, task_id)
-            progress_callback(task_id, task_info.get('name', ''), task_info.get('total_size', 0), task_info.get('total_size', 0), 'completed', 0)
+                if not already_completed:
+                    await self.controller.mark_sub_task_completed_async(task_id, task_id)
+                    progress_callback(task_id, task_info.get('name', ''), task_info.get('total_size', 0), task_info.get('total_size', 0), 'completed', 0)
+            finally:
+                if sync_mgr is not None and callable(getattr(sync_mgr, "set_busy", None)):
+                    sync_mgr.set_busy(False)
 
         except asyncio.CancelledError:
             logger.debug(f"Resume task {task_id} cancelled/paused.")

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import sqlite3
 import time
 from collections import defaultdict
@@ -9,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from core_app.core import errors
 from core_app.core.errors import ErrorCode
+from core_app.migrations import IMAGE_THUMBNAIL_EXTENSIONS, VIDEO_THUMBNAIL_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,75 @@ def _facade():
 
 class UploadDedupMixin:
     """Mixin handling hash deduplication, resume reconciliation, and orphan cleanup."""
+
+    async def _backfill_dedup_thumbnail_if_missing(
+        self,
+        main_task_id: str,
+        parent_id: int,
+        existing_file_id: int,
+        file_path: str,
+    ) -> None:
+        """Opportunistically generate and queue a thumbnail when dedup hits a legacy has_thumb=0 file."""
+        if not file_path or not hasattr(self, "_generate_upload_previews"):
+            return
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext not in IMAGE_THUMBNAIL_EXTENSIONS and ext not in VIDEO_THUMBNAIL_EXTENSIONS:
+            return
+        loop = asyncio.get_running_loop()
+
+        def _needs_thumb() -> bool:
+            db = getattr(self.context, "db", None)
+            if db is None or not hasattr(db, "locked_connection"):
+                return False
+            with db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(has_thumb, 0) FROM files WHERE id = ?",
+                    (existing_file_id,),
+                ).fetchone()
+                return bool(row is not None and int(row[0]) == 0)
+
+        try:
+            if not await loop.run_in_executor(None, _needs_thumb):
+                return
+            thumb_bytes, _preview_bytes, doc_task = await self._generate_upload_previews(file_path)
+            if doc_task is not None and not doc_task.done():
+                doc_task.cancel()
+                await asyncio.gather(doc_task, return_exceptions=True)
+            if not thumb_bytes:
+                return
+
+            thumb_mgr = getattr(self.context, "thumb_manager", None)
+            if thumb_mgr is not None and callable(getattr(thumb_mgr, "save_thumbnails", None)):
+                await loop.run_in_executor(None, thumb_mgr.save_thumbnails, {existing_file_id: thumb_bytes})
+
+            def _mark_has_thumb() -> None:
+                db = self.context.db
+                with db.batch_write():
+                    with db.transaction() as conn:
+                        cur = conn.cursor()
+                        if hasattr(db, "_execute_write"):
+                            db._execute_write(
+                                cur,
+                                "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
+                                (existing_file_id,),
+                                score=1,
+                            )
+                        else:
+                            cur.execute(
+                                "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
+                                (existing_file_id,),
+                            )
+
+            await loop.run_in_executor(None, _mark_has_thumb)
+            queue_repo = getattr(getattr(self.context, "controller", None), "queue_repo", None)
+            if queue_repo is not None and callable(getattr(queue_repo, "add_task_thumbnail", None)):
+                await loop.run_in_executor(
+                    None, queue_repo.add_task_thumbnail, main_task_id, parent_id, existing_file_id, thumb_bytes
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Opportunistic dedup thumbnail backfill skipped for %s: %s", existing_file_id, exc)
 
     async def _try_dedup_upload(
         self,
@@ -36,6 +107,7 @@ class UploadDedupMixin:
         last_uploaded: int,
         is_new_task: bool,
         progress_callback: Callable,
+        file_path: Optional[str] = None,
     ) -> None:
         """Handle sec-upload deduplication and idempotent resume reconciliation for existing file hashes."""
         mod = _facade()
@@ -48,6 +120,8 @@ class UploadDedupMixin:
                 return fid
 
             await loop.run_in_executor(None, _dedup_add)
+            if file_path:
+                await self._backfill_dedup_thumbnail_if_missing(main_task_id, parent_id, existing_file_id, file_path)
             await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
 
             remaining = total_size - last_uploaded

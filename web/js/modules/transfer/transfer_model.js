@@ -71,7 +71,7 @@ const TransferModel = {
                     : (info.file_details?.name || folderFallbackName || window.t('transfer.unknown_name')),
                 size: info.total_size || 0,
                 progress: estimatedProgress,
-                status: info.status === 'transferring' ? 'paused' : info.status,
+                status: ['transferring', 'queued', 'pending'].includes(info.status) ? 'paused' : info.status,
                 parentFolderId: info.parent_id || null, 
                 localPath: (type === 'upload') ? info.file_path : info.save_path,
                 destinationDir: (type === 'download' && info.save_path) ? TransferModel._parentDirOf(info.save_path) : '',
@@ -240,6 +240,12 @@ const TransferModel = {
                     TransferView._completedListDirty = true;
                 }
             }
+        } else if (
+            ['queued', 'pending'].includes(task.status)
+            && ((data.delta !== undefined && data.delta > 0) || (data.speed !== undefined && data.speed > 0))
+        ) {
+            task.status = 'transferring';
+            statusChanged = true;
         }
         
         if (data.speed !== undefined) task.speed = data.speed;
