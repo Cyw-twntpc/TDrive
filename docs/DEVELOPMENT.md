@@ -86,19 +86,28 @@ Defined in `core_app/core/app_info.py`:
 
 ## Automated Testing
 
-The test suite lives under `tests/` (currently **75 test files / 1092 tests**, refreshed 2026-12-19 via `pytest --collect-only -q`; see `tests/TESTING.md`).
+The test suite lives under `tests/` (currently **87 test files / 1181 tests**, refreshed 2026-12-21 via `pytest --collect-only -q`; see `tests/TESTING.md`).
 
 ```powershell
 # Run full test suite
 venv\Scripts\python.exe -m pytest tests/ -v --tb=short
 
 # Run by category
-venv\Scripts\python.exe -m pytest tests/unit/ -v          # Unit tests (46 files, 712 tests)
-venv\Scripts\python.exe -m pytest tests/integration/ -v   # Integration E2E flows (15 files, 131 tests)
-venv\Scripts\python.exe -m pytest tests/frontend/ -v      # QWebEnginePage JS tests (10 files, 179 tests)
+venv\Scripts\python.exe -m pytest tests/unit/ -v          # Unit tests (54 files, 787 tests)
+venv\Scripts\python.exe -m pytest tests/integration/ -v   # Integration E2E flows (17 files, 136 tests)
+venv\Scripts\python.exe -m pytest tests/frontend/ -v      # QWebEnginePage JS tests (12 files, 188 tests)
 venv\Scripts\python.exe -m pytest tests/property/ -v      # Hypothesis property tests (1 file, 27 tests)
 venv\Scripts\python.exe -m pytest tests/test_conftest_fixtures.py tests/test_empirical_challenger.py tests/test_share_feature.py -v  # Root fixture/feature suites (3 files, 43 tests)
+
+# Measure non-frontend Python coverage (do NOT combine --cov with tests/frontend/ on Windows due to IOCP crash)
+venv\Scripts\python.exe -m pytest tests/unit/ tests/integration/ tests/property/ tests/test_conftest_fixtures.py tests/test_empirical_challenger.py tests/test_share_feature.py --cov=core_app --cov-report=term-missing -q
+
+# Measure main.py coverage separately
+venv\Scripts\python.exe -m pytest tests/unit/test_single_instance_tray_autostart.py tests/unit/test_app_service_lifecycle.py --cov=main --cov-report=term-missing -q
 ```
+
+### Coverage Acceptance Thresholds
+No pytest config file (`pytest.ini` / `pyproject.toml`) is used; pass `--cov` flags directly on the CLI. Target thresholds: `core_app` overall >= 85% (every module >= 50%), `infrastructure/telegram` >= 75%, `presentation/web_bridge` >= 80%, `application/preview` >= 80%, `application/ingest` >= 80%, `application/file_system` >= 80%, `presentation/native_ui` >= 82%, `main.py` >= 70%, `scripts/build_installer.py` >= 50%, and explicit behavioral assertions for all 39 JS modules under `web/js/`. Frontend tests (`tests/frontend/`) run in a separate command without `--cov` because combining coverage tracing with `QWebEnginePage` loops triggers a Windows IOCP fatal exception.
 
 ### Key Test Isolation Guards (`tests/conftest.py`)
 * `isolated_user_data_paths` (session autouse): Redirects all runtime data/settings paths to temporary directories so `file/user_data/` is never touched.
