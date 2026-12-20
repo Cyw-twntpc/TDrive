@@ -440,6 +440,7 @@ const SettingsHandler = {
         } else {
             root.classList.remove('theme-switching');
         }
+        window.syncNavRailState?.();
     },
 
     /**
@@ -546,6 +547,42 @@ const SettingsHandler = {
             }
             if (downloadSpeedInput) {
                 downloadSpeedInput.value = String(SettingsHandler._parseSpeedMbps(settings.downloadSpeedLimitMbps));
+            }
+            const ingestTempInput = document.getElementById('ingest-temp-dir-input');
+            const ingestProxyInput = document.getElementById('ingest-proxy-input');
+            const clipboardMediaToggle = document.getElementById('clipboard-watch-media-toggle');
+            const ytdlpAutoToggle = document.getElementById('ytdlp-autoupdate-toggle');
+            const subtitleModeSelect = document.getElementById('ingest-subtitle-mode-select');
+            if (ingestTempInput) ingestTempInput.value = String(settings.ingestTempDir || '');
+            if (ingestProxyInput) ingestProxyInput.value = String(settings.ingestProxy || '');
+            if (clipboardMediaToggle) {
+                clipboardMediaToggle.checked = SettingsHandler._boolVal(settings.clipboardWatchMediaUrls, false);
+            }
+            if (ytdlpAutoToggle) {
+                ytdlpAutoToggle.checked = SettingsHandler._boolVal(settings.ytdlpAutoUpdate, true);
+            }
+            if (subtitleModeSelect) {
+                subtitleModeSelect.value = ['none', 'embed', 'external_srt'].includes(settings.defaultIngestSubtitleMode)
+                    ? settings.defaultIngestSubtitleMode
+                    : 'none';
+            }
+            const ingestSwitchMap = [
+                ['ingest-include-autosubs-toggle', settings.ingestIncludeAutoSubs, true],
+                ['ingest-embed-metadata-toggle', settings.ingestEmbedMetadata, true],
+                ['ingest-embed-chapters-toggle', settings.ingestEmbedChapters, true],
+                ['ingest-embed-thumbnail-toggle', settings.ingestEmbedThumbnail, true],
+                ['ingest-crop-audio-thumb-toggle', settings.ingestCropAudioThumbnail, true],
+                ['ingest-remove-source-data-toggle', settings.ingestRemoveSourceData, false],
+                ['ingest-sponsorblock-toggle', settings.ingestSponsorBlock, false],
+            ];
+            for (const [elId, val, defVal] of ingestSwitchMap) {
+                const el = document.getElementById(elId);
+                if (el) el.checked = SettingsHandler._boolVal(val, defVal);
+            }
+            const ingestSpeedInput = document.getElementById('ingest-speed-limit-input');
+            if (ingestSpeedInput) {
+                const kbps = Number.parseInt(settings.ingestSpeedLimitKbps, 10);
+                ingestSpeedInput.value = String(Number.isFinite(kbps) && kbps > 0 ? kbps : 0);
             }
             SettingsHandler._syncDependentToggleStates();
 
@@ -886,6 +923,35 @@ const SettingsHandler = {
         });
         SettingsHandler._bindSpeedLimitInput('upload-speed-limit-input', 'uploadSpeedLimitMbps');
         SettingsHandler._bindSpeedLimitInput('download-speed-limit-input', 'downloadSpeedLimitMbps');
+        SettingsHandler._bindSwitchSetting('clipboard-watch-media-toggle', 'clipboardWatchMediaUrls');
+        SettingsHandler._bindSwitchSetting('ytdlp-autoupdate-toggle', 'ytdlpAutoUpdate');
+        document.getElementById('ingest-temp-dir-input')?.addEventListener('change', (e) => {
+            SettingsHandler.savePreference('ingestTempDir', String(e.target.value || '').trim());
+            SettingsHandler._notifyAutosaved();
+        });
+        document.getElementById('ingest-proxy-input')?.addEventListener('change', (e) => {
+            SettingsHandler.savePreference('ingestProxy', String(e.target.value || '').trim());
+            SettingsHandler._notifyAutosaved();
+        });
+        document.getElementById('ingest-subtitle-mode-select')?.addEventListener('change', (e) => {
+            const val = ['none', 'embed', 'external_srt'].includes(e.target.value) ? e.target.value : 'none';
+            SettingsHandler.savePreference('defaultIngestSubtitleMode', val);
+            SettingsHandler._notifyAutosaved();
+        });
+        SettingsHandler._bindSwitchSetting('ingest-include-autosubs-toggle', 'ingestIncludeAutoSubs');
+        SettingsHandler._bindSwitchSetting('ingest-embed-metadata-toggle', 'ingestEmbedMetadata');
+        SettingsHandler._bindSwitchSetting('ingest-embed-chapters-toggle', 'ingestEmbedChapters');
+        SettingsHandler._bindSwitchSetting('ingest-embed-thumbnail-toggle', 'ingestEmbedThumbnail');
+        SettingsHandler._bindSwitchSetting('ingest-crop-audio-thumb-toggle', 'ingestCropAudioThumbnail');
+        SettingsHandler._bindSwitchSetting('ingest-remove-source-data-toggle', 'ingestRemoveSourceData');
+        SettingsHandler._bindSwitchSetting('ingest-sponsorblock-toggle', 'ingestSponsorBlock');
+        document.getElementById('ingest-speed-limit-input')?.addEventListener('change', (e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            const clean = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+            e.target.value = String(clean);
+            SettingsHandler.savePreference('ingestSpeedLimitKbps', clean);
+            SettingsHandler._notifyAutosaved();
+        });
 
         document.getElementById('settings-clear-cache-btn')?.addEventListener('click', async () => {
             if (typeof ApiService === 'undefined' || typeof ApiService.clearPreviewCache !== 'function') return;
@@ -1054,3 +1120,5 @@ const SettingsHandler = {
         }
     }
 };
+
+window.SettingsHandler = SettingsHandler;

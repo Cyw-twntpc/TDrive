@@ -780,10 +780,14 @@ const FileListView = {
             ? UIManager.getFolderIconTileHtml(item, 'grid')
             : `<div class="icon-tile ${tileClass}"><i class="${iconClass} grid-thumb-icon"></i></div>`;
 
+        const fwdBadgeHtml = (!isFolder && Boolean(item.forward_key))
+            ? `<span class="tg-forward-badge" data-i18n="files.tg_forward_badge" title="${UIManager.escapeHtml(window.t('files.tg_forward_notice_desc'))}"><i class="fab fa-telegram-plane"></i> ${UIManager.escapeHtml(window.t('files.tg_forward_badge'))}</span>`
+            : '';
         itemEl.innerHTML = `
             <div class="grid-thumb-container">
                 ${tileHtml}
                 <img class="grid-thumb-img hidden" draggable="false" />
+                ${fwdBadgeHtml}
             </div>
             <div class="grid-name" data-tooltip="${UIManager.escapeHtml(displayName)}" data-tooltip-truncated="true">${UIManager.escapeHtml(displayName)}</div>
         `;
@@ -871,12 +875,15 @@ const FileListView = {
         const typeCellText = isSharedRootItem ? '' : UIManager.escapeHtml(UIManager.getFileTypeDescription(displayName, isFolder));
         const sizeCellText = isSharedRootItem ? '' : UIManager.escapeHtml(item.size || '');
 
+        const fwdBadgeHtml = (!isFolder && Boolean(item.forward_key))
+            ? `<span class="tg-forward-badge" data-i18n="files.tg_forward_badge" title="${UIManager.escapeHtml(window.t('files.tg_forward_notice_desc'))}"><i class="fab fa-telegram-plane"></i> ${UIManager.escapeHtml(window.t('files.tg_forward_badge'))}</span>`
+            : '';
         itemEl.innerHTML = `
             <div class="col file-item-col name">
                 <div class="name-col-main">
                     ${tileHtml}
                     <div class="name-and-path">
-                        <div class="name-wrapper">${nameHtml}</div>
+                        <div class="name-wrapper">${nameHtml}${fwdBadgeHtml}</div>
                         ${pathHtml} 
                     </div>
                 </div>

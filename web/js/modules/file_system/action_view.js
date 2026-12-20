@@ -230,6 +230,18 @@ const ActionView = {
                     <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_date'))}</td><td class="tabular">${UIManager.escapeHtml(dateStr)}</td></tr>
                     <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_path'))}</td><td>${UIManager.escapeHtml(pathStr)}</td></tr>
                 </table>
+                ${(item.type === 'file' && Boolean(item.forward_key)) ? `
+                    <div class="details-forward-notice" id="details-forward-notice">
+                        <div class="details-forward-notice-title">
+                            <i class="fab fa-telegram-plane"></i>
+                            <span>${UIManager.escapeHtml(window.t('files.tg_forward_notice_title'))}</span>
+                        </div>
+                        <div class="details-forward-notice-desc">${UIManager.escapeHtml(window.t('files.tg_forward_notice_desc'))}</div>
+                        <button type="button" id="details-jump-tg-btn" class="btn btn-secondary">
+                            <i class="fas fa-location-arrow"></i> ${UIManager.escapeHtml(window.t('files.btn_jump_original_tg'))}
+                        </button>
+                    </div>
+                ` : ''}
                 <div id="adv-details-container" class="details-adv-container">
                     <div id="adv-details-spinner" class="details-spinner">
                         <i class="fas fa-spinner fa-spin"></i> ${window.t('main.loading')}
@@ -257,6 +269,28 @@ const ActionView = {
             if (titleEl) {
                 titleEl.removeAttribute('data-i18n');
                 titleEl.textContent = window.t('dialog.details_title');
+            }
+
+            const jumpTgBtn = document.getElementById('details-jump-tg-btn');
+            if (jumpTgBtn) {
+                jumpTgBtn.addEventListener('click', async () => {
+                    if (typeof ApiService?.getOriginalTgSource !== 'function') return;
+                    jumpTgBtn.disabled = true;
+                    try {
+                        const res = await ApiService.getOriginalTgSource(item.id);
+                        if (res && res.success && res.source) {
+                            document.getElementById('alert-modal')?.classList.add('hidden');
+                            if (typeof window.switchPage === 'function') window.switchPage('telegram');
+                            if (typeof TelegramBrowser !== 'undefined' && typeof TelegramBrowser.jumpToMessage === 'function') {
+                                TelegramBrowser.jumpToMessage(res.source.src_chat_id, res.source.src_msg_id);
+                            }
+                        } else {
+                            ToastManager?.warning?.(window.t('files.tg_source_not_found'));
+                        }
+                    } finally {
+                        jumpTgBtn.disabled = false;
+                    }
+                });
             }
 
             const spinner = document.getElementById('adv-details-spinner');

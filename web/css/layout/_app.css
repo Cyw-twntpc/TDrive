@@ -15,18 +15,17 @@
     overflow: hidden;
     width: 100%;
     height: 100%;
-    animation: page-enter 0.2s var(--ease-out);
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    transition: opacity 0.16s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: opacity, transform;
 }
 
-@keyframes page-enter {
-    from {
-        opacity: 0;
-        transform: translateY(6px);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
+.page-view.is-entering {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+    transition: none !important;
 }
 
 .page-view.hidden {
@@ -44,4 +43,40 @@
     box-shadow: var(--shadow-canvas);
     position: relative;
     overflow: hidden;
+}
+
+body.native-browser-overlay #context-sidebar,
+body.native-browser-overlay .page-view,
+body.native-browser-overlay #audio-floating-bar,
+body.native-browser-overlay #audio-studio-window {
+    display: none !important;
+}
+
+body.native-browser-overlay .main-content {
+    border: none !important;
+    box-shadow: none !important;
+    background-color: transparent !important;
+}
+
+.browser-overlay-snapshot {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    overflow: hidden;
+    border-radius: var(--radius-lg);
+    background-color: var(--surface-canvas);
+}
+
+.browser-overlay-snapshot.hidden {
+    display: none !important;
+}
+
+.browser-overlay-snapshot img {
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+    display: block;
+    user-select: none;
+    -webkit-user-drag: none;
+    pointer-events: none;
 }

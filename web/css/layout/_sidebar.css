@@ -188,6 +188,16 @@
     pointer-events: none;
 }
 
+.sidebar.no-transition {
+    transition: none !important;
+}
+
+.sidebar.is-entering {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+    transition: none !important;
+}
+
 .sidebar-header {
     height: 58px;
     padding: 0 12px 0 16px;

@@ -105,6 +105,7 @@ const TransferView = {
                 } else {
                     railBadgeEl.classList.add('hidden');
                 }
+                window.syncNavRailState?.();
             }
             titleEl.textContent = titleText;
             speedEl.textContent = speedText;
@@ -128,7 +129,10 @@ const TransferView = {
         const statusIconEl = panel.querySelector('.transfer-status-svg-icon');
         if (statusIconEl) statusIconEl.className = 'fas fa-exchange-alt transfer-status-svg-icon';
         const railBadgeEl = document.getElementById('rail-transfer-badge');
-        if (railBadgeEl) railBadgeEl.classList.add('hidden');
+        if (railBadgeEl) {
+            railBadgeEl.classList.add('hidden');
+            window.syncNavRailState?.();
+        }
         const titleEl = document.getElementById('sidebar-transfer-title');
         if (titleEl) titleEl.innerHTML = '&nbsp;';
         const speedEl = document.getElementById('sidebar-transfer-speed');
@@ -285,12 +289,82 @@ const TransferView = {
         });
     },
 
+    _getIngestMeta(task) {
+        const strat = task.ingestStrategy || 'ytdlp_mux';
+        const badgeMap = {
+            ytdlp_mux: window.t('transfer.badge_ytdlp'),
+            memory_stream: window.t('transfer.badge_stream'),
+            sniffed_hls: window.t('transfer.badge_sniffed'),
+            tg_forward: window.t('transfer.badge_tg_forward'),
+            tg_encrypted: window.t('transfer.badge_tg_encrypted'),
+        };
+        const stagesMap = {
+            ytdlp_mux: ['resolving', 'fetching', 'muxing', 'uploading'],
+            sniffed_hls: ['resolving', 'fetching', 'muxing', 'uploading'],
+            memory_stream: ['resolving', 'fetching', 'uploading'],
+            tg_forward: ['forwarding'],
+            tg_encrypted: ['fetching', 'uploading'],
+        };
+        const stageTextMap = {
+            resolving: window.t('transfer.stage_resolving'),
+            fetching: window.t('transfer.stage_fetching'),
+            muxing: window.t('transfer.stage_muxing'),
+            uploading: window.t('transfer.stage_uploading'),
+            forwarding: window.t('transfer.stage_forwarding'),
+        };
+        return {
+            badgeLabel: badgeMap[strat] || strat,
+            stages: stagesMap[strat] || ['resolving', 'fetching', 'uploading'],
+            stageLabel: stageTextMap[task.stage] || task.stage || '',
+        };
+    },
+
     renderTaskCard(task, targetElement = null) {
         const el = targetElement || document.querySelector(`[data-id="${task.id}"]`);
         if (!el) return;
 
         const fill = el.querySelector('.progress-fill');
-        if (fill) fill.style.width = `${task.size > 0 ? (task.progress / task.size * 100) : 0}%`;
+        if (fill) {
+            const pct = task.size > 0
+                ? (task.progress / task.size * 100)
+                : Number(task.percentProgress || 0);
+            fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+        }
+
+        if (task.isWebIngest) {
+            const meta = TransferView._getIngestMeta(task);
+            const activeStage = task.stage || meta.stages[0];
+            const activeIdx = Math.max(0, meta.stages.indexOf(activeStage));
+            el.querySelectorAll('.ingest-seg').forEach((seg, idx) => {
+                const segStage = seg.dataset.stage;
+                const isDone = task.status === 'completed' || idx < activeIdx;
+                const isActive = task.status !== 'completed' && idx === activeIdx;
+                const isIndet = isActive && ['resolving', 'muxing'].includes(segStage);
+                seg.classList.toggle('is-done', isDone);
+                seg.classList.toggle('is-active', isActive);
+                seg.classList.toggle('is-indeterminate', isIndet);
+                const segFill = seg.querySelector('.ingest-seg-fill');
+                if (segFill) {
+                    if (isDone) segFill.style.width = '100%';
+                    else if (isIndet) segFill.style.width = '100%';
+                    else if (isActive) {
+                        const pct = Math.max(0, Math.min(100, Number(task.stageProgress || task.percentProgress || 0)));
+                        segFill.style.width = `${pct}%`;
+                    } else {
+                        segFill.style.width = '0%';
+                    }
+                }
+            });
+            const stageEl = el.querySelector('.ingest-stage-label');
+            if (stageEl) {
+                if (task.status === 'transferring' && Number(task.sleepSeconds || 0) > 0) {
+                    const sec = Math.max(1, Math.ceil(Number(task.sleepSeconds)));
+                    stageEl.textContent = window.t('transfer.stage_sleeping').replace('{seconds}', String(sec));
+                } else {
+                    stageEl.textContent = meta.stageLabel;
+                }
+            }
+        }
 
         const sizeEl = el.querySelector('.meta-size');
         if (sizeEl) sizeEl.textContent = `${TransferManager.UIManager.formatBytes(task.progress)} / ${TransferManager.UIManager.formatBytes(task.size)}`;
@@ -366,14 +440,34 @@ const TransferView = {
         const iconClass = isFolder
             ? 'fa-solid fa-folder'
             : TransferManager.UIManager.getFileTypeIcon(task.name);
+
+        let badgeHtml = '';
+        let progressHtml = '<div class="progress-track"><div class="progress-fill"></div></div>';
+        if (task.isWebIngest) {
+            const meta = TransferView._getIngestMeta(task);
+            const domainHint = task.sourceDomain ? ` · ${TransferManager.UIManager.escapeHtml(task.sourceDomain)}` : '';
+            badgeHtml = `<span class="ingest-strategy-badge">${TransferManager.UIManager.escapeHtml(meta.badgeLabel)}${domainHint}</span>`;
+            const segsHtml = meta.stages.map((st) => (
+                `<div class="ingest-seg" data-stage="${TransferManager.UIManager.escapeHtml(st)}"><div class="ingest-seg-fill"></div></div>`
+            )).join('');
+            progressHtml = `<div class="ingest-segmented-bar" data-strategy="${TransferManager.UIManager.escapeHtml(task.ingestStrategy || 'ytdlp_mux')}">${segsHtml}</div>`;
+        }
+
         el.innerHTML = `
             <div class="card-row-main">
                 <div class="file-icon-lg icon-tile ${tileClass}"><i class="${iconClass}"></i></div>
                 <div class="card-content">
-                    <div class="file-title">${TransferManager.UIManager.escapeHtml(task.name)}</div>
+                    <div class="file-title-row">
+                        <div class="file-title">${TransferManager.UIManager.escapeHtml(task.name)}</div>
+                        ${badgeHtml}
+                    </div>
                     <div class="file-path">${pathInfo}</div>
-                    <div class="progress-track"><div class="progress-fill"></div></div>
-                    <div class="meta-row"><span class="meta-size"></span><span class="meta-speed"></span></div>
+                    ${progressHtml}
+                    <div class="meta-row">
+                        <span class="meta-size"></span>
+                        ${task.isWebIngest ? '<span class="ingest-stage-label"></span>' : ''}
+                        <span class="meta-speed"></span>
+                    </div>
                 </div>
                 <div class="card-actions">
                     <button class="icon-btn btn-toggle"><i class="fas fa-pause"></i></button>
@@ -390,12 +484,17 @@ const TransferView = {
         el.className = 'task-card-failed';
         el.dataset.id = task.id;
         el.dataset.type = task.type;
+        const canViewLog = Boolean(task.isWebIngest || task.logAvailable || String(task.id || '').startsWith('ingest_'));
+        const logBtnHtml = canViewLog
+            ? `<button class="icon-btn btn-view-log" data-tooltip="${TransferManager.UIManager.escapeHtml(window.t('transfer.btn_view_log'))}"><i class="fas fa-file-alt"></i></button>`
+            : '';
         el.innerHTML = `
             <div class="failed-card-left">
                 <div class="icon-tile tile-pdf"><i class="fas fa-exclamation-circle"></i></div>
                 <div class="failed-info"><span class="failed-name">${TransferManager.UIManager.escapeHtml(task.name)}</span><span class="failed-msg">${TransferManager.UIManager.escapeHtml(task.message || window.t('transfer.reason_unknown'))}</span></div>
             </div>
             <div class="card-actions">
+                ${logBtnHtml}
                 <button class="icon-btn btn-retry" style="color:var(--accent);"><i class="fas fa-redo"></i></button>
                 <button class="icon-btn btn-cancel"><i class="fas fa-times"></i></button>
             </div>`;
@@ -490,6 +589,25 @@ const TransferView = {
         el.querySelector('.btn-cancel')?.addEventListener('click', () => TransferManager.cancelItem(task.id));
         el.querySelector('.btn-toggle')?.addEventListener('click', () => TransferView.toggleTaskState(task.id));
         el.querySelector('.btn-retry')?.addEventListener('click', () => TransferManager.resumeTask(task.id));
+        el.querySelector('.btn-view-log')?.addEventListener('click', () => TransferView._showTaskLogModal(task));
+    },
+
+    async _showTaskLogModal(task) {
+        let logText = task.lastLog || '';
+        if (!logText && TransferManager.ApiService && typeof TransferManager.ApiService.getIngestTaskLog === 'function') {
+            try {
+                const res = await TransferManager.ApiService.getIngestTaskLog(task.id);
+                if (res && res.success) {
+                    logText = res.log || res.error_message || '';
+                }
+            } catch (_e) {}
+        }
+        const safeTitle = TransferManager.UIManager.escapeHtml(window.t('transfer.log_modal_title').replace('{name}', task.name || task.id));
+        const safeBody = TransferManager.UIManager.escapeHtml(logText || window.t('transfer.log_empty'));
+        const html = `<pre style="max-height:260px;overflow:auto;text-align:left;white-space:pre-wrap;word-break:break-all;font-size:12px;margin:0;">${safeBody}</pre>`;
+        if (typeof UIModals !== 'undefined' && typeof UIModals.showAlert === 'function') {
+            UIModals.showAlert(safeTitle, html, 'btn-primary', null, { allowHtml: true });
+        }
     },
 
     _getCloudPath(folderId) {

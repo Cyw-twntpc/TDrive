@@ -83,6 +83,15 @@ const TransferModel = {
                 startTime: info.created_at * 1000 || Date.now(),
                 completedAt: (info.status === 'completed' && info.updated_at) ? info.updated_at * 1000 : null,
                 type: type,
+                isWebIngest: info.type === 'web_ingest',
+                ingestStrategy: info.file_details?.ingest_strategy || '',
+                sourceDomain: info.file_details?.source_domain || '',
+                stage: info.stage || '',
+                stageProgress: info.status === 'completed' ? 100 : 0,
+                percentProgress: info.status === 'completed' ? 100 : 0,
+                sleepSeconds: 0,
+                lastLog: info.file_details?.last_log || '',
+                logAvailable: Boolean(info.file_details?.last_log),
                 targetExists: true 
             };
 
@@ -132,8 +141,61 @@ const TransferModel = {
         if (data.parent_id) return; 
 
         let task = TransferModel.downloads.get(data.id) || TransferModel.uploads.get(data.id);
+        const isWebIngest = data.task_type === 'web_ingest' || data.type === 'web_ingest';
+
+        if (!task && isWebIngest && data.id) {
+            task = {
+                id: data.id,
+                name: data.name || data.file_name || window.t('transfer.unknown_name'),
+                size: data.total_bytes || data.total || 0,
+                progress: 0,
+                status: data.status || 'transferring',
+                parentFolderId: data.target_folder_id || null,
+                localPath: data.source_domain || 'Web Ingest',
+                isFolder: false,
+                message: '',
+                feedbackShown: false,
+                alertShown: false,
+                startTime: Date.now(),
+                completedAt: null,
+                type: 'upload',
+                isWebIngest: true,
+                ingestStrategy: data.ingest_strategy || 'ytdlp_mux',
+                sourceDomain: data.source_domain || '',
+                stage: data.stage || 'resolving',
+                stageProgress: Number(data.stage_progress || 0),
+                percentProgress: Number(data.progress || 0),
+                sleepSeconds: Number(data.sleep_seconds || 0),
+                lastLog: data.last_log || '',
+                logAvailable: Boolean(data.log_available || data.last_log),
+                targetExists: true,
+            };
+            TransferModel.uploads.set(data.id, task);
+            if (typeof TransferManager !== 'undefined' && typeof TransferManager.startUpdater === 'function') {
+                TransferManager.startUpdater();
+            }
+        }
 
         if (!task) return;
+
+        if (isWebIngest) {
+            task.isWebIngest = true;
+            if (data.ingest_strategy) task.ingestStrategy = data.ingest_strategy;
+            if (data.source_domain) task.sourceDomain = data.source_domain;
+            if (data.stage) task.stage = data.stage;
+            if (data.stage_progress !== undefined) task.stageProgress = Number(data.stage_progress || 0);
+            if (data.progress !== undefined) task.percentProgress = Number(data.progress || 0);
+            if (data.name || data.file_name) task.name = data.name || data.file_name;
+            if (data.sleep_seconds !== undefined) {
+                task.sleepSeconds = Number(data.sleep_seconds || 0);
+            } else if (data.stage_progress !== undefined || data.status === 'completed' || data.status === 'failed') {
+                task.sleepSeconds = 0;
+            }
+            if (data.last_log) {
+                task.lastLog = data.last_log;
+                task.logAvailable = true;
+            }
+        }
 
         if (data.status === 'completed' && !task.completedAt) task.completedAt = Date.now();
 

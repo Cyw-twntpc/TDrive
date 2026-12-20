@@ -607,4 +607,50 @@ const ApiService = {
     installUpdate: (installerPath = '') =>
         ApiService._callBridgeSignal('install_update_async', 'queryResultReady', String(installerPath || '')),
     openExternalUrl: (url) => ApiService._callBridge('open_external_url', String(url || '')),
+
+    // --- Native Workspace, Telegram Browser & Media Ingest ---
+    syncNavRailState: (stateObj) => ApiService._fireAndForget('sync_nav_rail_state', JSON.stringify(stateObj || {})),
+    openWebBrowserWorkspace: (url = '') => ApiService._fireAndForget('open_web_browser_workspace', String(url || '')),
+    notifyPageTransitionReady: (token) =>
+        ApiService._fireAndForget('notify_page_transition_ready', Number(token || 0)),
+    requestTelegramJump: (chatId, msgId) =>
+        ApiService._fireAndForget('request_telegram_jump', String(chatId || ''), Number(msgId || 0)),
+    listTgDialogs: (searchQuery = '') =>
+        ApiService._callBridgeSignal('list_tg_dialogs_async', 'queryResultReady', String(searchQuery || '')),
+    listTgForumTopics: (chatId) =>
+        ApiService._callBridgeSignal('list_tg_forum_topics_async', 'queryResultReady', String(chatId || '')),
+    listTgMessages: (chatId, options = {}) =>
+        ApiService._callBridgeSignal(
+            'list_tg_messages_async',
+            'queryResultReady',
+            String(chatId || ''),
+            JSON.stringify(options || {})
+        ),
+    resolveTgLink: (link) =>
+        ApiService._callBridgeSignal('resolve_tg_link_async', 'queryResultReady', String(link || '')),
+    getOriginalTgSource: (mapId) =>
+        ApiService._callBridgeSignal('get_original_tg_source_async', 'queryResultReady', Number(mapId)),
+    playTgPreviewVideo: (chatId, msgId, title = '') =>
+        ApiService._callBridgeSignal(
+            'play_tg_preview_video_async',
+            'queryResultReady',
+            String(chatId || ''),
+            Number(msgId || 0),
+            String(title || '')
+        ),
+    enqueueTelegramIngest: (payload) =>
+        ApiService._callBridgeSignal('enqueue_telegram_ingest_async', 'queryResultReady', JSON.stringify(payload || {})),
+    parseIngestUrl: (payload) =>
+        ApiService._callBridgeSignal('parse_ingest_url_async', 'queryResultReady', JSON.stringify(payload || {})),
+    enqueueWebIngest: (payload) =>
+        ApiService._callBridgeSignal('enqueue_web_ingest_async', 'queryResultReady', JSON.stringify(payload || {})),
+    cancelIngestTask: (taskId) =>
+        ApiService._callBridgeSignal('cancel_ingest_task_async', 'queryResultReady', String(taskId || '')),
+    getIngestToolsStatus: () => ApiService._callBridgeSignal('get_ingest_tools_status_async', 'queryResultReady'),
+    updateYtDlp: (force = true) =>
+        ApiService._callBridgeSignal('update_ytdlp_async', 'queryResultReady', Boolean(force)),
+    getIngestTaskLog: (taskId) =>
+        ApiService._callBridgeSignal('get_ingest_task_log_async', 'queryResultReady', String(taskId || '')),
+    recoverUnfinishedIngests: () =>
+        ApiService._callBridgeSignal('recover_unfinished_ingests_async', 'queryResultReady'),
 };

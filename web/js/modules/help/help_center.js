@@ -271,18 +271,94 @@ const HelpCenter = {
         const renderCompLine = (compId, label) => {
             const info = comps[compId] || {};
             const ok = Boolean(info.installed);
-            const statusText = ok
+            const status = info.status || (ok ? 'installed' : 'missing');
+            const isBusy = ['downloading', 'verifying', 'extracting'].includes(status);
+            const pct = Math.max(0, Math.min(100, Math.round(Number(info.progress || 0))));
+            let pillClass = ok ? 'is-ok' : 'is-warn';
+            let statusText = ok
                 ? HelpCenter._t('components.status_installed', 'Installed')
-                : (info.resumable ? HelpCenter._t('components.status_paused', 'Paused') : HelpCenter._t('components.status_missing', 'Not Installed'));
-            const dlAction = ok
+                : (info.resumable ? `${HelpCenter._t('components.status_paused', 'Paused')} ${pct}%` : HelpCenter._t('components.status_missing', 'Not Installed'));
+            if (status === 'downloading') {
+                pillClass = 'is-info';
+                statusText = `${HelpCenter._t('components.status_downloading', 'Downloading')} ${pct}%`;
+            } else if (status === 'verifying') {
+                pillClass = 'is-info';
+                statusText = HelpCenter._t('components.status_verifying', 'Verifying SHA-256...');
+            } else if (status === 'extracting') {
+                pillClass = 'is-info';
+                statusText = HelpCenter._t('components.status_extracting', 'Extracting...');
+            }
+            const dlAction = (ok || isBusy)
                 ? ''
                 : `<button type="button" class="btn btn-secondary settings-comp-btn" data-diag-comp="${esc(compId)}">${esc(info.resumable ? HelpCenter._t('components.btn_resume', 'Resume') : HelpCenter._t('components.btn_download', 'Download'))}</button>`;
             return `
                 <div class="diag-comp-item">
                     <span>${esc(label)}</span>
                     <div style="display:flex;align-items:center;gap:6px;">
-                        <span class="help-status-pill ${ok ? 'is-ok' : 'is-warn'}">${esc(statusText)}</span>
+                        <span class="help-status-pill ${pillClass}">${esc(statusText)}</span>
                         ${dlAction}
+                    </div>
+                </div>
+            `;
+        };
+        const renderYtDlpLine = (tools) => {
+            const yt = tools?.ytdlp || {};
+            const deno = tools?.deno || {};
+            const ytOk = Boolean(yt.installed);
+            const denoOk = Boolean(deno.installed);
+            const ytStatus = yt.status || (ytOk ? 'installed' : 'missing');
+            const denoStatus = deno.status || (denoOk ? 'installed' : 'missing');
+            const ytBusy = ['downloading', 'verifying', 'extracting'].includes(ytStatus);
+            const denoBusy = ['downloading', 'verifying', 'extracting'].includes(denoStatus);
+            const anyBusy = ytBusy || denoBusy;
+            const ytPct = Math.max(0, Math.min(100, Math.round(Number(yt.progress || 0))));
+            const denoPct = Math.max(0, Math.min(100, Math.round(Number(deno.progress || 0))));
+            const verSuffix = yt.version ? ` v${yt.version}` : '';
+
+            let ytClass = ytOk ? 'is-ok' : 'is-warn';
+            let ytText = ytOk
+                ? `${HelpCenter._t('components.status_installed', 'Installed')}${verSuffix}`
+                : HelpCenter._t('components.status_missing', 'Not Installed');
+            if (ytStatus === 'downloading') {
+                ytClass = 'is-info';
+                ytText = `${HelpCenter._t('components.status_downloading', 'Downloading')} ${ytPct}%`;
+            } else if (ytStatus === 'verifying') {
+                ytClass = 'is-info';
+                ytText = HelpCenter._t('components.status_verifying', 'Verifying SHA-256...');
+            } else if (ytStatus === 'extracting') {
+                ytClass = 'is-info';
+                ytText = HelpCenter._t('components.status_extracting', 'Extracting...');
+            }
+
+            let denoClass = denoOk ? 'is-ok' : 'is-warn';
+            let denoText = denoOk
+                ? HelpCenter._t('components.deno_ready', 'Deno Ready')
+                : HelpCenter._t('components.deno_missing', 'Deno Missing');
+            if (denoStatus === 'downloading') {
+                denoClass = 'is-info';
+                denoText = `Deno ${HelpCenter._t('components.status_downloading', 'Downloading')} ${denoPct}%`;
+            } else if (denoStatus === 'verifying') {
+                denoClass = 'is-info';
+                denoText = `Deno · ${HelpCenter._t('components.status_verifying', 'Verifying SHA-256...')}`;
+            } else if (denoStatus === 'extracting') {
+                denoClass = 'is-info';
+                denoText = `Deno · ${HelpCenter._t('components.status_extracting', 'Extracting...')}`;
+            }
+
+            const btnText = ytOk
+                ? HelpCenter._t('components.btn_update_ytdlp', 'Check / Update')
+                : HelpCenter._t('components.btn_download', 'Download');
+            const actionBtn = (!ytOk || !denoOk) && !anyBusy
+                ? `<button type="button" class="btn btn-secondary settings-comp-btn" data-diag-ytdlp="1">${esc(btnText)}</button>`
+                : '';
+
+            return `
+                <div class="diag-comp-item">
+                    <span>${esc(HelpCenter._t('components.ytdlp_name', 'yt-dlp Extraction Engine'))}</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+                        <span class="help-status-pill ${ytClass}">${esc(ytText)}</span>
+                        <span class="help-status-pill ${denoClass}">${esc(denoText)}</span>
+                        ${actionBtn}
                     </div>
                 </div>
             `;
@@ -319,6 +395,8 @@ const HelpCenter = {
                 <div class="diag-comp-list">
                     ${renderCompLine('vlc', HelpCenter._t('components.vlc_name', 'VLC Media Engine'))}
                     ${renderCompLine('LibreOffice', HelpCenter._t('components.libreoffice_name', 'LibreOffice Document Engine'))}
+                    ${renderCompLine('ffmpeg', HelpCenter._t('components.ffmpeg_name', 'FFmpeg Muxing Engine'))}
+                    ${renderYtDlpLine(data.ingest_tools || {})}
                 </div>
             </div>
         `;
@@ -331,6 +409,70 @@ const HelpCenter = {
                 }
             });
         });
+        grid.querySelectorAll('[data-diag-ytdlp]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                try {
+                    if (typeof ApiService?.updateYtDlp === 'function') {
+                        const upd = await ApiService.updateYtDlp(true);
+                        if (upd && !upd.success && typeof UIManager !== 'undefined') {
+                            UIManager.handleBackendError(upd);
+                        }
+                    }
+                    await HelpCenter.refreshDiagnostics();
+                    if (typeof SystemManager?.refreshSettingsComponents === 'function') {
+                        SystemManager.refreshSettingsComponents();
+                    }
+                } finally {
+                    btn.disabled = false;
+                }
+            });
+        });
+    },
+
+    applyLiveComponentProgress(payload) {
+        if (!payload || !payload.component || !HelpCenter._lastDiagnostics) return;
+        const name = payload.component;
+        const nextStatus = payload.status || 'downloading';
+        if (name === 'yt-dlp' || name === 'deno') {
+            const tools = HelpCenter._lastDiagnostics.ingest_tools || {};
+            const key = name === 'yt-dlp' ? 'ytdlp' : 'deno';
+            const prev = tools[key] || {};
+            HelpCenter._lastDiagnostics.ingest_tools = {
+                ...tools,
+                [key]: {
+                    ...prev,
+                    status: nextStatus,
+                    progress: Number(payload.progress ?? prev.progress ?? 0),
+                    downloaded_bytes: Number(payload.downloaded_bytes ?? prev.downloaded_bytes ?? 0),
+                    total_bytes: Number(payload.total_bytes ?? prev.total_bytes ?? 0),
+                    speed_bps: Number(payload.speed_bps ?? 0),
+                    installed: nextStatus === 'installed' ? true : Boolean(prev.installed),
+                    version: payload.version || prev.version || '',
+                    error_code: payload.error_code || '',
+                },
+            };
+        } else {
+            const comps = HelpCenter._lastDiagnostics.components || {};
+            const prev = comps[name] || { id: name };
+            HelpCenter._lastDiagnostics.components = {
+                ...comps,
+                [name]: {
+                    ...prev,
+                    status: nextStatus,
+                    progress: Number(payload.progress ?? prev.progress ?? 0),
+                    downloaded_bytes: Number(payload.downloaded_bytes ?? prev.downloaded_bytes ?? 0),
+                    total_bytes: Number(payload.total_bytes ?? prev.total_bytes ?? 0),
+                    speed_bps: Number(payload.speed_bps ?? 0),
+                    resumable: Boolean(payload.resumable),
+                    installed: nextStatus === 'installed' ? true : Boolean(prev.installed),
+                    error_code: payload.error_code || '',
+                },
+            };
+        }
+        if (HelpCenter.isOpen() && HelpCenter._activeTab === 'diagnostics') {
+            HelpCenter.renderDiagnostics(HelpCenter._lastDiagnostics);
+        }
     },
 
     async handleForceSync() {
@@ -394,6 +536,12 @@ const HelpCenter = {
         if (!data) return;
 
         const comps = data.components || {};
+        const tools = data.ingest_tools || {};
+        const yt = tools.ytdlp || {};
+        const deno = tools.deno || {};
+        const ytLabel = yt.installed
+            ? `${Boolean(yt.installed)}${yt.version ? ` (v${yt.version})` : ''}`
+            : 'false';
         const reportLines = [
             '=== TDrive Diagnostics Report ===',
             `App Version: v${data.app_version || 'unknown'}`,
@@ -407,6 +555,9 @@ const HelpCenter = {
             `Thumb Cache Bytes: ${data.thumb_cache_bytes}`,
             `VLC Engine Installed: ${Boolean(comps.vlc?.installed)}`,
             `LibreOffice Engine Installed: ${Boolean(comps.LibreOffice?.installed)}`,
+            `FFmpeg Engine Installed: ${Boolean(comps.ffmpeg?.installed)}`,
+            `yt-dlp Engine Installed: ${ytLabel}`,
+            `Deno Runtime Installed: ${Boolean(deno.installed)}`,
         ];
         const ok = await ApiService.copyToClipboard(reportLines.join('\n'));
         if (ok) {

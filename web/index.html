@@ -37,6 +37,14 @@
                         <i class="fas fa-trash-alt"></i>
                         <span class="nav-text" data-i18n="main.nav_trash"></span>
                     </li>
+                    <li class="nav-item" data-page="telegram" data-i18n-tooltip="main.nav_telegram" data-tooltip-pos="right">
+                        <i class="fab fa-telegram-plane"></i>
+                        <span class="nav-text" data-i18n="main.nav_telegram"></span>
+                    </li>
+                    <li class="nav-item" data-page="browser" data-i18n-tooltip="main.nav_browser" data-tooltip-pos="right">
+                        <i class="fas fa-globe"></i>
+                        <span class="nav-text" data-i18n="main.nav_browser"></span>
+                    </li>
                 </ul>
             </div>
 
@@ -148,6 +156,9 @@
         <!-- Inset Rounded Main Canvas -->
         <main class="main-content">
             <div id="global-progress-bar"><div class="runner"></div></div>
+            <div id="browser-overlay-snapshot" class="browser-overlay-snapshot hidden" aria-hidden="true">
+                <img id="browser-overlay-snapshot-img" alt="">
+            </div>
 
             <!-- Files Page -->
             <div id="page-files" class="page-view active">
@@ -418,6 +429,94 @@
                         <h3 data-i18n="share.empty_title"></h3>
                         <p data-i18n="share.empty_desc"></p>
                     </div>
+                </div>
+            </div>
+
+            <!-- Telegram Resource Browser Page -->
+            <div id="page-telegram" class="page-view hidden">
+                <header class="top-bar tg-top-bar">
+                    <div class="top-bar-left tg-title-wrap">
+                        <i class="fab fa-telegram-plane tg-title-icon"></i>
+                        <span class="trash-header-title" data-i18n="telegram.page_title"></span>
+                    </div>
+                    <div class="top-bar-right tg-header-actions">
+                        <div class="tg-jump-group">
+                            <input type="text" id="tg-jump-input" data-i18n-placeholder="telegram.jump_placeholder" spellcheck="false" autocomplete="off">
+                            <button id="tg-jump-btn" type="button" class="btn btn-secondary" data-i18n="telegram.jump_btn"></button>
+                        </div>
+                        <div class="tg-view-switcher" role="group">
+                            <button type="button" class="tg-view-btn active" data-tg-view="timeline" data-i18n="telegram.view_timeline"></button>
+                            <button type="button" class="tg-view-btn" data-tg-view="grid" data-i18n="telegram.view_grid"></button>
+                        </div>
+                    </div>
+                </header>
+                <div class="tg-workspace">
+                    <aside class="tg-sidebar" id="tg-sidebar">
+                        <div class="tg-sidebar-search">
+                            <i class="fas fa-search"></i>
+                            <input type="text" id="tg-dialog-search" data-i18n-placeholder="telegram.search_dialogs" spellcheck="false" autocomplete="off">
+                        </div>
+                        <div id="tg-dialog-list" class="tg-dialog-list"></div>
+                    </aside>
+                    <section class="tg-main-pane">
+                        <div class="tg-filter-bar">
+                            <div class="tg-filter-pills" id="tg-filter-pills">
+                                <button type="button" class="tg-filter-pill active" data-tg-filter="all" data-i18n="telegram.filter_all"></button>
+                                <button type="button" class="tg-filter-pill" data-tg-filter="video" data-i18n="telegram.filter_video"></button>
+                                <button type="button" class="tg-filter-pill" data-tg-filter="photo" data-i18n="telegram.filter_photo"></button>
+                                <button type="button" class="tg-filter-pill" data-tg-filter="audio" data-i18n="telegram.filter_audio"></button>
+                                <button type="button" class="tg-filter-pill" data-tg-filter="document" data-i18n="telegram.filter_document"></button>
+                            </div>
+                            <div class="tg-msg-search-wrap">
+                                <i class="fas fa-search"></i>
+                                <input type="text" id="tg-msg-search" data-i18n-placeholder="telegram.search_messages" spellcheck="false" autocomplete="off">
+                            </div>
+                        </div>
+                        <div id="tg-message-container" class="tg-message-container view-timeline">
+                            <div id="tg-empty-prompt" class="tg-empty-prompt" data-i18n="telegram.select_chat_prompt"></div>
+                            <div id="tg-message-list" class="tg-message-list"></div>
+                        </div>
+                        <div id="tg-selection-dock" class="tg-selection-dock hidden">
+                            <span id="tg-selected-count" class="tg-selected-count">0</span>
+                            <button id="tg-dock-send-btn" type="button" class="btn" data-i18n="telegram.btn_send_to_drive"></button>
+                            <button id="tg-dock-clear-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_clear_selection"></button>
+                        </div>
+                    </section>
+                    <aside class="tg-ingest-drawer collapsed" id="tg-ingest-drawer">
+                        <div class="tg-drawer-header">
+                            <h4 data-i18n="telegram.drawer_title"></h4>
+                            <button id="tg-drawer-close-btn" type="button" class="icon-ghost-btn"><i class="fas fa-times"></i></button>
+                        </div>
+                        <div class="tg-drawer-body">
+                            <div class="tg-drawer-field">
+                                <label for="tg-target-folder-select" data-i18n="telegram.target_folder"></label>
+                                <div class="tg-folder-row">
+                                    <select id="tg-target-folder-select"></select>
+                                    <button id="tg-new-folder-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_new_folder"></button>
+                                </div>
+                            </div>
+                            <div class="tg-drawer-field">
+                                <label class="tg-mode-option">
+                                    <input type="radio" name="tg-ingest-mode" value="forward" checked>
+                                    <div>
+                                        <div class="tg-mode-title" data-i18n="telegram.mode_forward"></div>
+                                        <div class="tg-mode-desc" data-i18n="telegram.mode_forward_desc"></div>
+                                    </div>
+                                </label>
+                                <label class="tg-mode-option">
+                                    <input type="radio" name="tg-ingest-mode" value="encrypted">
+                                    <div>
+                                        <div class="tg-mode-title" data-i18n="telegram.mode_encrypted"></div>
+                                        <div class="tg-mode-desc" data-i18n="telegram.mode_encrypted_desc"></div>
+                                    </div>
+                                </label>
+                            </div>
+                            <div id="tg-noforwards-notice" class="tg-noforwards-notice hidden" data-i18n="telegram.noforwards_locked"></div>
+                        </div>
+                        <div class="tg-drawer-footer">
+                            <button id="tg-confirm-ingest-btn" type="button" class="btn" data-i18n="telegram.btn_confirm_ingest"></button>
+                        </div>
+                    </aside>
                 </div>
             </div>
         </main>
@@ -1033,6 +1132,134 @@
                             </div>
                         </div>
                     </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_ingest_group"></div>
+                        <div class="settings-card">
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="ingest-temp-dir-input" data-i18n="dialog.settings_ingest_temp_dir"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_temp_dir_desc"></span>
+                                </div>
+                                <input type="text" id="ingest-temp-dir-input" class="modal-input" style="max-width: 240px;" spellcheck="false" autocomplete="off">
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="ingest-proxy-input" data-i18n="dialog.settings_ingest_proxy"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_proxy_desc"></span>
+                                </div>
+                                <input type="text" id="ingest-proxy-input" class="modal-input" style="max-width: 240px;" placeholder="http://127.0.0.1:7890" spellcheck="false" autocomplete="off">
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_clipboard_media"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_clipboard_media_desc"></span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="clipboard-watch-media-toggle">
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ytdlp_autoupdate"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ytdlp_autoupdate_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="ytdlp-autoupdate-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="ingest-subtitle-mode-select" data-i18n="dialog.settings_subtitle_mode"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_subtitle_mode_desc"></span>
+                                </div>
+                                <select id="ingest-subtitle-mode-select">
+                                    <option value="none" data-i18n="dialog.subtitle_none"></option>
+                                    <option value="embed" data-i18n="dialog.subtitle_embed"></option>
+                                    <option value="external_srt" data-i18n="dialog.subtitle_external_srt"></option>
+                                </select>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_include_autosubs"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_include_autosubs_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="ingest-include-autosubs-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_embed_metadata"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_embed_metadata_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="ingest-embed-metadata-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_embed_chapters"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_embed_chapters_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="ingest-embed-chapters-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_embed_thumbnail"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_embed_thumbnail_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="ingest-embed-thumbnail-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_crop_audio_thumb"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_crop_audio_thumb_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="ingest-crop-audio-thumb-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_remove_source_data"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_remove_source_data_desc"></span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ingest-remove-source-data-toggle">
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label data-i18n="dialog.settings_ingest_sponsorblock"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_sponsorblock_desc"></span>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ingest-sponsorblock-toggle">
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                            <div class="setting-item">
+                                <div class="setting-meta">
+                                    <label for="ingest-speed-limit-input" data-i18n="dialog.settings_ingest_speed_limit"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_ingest_speed_limit_desc"></span>
+                                </div>
+                                <input type="number" id="ingest-speed-limit-input" class="modal-input" style="max-width: 120px;" min="0" step="100" value="0">
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Tab 4: Runtime Components -->
@@ -1045,6 +1272,7 @@
                         <div class="settings-group-title" data-i18n="dialog.settings_components"></div>
                         <div class="settings-card">
                             <div id="settings-components-list"></div>
+                            <div id="settings-ingest-tools-list"></div>
                         </div>
                     </div>
                 </div>
@@ -1769,6 +1997,7 @@
     <script type="text/javascript" src="js/modules/help/help_center.js?v=1"></script>
     <script type="text/javascript" src="js/modules/onboarding/onboarding_tour.js?v=3"></script>
     <script type="text/javascript" src="js/modules/system/system_manager.js?v=4"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_browser.js?v=1"></script>
     <script type="text/javascript" src="js/main.js?v=12"></script>
 </body>
 </html>

@@ -481,6 +481,11 @@
     color: var(--danger);
 }
 
+.help-status-pill.is-info {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
 .help-diag-actions {
     margin-top: 14px;
     padding-top: 12px;
