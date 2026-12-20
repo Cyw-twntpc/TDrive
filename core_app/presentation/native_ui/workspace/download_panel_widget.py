@@ -1,62 +1,50 @@
 """Collapsible 340-440px right QSplitter ingest configuration panel for WebBrowserWorkspace."""
 
 from pathlib import Path
-import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
-    QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListWidget,
     QListWidgetItem,
-    QPushButton,
     QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from core_app.application.ingest.process_utils import parse_time_frame
-from core_app.application.ingest.url_router import IngestUrlRouter
 from core_app.core.errors import ErrorCode
 from core_app.core.settings_manager import SettingsManager, get_localized_text
 from core_app.presentation.native_ui.workspace.cloud_folder_picker_dialog import (
     CloudFolderPickerDialog,
     build_folder_path_str,
 )
-from core_app.presentation.native_ui.workspace.format_catalog import (
-    _PanelComboBox,
-    build_format_options,
+from core_app.presentation.native_ui.workspace.download_panel_formats import (
+    _sanitize_filename_input,
+    build_default_format_spec,
+    format_display_url,
+    format_mse_bytes,
+    format_strategy_badge,
+    infer_strategy,
+    track_option_labels,
 )
+from core_app.presentation.native_ui.workspace.download_panel_sections import (
+    _ClickablePathCard,
+    build_destination_section,
+    build_items_and_mse_section,
+    build_panel_footer,
+    build_panel_header,
+    build_source_card,
+    build_status_banners,
+    build_track_format_section,
+)
+from core_app.presentation.native_ui.workspace.download_panel_theme import apply_download_panel_theme
+from core_app.presentation.native_ui.workspace.format_catalog import build_format_options
 from core_app.presentation.native_ui.workspace.icons import get_svg_icon
 from core_app.presentation.native_ui.workspace.styled_tooltip import set_styled_tooltip
-
-_HLS_OR_DASH_HINTS = (".m3u8", ".mpd")
-_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-
-
-def _sanitize_filename_input(raw: str) -> str:
-    cleaned = _INVALID_FILENAME_RE.sub("_", str(raw or "")).strip().strip(".")
-    return cleaned[:120]
-
-
-class _ClickablePathCard(QFrame):
-    """Compact path display frame acting as a clickable trigger for CloudFolderPickerDialog."""
-
-    clicked = Signal()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(event)
 
 
 class DownloadPanelWidget(QFrame):
@@ -71,6 +59,11 @@ class DownloadPanelWidget(QFrame):
     mse_capture_start_requested = Signal()
     mse_capture_save_requested = Signal(dict)
     mse_capture_cancel_requested = Signal()
+
+    _format_display_url = staticmethod(format_display_url)
+    _infer_strategy = staticmethod(infer_strategy)
+    _format_strategy_badge = staticmethod(format_strategy_badge)
+    _format_mse_bytes = staticmethod(format_mse_bytes)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -111,29 +104,7 @@ class DownloadPanelWidget(QFrame):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        header = QFrame(self)
-        header.setObjectName("dpHeader")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(16, 12, 12, 12)
-        self._header_title = QLabel("", header)
-        self._header_title.setObjectName("dpTitle")
-        self._parse_page_btn = QPushButton("", header)
-        self._parse_page_btn.setObjectName("dpCloseBtn")
-        self._parse_page_btn.setFixedSize(26, 26)
-        self._parse_page_btn.setIconSize(QSize(13, 13))
-        self._parse_page_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._parse_page_btn.clicked.connect(self.parse_page_requested.emit)
-        self._close_btn = QPushButton("", header)
-        self._close_btn.setObjectName("dpCloseBtn")
-        self._close_btn.setFixedSize(26, 26)
-        self._close_btn.setIconSize(QSize(13, 13))
-        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._close_btn.clicked.connect(self.collapse_requested.emit)
-        h_layout.addWidget(self._header_title, 1)
-        h_layout.addWidget(self._parse_page_btn, 0)
-        h_layout.addWidget(self._close_btn, 0)
-        root.addWidget(header)
+        root.addWidget(build_panel_header(self))
 
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
@@ -147,290 +118,16 @@ class DownloadPanelWidget(QFrame):
         self._body_layout.setContentsMargins(16, 14, 16, 14)
         self._body_layout.setSpacing(10)
 
-        self._drm_banner = QLabel("", self._body)
-        self._drm_banner.setObjectName("dpWarnBanner")
-        self._drm_banner.setWordWrap(True)
-        self._drm_banner.setMinimumWidth(0)
-        self._drm_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._drm_banner.hide()
-        self._body_layout.addWidget(self._drm_banner)
-
-        self._tool_banner = QFrame(self._body)
-        self._tool_banner.setObjectName("dpToolBanner")
-        self._tool_banner.setProperty("state", "info")
-        tb_layout = QHBoxLayout(self._tool_banner)
-        tb_layout.setContentsMargins(10, 8, 10, 8)
-        tb_layout.setSpacing(8)
-        self._tool_banner_lbl = QLabel("", self._tool_banner)
-        self._tool_banner_lbl.setWordWrap(True)
-        self._tool_banner_lbl.setMinimumWidth(0)
-        self._tool_banner_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._tool_retry_btn = QPushButton("", self._tool_banner)
-        self._tool_retry_btn.setObjectName("dpToolRetryBtn")
-        self._tool_retry_btn.setFixedHeight(26)
-        self._tool_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._tool_retry_btn.clicked.connect(self.tools_retry_requested.emit)
-        self._tool_retry_btn.hide()
-        tb_layout.addWidget(self._tool_banner_lbl, 1)
-        tb_layout.addWidget(self._tool_retry_btn, 0)
-        self._tool_banner.hide()
-        self._body_layout.addWidget(self._tool_banner)
-
-        self._dup_banner = QFrame(self._body)
-        self._dup_banner.setObjectName("dpWarnFrame")
-        dup_layout = QVBoxLayout(self._dup_banner)
-        dup_layout.setContentsMargins(10, 8, 10, 8)
-        self._dup_label = QLabel("", self._dup_banner)
-        self._dup_label.setWordWrap(True)
-        self._dup_label.setMinimumWidth(0)
-        self._dup_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._dup_check = QCheckBox("", self._dup_banner)
-        self._dup_check.toggled.connect(lambda chk: setattr(self, "_allow_duplicate", bool(chk)))
-        dup_layout.addWidget(self._dup_label)
-        dup_layout.addWidget(self._dup_check)
-        self._dup_banner.hide()
-        self._body_layout.addWidget(self._dup_banner)
-
-        summary_card = QFrame(self._body)
-        summary_card.setObjectName("dpCard")
-        sc_layout = QVBoxLayout(summary_card)
-        sc_layout.setContentsMargins(12, 10, 12, 10)
-        sc_layout.setSpacing(6)
-        self._media_title_lbl = QLabel("", summary_card)
-        self._media_title_lbl.setObjectName("dpCardTitle")
-        self._media_title_lbl.setWordWrap(True)
-        self._media_title_lbl.setMinimumWidth(0)
-        self._media_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._strategy_badge = QLabel("", summary_card)
-        self._strategy_badge.setObjectName("dpStrategyBadge")
-        self._strategy_badge.hide()
-        self._media_url_lbl = QLabel("", summary_card)
-        self._media_url_lbl.setObjectName("dpCardSub")
-        self._media_url_lbl.setWordWrap(True)
-        self._media_url_lbl.setMinimumWidth(0)
-        self._media_url_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        sc_layout.addWidget(self._media_title_lbl)
-        sc_layout.addWidget(self._strategy_badge, 0, Qt.AlignmentFlag.AlignLeft)
-        sc_layout.addWidget(self._media_url_lbl)
-        self._body_layout.addWidget(summary_card)
-
-        self._filename_label = QLabel("", self._body)
-        self._filename_label.setObjectName("dpFieldLabel")
-        self._filename_input = QLineEdit(self._body)
-        self._filename_input.setObjectName("dpInput")
-        self._filename_input.setFixedHeight(34)
-        self._filename_input.setClearButtonEnabled(True)
-        self._filename_input.textEdited.connect(lambda _t: setattr(self, "_filename_user_edited", True))
-        self._body_layout.addWidget(self._filename_label)
-        self._body_layout.addWidget(self._filename_input)
-
-        self._track_mode_label = QLabel("", self._body)
-        self._track_mode_label.setObjectName("dpFieldLabel")
-        self._body_layout.addWidget(self._track_mode_label)
-
-        track_bar = QFrame(self._body)
-        track_bar.setObjectName("dpSegBar")
-        self._track_mode_bar = track_bar
-        track_layout = QHBoxLayout(track_bar)
-        track_layout.setContentsMargins(3, 3, 3, 3)
-        track_layout.setSpacing(4)
-        self._track_av_btn = QPushButton("", track_bar)
-        self._track_av_btn.setObjectName("dpSegBtn")
-        self._track_av_btn.setFixedHeight(30)
-        self._track_av_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._track_av_btn.clicked.connect(lambda: self._set_track_mode("av"))
-
-        self._track_audio_btn = QPushButton("", track_bar)
-        self._track_audio_btn.setObjectName("dpSegBtn")
-        self._track_audio_btn.setFixedHeight(30)
-        self._track_audio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._track_audio_btn.clicked.connect(lambda: self._set_track_mode("audio"))
-
-        self._track_video_btn = QPushButton("", track_bar)
-        self._track_video_btn.setObjectName("dpSegBtn")
-        self._track_video_btn.setFixedHeight(30)
-        self._track_video_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._track_video_btn.clicked.connect(lambda: self._set_track_mode("video"))
-        track_layout.addWidget(self._track_av_btn, 1)
-        track_layout.addWidget(self._track_audio_btn, 1)
-        track_layout.addWidget(self._track_video_btn, 1)
-        self._body_layout.addWidget(track_bar)
-
-        self._format_label = QLabel("", self._body)
-        self._format_label.setObjectName("dpFieldLabel")
-        self._format_combo = _PanelComboBox(self._body)
-        self._sub_label = QLabel("", self._body)
-        self._sub_label.setObjectName("dpFieldLabel")
-        self._sub_combo = _PanelComboBox(self._body)
-        self._sub_combo.currentIndexChanged.connect(lambda _idx: self._update_track_mode_ui())
-
-        self._sub_lang_label = QLabel("", self._body)
-        self._sub_lang_label.setObjectName("dpFieldLabel")
-        self._sub_lang_combo = _PanelComboBox(self._body)
-
-        self._time_label = QLabel("", self._body)
-        self._time_label.setObjectName("dpFieldLabel")
-        self._time_row_widget = QWidget(self._body)
-        time_row = QHBoxLayout(self._time_row_widget)
-        time_row.setContentsMargins(0, 0, 0, 0)
-        time_row.setSpacing(6)
-        self._time_start_input = QLineEdit(self._time_row_widget)
-        self._time_start_input.setObjectName("dpInput")
-        self._time_start_input.setFixedHeight(32)
-        self._time_sep_lbl = QLabel("-", self._time_row_widget)
-        self._time_sep_lbl.setObjectName("dpFieldLabel")
-        self._time_end_input = QLineEdit(self._time_row_widget)
-        self._time_end_input.setObjectName("dpInput")
-        self._time_end_input.setFixedHeight(32)
-        time_row.addWidget(self._time_start_input, 1)
-        time_row.addWidget(self._time_sep_lbl, 0)
-        time_row.addWidget(self._time_end_input, 1)
-
-        self._split_chapters_check = QCheckBox("", self._body)
-
-        self._body_layout.addWidget(self._format_label)
-        self._body_layout.addWidget(self._format_combo)
-        self._body_layout.addWidget(self._sub_label)
-        self._body_layout.addWidget(self._sub_combo)
-        self._body_layout.addWidget(self._sub_lang_label)
-        self._body_layout.addWidget(self._sub_lang_combo)
-        self._body_layout.addWidget(self._time_label)
-        self._body_layout.addWidget(self._time_row_widget)
-        self._body_layout.addWidget(self._split_chapters_check)
-
-        self._items_label = QLabel("", self._body)
-        self._items_label.setObjectName("dpFieldLabel")
-        self._items_list = QListWidget(self._body)
-        self._items_list.setObjectName("dpList")
-        self._items_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._items_list.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self._items_list.setSpacing(2)
-        self._items_list.itemClicked.connect(self._on_list_item_clicked)
-        self._body_layout.addWidget(self._items_label)
-        self._body_layout.addWidget(self._items_list)
-        self._update_items_list_visibility()
-
-        self._mse_card = QFrame(self._body)
-        self._mse_card.setObjectName("dpCard")
-        mse_layout = QVBoxLayout(self._mse_card)
-        mse_layout.setContentsMargins(12, 10, 12, 10)
-        mse_layout.setSpacing(6)
-        self._mse_title_lbl = QLabel("", self._mse_card)
-        self._mse_title_lbl.setObjectName("dpCardTitle")
-        self._mse_stats_lbl = QLabel("", self._mse_card)
-        self._mse_stats_lbl.setObjectName("dpCardSub")
-        self._mse_stats_lbl.setWordWrap(True)
-        self._mse_stats_lbl.setMinimumWidth(0)
-        self._mse_stats_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        mse_btn_row = QHBoxLayout()
-        mse_btn_row.setContentsMargins(0, 2, 0, 0)
-        mse_btn_row.setSpacing(6)
-        self._mse_toggle_btn = QPushButton("", self._mse_card)
-        self._mse_toggle_btn.setObjectName("dpSecBtn")
-        self._mse_toggle_btn.setFixedHeight(30)
-        self._mse_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mse_toggle_btn.clicked.connect(self._on_mse_toggle_clicked)
-        self._mse_cancel_btn = QPushButton("", self._mse_card)
-        self._mse_cancel_btn.setObjectName("dpSecBtn")
-        self._mse_cancel_btn.setFixedHeight(30)
-        self._mse_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mse_cancel_btn.clicked.connect(self.mse_capture_cancel_requested.emit)
-        self._mse_cancel_btn.hide()
-        mse_btn_row.addWidget(self._mse_toggle_btn, 1)
-        mse_btn_row.addWidget(self._mse_cancel_btn, 0)
-        mse_layout.addWidget(self._mse_title_lbl)
-        mse_layout.addWidget(self._mse_stats_lbl)
-        mse_layout.addLayout(mse_btn_row)
-        self._body_layout.addWidget(self._mse_card)
-
-        self._dest_label = QLabel("", self._body)
-        self._dest_label.setObjectName("dpFieldLabel")
-        self._body_layout.addWidget(self._dest_label)
-
-        seg_bar = QFrame(self._body)
-        seg_bar.setObjectName("dpSegBar")
-        seg_layout = QHBoxLayout(seg_bar)
-        seg_layout.setContentsMargins(3, 3, 3, 3)
-        seg_layout.setSpacing(4)
-        self._dest_cloud_btn = QPushButton("", seg_bar)
-        self._dest_cloud_btn.setObjectName("dpSegBtn")
-        self._dest_cloud_btn.setFixedHeight(30)
-        self._dest_cloud_btn.setIconSize(QSize(13, 13))
-        self._dest_cloud_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._dest_cloud_btn.clicked.connect(lambda: self._set_save_mode("cloud"))
-
-        self._dest_local_btn = QPushButton("", seg_bar)
-        self._dest_local_btn.setObjectName("dpSegBtn")
-        self._dest_local_btn.setFixedHeight(30)
-        self._dest_local_btn.setIconSize(QSize(13, 13))
-        self._dest_local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._dest_local_btn.clicked.connect(lambda: self._set_save_mode("local"))
-        seg_layout.addWidget(self._dest_cloud_btn, 1)
-        seg_layout.addWidget(self._dest_local_btn, 1)
-        self._body_layout.addWidget(seg_bar)
-
-        self._cloud_dest_widget = QWidget(self._body)
-        cloud_row = QHBoxLayout(self._cloud_dest_widget)
-        cloud_row.setContentsMargins(0, 0, 0, 0)
-        cloud_row.setSpacing(8)
-        self._cloud_path_card = _ClickablePathCard(self._cloud_dest_widget)
-        self._cloud_path_card.setObjectName("dpPathCard")
-        self._cloud_path_card.setFixedHeight(34)
-        self._cloud_path_card.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._cloud_path_card.clicked.connect(self._open_cloud_folder_picker)
-        cp_layout = QHBoxLayout(self._cloud_path_card)
-        cp_layout.setContentsMargins(10, 0, 10, 0)
-        cp_layout.setSpacing(7)
-        self._cloud_path_icon = QLabel(self._cloud_path_card)
-        self._cloud_path_lbl = QLabel("TDrive", self._cloud_path_card)
-        self._cloud_path_lbl.setObjectName("dpPathText")
-        self._cloud_path_lbl.setMinimumWidth(0)
-        cp_layout.addWidget(self._cloud_path_icon, 0)
-        cp_layout.addWidget(self._cloud_path_lbl, 1)
-
-        self._choose_cloud_btn = QPushButton("", self._cloud_dest_widget)
-        self._choose_cloud_btn.setObjectName("dpSecBtn")
-        self._choose_cloud_btn.setFixedHeight(34)
-        self._choose_cloud_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._choose_cloud_btn.clicked.connect(self._open_cloud_folder_picker)
-        cloud_row.addWidget(self._cloud_path_card, 1)
-        cloud_row.addWidget(self._choose_cloud_btn, 0)
-        self._body_layout.addWidget(self._cloud_dest_widget)
-
-        self._local_dest_widget = QWidget(self._body)
-        local_row = QHBoxLayout(self._local_dest_widget)
-        local_row.setContentsMargins(0, 0, 0, 0)
-        local_row.setSpacing(8)
-        self._local_path_input = QLineEdit(self._local_dest_widget)
-        self._local_path_input.setObjectName("dpInput")
-        self._local_path_input.setFixedHeight(34)
-        self._browse_local_btn = QPushButton("", self._local_dest_widget)
-        self._browse_local_btn.setObjectName("dpSecBtn")
-        self._browse_local_btn.setFixedHeight(34)
-        self._browse_local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._browse_local_btn.clicked.connect(self._on_browse_local_clicked)
-        local_row.addWidget(self._local_path_input, 1)
-        local_row.addWidget(self._browse_local_btn, 0)
-        self._body_layout.addWidget(self._local_dest_widget)
-        self._local_dest_widget.hide()
-
+        build_status_banners(self)
+        build_source_card(self)
+        build_track_format_section(self)
+        build_items_and_mse_section(self)
+        build_destination_section(self)
         self._body_layout.addStretch(1)
 
         self._scroll.setWidget(self._body)
         root.addWidget(self._scroll, 1)
-
-        footer = QFrame(self)
-        footer.setObjectName("dpFooter")
-        f_layout = QHBoxLayout(footer)
-        f_layout.setContentsMargins(16, 12, 16, 14)
-        self._submit_btn = QPushButton("", footer)
-        self._submit_btn.setObjectName("dpPrimaryBtn")
-        self._submit_btn.setFixedHeight(38)
-        self._submit_btn.setIconSize(QSize(14, 14))
-        self._submit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._submit_btn.clicked.connect(self._on_submit)
-        f_layout.addWidget(self._submit_btn)
-        root.addWidget(footer)
+        root.addWidget(build_panel_footer(self))
 
     def _init_default_local_dir(self) -> None:
         sm = SettingsManager()
@@ -453,22 +150,11 @@ class DownloadPanelWidget(QFrame):
 
     def eventFilter(self, watched, event) -> bool:
         if watched is getattr(self, "_scroll", None).viewport() and event.type() == QEvent.Type.Resize:
-            # Clamp dpBody strictly to viewport width so unbroken URLs can never push controls off-screen
             self._body.setMaximumWidth(max(120, self._scroll.viewport().width()))
             self._update_cloud_path_display()
         elif watched is self._cloud_path_card and event.type() == QEvent.Type.Resize:
             self._update_cloud_path_display()
         return super().eventFilter(watched, event)
-
-    @staticmethod
-    def _format_display_url(url: str) -> str:
-        clean = str(url or "").strip()
-        if not clean:
-            return ""
-        truncated = f"{clean[:157]}..." if len(clean) > 160 else clean
-        for sep in ("/", "?", "&", "=", "_", "-"):
-            truncated = truncated.replace(sep, f"{sep}\u200b")
-        return truncated
 
     def _set_display_url(self, full_url: str, display_override: Optional[str] = None) -> None:
         clean = str(full_url or "").strip()
@@ -486,8 +172,7 @@ class DownloadPanelWidget(QFrame):
         self._filename_input.setVisible(visible)
 
     def _set_save_mode(self, mode: str) -> None:
-        normalized = "local" if str(mode or "").lower() == "local" else "cloud"
-        self._save_mode = normalized
+        self._save_mode = "local" if str(mode or "").lower() == "local" else "cloud"
         self._update_save_mode_ui()
 
     def _set_track_mode(self, mode: str) -> None:
@@ -505,12 +190,11 @@ class DownloadPanelWidget(QFrame):
         is_stream = self._current_strategy == "memory_stream"
         self._track_mode_label.setVisible(not is_stream)
         self._track_mode_bar.setVisible(not is_stream)
-        btn_map = {
-            "av": self._track_av_btn,
-            "audio": self._track_audio_btn,
-            "video": self._track_video_btn,
-        }
-        for key, btn in btn_map.items():
+        for key, btn in (
+            ("av", self._track_av_btn),
+            ("audio", self._track_audio_btn),
+            ("video", self._track_video_btn),
+        ):
             btn.setProperty("active", self._track_mode == key)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
@@ -533,7 +217,6 @@ class DownloadPanelWidget(QFrame):
         for btn in (self._dest_cloud_btn, self._dest_local_btn):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-
         self._cloud_dest_widget.setVisible(is_cloud)
         self._local_dest_widget.setVisible(not is_cloud)
         if is_cloud:
@@ -580,8 +263,7 @@ class DownloadPanelWidget(QFrame):
 
     def _on_browse_local_clicked(self) -> None:
         title = get_localized_text("browser.dialog_select_local_dir", "Select Local Destination Folder")
-        current = self._get_local_dir()
-        chosen = QFileDialog.getExistingDirectory(self.window() or self, title, current)
+        chosen = QFileDialog.getExistingDirectory(self.window() or self, title, self._get_local_dir())
         if chosen:
             norm = str(Path(chosen))
             self._local_path_input.setText(norm)
@@ -590,32 +272,7 @@ class DownloadPanelWidget(QFrame):
 
     def _get_local_dir(self) -> str:
         raw = str(self._local_path_input.text() or "").strip()
-        if raw:
-            return raw
-        return str(Path.home() / "Downloads")
-
-    @staticmethod
-    def _infer_strategy(url: str, explicit: str = "") -> str:
-        clean_explicit = str(explicit or "").strip()
-        if clean_explicit:
-            return clean_explicit
-        lower = str(url or "").lower()
-        path = (urlparse(lower).path or "")
-        if any(hint in path or hint in lower for hint in _HLS_OR_DASH_HINTS):
-            return "sniffed_hls"
-        if IngestUrlRouter.classify(url).get("is_direct_file"):
-            return "memory_stream"
-        return "ytdlp_mux"
-
-    @staticmethod
-    def _format_strategy_badge(strategy: str) -> str:
-        mapping = {
-            "ytdlp_mux": get_localized_text("browser.strategy_ytdlp", "yt-dlp Media"),
-            "memory_stream": get_localized_text("browser.strategy_stream", "Direct Stream"),
-            "sniffed_hls": get_localized_text("browser.strategy_hls", "HLS / DASH Stream"),
-            "batch": get_localized_text("browser.strategy_batch", "Batch Queue"),
-        }
-        return mapping.get(strategy, strategy)
+        return raw if raw else str(Path.home() / "Downloads")
 
     def _update_strategy_badge(self, strategy: str) -> None:
         self._current_strategy = str(strategy or "").strip()
@@ -628,11 +285,7 @@ class DownloadPanelWidget(QFrame):
         self._update_track_mode_ui()
 
     def _track_option_labels(self) -> Dict[str, str]:
-        return {
-            "best_av": get_localized_text("browser.best_video_audio", "Best Video + Audio (Auto)"),
-            "best_audio": get_localized_text("browser.best_audio_only", "Best Audio Only"),
-            "best_video": get_localized_text("browser.best_video_only", "Best Video Only (Muted)"),
-        }
+        return track_option_labels()
 
     def _populate_format_combo(self) -> None:
         self._format_combo.clear()
@@ -641,8 +294,7 @@ class DownloadPanelWidget(QFrame):
             self._ensure_default_format_option("memory_stream")
             return
         if formats:
-            options = build_format_options(formats, track_mode=self._track_mode, labels=self._track_option_labels())
-            for opt in options:
+            for opt in build_format_options(formats, track_mode=self._track_mode, labels=self._track_option_labels()):
                 self._format_combo.addItem(opt["label"], opt)
         else:
             self._ensure_default_format_option(self._current_strategy or "ytdlp_mux")
@@ -650,63 +302,22 @@ class DownloadPanelWidget(QFrame):
     def _ensure_default_format_option(self, strategy: str = "") -> None:
         if self._format_combo.count() > 0:
             return
-        if strategy == "memory_stream":
-            spec = {
-                "label": get_localized_text("browser.default_stream", "Default Stream"),
-                "format_id": "best",
-                "vcodec": "avc1",
-                "acodec": "mp4a",
-                "track_mode": "av",
-                "estimated_bytes": 0,
-            }
-            self._format_combo.addItem(spec["label"], spec)
-            return
-        labels = self._track_option_labels()
-        mode = self._track_mode
-        if mode == "audio":
-            spec = {
-                "label": labels["best_audio"],
-                "format_id": "bestaudio[ext=m4a]/bestaudio/best",
-                "vcodec": "none",
-                "acodec": "mp4a",
-                "track_mode": "audio",
-                "estimated_bytes": 0,
-            }
-        elif mode == "video":
-            spec = {
-                "label": labels["best_video"],
-                "format_id": "bestvideo/best",
-                "vcodec": "avc1",
-                "acodec": "none",
-                "track_mode": "video",
-                "estimated_bytes": 0,
-            }
-        elif strategy in ("ytdlp_mux", "sniffed_hls", "batch", ""):
-            spec = {
-                "label": labels["best_av"],
-                "format_id": "bestvideo+bestaudio/best",
-                "vcodec": "avc1",
-                "acodec": "mp4a",
-                "track_mode": "av",
-                "estimated_bytes": 0,
-            }
-        else:
-            spec = {
-                "label": get_localized_text("browser.default_stream", "Default Stream"),
-                "format_id": "best",
-                "vcodec": "avc1",
-                "acodec": "mp4a",
-                "track_mode": "av",
-                "estimated_bytes": 0,
-            }
-        self._format_combo.addItem(spec["label"], spec)
+        spec = build_default_format_spec(strategy, self._track_mode)
+        self._format_combo.addItem(str(spec["label"]), spec)
 
     def _selected_format_spec(self) -> Dict[str, Any]:
         data = self._format_combo.currentData()
         if isinstance(data, dict):
             return dict(data)
         mode = self._track_mode if self._current_strategy != "memory_stream" else "av"
-        fallback_fid = str(data or ("bestaudio[ext=m4a]/bestaudio/best" if mode == "audio" else ("bestvideo/best" if mode == "video" else "bestvideo+bestaudio/best")))
+        fallback_fid = str(
+            data
+            or (
+                "bestaudio[ext=m4a]/bestaudio/best"
+                if mode == "audio"
+                else ("bestvideo/best" if mode == "video" else "bestvideo+bestaudio/best")
+            )
+        )
         return {
             "format_id": fallback_fid,
             "vcodec": "none" if mode == "audio" else "avc1",
@@ -861,7 +472,6 @@ class DownloadPanelWidget(QFrame):
             self._drm_banner.hide()
 
     def set_tool_status(self, message: str, is_error: bool = False) -> None:
-        """Display forced component download progress or failure notice inside the panel."""
         clean = str(message or "").strip()
         if not clean:
             self.clear_tool_status()
@@ -874,18 +484,8 @@ class DownloadPanelWidget(QFrame):
         self._tool_banner.show()
 
     def clear_tool_status(self) -> None:
-        """Hide the runtime engine status banner once yt-dlp and FFmpeg are ready."""
         self._tool_retry_btn.hide()
         self._tool_banner.hide()
-
-    @staticmethod
-    def _format_mse_bytes(size: int) -> str:
-        val = max(0, int(size or 0))
-        if val >= 1024 ** 2:
-            return f"{val / (1024 ** 2):.1f} MB"
-        if val >= 1024:
-            return f"{val / 1024:.0f} KB"
-        return f"{val} B"
 
     def _refresh_mse_card_ui(self) -> None:
         if self._mse_active:
@@ -930,7 +530,6 @@ class DownloadPanelWidget(QFrame):
         total_bytes: int = 0,
         note: str = "",
     ) -> None:
-        """Update the MSE lossless buffer capture card status and captured byte counters."""
         self._mse_active = bool(active)
         self._mse_video_bytes = max(0, int(video_bytes or 0))
         self._mse_audio_bytes = max(0, int(audio_bytes or 0))
@@ -980,8 +579,7 @@ class DownloadPanelWidget(QFrame):
         elif meta.get("success") is True:
             self.clear_tool_status()
         clean_url = str(meta.get("url") or "")
-        url_changed = clean_url != self._current_url
-        if url_changed:
+        if clean_url != self._current_url:
             self._filename_user_edited = False
         self._parsed_meta = dict(meta or {})
         self._batch_urls = []
@@ -990,8 +588,7 @@ class DownloadPanelWidget(QFrame):
         self._media_title_lbl.setText(title_str)
         self._set_filename_visible(True)
         self._set_default_filename(str(meta.get("title") or ""))
-        strat = self._infer_strategy(self._current_url, str(meta.get("strategy") or ""))
-        self._update_strategy_badge(strat)
+        self._update_strategy_badge(self._infer_strategy(self._current_url, str(meta.get("strategy") or "")))
         self._set_display_url(self._current_url)
 
         dup = meta.get("duplicate")
@@ -1011,9 +608,8 @@ class DownloadPanelWidget(QFrame):
         self._populate_format_combo()
         self._populate_subtitle_lang_combo(meta)
 
-        entries = meta.get("entries") or []
         self._items_list.clear()
-        for entry in entries:
+        for entry in (meta.get("entries") or []):
             it = QListWidgetItem(str(entry.get("title") or entry.get("url") or "Item"))
             it.setCheckState(Qt.CheckState.Checked)
             it.setData(Qt.ItemDataRole.UserRole, entry.get("url") or "")
@@ -1049,16 +645,15 @@ class DownloadPanelWidget(QFrame):
         if not self._is_parsing and (not self._current_url or not self._parsed_meta):
             first = self._candidates[0]
             first_url = str(first.get("url") or "")
-            url_changed = first_url != self._current_url
-            if url_changed:
+            if first_url != self._current_url:
                 self._filename_user_edited = False
-            first_strat = self._infer_strategy(first_url, str(first.get("strategy") or ""))
             self._current_url = first_url
-            title_str = str(first.get("label") or get_localized_text("browser.sniffed_media_default", "Sniffed Media"))
-            self._media_title_lbl.setText(title_str)
+            self._media_title_lbl.setText(
+                str(first.get("label") or get_localized_text("browser.sniffed_media_default", "Sniffed Media"))
+            )
             self._set_filename_visible(True)
             self._set_default_filename(str(first.get("label") or ""))
-            self._update_strategy_badge(first_strat)
+            self._update_strategy_badge(self._infer_strategy(first_url, str(first.get("strategy") or "")))
             self._set_display_url(self._current_url)
             self._populate_format_combo()
 
@@ -1066,8 +661,7 @@ class DownloadPanelWidget(QFrame):
         self._sub_lang_combo.clear()
         entries = list(meta.get("subtitle_entries") or [])
         if not entries:
-            for code in (meta.get("subtitles") or []):
-                entries.append({"lang": str(code), "is_auto": False})
+            entries = [{"lang": str(code), "is_auto": False} for code in (meta.get("subtitles") or [])]
         if not entries:
             return
         self._sub_lang_combo.addItem(
@@ -1078,10 +672,8 @@ class DownloadPanelWidget(QFrame):
         preferred = str(saved_langs[0]).strip() if saved_langs else ""
         for item in entries:
             code = str(item.get("lang") or "").strip()
-            if not code:
-                continue
-            lbl = f"{code} [{auto_tag}]" if item.get("is_auto") else code
-            self._sub_lang_combo.addItem(lbl, code)
+            if code:
+                self._sub_lang_combo.addItem(f"{code} [{auto_tag}]" if item.get("is_auto") else code, code)
         if preferred:
             idx = self._sub_lang_combo.findData(preferred)
             if idx >= 0:
@@ -1172,24 +764,37 @@ class DownloadPanelWidget(QFrame):
             if strat != "memory_stream" and not already_parsed:
                 self.parse_url_requested.emit(url, item.text())
 
+    def _collect_checked_entries(self) -> List[Dict[str, Any]]:
+        checked_entries: List[Dict[str, Any]] = []
+        for idx in range(self._items_list.count()):
+            it = self._items_list.item(idx)
+            if it.checkState() == Qt.CheckState.Checked:
+                u = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                extra = it.data(Qt.ItemDataRole.UserRole + 2)
+                if u:
+                    item_info = dict(extra) if isinstance(extra, dict) else {}
+                    item_info.setdefault("url", u)
+                    checked_entries.append(item_info)
+        return checked_entries
+
     def _on_submit(self) -> None:
         folder_id = self._selected_folder_id if self._save_mode == "cloud" else None
         local_dir = self._get_local_dir() if self._save_mode == "local" else None
-        if local_dir:
-            SettingsManager().set("lastLocalIngestPath", local_dir)
-
         spec = self._selected_format_spec()
         active_track_mode = str(spec.get("track_mode") or self._track_mode or "av")
         subtitle_mode = (self._sub_combo.currentData() or "none") if active_track_mode == "av" else "none"
         subtitle_langs = self._resolve_selected_subtitle_langs() if subtitle_mode != "none" else []
-        split_chapters = bool(self._split_chapters_check.isChecked()) if (
-            self._current_strategy != "memory_stream" and not self._batch_urls
-        ) else False
-        time_frame_tuple = parse_time_frame(
-            self._time_start_input.text(),
-            self._time_end_input.text(),
-            float(self._parsed_meta.get("duration") or 0.0),
-        ) if (self._current_strategy != "memory_stream" and not self._batch_urls) else None
+        allow_clip_opts = self._current_strategy != "memory_stream" and not self._batch_urls
+        split_chapters = bool(self._split_chapters_check.isChecked()) if allow_clip_opts else False
+        time_frame_tuple = (
+            parse_time_frame(
+                self._time_start_input.text(),
+                self._time_end_input.text(),
+                float(self._parsed_meta.get("duration") or 0.0),
+            )
+            if allow_clip_opts
+            else None
+        )
 
         pref_updates: Dict[str, Any] = {
             "lastIngestTrackMode": active_track_mode,
@@ -1208,19 +813,7 @@ class DownloadPanelWidget(QFrame):
         track_est_bytes = int(spec.get("estimated_bytes") or 0)
         fallback_est_bytes = int(self._parsed_meta.get("estimated_bytes") or self._parsed_meta.get("content_length") or 0)
         est_bytes = track_est_bytes if track_est_bytes > 0 else fallback_est_bytes
-
-        checked_entries: List[Dict[str, Any]] = []
-        for idx in range(self._items_list.count()):
-            it = self._items_list.item(idx)
-            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable or it.checkState() == Qt.CheckState.Checked) and (
-                it.checkState() == Qt.CheckState.Checked
-            ):
-                u = str(it.data(Qt.ItemDataRole.UserRole) or "")
-                extra = it.data(Qt.ItemDataRole.UserRole + 2)
-                if u:
-                    item_info = dict(extra) if isinstance(extra, dict) else {}
-                    item_info.setdefault("url", u)
-                    checked_entries.append(item_info)
+        checked_entries = self._collect_checked_entries()
 
         if self._batch_urls or len(checked_entries) > 1:
             targets = checked_entries or list(self._batch_entries) or [{"url": u} for u in self._batch_urls]
@@ -1230,7 +823,7 @@ class DownloadPanelWidget(QFrame):
                     continue
                 item_folder_spec = str(entry.get("folder") or "").strip()
                 item_filename = _sanitize_filename_input(str(entry.get("filename") or "")) or str(entry.get("title") or "").strip()
-                item_local_dir = (item_folder_spec if (self._save_mode == "local" and item_folder_spec) else local_dir)
+                item_local_dir = item_folder_spec if (self._save_mode == "local" and item_folder_spec) else local_dir
                 item_folder_id = (
                     (self._resolve_folder_id_by_name(item_folder_spec) or folder_id)
                     if (self._save_mode == "cloud" and item_folder_spec)
@@ -1293,203 +886,11 @@ class DownloadPanelWidget(QFrame):
         self.ingest_submitted.emit(single_payload)
 
     def apply_theme(self, theme: str) -> None:
-        is_dark = str(theme or "light").lower() == "dark"
-        self._theme = "dark" if is_dark else "light"
-        if is_dark:
-            bg, card_bg, subtle_bg = "#1C2029", "#232834", "#171B23"
-            popup_bg = "#1F2430"
-            border, border_strong = "rgba(210, 220, 238, 0.08)", "rgba(210, 220, 238, 0.14)"
-            fg, sec_fg, sub_fg = "#C6CDD8", "#909AA8", "#6E7888"
-            accent, accent_hover, hover_bg = "#4F86E8", "#6496EE", "#2B3140"
-            sel_bg = "rgba(79, 134, 232, 0.18)"
-        else:
-            bg, card_bg, subtle_bg = "#FFFFFF", "#F7F9FC", "#F8FAFC"
-            popup_bg = "#FFFFFF"
-            border, border_strong = "rgba(15, 23, 42, 0.08)", "rgba(15, 23, 42, 0.14)"
-            fg, sec_fg, sub_fg = "#0F172A", "#475569", "#64748B"
-            accent, accent_hover, hover_bg = "#2563EB", "#1D4ED8", "#EEF2F7"
-            sel_bg = "rgba(37, 99, 235, 0.10)"
+        apply_download_panel_theme(self, theme)
 
-        self._parse_page_btn.setIcon(get_svg_icon("reload", sub_fg, 13))
-        self._close_btn.setIcon(get_svg_icon("close", sub_fg, 13))
-        self._cloud_path_icon.setPixmap(get_svg_icon("folder", accent, 14).pixmap(QSize(14, 14)))
-        for combo in (self._format_combo, self._sub_combo, self._sub_lang_combo):
-            combo.set_chevron_color(sec_fg)
-            combo.apply_popup_theme(popup_bg, border_strong, fg, hover_bg, sel_bg, accent)
-        self._update_save_mode_ui()
-        if self._active_folder_dialog is not None:
-            self._active_folder_dialog.apply_theme(self._theme)
 
-        self.setStyleSheet(
-            f"""
-            QFrame#downloadPanelWidget {{
-                background-color: {bg};
-                border-left: 1px solid {border};
-                color: {fg};
-                font-family: 'Segoe UI Variable', 'Inter', 'Noto Sans TC', 'Microsoft JhengHei UI', sans-serif;
-            }}
-            QWidget#dpBody {{ background-color: {bg}; }}
-            QFrame#dpHeader {{ border-bottom: 1px solid {border}; background: {bg}; }}
-            QFrame#dpFooter {{ border-top: 1px solid {border}; background: {bg}; }}
-            QLabel#dpTitle, QLabel#dpCardTitle {{ font-weight: 600; font-size: 13px; color: {fg}; }}
-            QLabel#dpFieldLabel {{ font-weight: 600; font-size: 12px; color: {sec_fg}; }}
-            QLabel#dpCardSub {{ color: {sub_fg}; font-size: 11px; }}
-            QLabel#dpStrategyBadge {{
-                background: rgba(37, 99, 235, 0.12);
-                color: {accent};
-                padding: 2px 8px;
-                border-radius: 999px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QFrame#dpCard {{
-                background: {card_bg};
-                border: 1px solid {border};
-                border-radius: 10px;
-            }}
-            QLineEdit#dpInput {{
-                background: {subtle_bg};
-                color: {fg};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-                padding: 0 10px;
-                font-size: 12px;
-            }}
-            QLineEdit#dpInput:focus {{
-                border-color: {accent};
-                background: {bg};
-            }}
-            QFrame#dpSegBar {{
-                background: {subtle_bg};
-                border: 1px solid {border};
-                border-radius: 9px;
-            }}
-            QPushButton#dpSegBtn {{
-                border: none;
-                border-radius: 7px;
-                background: transparent;
-                color: {sec_fg};
-                font-size: 12px;
-                font-weight: 500;
-                padding: 0 8px;
-            }}
-            QPushButton#dpSegBtn:hover {{
-                color: {fg};
-                background: {hover_bg};
-            }}
-            QPushButton#dpSegBtn[active="true"] {{
-                background: {card_bg};
-                color: {accent};
-                font-weight: 600;
-                border: 1px solid {border_strong};
-            }}
-            QFrame#dpPathCard {{
-                background: {subtle_bg};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-            }}
-            QFrame#dpPathCard:hover {{
-                border-color: {accent};
-            }}
-            QLabel#dpPathText {{
-                color: {fg};
-                font-size: 12px;
-            }}
-            QComboBox {{
-                background: {subtle_bg};
-                color: {fg};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-                padding: 0 28px 0 10px;
-                font-size: 12px;
-            }}
-            QComboBox:hover {{
-                border-color: {accent};
-            }}
-            QComboBox::drop-down {{
-                border: none;
-                width: 26px;
-                background: transparent;
-            }}
-            QComboBox::down-arrow {{
-                image: none;
-                width: 0;
-                height: 0;
-            }}
-            QListWidget#dpList {{
-                background: {subtle_bg};
-                color: {fg};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 12px;
-                outline: none;
-            }}
-            QListWidget#dpList::item {{
-                padding: 5px 8px;
-                border-radius: 6px;
-            }}
-            QListWidget#dpList::item:hover {{
-                background-color: {hover_bg};
-            }}
-            QListWidget#dpList::item:selected {{
-                background-color: {sel_bg};
-                color: {accent};
-            }}
-            QLabel#dpWarnBanner, QFrame#dpWarnFrame {{
-                background: rgba(245, 158, 11, 0.12);
-                border: 1px solid rgba(245, 158, 11, 0.35);
-                border-radius: 8px;
-                padding: 8px;
-                color: #D97706;
-            }}
-            QFrame#dpToolBanner[state="info"] {{
-                background: rgba(37, 99, 235, 0.10);
-                border: 1px solid rgba(37, 99, 235, 0.28);
-                border-radius: 8px;
-                color: {accent};
-            }}
-            QFrame#dpToolBanner[state="error"] {{
-                background: rgba(239, 68, 68, 0.12);
-                border: 1px solid rgba(239, 68, 68, 0.35);
-                border-radius: 8px;
-                color: #DC2626;
-            }}
-            QPushButton#dpToolRetryBtn {{
-                background: rgba(239, 68, 68, 0.15);
-                color: #DC2626;
-                border: 1px solid rgba(239, 68, 68, 0.35);
-                border-radius: 6px;
-                padding: 0 10px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QPushButton#dpToolRetryBtn:hover {{
-                background: rgba(239, 68, 68, 0.25);
-            }}
-            QPushButton#dpPrimaryBtn {{
-                background: {accent};
-                color: #FFFFFF;
-                border: none;
-                border-radius: 8px;
-                padding: 8px 14px;
-                font-weight: 600;
-                font-size: 13px;
-                width: 100%;
-            }}
-            QPushButton#dpPrimaryBtn:hover {{ background: {accent_hover}; }}
-            QPushButton#dpSecBtn, QPushButton#dpCloseBtn {{
-                background: transparent;
-                color: {sec_fg};
-                border: 1px solid {border_strong};
-                border-radius: 8px;
-                padding: 5px 12px;
-                font-size: 12px;
-            }}
-            QPushButton#dpSecBtn:hover, QPushButton#dpCloseBtn:hover {{
-                background: {hover_bg};
-                color: {fg};
-            }}
-            QPushButton#dpCloseBtn {{ border: none; padding: 0; }}
-            """
-        )
+__all__ = [
+    "DownloadPanelWidget",
+    "_ClickablePathCard",
+    "_sanitize_filename_input",
+]
