@@ -1,6 +1,6 @@
 # TDrive Web Media Ingest and Resource Browser Workspace Design Specification
 
-> **Document Status:** Design Specification (Unimplemented) (`2026-12-14`)  
+> **Document Status:** Implemented Architecture & Design Reference (`2026-12-15` — see Implementation Status Matrix below)
 > **Target Platform:** TDrive Desktop Client (Windows x64 / Python 3.10+ / `PySide6==6.10.1` + `Telethon==1.42.0` + `aiohttp==3.13.3`)
 
 ---
@@ -13,7 +13,18 @@ This specification defines the complete target architecture for **TDrive** cover
 
 * **Three-stage media pipeline:** `multi-entry parsing` -> `scenario-specific fetch & packaging (lossless muxing / zero-disk Range-resumable memory streaming / isolated sniffing / TG zero-traffic direct forward)` -> `cloud persistence (8 MB AES-256-GCM chunks or dedicated forward channel)`.
 * **Full integration with existing storage & streaming:** primary encrypted uploads reuse `crypto_handler.py` (`AES-256-GCM`) and `TransferDispatcher` worker bot pooling; `StreamBuffer` and `VideoStreamer` serve local HTTP Range playback; all schema additions go through `core_app/migrations/schema_migrations.py`.
-* **Non-blocking native workspace host:** `MediaWorkspaceWidget` is mounted inside `MainWindow.stacked_widget` alongside `web_view` and `player_widget` (avoiding Windows `QWebEngineView` over-HTML Z-order glitches), while an isolated `QWebEngineProfile` separates browsing cookies and interceptors from the main Cloud Drive UI.
+* **Non-blocking native & HTML workspace split:** Host the **Telegram Resource Browser** (`#page-telegram`) directly as an HTML `.page-view` inside `web/index.html` (reusing `#nav-rail`, themes, i18n, and floating dock), while mounting `WebBrowserWorkspace` inside `MainWindow.stacked_widget` alongside `web_view` and `player_widget` (avoiding Windows `QWebEngineView` over-HTML Z-order glitches). An isolated `QWebEngineProfile` separates browsing cookies and interceptors from the main Cloud Drive UI, and `WebBrowserWorkspace` renders a thin, stateless, pixel-matched 56px `WorkspaceNavRail` synced via `NavRailState` so the left navigation rail stays visually continuous without duplicating modal logic.
+
+### Implementation Status Matrix
+
+| Module / Capability | Status | Key Implementation Locations | Notes |
+| :--- | :--- | :--- | :--- |
+| **6-entry `#nav-rail` & `WebBrowserWorkspace` Shell** | Implemented | `web/index.html`, `core_app/presentation/native_ui/windows/main_window.py`, `workspace/web_browser_workspace.py`, `workspace/browser_state_store.py`, `workspace/workspace_nav_rail.py` | Smooth transition veil, stateless `WorkspaceNavRail`, lazy tab restore, in-place theme/settings sync. |
+| **Collapsible Download Panel, Custom Filename & Cloud Tree** | Implemented | `workspace/download_panel_widget.py`, `workspace/format_catalog.py`, `workspace/cloud_folder_picker_dialog.py` | Three track modes (`av`, `audio`, `video`), local or TDrive tree target, custom elided combo popup. |
+| **Telegram Resource Browser (`#page-telegram`)** | Implemented | `web/js/modules/telegram/telegram_browser.js`, `core_app/application/ingest/telegram_browser_service.py`, `core_app/application/preview/video/player.py` | Chat timeline & media grid, forum topics, `/tg_thumb/` & `/tg_preview/` Range streaming. |
+| **Multi-Entry Routing & IPC (`tdrive://ingest` / Clipboard)** | Implemented | `core_app/application/ingest/url_router.py`, `core_app/presentation/native_ui/link_handler.py` | Smart omnibox `<10ms` routing, single-instance JSON IPC, in-window lower-right clipboard prompt card. |
+| **Strategies 1–4 & Runtime Vendor Tooling** | Implemented | `core_app/application/ingest/ingest_service.py`, `ytdlp_manager.py`, `forward_ingest_service.py`, `core_app/infrastructure/database/forward_db/` | `yt-dlp` + `ffmpeg` + `deno` runtime management, zero-disk Range streaming, isolated WebEngine sniffing, TG direct forward + Share v2. |
+| **Lifecycle, Contracts & Automated Tests** | Verified | `core_app/application/ingest/contracts.py`, `tests/unit/test_phase1_ingest_foundation.py`, `tests/integration/test_phase2_forward_and_tg_browser.py`, `tests/unit/test_phase3_ingest_pipelines.py`, `tests/unit/test_phase4_ipc_and_bridge.py`, `tests/integration/test_web_browser_workspace.py` | Cancellation state persistence, `stage_update_tasks` draining, strict-mode asyncio teardown verified. |
 
 ---
 
@@ -21,16 +32,16 @@ This specification defines the complete target architecture for **TDrive** cover
 
 | # | Decision Topic | Target Design |
 | :--- | :--- | :--- |
-| **1** | **Workspace host & player return** | Add a 5th "Resource Browser" entry to `#nav-rail` (`web/index.html`) that switches `MainWindow.stacked_widget` (`core_app/presentation/native_ui/windows/main_window.py`) to `MediaWorkspaceWidget`. Keep loaded tabs resident in memory across page switches, auto-mute/pause background browser media when hidden, and track `_return_widget` in `MainWindow.handle_play_video()` / `close_player()` so closing a preview returns to `MediaWorkspaceWidget` rather than hardcoding `self.web_view`. |
-| **2** | **Decoupled Telegram view & Web tabs** | Host the **Telegram Resource Browser** as an **independent switchable view** (`Web Browser` <-> `Telegram Resource Browser`) decoupled from the `QWebEngineView` tab bar, eliminating heterogeneous native-tab edge cases. Web tabs support `Ctrl+T`/`W`/`L`/`Tab`, `createWindow()` interception, a New Tab bookmark grid, and lazy tab restoration via `file/user_data/browser_state.json`. |
-| **3** | **Full Telegram Resource Browser** | Provide full dialog browsing (All / Channels / Groups / Private Chats / Saved Messages filters, Forum Topics tree expansion, search, **Chat Timeline** and **Pure Media Grid** dual views, batch selection), auto-hiding TDrive internal storage, share relay, and forward channels. Support preview without ingest via `/tg_preview/{chat_id}/{msg_id}?token=...` Range streaming in `VideoStreamer`. |
-| **4** | **Smart omnibox routing (`<10ms`)** | Clear media URLs open the right-side download panel (falling back to loading the web page on parse/auth failure); `t.me/` / `tg://` links switch directly to the **Telegram Resource Browser** and locate the target chat/message; normal URLs or search terms open a web tab immediately and light up a **"Downloadable media (N)"** badge when candidate streams or `downloadRequested` events are captured. |
+| **1** | **6-entry `#nav-rail`, workspace host & player return** | Expand `#nav-rail` (`web/index.html`) from 4 to 6 entries: `Files`, `Transfers`, `Shared`, `Trash`, **5th: `Telegram Resources` (`#page-telegram`)**, and **6th: `Web Browser` (`browser`)**. Host `#page-telegram` natively in `web/index.html`, and switch `MainWindow.stacked_widget` (`core_app/presentation/native_ui/windows/main_window.py`) to `WebBrowserWorkspace` for `browser`. `WebBrowserWorkspace` renders a thin, stateless, pixel-matched 56px `WorkspaceNavRail` projected from `NavRailState` (entries 1–5 and Help/Settings/User delegate back to `web_view` without duplicating modal UI). Keep loaded web tabs resident in memory, auto-mute/pause background browser media when hidden, and track `_return_widget` in `MainWindow.handle_play_video()` / `close_player()` so closing a preview returns to `WebBrowserWorkspace` or `web_view` (`#page-telegram` / `#page-files`) as appropriate. |
+| **2** | **Decoupled `#page-telegram` & `WebBrowserWorkspace` tabs** | Host the **Telegram Resource Browser** (`#page-telegram`) in `web/index.html` completely decoupled from the native `WebBrowserWorkspace` tab bar, eliminating heterogeneous native-tab edge cases and duplicate left-rail modal code. Web tabs support `Ctrl+T`/`W`/`L`/`Tab`, `createWindow()` interception, lazy tab restoration via `file/user_data/browser_state.json`, and a **New Tab** page that reuses the top omnibox (no duplicate center URL input) over a **Bookmark Shortcut Grid** and a **Batch Multi-Line URL Paste Card**. The right-side download confirmation panel (`QSplitter`, 360–420px) is **collapsed by default** and auto-expands on parse/sniff trigger. |
+| **3** | **Full Telegram Resource Browser (`#page-telegram`)** | Provide full dialog browsing inside `#page-telegram` (All / Channels / Groups / Private Chats / Saved Messages filters, expandable Forum Topics tree, search, **defaulting to Chat Timeline** with one-click toggle to **Pure Media Grid**, media-type filters, floating multi-select dock, and a **collapsed-by-default** 360–420px right-side confirmation drawer), auto-hiding TDrive internal storage, share relay, and forward channels. Serve thumbnails via `/tg_thumb/{chat_id}/{msg_id}?token=...` and preview without ingest via `/tg_preview/{chat_id}/{msg_id}?token=...` Range streaming in `VideoStreamer`. |
+| **4** | **Smart omnibox routing (`<10ms`)** | Clear media URLs open/expand the right-side download panel (falling back to loading the web page on parse/auth failure); `t.me/` / `tg://` links switch back to `web_view` (`#page-telegram`) and locate the target chat/message; normal URLs or search terms open a web tab immediately and light up an inline **"Downloadable media (N)"** badge when candidate streams or `downloadRequested` events are captured. |
 | **5** | **Strategy 1: `yt-dlp.exe` + `FFmpeg` lossless muxing** | Add `FFmpeg` (LGPL build: `ffmpeg.exe`/`ffprobe.exe`) to `VENDOR_COMPONENTS` in `core_app/core/app_info.py` with SHA-256 verification. Deploy standalone `yt-dlp.exe` + full `deno.exe` (`>= 2.3.0`, passed via `--js-runtimes deno:<path>`) under `vendor/yt-dlp/versions/<ver>/` with atomic `active_version.txt` pointer switching (avoiding Windows locked-`.exe` overwrite failures), `is_trusted_download_url()`, and `SHA2-256SUMS` verification. Default to lossless `-c:v copy -c:a copy` (`.mp4` `+faststart` vs `.mkv`), reuse source thumbnail bytes in `_generate_upload_previews()`, and add VLC audio-track/subtitle menus in `VideoPlayerWidget`. |
 | **6** | **Strategy 2: Unbounded zero-disk streaming with Range chunk resume** | Applies to single-track HTTP media with known `Content-Length` (**no 2 GB size cap**; unknown length or streams requiring remuxing/`+faststart` fall back to Strategy 1). Generates a random 256-bit `virtual_hash` (`secrets.token_hex(32)`), persists `(virtual_hash, etag, last_modified, content_length)` in `transfer_history.db` (with placeholder `sub_tasks.local_path`), and streams 8 MB encrypted chunks via `TransferDispatcher.dispatch_upload_stream()`. Resumes from contiguous completed prefix `k * 8 MB` via `Range: bytes=<k * 8MB>-` (`If-Range: <ETag>`); cleans orphan chunks and restarts if Range/ETag validation fails. Uses a dedicated `ingest_history` table in `transfer_history.db` for persistent duplicate-URL prompts. |
 | **7** | **Strategy 3: Isolated authenticated sniffing (Qt 6.10.1 verified)** | Uses `QWebEngineProfile("tdrive_browser_profile")` at `file/user_data/browser_profile/` (isolated cache unaffected by `MainWindow`'s startup `clearHttpCache()`, no `QWebChannel`, `LocalContentCanAccessFileUrls=False`, block `file://` and untrusted `tdrive://`, configurable desktop UA override, one-click session clear). Uses non-blocking `QWebEngineUrlRequestInterceptor` candidate capture + secondary `aiohttp` `GET` (<= 64 KB) + injected JS `navigator.requestMediaKeySystemAccess()` EME DRM hook + `downloadRequested` `cancel()`-and-refetch + ephemeral per-task Netscape `cookies.txt` for `yt-dlp.exe` (in-memory cookies for `aiohttp`). |
-| **8** | **Strategy 4: Default zero-traffic direct forward + `forward_db` + Share v2** | Zero-traffic direct forward to dedicated private unencrypted forward channels (`TDrive_Forward_Vault_<api_id>_<idx>`) is the **default** ingest mode for Telegram sources (with clear UI labeling/disclosure that forwarded items are stored unencrypted on Telegram and isolated from encrypted primary storage groups), automatically falling back to encrypted download-and-upload on `noforwards` / `ChatForwardsRestrictedError`. Includes independent `forward_db` with `forward_channels` multi-channel rotation, `main_db.files.forward_ref_id` migration, `StreamBuffer`/`DownloadStrategy`/`TrashRepository` ref-count integration, `tg_file_unique_id` dedup, and **Share Package v2** zero-traffic relay sharing. |
+| **8** | **Strategy 4: Default zero-traffic direct forward + `forward_db` + Share v2** | Zero-traffic direct forward to dedicated private unencrypted forward channels (`TDrive_Forward_Vault_<api_id>_<idx>`) is the **default** ingest mode for Telegram sources (with clear UI disclosure that forwarded items are stored unencrypted on Telegram and isolated from encrypted primary storage groups), automatically falling back to encrypted download-and-upload on `noforwards` / `ChatForwardsRestrictedError`. Show a lightweight **"TG Direct Forward"** badge next to forwarded filenames in `#page-files` and full unencrypted storage disclosure + **"Jump to Original Message"** button in `#details-modal`. Includes independent `forward_db` with `forward_channels` multi-channel rotation, `main_db.files.forward_key` migration, `StreamBuffer`/`DownloadStrategy`/`TrashRepository` ref-count integration, `tg_file_unique_id` dedup, and **Share Package v2** zero-traffic relay sharing. |
 | **9** | **Network proxy (`ingestProxy`)** | Provide an optional `ingestProxy` (HTTP/SOCKS5) setting in `SettingsManager`, applied uniformly to `yt-dlp`, `FFmpeg`, `aiohttp`, and isolated browser WebEngine flags. |
-| **10** | **Multi-entry triggers & folder target** | Support `tdrive://ingest` in `link_handler.py` with backward-compatible `SingleInstanceBridge` JSON payloads, optional `clipboardWatchMediaUrls` detection, and right-side download panel folder selection (`lastIngestFolderId = null` dynamically resolving to `main_db` root `TDrive`). |
+| **10** | **Multi-entry triggers, folder target & Transfer UI** | Support `tdrive://ingest` in `link_handler.py` with backward-compatible `SingleInstanceBridge` JSON payloads, optional `clipboardWatchMediaUrls` detection via an **in-window lower-right non-focus-stealing floating prompt card only** (no OS tray toast), right-side folder selection (`lastIngestFolderId = null` resolving to `main_db` root `TDrive`), and merge `web_ingest` tasks into `#page-transfer`'s **`Uploads`** tab with source/strategy badges and a **segmented multi-color progress bar**. |
 
 ---
 
@@ -39,22 +50,22 @@ This specification defines the complete target architecture for **TDrive** cover
 ```mermaid
 flowchart TD
     subgraph EntryLayer["Multi-entry Triggers"]
-        Omnibox["Resource Browser Workspace\n(smart omnibox / new tab / bookmarks)"]
-        Clipboard["ClipboardLinkMonitor\n(optional media URL detection)"]
+        Omnibox["WebBrowserWorkspace\n(smart omnibox / new tab / bookmarks)"]
+        Clipboard["ClipboardLinkMonitor\n(in-window lower-right floating card, no OS tray toast)"]
         Protocol["tdrive://ingest protocol\n(SingleInstanceBridge)"]
     end
 
     Omnibox --> Router["IngestUrlRouter\n(<10ms regex fast decision)"]
-    Clipboard --> Omnibox
-    Protocol --> Omnibox
+    Clipboard --> Router
+    Protocol --> Router
 
-    Router -->|Clear media / playlist / direct link| Panel["Right-side slide-out download panel"]
-    Router -->|t.me/ or tg://| TgView["Telegram Resource Browser\n(timeline / media grid / /tg_preview/ stream)"]
-    Router -->|Normal site / homepage / search| WebTab["QWebEngineView web tab\n(isolated profile + non-blocking capture)"]
+    Router -->|"Clear media / playlist / direct link"| Panel["Right-side slide-out download panel\n(collapsed by default, auto-expands)"]
+    Router -->|"t.me/ or tg://"| TgView["#page-telegram (HTML Page)\n(timeline default / media grid / /tg_preview/)"]
+    Router -->|"Normal site / homepage / search"| WebTab["QWebEngineView web tab\n(isolated profile + non-blocking capture)"]
 
-    WebTab -->|Non-blocking candidate -> aiohttp inspect / JS EME| Badge["Omnibox badge / downloadRequested cancel+refetch"]
+    WebTab -->|"Non-blocking candidate -> aiohttp inspect / JS EME"| Badge["Omnibox badge / downloadRequested cancel+refetch"]
     Badge --> Panel
-    TgView -->|Default zero-traffic forward or fallback encrypt| Panel
+    TgView -->|"Send selection -> collapsed-by-default drawer"| Panel
 
     subgraph StrategyLayer["Four Ingest Strategy Pipelines"]
         S1["Strategy 1: yt-dlp.exe + FFmpeg lossless muxing"]
@@ -69,7 +80,7 @@ flowchart TD
     Panel --> S4
 
     subgraph StorageLayer["Transfer Core & Storage"]
-        Queue["TransferService (web_ingest queue + ingest_history)"]
+        Queue["TransferService (web_ingest in Uploads tab + ingest_history)"]
         Disp["TransferDispatcher (dispatch_upload / dispatch_upload_stream)"]
         MainDB["main_db (files + forward_ref_id via migration)"]
         FwdDB["forward_db + rotating unencrypted forward_channels"]
@@ -79,8 +90,8 @@ flowchart TD
     S2 --> Queue
     S3 --> Queue
     Queue --> Disp --> MainDB
-    S4 -->|Default direct forward| FwdDB --> MainDB
-    S4 -->|noforwards fallback| Queue
+    S4 -->|"Default direct forward"| FwdDB --> MainDB
+    S4 -->|"noforwards fallback"| Queue
 ```
 
 ### Smart Omnibox and Sniffing Data Flow
@@ -88,18 +99,18 @@ flowchart TD
 ```mermaid
 flowchart LR
     Input["User presses Enter in omnibox"] --> CheckUrl{"Is it a valid URL?"}
-    CheckUrl -->|No (keyword)| Search["Open web tab with configured search engine"]
-    CheckUrl -->|Yes| CheckTg{"Is it t.me / tg:// ?"}
-    CheckTg -->|Yes| JumpTg["Switch to TG Resource Browser and locate chat/message"]
-    CheckTg -->|No| CheckPattern{"Matches known media pattern\nor suffix? (.mp4/.m4a/.mp3 etc.)"}
-    CheckPattern -->|Yes| OpenPanel["Open right-side download panel for parsing"]
-    OpenPanel -->|Parse failed / auth needed| FallbackWeb["Load the URL in a web tab"]
-    CheckPattern -->|No (normal site)| LoadWeb["Load the web page immediately"]
+    CheckUrl -->|"No (keyword)"| Search["Open web tab with configured search engine"]
+    CheckUrl -->|"Yes"| CheckTg{"Is it t.me / tg:// ?"}
+    CheckTg -->|"Yes"| JumpTg["Switch to web_view (#page-telegram) and locate chat/message"]
+    CheckTg -->|"No"| CheckPattern{"Matches known media pattern\nor suffix? (.mp4/.m4a/.mp3 etc.)"}
+    CheckPattern -->|"Yes"| OpenPanel["Auto-expand right-side download panel for parsing"]
+    OpenPanel -->|"Parse failed / auth needed"| FallbackWeb["Load the URL in a web tab"]
+    CheckPattern -->|"No (normal site)"| LoadWeb["Load the web page immediately"]
     LoadWeb --> Sniff["Non-blocking interceptor queues URL + headers\n+ JS hook monitors requestMediaKeySystemAccess"]
-    Sniff -->|Secondary aiohttp GET (<=64 KB) confirms non-DRM media| Badge["Omnibox lights up 'Downloadable media (N)' badge"]
-    Sniff -->|Widevine / SAMPLE-AES / ContentProtection| DrmMsg["Mark DRM-protected (unsupported)"]
-    LoadWeb -->|downloadRequested| CancelRefetch["Cancel browser disk download & refetch via ingest pipeline"]
-    Badge --> OpenPanel2["Open right-side download panel"]
+    Sniff -->|"Secondary aiohttp GET (<=64 KB) confirms non-DRM media"| Badge["Omnibox lights up 'Downloadable media (N)' badge"]
+    Sniff -->|"Widevine / SAMPLE-AES / ContentProtection"| DrmMsg["Mark DRM-protected (unsupported)"]
+    LoadWeb -->|"downloadRequested"| CancelRefetch["Cancel browser disk download & refetch via ingest pipeline"]
+    Badge --> OpenPanel2["Auto-expand right-side download panel"]
     CancelRefetch --> OpenPanel2
 ```
 
@@ -111,9 +122,9 @@ Every integration point aligns with existing TDrive modules (`core_app/`, `web/`
 
 | Component / Contract | Existing Behavior | Required Integration Design |
 | :--- | :--- | :--- |
-| **`MainWindow.stacked_widget`** | `main_window.py` switches to `player_widget` on `handle_play_video()`, and `close_player()` unconditionally calls `setCurrentWidget(self.web_view)`. | Record `_return_widget` before entering `player_widget` so closing a preview returns to `MediaWorkspaceWidget` when launched from the workspace. |
-| **WebEngine cache & interceptor** | `main_window.py` calls `self.web_view.page().profile().clearHttpCache()` at startup and mounts `LocalMediaRequestInterceptor` (local schemes + `127.0.0.1` `/thumb/`, `/preview/`, `/stream/`). | **Do not reuse** `LocalMediaRequestInterceptor` or the default profile. Use an isolated `QWebEngineProfile` with dedicated cache/storage paths, no `QWebChannel`, and `LocalContentCanAccessFileUrls=False`. |
-| **Main UI nav switch** | `switchPage()` is an internal frontend JS function. | Workspace left-rail actions call JS via `Bridge` / `runJavaScript` when returning to Cloud Drive views, safely handling hidden `web_view` state. |
+| **`MainWindow.stacked_widget`** | `main_window.py` switches to `player_widget` on `handle_play_video()`, and `close_player()` unconditionally calls `setCurrentWidget(self.web_view)`. | Mount `WebBrowserWorkspace` alongside `web_view` and `player_widget` in `MainWindow.stacked_widget`. Record `_return_widget` before entering `player_widget` so closing a preview returns to `WebBrowserWorkspace` or `web_view` (`#page-telegram` / `#page-files`) as appropriate. |
+| **WebEngine cache & interceptor** | `main_window.py` calls `self.web_view.page().profile().clearHttpCache()` at startup and mounts `LocalMediaRequestInterceptor` (local schemes + `127.0.0.1` `/thumb/`, `/preview/`, `/stream/`). | Add `/tg_thumb/` and `/tg_preview/` to `_ALLOWED_MEDIA_PATH_PREFIXES` in `LocalMediaRequestInterceptor` so `#page-telegram` inside `web_view` can load Telegram thumbnails and Range previews. For `WebBrowserWorkspace`, **do not reuse** `LocalMediaRequestInterceptor` or the default profile: use an isolated `QWebEngineProfile` with dedicated cache/storage paths, no `QWebChannel`, and `LocalContentCanAccessFileUrls=False`. |
+| **Main UI nav switch** | `switchPage()` is an internal frontend JS function driving `#nav-rail` and `#help-popover` / `#settings-popover` / `#user-popover` in `web/index.html`. | Keep `#nav-rail` (expanded to 6 items including `#page-telegram`) and all popovers inside `web/index.html`. `WebBrowserWorkspace` renders a thin, stateless 56px `WorkspaceNavRail` projected from `NavRailState` synced via `Bridge`/`MainWindow`; clicking items 1–5 or Help/Settings/User switches `stacked_widget` back to `web_view` and invokes `switchPage()` or opens the existing HTML popover. |
 | **`TransferDispatcher` upload entry** | `dispatch_upload()` relies on `os.path.getsize()` and `fp.stream_split_and_encrypt(file_path)`. | Add `TransferDispatcher.dispatch_upload_stream(...)` accepting an async 8 MB chunk iterator and starting part offset for Strategy 2. |
 | **`transfer_db` schema** | `transfer_database.py` already defines `sub_tasks.stage TEXT DEFAULT 'init'`, while `sub_tasks.local_path` is `TEXT NOT NULL`. | Strategy 2 writes a deterministic placeholder string (e.g., `stream://<task_id>`) into `local_path` and stores stream resume metadata in `file_details_json`. |
 | **Thumbnail generation** | `upload_strategy.py` -> `_generate_upload_previews()` extracts frames from a local `file_path` via `VideoThumbnailGenerator`. | Support an optional `external_thumb_bytes` input in `_generate_upload_previews()` (validated/encoded as JPEG) so Strategy 1/2 skip frame extraction when source thumbnails are available. |
@@ -122,43 +133,48 @@ Every integration point aligns with existing TDrive modules (`core_app/`, `web/`
 | **`link_handler.py` IPC** | `SingleInstanceBridge` currently sends/parses `{"share_link": ...}` over `QLocalSocket` with `OK\n` ACK. | Preserve backward compatibility for `{"share_link": ...}` alongside new `{"action": "ingest", ...}` payloads. |
 | **`main_db.files` schema** | `files` table is created in `database.py` (`hash TEXT UNIQUE NOT NULL`); schema updates belong in `core_app/migrations/schema_migrations.py` (`MAIN_DB_MIGRATIONS`). | Add `forward_ref_id` via an idempotent `SchemaMigration` in `schema_migrations.py` and document it in `core_app/migrations/README.md` — never inline `ALTER TABLE` logic outside `core_app/migrations/`. |
 | **Chunk-less forwarded files** | `download_strategy.py` raises `"Unable to retrieve file chunks from cloud."` when `chunks` is empty; `buffer.py` keys streaming on `_get_chunk_map(file_id)`; `share_packager.py` skips rows without `map_msg_id` or `hash`. | Update `DownloadStrategy`, `StreamBuffer`, `TrashRepository` (ref-counting), `UploadStrategy`/dedup (`tg_file_unique_id`), and `ShareService` / `share_packager.py` (Share Package v2). |
+| **File List & Details modal** | `#page-files` renders file rows from `main_db.files` and opens `#details-modal` (`web/js/modules/files/`). | Display a lightweight **"TG Direct Forward"** badge/icon next to filenames with `forward_ref_id IS NOT NULL` (with tooltip). In `#details-modal`, display full unencrypted forward-channel storage disclosure and a **"Jump to Original Message"** button navigating to `#page-telegram` at `(src_chat_id, src_msg_id)`. |
+| **Transfer Center UI (`#page-transfer`)** | Displays `Uploads`, `Downloads`, and `Completed` tabs with single `4px` `.progress-track` bars. | Merge `web_ingest` tasks into the existing **`Uploads`** tab (and Completed `Upload` filter), differentiated by source/strategy badges and an `8px` **segmented multi-color progress bar** showing stage segments. |
 
 ---
 
-## 4. Multi-Tab Resource Browser Workspace Design
+## 4. Six-Entry Navigation, Telegram Page, and Web Browser Workspace Design
 
-### 4.1 Visual Host and Main UI Integration
+### 4.1 Visual Host, 6-Entry `#nav-rail`, and Stateless `WorkspaceNavRail`
 
-1. **Navigation rail entry:** add a 5th entry (`data-page="browser"`, "Resource Browser") in `#nav-rail` of `web/index.html` that notifies `MainWindow` via `Bridge` to switch `MainWindow.stacked_widget` to `MediaWorkspaceWidget`.
-2. **Independent workspace container (`MediaWorkspaceWidget`):**
-   - Mounted as a peer of `web_view` and `player_widget` in `MainWindow.stacked_widget`, avoiding `QWebEngineView` Z-order issues over HTML modals/dialogs.
-   - **Theme & keep-alive:** follows `MainWindow.apply_theme("light" | "dark")`. Switching back to Cloud Drive or Transfer Center keeps `MediaWorkspaceWidget` and active web sessions resident in memory while muting (`page().setAudioMuted(True)`) or pausing background web media (restoring state on return).
-   - **Left navigation strip:** *presentation details marked TBD in §9*.
-   - **Player return tracking:** `MainWindow.handle_play_video()` records the active widget (`_return_widget`) before switching to `player_widget`, and `close_player()` returns to `_return_widget`.
+1. **Six-entry `#nav-rail` (`web/index.html`):**
+   - Retain all 4 existing entries (`Files`, `Transfers`, `Shared`, `Trash`) and add two entries in order:
+     - **5th (`data-page="telegram"`):** **Telegram Resources** — switches `web/index.html` to `#page-telegram` (an HTML `.page-view` inside `web_view`). Because `#page-telegram` renders Telethon chat metadata, `/tg_thumb/` thumbnails, and `/tg_preview/` playback via `LocalMediaRequestInterceptor` without untrusted third-party web DOM, it natively reuses `#nav-rail`, CSS tokens, i18n, tooltips, and popovers with zero duplicated UI.
+     - **6th (`data-page="browser"`):** **Web Browser** — notifies `MainWindow` via `Bridge` to switch `MainWindow.stacked_widget` to `WebBrowserWorkspace`.
+2. **Independent Web Browser container (`WebBrowserWorkspace`) & visually shared left rail:**
+   - Mounted as a peer of `web_view` and `player_widget` in `MainWindow.stacked_widget`, avoiding `QWebEngineView` Z-order glitches over HTML modals/dialogs while keeping `web_view` intact for `onboarding_tour.js` and `#help-popover` / `#settings-popover` / `#user-popover`.
+   - **Visually continuous 56px `WorkspaceNavRail`:** to preserve a stationary 56px left rail across `web_view` and `WebBrowserWorkspace` without duplicating modal logic or refactoring `#nav-rail` out of HTML, `WebBrowserWorkspace` renders a thin, stateless, pixel-matched 56px `WorkspaceNavRail` driven by a single `NavRailState` snapshot synced via `Bridge`/`MainWindow`:
+     - Mirrors all 6 page icons, active 3px left accent indicator, live transfer count badge (`#rail-transfer-badge`), settings update dot (`#settings-update-badge`), theme toggle button, and user avatar.
+     - Clicking entries 1–5 switches `stacked_widget` back to `web_view` and triggers `switchPage()`; clicking Help, Settings, or User switches back to `web_view` and opens the existing HTML modal/popover directly.
+   - **Theme & keep-alive:** follows `MainWindow.apply_theme("light" | "dark")`. Switching back to `web_view` keeps `WebBrowserWorkspace` and active web sessions resident in memory while muting (`page().setAudioMuted(True)`) or pausing background web media (restoring state on return).
+   - **Player return tracking:** `MainWindow.handle_play_video()` records the active widget (`_return_widget`) before switching to `player_widget`, and `close_player()` returns to `_return_widget` (`WebBrowserWorkspace` or `web_view`).
 
-### 4.2 View Switcher, Web Tabs, and Lazy Restoration
+### 4.2 Web Browser Header, New Tab, and Lazy Restoration
 
-- **Top-level view switcher (`Web Browser` <-> `Telegram Resource Browser`):**
-  - The workspace switches cleanly between the **Web Tabs** area and the **Telegram Resource Browser** panel via a dedicated header switcher (and automatically switches to Telegram when entering a `t.me/` or `tg://` link in the omnibox).
-  - Every tab in the Web Tab bar is a homogeneous `QWebEngineView` tab, simplifying drag ordering, keyboard shortcuts, omnibox synchronization, and session persistence.
-- **Web tabs:**
-  - Support `+` create, close button, middle-click close, favicon, title, loading progress, and shortcuts `Ctrl+T` (new tab), `Ctrl+W` (close current), `Ctrl+L` (focus omnibox), `Ctrl+Tab` (cycle tabs).
-  - Intercept `QWebEnginePage.createWindow()` so `target="_blank"` / `window.open()` opens a new workspace tab instead of a standalone OS window.
+- **Two-row top header (no Telegram tab mixed into Web tabs):**
+  - **Row 1 (Tab Bar):** homogeneous `QWebEngineView` tab strip supporting `+` create, close button, middle-click close, favicon, title, loading progress, drag ordering, and shortcuts `Ctrl+T` (new tab), `Ctrl+W` (close current), `Ctrl+L` (focus omnibox), `Ctrl+Tab` (cycle tabs). Intercepts `QWebEnginePage.createWindow()` so `target="_blank"` / `window.open()` opens a new workspace tab instead of a standalone OS window.
+  - **Row 2 (Smart Omnibox & Controls):** `[Back] [Forward] [Reload]` + unified Smart Omnibox (single URL / search term / `t.me/` or `tg://` auto-routing to `web_view` `#page-telegram`, plus inline **"Downloadable media (N)"** badge) + `[Clear Browser Session]` + `[Toggle Right Download Panel]`.
 - **New Tab page:**
-  - Centered omnibox supporting single URL / search terms and multi-line batch URL paste (which triggers batch parsing into the right-side download panel).
-  - Bookmark shortcut grid (add/edit name/URL/delete) persisted in `file/user_data/browser_state.json`.
+  - **Reuses the top omnibox** (no duplicate centered URL input box in the page body).
+  - Main content displays two clean sections: a **Bookmark Shortcut Grid** (add/edit name & URL/delete, persisted in `file/user_data/browser_state.json`) and a **Batch Multi-Line URL Paste Card** (submitting multi-line URLs triggers batch parsing into the right-side download confirmation panel).
 - **Lazy tab restoration:**
   - Persist open tab metadata (`tab_id`, `url`, `title`, `active`) to `file/user_data/browser_state.json` (no passwords).
   - On startup, create lightweight placeholder skeletons for inactive tabs and instantiate `QWebEngineView` only when selected; on close, call `view.page().deleteLater()` and `view.deleteLater()`.
 
-### 4.3 Right-Side Slide-Out Download Confirmation Panel
+### 4.3 Right-Side Slide-Out Download Confirmation Panel / Drawer
 
-- Resizable/collapsible `QSplitter` right pane (~360–420px wide) sitting alongside the main view without covering web content.
+- Resizable/collapsible `QSplitter` right pane (`360–420px` wide) in `WebBrowserWorkspace` — and matching slide-out confirmation drawer (`360–420px`) inside `#page-telegram` — sitting alongside the main view without covering content.
+- **Default state & auto-expand behavior:** **collapsed by default**; automatically expands when parsing a media URL, clicking the **"Downloadable media (N)"** badge, receiving a `downloadRequested` cancel+refetch event, submitting batch URLs from the New Tab paste card, or sending selected items from `#page-telegram` (and can always be toggled manually via the top-right panel button).
 - Displays:
   - **Parse summary card:** thumbnail, title, source domain, duration/estimated size, strategy label (`yt-dlp mux` / `memory stream` / `sniffed stream` / `TG direct forward` / `TG download & encrypt`).
   - **Quality & track selection:** resolution/quality dropdown, audio-only vs muxed mode, multi-language subtitle checklist (`embed` vs `external_srt`).
-  - **Playlist controls:** expandable item selection list, select all/invert, and "Create playlist subfolder (default on)".
-  - **Telegram source transfer indicator:** defaults to `Zero-traffic direct forward` (shows clear notice when `noforwards` forces fallback to `Download & encrypt upload`).
+  - **Playlist / batch controls:** expandable item selection list, select all/invert, and "Create playlist subfolder (default on)".
+  - **Telegram source transfer indicator:** defaults to `Zero-traffic direct forward` with clear unencrypted forward-channel disclosure (or shows the restriction reason when `noforwards` forces fallback to `Download & encrypt upload`).
   - **Cloud destination:** initializes from `SettingsManager.get("lastIngestFolderId")` (`null` dynamically resolves to the `main_db` root folder `TDrive`), embeds a folder-tree quick picker + inline "New Folder", and persists the confirmed folder ID.
 
 ---
@@ -213,16 +229,17 @@ Every integration point aligns with existing TDrive modules (`core_app/`, `web/`
 
 ### 5.4 Strategy 4 and the Built-in Telegram Resource Browser
 
-1. **Telegram Resource Browser (Read-Only Browse & Preview Without Ingest):**
-   - **Left chat list:** load dialogs via Telethon `iter_dialogs()`, provide `All / Channels / Groups / Private Chats / Saved Messages` filters and search, expand forum groups (`forum=True`) into Forum Topics tree nodes, and automatically hide TDrive internal storage groups, share relay channels, and forward channels.
-   - **Right content view:** provide **Chat Timeline** (context + media bubbles) and **Pure Media Grid** (high-density thumbnails, video/audio/photo/document filters, Shift/Checkbox multi-select, select all).
-   - **Preview without ingest:** expose `/tg_preview/{chat_id}/{msg_id}?token=...` in `VideoStreamer` (`core_app/application/preview/video/player.py`) bound to `127.0.0.1` and gated by `session_token` (`hmac.compare_digest`). Serve `206 Partial Content` Range streaming via Telethon `iter_download(..., offset=start, request_size=...)` for direct Seek playback in `VideoPlayerWidget` without cloud writes or local cache creation. Rate-limit `iter_dialogs` / `iter_download` calls to prevent `FloodWaitError`.
+1. **Telegram Resource Browser (`#page-telegram` HTML Page — Read-Only Browse & Preview Without Ingest):**
+   - **Left chat list (~260–280px resizable sidebar):** load dialogs via Telethon `iter_dialogs()`, provide `All / Channels / Groups / Private Chats / Saved Messages` filters and search, expand forum groups (`forum=True`) into Forum Topics tree nodes, and automatically hide TDrive internal storage groups, share relay channels, and forward channels.
+   - **Right content view:** header with active chat/topic title, quick `t.me/` jump input, media-type filters (`All / Video / Audio / Photo / Document`), message search, and a view switcher **defaulting to Chat Timeline** (context + media bubbles) with one-click toggle to **Pure Media Grid** (high-density thumbnails, Shift/Checkbox multi-select, select all). Multi-select displays a bottom **Floating Action Dock** (matching `#file-floating-toolbar`) to send selected items into the **collapsed-by-default** right-side confirmation drawer.
+   - **Thumbnails & preview without ingest:** serve thumbnails via `/tg_thumb/{chat_id}/{msg_id}?token=...` and Range playback via `/tg_preview/{chat_id}/{msg_id}?token=...` in `VideoStreamer` (`core_app/application/preview/video/player.py`), both bound to `127.0.0.1`, gated by `session_token` (`hmac.compare_digest`), and allowlisted in `LocalMediaRequestInterceptor`. Serve `206 Partial Content` Range streaming via Telethon `iter_download(..., offset=start, request_size=...)` for direct Seek playback in `VideoPlayerWidget` without cloud writes or local cache creation. Rate-limit `iter_dialogs` / `iter_download` calls to prevent `FloodWaitError`.
 2. **Default Zero-Traffic Direct Forward + `forward_db` + Multi-Channel Rotation:**
-   - **Default behavior & transparency:** Telegram sources default to **zero-traffic direct forward** into dedicated private unencrypted forward channels (`TDrive_Forward_Vault_<api_id>_<idx>`), while clearly disclosing in the UI (and on first use) that forwarded items are stored unencrypted on Telegram and isolated from encrypted primary storage groups.
+   - **Default behavior & transparency:** Telegram sources default to **zero-traffic direct forward** into dedicated private unencrypted forward channels (`TDrive_Forward_Vault_<api_id>_<idx>`), while clearly disclosing in the confirmation drawer, on first use, and in `#details-modal` that forwarded items are stored unencrypted on Telegram and isolated from encrypted primary storage groups.
    - **`forward_channels` multi-channel rotation:** mirror `storage_groups` rotation semantics in `forward_db` (`channel_index`, `msg_count`, `is_active`) so large forward volumes automatically roll over to a new private forward channel when approaching channel capacity.
    - **Independent `forward_db`:** mirror `ShareDatabaseConnection` / `ShareMetadataManager` (`ForwardDatabaseConnection`, `ForwardMetadataManager`, `file/user_data/forward_pending_ops.bin`, `#tdrive_forward_db_snapshot`, `:memory:` SQLite + `RLock` + `batch_write()` + `TransactionLogger` + `SyncManager`). Wire lifecycle hooks into `auth_service` restore, `app_service` periodic/shutdown sync, `main.py` logout cleanup, and `tests/conftest.py` isolation.
    - **`noforwards` fallback:** detect `chat.noforwards`, `msg.noforwards`, or `ChatForwardsRestrictedError`, display the restriction reason in the download panel, and automatically fall back to encrypted stream download + 8 MB AES-GCM upload to primary storage.
 3. **Cross-Module Contract Updates:**
+   - **File list & details UI (`#page-files` / `#details-modal`):** show a lightweight **"TG Direct Forward"** badge/icon next to filenames with `forward_ref_id IS NOT NULL` (with tooltip). Inside `#details-modal`, display full unencrypted forward-channel storage disclosure and a **"Jump to Original Message"** button that navigates to `#page-telegram` at `(src_chat_id, src_msg_id)` (handling deleted or inaccessible source chats gracefully).
    - **`DownloadStrategy`:** when `main_db.files.forward_ref_id IS NOT NULL`, resolve `(telegram_channel_id, forward_msg_id)` from `forward_db` and download directly from the forward channel (skipping chunk map lookup and decryption).
    - **`StreamBuffer` / `VideoStreamer`:** when `forward_ref_id IS NOT NULL`, stream via Telethon `iter_download` from the forward channel (optionally leveraging `PreviewCacheManager`).
    - **Deduplication:** deduplicate forwarded items by `tg_file_unique_id` (or `(src_chat_id, src_msg_id)`) in `forwarded_media`, reusing existing `forward_ref_id` without duplicate server forwards.
@@ -339,9 +356,10 @@ CREATE INDEX IF NOT EXISTS idx_ingest_hist_url ON ingest_history(normalized_url)
 1. **System protocol (`core_app/presentation/native_ui/link_handler.py`):**
    - Support **`tdrive://ingest?url=<encoded_url>&source=<src>&title=<encoded_title>`** alongside existing `tdrive://s/...` share links.
    - Keep `SingleInstanceBridge` backward-compatible with `{"share_link": ...}` while accepting `{"action": "ingest", "url": "...", "title": "..."}`.
-   - Receiving an `ingest` payload wakes `MainWindow`, switches to `MediaWorkspaceWidget`, and passes the URL through `IngestUrlRouter`.
+   - Receiving an `ingest` payload wakes `MainWindow` and passes the URL through `IngestUrlRouter`, routing `t.me/`/`tg://` links to `#page-telegram` (`web_view`) or web URLs to `WebBrowserWorkspace`.
 2. **Clipboard media URL detection (`clipboardWatchMediaUrls`):**
-   - Disabled by default. Matches high-confidence media URLs and maintains a recent-ignore list to avoid repeated alerts. (*Visual prompt presentation marked TBD in §9.*)
+   - Disabled by default. Matches high-confidence media URLs and maintains a recent-ignore list to avoid repeated alerts.
+   - Presents **only an in-window lower-right non-focus-stealing floating prompt card** (no OS tray toast notification via `SystemTrayManager`), rendered over whichever view is currently active (`web_view` or `WebBrowserWorkspace`), with one-click **Ingest**, **Ignore** (records URL in recent-ignore list), and auto-dismiss timeout.
 
 ---
 
@@ -372,10 +390,16 @@ CREATE INDEX IF NOT EXISTS idx_ingest_hist_url ON ingest_history(normalized_url)
 
 ---
 
-## 9. TBD UI Presentation Items
+## 9. Finalized UI Presentation Specification
 
-The following three visual presentation choices are intentionally marked **TBD** and left open for UI design finalization without blocking backend architecture:
+All UI presentation decisions are finalized as follows and ready for implementation:
 
-1. **Workspace left navigation strip:** simplified `"Back to Cloud Drive" + 5 plain icons` vs full live-badge mirroring of `#nav-rail`.
-2. **Clipboard URL detection prompt:** existing OS tray toast notification (`TrayManager`) vs in-window lower-right floating prompt widget.
-3. **Transfer Center `web_ingest` progress indicator:** single progress bar with stage text label (`resolving` / `fetching` / `muxing` / `encrypting` / `uploading`) vs segmented multi-color progress bar.
+| UI Area | Finalized Specification |
+| :--- | :--- |
+| **1. Left Navigation Rail & 6-Page Host Split** | Expand `#nav-rail` (`web/index.html`) to 6 entries: `Files`, `Transfers`, `Shared`, `Trash`, **5th: `Telegram Resources` (`#page-telegram`)**, and **6th: `Web Browser` (`browser`)**. Host `#page-telegram` natively as an HTML `.page-view` in `web/index.html` and mount `WebBrowserWorkspace` in `MainWindow.stacked_widget`. `WebBrowserWorkspace` renders a thin, stateless, pixel-matched 56px `WorkspaceNavRail` projected from `NavRailState` (entries 1–5 and Help/Settings/User switch back to `web_view` and invoke the existing HTML handlers, keeping zero duplicated modal logic). |
+| **2. Web Browser Header & New Tab** | Use a 2-row header in `WebBrowserWorkspace`: Row 1 for homogeneous `QWebEngineView` tabs (`+`, close, middle-click close, shortcuts, `createWindow()`) and Row 2 for navigation controls + unified Smart Omnibox (with inline `"Downloadable media (N)"` badge) + `[Clear Browser Session]` + `[Toggle Right Panel]`. The New Tab page reuses the top omnibox (no duplicate center URL box) over a **Bookmark Shortcut Grid** and a **Batch Multi-Line URL Paste Card**. |
+| **3. Telegram Resource Browser (`#page-telegram`)** | Left resizable dialog sidebar (~260–280px) with search, type filter pills, and expandable Forum Topics tree (hiding TDrive internal channels). Right area **defaults to Chat Timeline** with one-click toggle to **Pure Media Grid**, media-type filters, message search, quick `t.me/` jump input, `/tg_thumb/` thumbnails, `/tg_preview/` playback, and a bottom **Floating Action Dock** for multi-select actions. |
+| **4. Right-Side Download Confirmation Panel / Drawer** | Resizable/collapsible `360–420px` right panel (`QSplitter` in `WebBrowserWorkspace`, slide-out drawer in `#page-telegram`). **Collapsed by default**; auto-expands on URL parse, clicking `"Downloadable media (N)"`, `downloadRequested` cancel+refetch, batch URL paste submit, or TG multi-select send, and remains manually toggleable. |
+| **5. Forwarded File Indicators & Jump to Original Message** | In `#page-files`, show a lightweight **"TG Direct Forward"** badge/icon next to filenames with `forward_ref_id IS NOT NULL`. In `#details-modal`, show full unencrypted forward-channel storage disclosure and a **"Jump to Original Message"** button that navigates to `#page-telegram` at `(src_chat_id, src_msg_id)`. |
+| **6. Clipboard Media URL Detection Prompt** | Display **only an in-window lower-right non-focus-stealing floating prompt card** (no OS tray toast notification via `SystemTrayManager`) over the active view (`web_view` or `WebBrowserWorkspace`), providing **Ingest** and **Ignore** actions plus auto-dismiss timeout. |
+| **7. Transfer Center `web_ingest` Presentation** | Merge `web_ingest` tasks into `#page-transfer`'s existing **`Uploads`** tab (and Completed `Upload` filter), differentiated by source/strategy badges (`Web · yt-dlp`, `Web · Stream`, `Web · Sniffed`, `TG · Forward`, `TG · Encrypted`). Render an `8px` **segmented multi-color progress bar** replacing the standard `4px` bar on `web_ingest` cards, with color-coded stage segments (`resolving`, `fetching`, `muxing`, `encrypting & uploading`, adapted per active strategy) alongside stage label and speed/ETA. |

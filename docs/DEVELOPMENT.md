@@ -86,17 +86,18 @@ Defined in `core_app/core/app_info.py`:
 
 ## Automated Testing
 
-The test suite lives under `tests/` (currently **55 test files / 810 tests** documented in `tests/TESTING.md`).
+The test suite lives under `tests/` (currently **75 test files / 1092 tests**, refreshed 2026-12-19 via `pytest --collect-only -q`; see `tests/TESTING.md`).
 
 ```powershell
 # Run full test suite
 venv\Scripts\python.exe -m pytest tests/ -v --tb=short
 
 # Run by category
-venv\Scripts\python.exe -m pytest tests/unit/ -v          # Unit tests (33 files, 497 tests)
-venv\Scripts\python.exe -m pytest tests/integration/ -v   # Integration E2E flows (13 files, 107 tests)
-venv\Scripts\python.exe -m pytest tests/frontend/ -v      # QWebEnginePage JS tests (5 files, 142 tests)
+venv\Scripts\python.exe -m pytest tests/unit/ -v          # Unit tests (46 files, 712 tests)
+venv\Scripts\python.exe -m pytest tests/integration/ -v   # Integration E2E flows (15 files, 131 tests)
+venv\Scripts\python.exe -m pytest tests/frontend/ -v      # QWebEnginePage JS tests (10 files, 179 tests)
 venv\Scripts\python.exe -m pytest tests/property/ -v      # Hypothesis property tests (1 file, 27 tests)
+venv\Scripts\python.exe -m pytest tests/test_conftest_fixtures.py tests/test_empirical_challenger.py tests/test_share_feature.py -v  # Root fixture/feature suites (3 files, 43 tests)
 ```
 
 ### Key Test Isolation Guards (`tests/conftest.py`)
