@@ -116,19 +116,6 @@ class Bridge(
         self._detached = False
         self._attached_runtime_callbacks = bool(attach_runtime_callbacks)
 
-        if self._attached_runtime_callbacks:
-            self._service._transfer_service.set_file_status_callback(self._emit_file_status)
-            self._service._transfer_service.set_refresh_callback(self._emit_folder_refresh)
-            if getattr(self._service, "_share_service", None) is not None:
-                self._service._share_service.set_refresh_callback(self._emit_folder_refresh)
-            if getattr(self._service, "audio_player", None) is not None:
-                self._service.audio_player.set_state_callback(self._emit_audio_state)
-            if getattr(self._service, "ingest_service", None) is not None:
-                self._service.ingest_service.set_progress_callback(
-                    self._service._create_progress_adapter(self._emit_transfer_progress)
-                )
-                self._service.ingest_service.set_refresh_callback(self._emit_folder_refresh)
-
         from core_app.core.settings_manager import SettingsManager
 
         self._settings_manager = SettingsManager()
@@ -139,13 +126,13 @@ class Bridge(
         self._active_component_requests: dict[str, str] = {}
 
         if self._attached_runtime_callbacks:
-            vm = getattr(self._service, "vendor_manager", None)
-            if vm is not None and callable(getattr(vm, "add_progress_listener", None)):
-                vm.add_progress_listener(self._emit_component_progress)
-            ing = getattr(self._service, "ingest_service", None)
-            ym = getattr(ing, "ytdlp_manager", None) if ing is not None else None
-            if ym is not None and callable(getattr(ym, "add_progress_listener", None)):
-                ym.add_progress_listener(self._emit_component_progress)
+            self._service.attach_bridge_callbacks(
+                file_status_cb=self._emit_file_status,
+                folder_refresh_cb=self._emit_folder_refresh,
+                audio_state_cb=self._emit_audio_state,
+                transfer_progress_cb=self._emit_transfer_progress,
+                component_progress_cb=self._emit_component_progress,
+            )
 
         logger.debug("Bridge initialized (attach_runtime_callbacks=%s).", self._attached_runtime_callbacks)
 
@@ -230,48 +217,13 @@ class Bridge(
         self._active_bg_tasks.clear()
 
         if self._attached_runtime_callbacks and self._service is not None:
-            ss = getattr(self._service, "_shared_state", None)
-            if ss is not None and getattr(ss, "connection_emitter", None) == self.connection_status_changed.emit:
-                ss.connection_emitter = None
-
-            ts = getattr(self._service, "_transfer_service", None)
-            if ts is not None:
-                if getattr(ts, "_refresh_callback", None) == self._emit_folder_refresh and hasattr(
-                    ts, "set_refresh_callback"
-                ):
-                    ts.set_refresh_callback(None)
-                watcher = getattr(ts, "watcher", None)
-                if watcher is not None and getattr(watcher, "_callback", None) == self._emit_file_status:
-                    watcher._callback = None
-
-            sh = getattr(self._service, "_share_service", None)
-            if sh is not None and getattr(sh, "_refresh_callback", None) == self._emit_folder_refresh and hasattr(
-                sh, "set_refresh_callback"
-            ):
-                sh.set_refresh_callback(None)
-
-            ap = getattr(self._service, "audio_player", None)
-            if ap is not None and getattr(ap, "_state_callback", None) == self._emit_audio_state and hasattr(
-                ap, "set_state_callback"
-            ):
-                ap.set_state_callback(None)
-
-            ing = getattr(self._service, "ingest_service", None)
-            if ing is not None:
-                if hasattr(ing, "set_progress_callback"):
-                    ing.set_progress_callback(None)
-                if getattr(ing, "_refresh_callback", None) == self._emit_folder_refresh and hasattr(
-                    ing, "set_refresh_callback"
-                ):
-                    ing.set_refresh_callback(None)
-                ym = getattr(ing, "ytdlp_manager", None)
-                if ym is not None and callable(getattr(ym, "remove_progress_listener", None)):
-                    ym.remove_progress_listener(self._emit_component_progress)
-
-            vm = getattr(self._service, "vendor_manager", None)
-            if vm is not None and callable(getattr(vm, "remove_progress_listener", None)):
-                vm.remove_progress_listener(self._emit_component_progress)
-
+            self._service.detach_bridge_callbacks(
+                connection_emitter=self.connection_status_changed.emit,
+                file_status_cb=self._emit_file_status,
+                folder_refresh_cb=self._emit_folder_refresh,
+                audio_state_cb=self._emit_audio_state,
+                component_progress_cb=self._emit_component_progress,
+            )
             self._active_component_requests.clear()
 
     def _fire_and_forget(self, coro):

@@ -1,0 +1,280 @@
+"""Diagnostics, vendor components, updater, Telegram browser, and ingest facade mixin."""
+
+import asyncio
+import inspect
+import logging
+from typing import Any, Callable, Dict, List, Optional
+
+from core_app.core.app_info import APP_VERSION
+from core_app.core.errors import ErrorCode
+from core_app.presentation.web_bridge.service_diagnostics import (
+    clear_service_preview_cache,
+    collect_system_diagnostics,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _facade():
+    from core_app.presentation.web_bridge import app_service
+
+    return app_service
+
+
+class SystemIngestServiceMixin:
+    """Mixin delegating diagnostics, updates, vendor components, TG browser, and ingest."""
+
+    def get_system_diagnostics(self) -> Dict[str, Any]:
+        """Collect sanitized runtime health, storage group, bot pool, and cache metrics."""
+        return collect_system_diagnostics(self)
+
+    async def force_cloud_sync(self) -> Dict[str, Any]:
+        """Immediately flush main_db, share_db, and forward_db metadata snapshots to Telegram."""
+        state = self._shared_state
+        client = getattr(state, "client", None)
+        if not state or not client or not state.is_logged_in or not client.is_connected():
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+
+        synced_main = False
+        synced_share = False
+        synced_forward = False
+        share_needed = bool(getattr(self, "share_metadata_manager", None) and getattr(state, "relay_channel_id", None))
+        forward_needed = bool(getattr(self, "forward_metadata_manager", None) and self._has_unsynced_forward_db_changes())
+        try:
+            synced_main = bool(
+                await self.metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+            )
+            if share_needed:
+                synced_share = bool(
+                    await self.share_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+                )
+            if forward_needed:
+                synced_forward = bool(
+                    await self.forward_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+                )
+            overall_ok = bool(synced_main and (synced_share or not share_needed) and (synced_forward or not forward_needed))
+            result: Dict[str, Any] = {
+                "success": overall_ok,
+                "synced_main": synced_main,
+                "synced_share": synced_share,
+                "synced_forward": synced_forward,
+            }
+            if not overall_ok:
+                result["error_code"] = ErrorCode.INTERNAL_ERROR
+            return result
+        except Exception as exc:
+            logger.error(f"Manual cloud sync failed: {exc}", exc_info=True)
+            return {
+                "success": False,
+                "synced_main": synced_main,
+                "synced_share": synced_share,
+                "error_code": ErrorCode.INTERNAL_ERROR,
+            }
+
+    def clear_preview_cache(self) -> Dict[str, Any]:
+        """Purge decrypted/encrypted local preview caches on disk and in memory."""
+        return clear_service_preview_cache(self)
+
+    def get_components_status(self) -> Dict[str, Any]:
+        """Return installation and resume statuses for all runtime vendor components."""
+        return {
+            "success": True,
+            "app_version": APP_VERSION,
+            "components": self.vendor_manager.get_all_statuses(),
+        }
+
+    async def download_component(
+        self,
+        component_name: str,
+        reinstall: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download, verify SHA-256, and extract a runtime component."""
+        mod = _facade()
+        if component_name == "vlc" and reinstall:
+            if getattr(self, "audio_player", None) and hasattr(self.audio_player, "cleanup"):
+                cleanup_fn = self.audio_player.cleanup
+                try:
+                    sig_params = inspect.signature(cleanup_fn).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                if "release_timer" in sig_params:
+                    await asyncio.to_thread(cleanup_fn, False)
+                else:
+                    await asyncio.to_thread(cleanup_fn)
+            await asyncio.to_thread(mod.release_shared_video_instance)
+        return await self.vendor_manager.ensure_component(
+            component_name,
+            reinstall=bool(reinstall),
+            progress_callback=progress_callback,
+        )
+
+    def cancel_component_download(self, component_name: str) -> Dict[str, Any]:
+        """Cancel an in-flight component download while preserving partial progress."""
+        cancelled = self.vendor_manager.cancel_download(component_name)
+        return {"success": True, "cancelled": bool(cancelled), "component": component_name}
+
+    async def check_for_updates(self, force: bool = False) -> Dict[str, Any]:
+        """Check GitHub Releases for a newer version without initiating a download."""
+        return await self.update_manager.check_for_updates(force=bool(force))
+
+    async def download_update(
+        self,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download the update installer explicitly approved by the user."""
+        return await self.update_manager.download_update(progress_callback=progress_callback)
+
+    def cancel_update_download(self) -> Dict[str, Any]:
+        """Cancel an active installer download."""
+        return {"success": True, "cancelled": bool(self.update_manager.cancel_download())}
+
+    def skip_update_version(self, version: str) -> Dict[str, Any]:
+        """Record a skipped version so background checks stay quiet for that release."""
+        return self.update_manager.skip_version(version)
+
+    def prepare_update_install(self, installer_path: str = "") -> Dict[str, Any]:
+        """Verify the staged installer and arm deferred launch for graceful application shutdown."""
+        validation = self.update_manager.validate_installer(installer_path or None)
+        if validation.get("success"):
+            self._pending_update_installer_path = validation["installer_path"]
+        return validation
+
+    def install_downloaded_update(self, installer_path: str = "") -> Dict[str, Any]:
+        """Launch the downloaded installer so TDrive can shut down and upgrade cleanly."""
+        target = installer_path or getattr(self, "_pending_update_installer_path", "") or None
+        self._pending_update_installer_path = ""
+        return self.update_manager.launch_installer(target)
+
+    async def list_tg_dialogs(self, search_query: str = "") -> Dict[str, Any]:
+        """List accessible Telegram dialogs excluding TDrive internal channels."""
+        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "dialogs": []}
+        dialogs = await self.ingest_service.tg_browser_service.list_dialogs(client, search_query=search_query)
+        return {"success": True, "dialogs": dialogs}
+
+    async def list_tg_forum_topics(self, chat_id: int) -> Dict[str, Any]:
+        """List forum topics for a Telegram supergroup/forum."""
+        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "topics": []}
+        topics = await self.ingest_service.tg_browser_service.list_forum_topics(client, int(chat_id))
+        return {"success": True, "topics": topics}
+
+    async def list_tg_messages(
+        self,
+        chat_id: int,
+        topic_id: Optional[int] = None,
+        offset_id: int = 0,
+        limit: int = 40,
+        media_filter: str = "all",
+        search_query: str = "",
+    ) -> Dict[str, Any]:
+        """Fetch paginated Telegram messages/media for Timeline or Media Grid modes."""
+        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "messages": []}
+        res = await self.ingest_service.tg_browser_service.list_messages(
+            client,
+            chat_id=int(chat_id),
+            topic_id=topic_id,
+            offset_id=int(offset_id),
+            limit=int(limit),
+            media_filter=str(media_filter or "all"),
+            search_query=str(search_query or ""),
+        )
+        return {"success": True, **res}
+
+    def resolve_tg_link(self, link: str) -> Optional[Dict[str, Any]]:
+        """Parse t.me/ or tg:// links synchronously."""
+        return self.ingest_service.tg_browser_service.resolve_tg_link(link)
+
+    async def resolve_tg_target(self, link: str) -> Optional[Dict[str, Any]]:
+        """Parse a Telegram link and resolve public usernames to a numeric chat_id."""
+        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return self.ingest_service.tg_browser_service.resolve_tg_link(link)
+        return await self.ingest_service.tg_browser_service.resolve_tg_target(client, link)
+
+    def get_original_tg_source(self, map_id: int) -> Optional[Dict[str, Any]]:
+        """Look up original (src_chat_id, src_msg_id) metadata for a forwarded drive file."""
+        return self.ingest_service.tg_browser_service.get_original_source_for_file(int(map_id))
+
+    async def prepare_tg_video_preview(self, chat_id: int, msg_id: int, title: str = "Telegram Video") -> Dict[str, Any]:
+        """Ensure VideoStreamer is running and return a token-gated /tg_preview/ streaming URL."""
+        if not self.video_player:
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        if not self.video_player.runner:
+            await self.video_player.start()
+        url = self.video_player.get_tg_preview_url(int(chat_id), int(msg_id))
+        if not url:
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        return {"success": True, "url": url, "title": str(title or f"tg_{msg_id}")}
+
+    def classify_ingest_url(self, raw_input: str) -> Dict[str, Any]:
+        """Classify omnibox or clipboard URL input in <10ms."""
+        return self.ingest_service.url_router.classify(raw_input)
+
+    async def parse_ingest_url(
+        self,
+        url: str,
+        cookies: Optional[List[Dict[str, Any]]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Parse a web URL or direct media endpoint for ingest confirmation."""
+        return await self.ingest_service.parse_url(url, cookies=cookies, headers=headers)
+
+    async def enqueue_web_ingest(self, **kwargs) -> Dict[str, Any]:
+        """Queue a Strategy 1/2/3 web ingest task."""
+        return await self.ingest_service.enqueue_web_ingest(**kwargs)
+
+    async def enqueue_mse_mux_ingest(self, session, **kwargs) -> Dict[str, Any]:
+        """Losslessly mux captured MSE buffers and save to disk or cloud."""
+        return await self.ingest_service.enqueue_mse_mux_ingest(session, **kwargs)
+
+    async def enqueue_telegram_ingest(
+        self,
+        items: List[Dict[str, Any]],
+        target_folder_id: Optional[int] = None,
+        mode: str = "forward",
+    ) -> Dict[str, Any]:
+        """Queue a Strategy 4 Telegram forward or encrypted re-upload ingest batch."""
+        return await self.ingest_service.enqueue_telegram_ingest(
+            items=items, target_folder_id=target_folder_id, mode=mode
+        )
+
+    async def cancel_ingest_task(self, task_id: str) -> Dict[str, Any]:
+        """Cancel an active web/TG ingest background task."""
+        return await self.ingest_service.cancel_ingest_task(task_id)
+
+    def get_ingest_tools_status(self) -> Dict[str, Any]:
+        """Return availability status of FFmpeg, yt-dlp, and Deno tools."""
+        return self.ingest_service.get_ingest_tools_status()
+
+    async def update_ytdlp_tool(self, force: bool = True) -> Dict[str, Any]:
+        """Download and verify latest yt-dlp binary via GitHub SHA2-256SUMS."""
+        return await self.ingest_service.update_ytdlp(force=force)
+
+    async def ensure_ingest_tools(
+        self,
+        force_update_ytdlp: bool = False,
+        progress_callback=None,
+    ) -> Dict[str, Any]:
+        """Ensure managed yt-dlp (+ Deno) and FFmpeg binaries are installed via forced download."""
+        return await self.ingest_service.ensure_ingest_tools(
+            force_update_ytdlp=bool(force_update_ytdlp),
+            progress_callback=progress_callback,
+        )
+
+    def get_ingest_task_log(self, task_id: str) -> Dict[str, Any]:
+        """Fetch persisted yt-dlp/ffmpeg diagnostic log tail for a failed or active ingest task."""
+        return self.ingest_service.get_ingest_task_log(task_id)
+
+    async def recover_unfinished_ingests(self) -> Dict[str, Any]:
+        """Resume interrupted recoverable web_ingest tasks."""
+        return await self.ingest_service.recover_unfinished_ingests()
+
+    async def retry_failed_ingests(self) -> Dict[str, Any]:
+        """Retry failed web_ingest tasks holding persisted ingest options."""
+        return await self.ingest_service.retry_failed_ingests()

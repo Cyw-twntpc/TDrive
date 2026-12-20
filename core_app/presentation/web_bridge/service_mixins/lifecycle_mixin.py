@@ -1,0 +1,515 @@
+"""Background service lifecycle, task draining, shutdown, and logout mixin for TDriveService."""
+
+import asyncio
+import inspect
+import logging
+from typing import Any, Dict
+
+from core_app.core.errors import ErrorCode
+
+logger = logging.getLogger(__name__)
+
+
+def _facade():
+    from core_app.presentation.web_bridge import app_service
+
+    return app_service
+
+
+class LifecycleServiceMixin:
+    """Mixin managing TDriveService startup, cache sweeps, graceful close, and logout."""
+
+    MEMORY_CACHE_IDLE_TTL_SECONDS = 300.0
+    MEMORY_CACHE_SWEEP_INTERVAL_SECONDS = 60.0
+    CLOSE_SYNC_TIMEOUT_SECONDS = 15.0
+    CLOSE_DISCONNECT_TIMEOUT_SECONDS = 5.0
+
+    async def check_startup_login(self) -> Dict[str, Any]:
+        # initialize_drive() inside check_startup_login already calls initialize_db()
+        return await self._auth_service.check_startup_login()
+
+    def evict_idle_memory_caches(self, max_idle_seconds: float = MEMORY_CACHE_IDLE_TTL_SECONDS) -> int:
+        """Evict idle entries from StreamBuffer, ImagePreviewer, and TextPreviewer memory caches."""
+        evicted = 0
+        if getattr(self, "buffer", None) and hasattr(self.buffer, "evict_idle"):
+            evicted += self.buffer.evict_idle(max_idle_seconds)
+        if getattr(self, "_file_service", None) and hasattr(self._file_service, "evict_idle_memory_caches"):
+            evicted += self._file_service.evict_idle_memory_caches(max_idle_seconds)
+        return evicted
+
+    async def _memory_cache_cleanup_loop(self):
+        """Periodically evict idle preview memory caches while the app stays open."""
+        self._memory_cache_cleanup_task = asyncio.current_task()
+        try:
+            while True:
+                await asyncio.sleep(self.MEMORY_CACHE_SWEEP_INTERVAL_SECONDS)
+                evicted = self.evict_idle_memory_caches()
+                if evicted > 0:
+                    logger.debug("Evicted %d idle preview entries from memory caches", evicted)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if getattr(self, "_memory_cache_cleanup_task", None) is asyncio.current_task():
+                self._memory_cache_cleanup_task = None
+
+    async def start_background_services(self):
+        """Starts background tasks safely decoupled from synchronous initialization phases."""
+        mod = _facade()
+        if getattr(self, "video_player", None) and not self.video_player.runner:
+            self._schedule_background_task(self.video_player.start())
+        self._schedule_background_task(self._file_service.cleanup_expired_trash())
+        if getattr(self, "_preview_cache", None) and callable(getattr(self._preview_cache, "cleanup_orphan_blobs", None)):
+            self._schedule_background_task(asyncio.to_thread(self._preview_cache.cleanup_orphan_blobs))
+        existing_cleanup = getattr(self, "_memory_cache_cleanup_task", None)
+        if not (isinstance(existing_cleanup, asyncio.Future) and not existing_cleanup.done()):
+            cleanup_coro = self._memory_cache_cleanup_loop()
+            cleanup_task = self._shared_state.create_background_task(cleanup_coro)
+            if isinstance(cleanup_task, asyncio.Future):
+                self._memory_cache_cleanup_task = cleanup_task
+            elif (
+                cleanup_task is not None
+                and inspect.iscoroutine(cleanup_coro)
+                and getattr(cleanup_coro, "cr_frame", None) is not None
+            ):
+                cleanup_coro.close()
+
+        try:
+            from core_app.infrastructure.telegram.bot_manager import BotManager
+
+            bot_manager = BotManager()
+
+            async def setup_worker_bots():
+                await bot_manager.init_saved_bots(self._shared_state)
+                await bot_manager.recover_lost_bots(self._shared_state)
+                await bot_manager.provision_missing_bots(self._shared_state, target_count=5)
+
+            self._schedule_background_task(setup_worker_bots())
+        except Exception as e:
+            logger.error(f"Failed to start bot manager: {e}", exc_info=True)
+
+        if getattr(self, "vendor_manager", None) and self.vendor_manager.is_installed("vlc"):
+            self._schedule_background_task(asyncio.to_thread(mod.prewarm_vlc_runtime))
+
+        if getattr(self, "ingest_service", None) is not None:
+            self._schedule_background_task(asyncio.to_thread(self.ingest_service.startup_cleanup))
+
+            async def _ensure_ingest_tools_bg():
+                try:
+                    await self.ingest_service.ensure_ingest_tools()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Background ingest tools ensure skipped: %s", exc)
+
+            self._schedule_background_task(_ensure_ingest_tools_bg())
+
+    async def _disconnect_worker_bots(self):
+        """Disconnect and clear all worker bot clients in the shared pool."""
+        pool = getattr(self._shared_state, "clients_pool", None) if self._shared_state else None
+        if not pool:
+            return
+        for bot_client in list(pool):
+            try:
+                if bot_client and bot_client.is_connected():
+                    await bot_client.disconnect()
+            except Exception as e:
+                logger.warning(f"Failed to disconnect worker bot during shutdown: {e}")
+        if isinstance(pool, list):
+            pool.clear()
+
+    async def _cancel_and_drain_tasks(self) -> None:
+        """Stop maintenance workers, cancel scheduled tasks/timers, and drain them before teardown."""
+        try:
+            running_loop = asyncio.get_running_loop()
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            running_loop = None
+            current_task = None
+
+        tasks_to_wait: list[asyncio.Future] = []
+
+        def _collect_pending_task(task_obj):
+            if (
+                isinstance(task_obj, asyncio.Future)
+                and task_obj is not current_task
+                and not task_obj.done()
+                and (running_loop is None or task_obj.get_loop() is running_loop)
+                and task_obj not in tasks_to_wait
+            ):
+                tasks_to_wait.append(task_obj)
+
+        if hasattr(self, "_file_service") and getattr(self._file_service, "defrag_worker", None):
+            defrag_worker = self._file_service.defrag_worker
+            _collect_pending_task(getattr(defrag_worker, "worker_task", None))
+            _collect_pending_task(getattr(defrag_worker, "timer_task", None))
+            defrag_worker.stop()
+
+        for handler_attr in ("db_handler", "share_db_handler", "forward_db_handler"):
+            handler = getattr(self, handler_attr, None)
+            sync_mgr = getattr(handler, "sync_manager", None) if handler is not None else None
+            if sync_mgr is not None:
+                get_futs = getattr(sync_mgr, "get_active_sync_futures", None)
+                if callable(get_futs):
+                    active_futs = get_futs()
+                    if isinstance(active_futs, (list, tuple, set)):
+                        for fut in active_futs:
+                            if not fut.done():
+                                try:
+                                    fut.cancel()
+                                except Exception as exc:
+                                    logger.debug(f"Failed cancelling active sync future: {exc}")
+                                if running_loop is not None:
+                                    try:
+                                        _collect_pending_task(asyncio.wrap_future(fut, loop=running_loop))
+                                    except Exception as exc:
+                                        logger.debug(f"Failed wrapping active sync future: {exc}")
+                sync_mgr.stop()
+
+        transfer_service = getattr(self, "_transfer_service", None)
+        if transfer_service is not None:
+            watcher = getattr(transfer_service, "watcher", None)
+            if watcher is not None:
+                _collect_pending_task(getattr(watcher, "_loop_task", None))
+
+        if self._shared_state and self._shared_state.db_upload_timer:
+            self._shared_state.db_upload_timer.cancel()
+            self._shared_state.db_upload_timer = None
+
+        if transfer_service is not None:
+            transfer_service.shutdown()
+
+        vendor_mgr = getattr(self, "vendor_manager", None)
+        if vendor_mgr is not None:
+            active_vendor = getattr(vendor_mgr, "_active_tasks", None)
+            if isinstance(active_vendor, dict):
+                for task in list(active_vendor.values()):
+                    if isinstance(task, asyncio.Future) and task is not current_task and not task.done():
+                        _collect_pending_task(task)
+                        task.cancel()
+
+        update_mgr = getattr(self, "update_manager", None)
+        if update_mgr is not None:
+            upd_task = getattr(update_mgr, "_active_task", None)
+            if isinstance(upd_task, asyncio.Future) and upd_task is not current_task and not upd_task.done():
+                _collect_pending_task(upd_task)
+                upd_task.cancel()
+
+        ingest_svc = getattr(self, "ingest_service", None)
+        if ingest_svc is not None and callable(getattr(ingest_svc, "cancel_all_tasks", None)):
+            for task in ingest_svc.cancel_all_tasks() or ():
+                _collect_pending_task(task)
+
+        self.stop_audio_stream()
+        self.stop_video_stream()
+
+        if self._shared_state:
+            for task in list(getattr(self._shared_state, "background_tasks", []) or []):
+                if task is not current_task and not task.done():
+                    _collect_pending_task(task)
+                    task.cancel()
+            active_tasks = getattr(self._shared_state, "active_tasks", None)
+            if isinstance(active_tasks, dict):
+                for task in list(active_tasks.values()):
+                    if task is not current_task and not task.done():
+                        _collect_pending_task(task)
+                        task.cancel()
+
+        self._memory_cache_cleanup_task = None
+
+        if tasks_to_wait:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_to_wait, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for background tasks to cancel during teardown.")
+
+    def _has_unsynced_db_changes(self) -> bool:
+        """Return True if SyncManager or WAL still holds un-synced DB mutations."""
+        db_handler = getattr(self, "db_handler", None)
+        if db_handler is None:
+            return True
+        sync_mgr = getattr(db_handler, "sync_manager", None)
+        txn_logger = getattr(db_handler, "transaction_logger", None)
+        if sync_mgr is not None and hasattr(sync_mgr, "has_pending_changes"):
+            has_sync_dirty = bool(sync_mgr.has_pending_changes())
+            has_wal_ops = (
+                bool(txn_logger.has_pending_ops())
+                if (txn_logger is not None and hasattr(txn_logger, "has_pending_ops"))
+                else False
+            )
+            return has_sync_dirty or has_wal_ops
+        return True
+
+    def _has_unsynced_share_db_changes(self) -> bool:
+        """Return True if ShareDatabaseConnection SyncManager or WAL holds un-synced mutations."""
+        share_db = getattr(self, "share_db_handler", None)
+        if share_db is None:
+            return False
+        sync_mgr = getattr(share_db, "sync_manager", None)
+        txn_logger = getattr(share_db, "transaction_logger", None)
+        has_sync_dirty = bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
+        has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        return has_sync_dirty or has_wal_ops
+
+    def _has_unsynced_forward_db_changes(self) -> bool:
+        """Return True if ForwardDatabaseConnection SyncManager or WAL holds un-synced mutations."""
+        forward_db = getattr(self, "forward_db_handler", None)
+        if forward_db is None:
+            return False
+        sync_mgr = getattr(forward_db, "sync_manager", None)
+        txn_logger = getattr(forward_db, "transaction_logger", None)
+        has_sync_dirty = bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
+        has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        return has_sync_dirty or has_wal_ops
+
+    @staticmethod
+    def _has_wal_pending_ops(db_handler) -> bool:
+        """Return True if TransactionLogger still holds buffered or persisted WAL mutations."""
+        if db_handler is None:
+            return False
+        txn_logger = getattr(db_handler, "transaction_logger", None)
+        if txn_logger is not None and callable(getattr(txn_logger, "has_pending_ops", None)):
+            return bool(txn_logger.has_pending_ops())
+        return False
+
+    async def close(self):
+        """Gracefully stop background workers, timers, clients, and local storage."""
+        if getattr(self, "_is_closing", False) or getattr(self, "_closed", False):
+            logger.debug("Skipping duplicate TDriveService.close() invocation.")
+            return
+
+        mod = _facade()
+        self._is_closing = True
+        try:
+            if getattr(self, "vendor_manager", None):
+                self.vendor_manager.cancel_all()
+            if getattr(self, "update_manager", None):
+                self.update_manager.cancel_download()
+
+            needs_db_sync_before = self._has_unsynced_db_changes()
+            needs_share_db_sync_before = self._has_unsynced_share_db_changes()
+            needs_forward_db_sync_before = self._has_unsynced_forward_db_changes()
+            await self._cancel_and_drain_tasks()
+            needs_db_sync = needs_db_sync_before or self._has_wal_pending_ops(getattr(self, "db_handler", None))
+            needs_share_db_sync = needs_share_db_sync_before or self._has_wal_pending_ops(
+                getattr(self, "share_db_handler", None)
+            )
+            needs_forward_db_sync = needs_forward_db_sync_before or self._has_wal_pending_ops(
+                getattr(self, "forward_db_handler", None)
+            )
+
+            if getattr(self, "audio_player", None):
+                await asyncio.to_thread(self.audio_player.cleanup)
+
+            if getattr(self, "video_player", None):
+                await self.video_player.stop()
+
+            await asyncio.to_thread(mod.release_shared_video_instance)
+
+            if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
+                self.buffer.clear()
+
+            if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
+                self._file_service.clear_memory_caches()
+
+            preview_cache = getattr(self, "_preview_cache", None)
+            if preview_cache and hasattr(preview_cache, "close"):
+                preview_cache.close()
+
+            thumb_mgr = getattr(self, "thumb_manager", None)
+            if thumb_mgr and hasattr(thumb_mgr, "close"):
+                thumb_mgr.close()
+
+            self._transfer_service.controller.save_pending_traffic_stats()
+
+            if (
+                self._shared_state
+                and self._shared_state.client
+                and self._shared_state.client.is_connected()
+                and self._shared_state.is_logged_in
+            ):
+                try:
+                    mod.SessionManager.save_session(self._shared_state.client.session, self._shared_state.api_id)
+                    if needs_db_sync:
+                        logger.info("Syncing database to cloud before shutdown...")
+                        await asyncio.wait_for(
+                            self.metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
+                        )
+                    else:
+                        logger.info("No pending DB changes; skipping shutdown cloud sync.")
+                    if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
+                        logger.info("Syncing share database to cloud before shutdown...")
+                        await asyncio.wait_for(
+                            self.share_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
+                        )
+                    if needs_forward_db_sync and getattr(self, "forward_metadata_manager", None):
+                        logger.info("Syncing forward database to cloud before shutdown...")
+                        await asyncio.wait_for(
+                            self.forward_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
+                        )
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out syncing database to cloud during shutdown.")
+                except Exception as e:
+                    logger.error(f"Failed to sync DB on exit: {e}")
+
+            mod.TransferDatabaseConnection.close_all()
+            for handler_attr in ("db_handler", "share_db_handler", "forward_db_handler"):
+                handler = getattr(self, handler_attr, None)
+                close_fn = getattr(handler, "close", None) if handler is not None else None
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as exc:
+                        logger.warning(f"Failed closing {handler_attr} on exit: {exc}")
+
+            try:
+                await asyncio.wait_for(
+                    self._disconnect_worker_bots(),
+                    timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Timed out disconnecting worker bots during shutdown.")
+
+            client = self._shared_state.client if self._shared_state else None
+            if client and client.is_connected():
+                logger.info("Disconnecting from Telegram...")
+                try:
+                    await asyncio.wait_for(
+                        client.disconnect(),
+                        timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out disconnecting main Telegram client during shutdown.")
+                except Exception as e:
+                    logger.error(f"Error during Telegram client disconnection: {e}", exc_info=True)
+
+            # Yield briefly so closed sockets/transports settle their final IOCP callbacks before teardown.
+            await asyncio.sleep(0.05)
+
+            logger.info("TDriveService has been closed.")
+        finally:
+            self._is_closing = False
+            self._closed = True
+
+    async def logout(self) -> Dict[str, Any]:
+        """Drain background tasks, flush unsynced DB snapshots, reset state, and log out."""
+        if getattr(self, "_is_logging_out", False):
+            logger.warning("Logout already in progress; rejecting duplicate logout request.")
+            return {"success": False, "error_code": ErrorCode.BUSY}
+
+        mod = _facade()
+        self._is_logging_out = True
+        try:
+            logger.info("Logging out, shutting down services...")
+            if getattr(self, "vendor_manager", None):
+                self.vendor_manager.cancel_all()
+            if getattr(self, "update_manager", None):
+                self.update_manager.cancel_download()
+
+            needs_db_sync = self._has_unsynced_db_changes()
+            needs_share_db_sync = self._has_unsynced_share_db_changes()
+            needs_forward_db_sync = self._has_unsynced_forward_db_changes()
+
+            await self._cancel_and_drain_tasks()
+
+            if (
+                self._shared_state
+                and self._shared_state.client
+                and self._shared_state.client.is_connected()
+                and self._shared_state.is_logged_in
+            ):
+                try:
+                    if needs_db_sync and getattr(self, "metadata_manager", None):
+                        logger.info("Syncing main database to cloud before logout...")
+                        await asyncio.wait_for(
+                            self.metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=15.0,
+                        )
+                    if needs_share_db_sync and getattr(self, "share_metadata_manager", None):
+                        logger.info("Syncing share database to cloud before logout...")
+                        await asyncio.wait_for(
+                            self.share_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=15.0,
+                        )
+                    if needs_forward_db_sync and getattr(self, "forward_metadata_manager", None):
+                        logger.info("Syncing forward database to cloud before logout...")
+                        await asyncio.wait_for(
+                            self.forward_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=15.0,
+                        )
+                except Exception as exc:
+                    logger.warning("Failed to sync databases to cloud during logout: %s", exc)
+
+            if getattr(self, 'audio_player', None):
+                await asyncio.to_thread(self.audio_player.cleanup)
+
+            if getattr(self, 'video_player', None):
+                await self.video_player.stop()
+
+            if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
+                self.buffer.clear()
+
+            if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
+                self._file_service.clear_memory_caches()
+
+            if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "close"):
+                self._preview_cache.close()
+
+            if hasattr(self, 'thumb_manager') and hasattr(self.thumb_manager, 'close'):
+                self.thumb_manager.close()
+
+            if getattr(self, "metadata_manager", None) and hasattr(self.metadata_manager, "reset_state"):
+                self.metadata_manager.reset_state()
+
+            if getattr(self, "db_handler", None) and hasattr(self.db_handler, "reset_in_memory_db"):
+                self.db_handler.reset_in_memory_db()
+
+            if getattr(self, "share_metadata_manager", None) and hasattr(self.share_metadata_manager, "reset_state"):
+                self.share_metadata_manager.reset_state()
+
+            if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
+                self.share_db_handler.reset_in_memory_db()
+
+            if getattr(self, "forward_metadata_manager", None) and hasattr(self.forward_metadata_manager, "reset_state"):
+                self.forward_metadata_manager.reset_state()
+
+            if getattr(self, "forward_db_handler", None) and hasattr(self.forward_db_handler, "reset_in_memory_db"):
+                self.forward_db_handler.reset_in_memory_db()
+
+            if getattr(self, "_share_service", None) and hasattr(self._share_service, "reset_caches"):
+                self._share_service.reset_caches()
+
+            mod.TransferDatabaseConnection.close_all()
+
+            return await self._auth_service.perform_logout()
+        finally:
+            self._is_logging_out = False

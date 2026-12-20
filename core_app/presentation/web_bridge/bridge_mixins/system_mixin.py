@@ -105,9 +105,7 @@ class SystemBridgeMixin:
 
             val = _clamp_concurrency_limit(val)
             self._settings_manager.set(key, val)
-            transfer_service = getattr(self._service, "_transfer_service", None)
-            if transfer_service is not None:
-                transfer_service.set_concurrency_limit(val)
+            self._service.set_transfer_concurrency_limit(val)
             return
 
         if key == "theme":
@@ -144,9 +142,7 @@ class SystemBridgeMixin:
         if key == "transferSpeedLimitEnabled":
             enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
             self._settings_manager.set(key, enabled)
-            transfer_service = getattr(self._service, "_transfer_service", None)
-            if transfer_service is not None and hasattr(transfer_service, "apply_speed_limits"):
-                transfer_service.apply_speed_limits(enabled=enabled)
+            self._service.apply_transfer_speed_limits(enabled=enabled)
             return
 
         if key in ("uploadSpeedLimitMbps", "downloadSpeedLimitMbps"):
@@ -154,20 +150,16 @@ class SystemBridgeMixin:
 
             clamped = clamp_speed_limit_mbps(val)
             self._settings_manager.set(key, clamped)
-            transfer_service = getattr(self._service, "_transfer_service", None)
-            if transfer_service is not None and hasattr(transfer_service, "apply_speed_limits"):
-                if key == "uploadSpeedLimitMbps":
-                    transfer_service.apply_speed_limits(upload_mbps=clamped)
-                else:
-                    transfer_service.apply_speed_limits(download_mbps=clamped)
+            if key == "uploadSpeedLimitMbps":
+                self._service.apply_transfer_speed_limits(upload_mbps=clamped)
+            else:
+                self._service.apply_transfer_speed_limits(download_mbps=clamped)
             return
 
         if key == "preventSleepDuringTransfer":
             enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
             self._settings_manager.set(key, enabled)
-            transfer_service = getattr(self._service, "_transfer_service", None)
-            if transfer_service is not None and hasattr(transfer_service, "set_prevent_sleep"):
-                transfer_service.set_prevent_sleep(enabled)
+            self._service.set_transfer_prevent_sleep(enabled)
             return
 
         if key == "previewCacheLimitGb":
@@ -177,9 +169,7 @@ class SystemBridgeMixin:
                 parsed_gb = 3
             clamped_gb = max(1, min(10, parsed_gb))
             self._settings_manager.set(key, clamped_gb)
-            preview_cache = getattr(self._service, "_preview_cache", None)
-            if preview_cache is not None and hasattr(preview_cache, "set_max_cache_size_gb"):
-                preview_cache.set_max_cache_size_gb(clamped_gb)
+            self._service.set_preview_cache_limit_gb(clamped_gb)
             return
 
         if key == "autoStartOnBoot":
@@ -219,23 +209,14 @@ class SystemBridgeMixin:
         from core_app.presentation.native_ui.workspace.isolated_profile import apply_ingest_proxy
 
         apply_ingest_proxy(str(self._settings_manager.get("ingestProxy", "") or ""))
-        preview_cache = getattr(self._service, "_preview_cache", None)
-        if preview_cache is not None and hasattr(preview_cache, "set_max_cache_size_gb"):
-            preview_cache.set_max_cache_size_gb(int(self._settings_manager.get("previewCacheLimitGb", 3) or 3))
-        transfer_service = getattr(self._service, "_transfer_service", None)
-        if transfer_service is not None:
-            default_limit = self._settings_manager.get("maxConcurrentTransfers", 3)
-            transfer_service.set_concurrency_limit(default_limit)
-            if hasattr(transfer_service, "apply_speed_limits"):
-                transfer_service.apply_speed_limits(
-                    enabled=bool(self._settings_manager.get("transferSpeedLimitEnabled", False)),
-                    upload_mbps=self._settings_manager.get("uploadSpeedLimitMbps", 0.0),
-                    download_mbps=self._settings_manager.get("downloadSpeedLimitMbps", 0.0),
-                )
-            if hasattr(transfer_service, "set_prevent_sleep"):
-                transfer_service.set_prevent_sleep(
-                    bool(self._settings_manager.get("preventSleepDuringTransfer", True))
-                )
+        self._service.apply_default_runtime_settings(
+            preview_cache_limit_gb=int(self._settings_manager.get("previewCacheLimitGb", 3) or 3),
+            max_concurrent_transfers=self._settings_manager.get("maxConcurrentTransfers", 3),
+            speed_limit_enabled=bool(self._settings_manager.get("transferSpeedLimitEnabled", False)),
+            upload_speed_limit_mbps=self._settings_manager.get("uploadSpeedLimitMbps", 0.0),
+            download_speed_limit_mbps=self._settings_manager.get("downloadSpeedLimitMbps", 0.0),
+            prevent_sleep_during_transfer=bool(self._settings_manager.get("preventSleepDuringTransfer", True)),
+        )
 
     @Slot(str, result=bool)
     def copy_to_clipboard(self, text: str) -> bool:
