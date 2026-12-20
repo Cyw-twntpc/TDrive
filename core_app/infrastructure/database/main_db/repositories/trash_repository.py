@@ -18,7 +18,7 @@ class TrashRepository(BaseRepository):
             cursor = conn.cursor()
                 
             cursor.execute("""
-                SELECT m.folder_id, m.file_id, f.size, f.preview_msg_id, f.map_msg_id 
+                SELECT m.folder_id, m.file_id, f.size, f.preview_msg_id, f.map_msg_id, f.forward_key
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id = ?
@@ -32,6 +32,7 @@ class TrashRepository(BaseRepository):
             file_id = map_info['file_id']
             size = map_info['size']
             used_map_msg_id = map_info['map_msg_id']
+            forward_key = map_info['forward_key']
 
             self._execute_write(cursor, "DELETE FROM file_folder_map WHERE id = ?", (map_id,), score=5)
             self._execute_write(cursor, "DELETE FROM trash_metadata WHERE item_id = ? AND item_type = 'file'", (map_id,), score=0)
@@ -47,7 +48,8 @@ class TrashRepository(BaseRepository):
                 "map_msg_id": used_map_msg_id,
                 "parent_id": folder_id,
                 "msg_ids_to_delete": [],
-                "map_msg_id_to_delete": None
+                "map_msg_id_to_delete": None,
+                "forward_keys_to_delete": [],
             }
 
             if not still_referenced:
@@ -59,6 +61,11 @@ class TrashRepository(BaseRepository):
                 
                 if used_map_msg_id:
                     result["map_msg_id_to_delete"] = used_map_msg_id
+
+                if forward_key:
+                    cursor.execute("SELECT 1 FROM files WHERE forward_key = ? LIMIT 1", (forward_key,))
+                    if cursor.fetchone() is None:
+                        result["forward_keys_to_delete"].append(str(forward_key))
 
             return result
 
@@ -117,7 +124,7 @@ class TrashRepository(BaseRepository):
                     cursor.execute(f"SELECT id FROM file_folder_map WHERE folder_id IN ({f_ph})", batch)
                     map_ids.extend(row['id'] for row in cursor.fetchall())
                     cursor.execute(
-                        f"SELECT m.file_id, f.size, f.preview_msg_id, f.map_msg_id "
+                        f"SELECT m.file_id, f.size, f.preview_msg_id, f.map_msg_id, f.forward_key "
                         f"FROM file_folder_map m JOIN files f ON m.file_id = f.id "
                         f"WHERE m.folder_id IN ({f_ph})",
                         batch,
@@ -153,6 +160,23 @@ class TrashRepository(BaseRepository):
                     id_ph = ','.join(['?'] * len(batch))
                     self._execute_write(cursor, f"DELETE FROM files WHERE id IN ({id_ph})", batch, score=len(batch))
 
+                candidate_fwd_keys = list(
+                    dict.fromkeys(
+                        str(files_by_id[fid]['forward_key'])
+                        for fid in orphan_ids
+                        if files_by_id[fid]['forward_key']
+                    )
+                )
+                still_referenced_fwd_keys: set[str] = set()
+                for batch in _chunks(candidate_fwd_keys):
+                    r_ph = ','.join(['?'] * len(batch))
+                    cursor.execute(
+                        f"SELECT DISTINCT forward_key FROM files WHERE forward_key IN ({r_ph})",
+                        batch,
+                    )
+                    still_referenced_fwd_keys.update(str(row['forward_key']) for row in cursor.fetchall())
+                orphan_fwd_keys = [fk for fk in candidate_fwd_keys if fk not in still_referenced_fwd_keys]
+
                 # Preserve cloud thumbs.db messages still referenced by surviving files outside this deleted subtree
                 protected_thumb_folders: set[int] = set()
                 for batch in _chunks(all_folder_ids):
@@ -171,13 +195,24 @@ class TrashRepository(BaseRepository):
                 if msgs_to_delete:
                     results.append({"msg_ids_to_delete": msgs_to_delete, "parent_id": folder_info['parent_id']})
 
+                emitted_fwd_keys: set[str] = set()
                 for fid in orphan_ids:
                     finfo = files_by_id[fid]
+                    fwd_key = finfo['forward_key']
+                    fwd_list = []
+                    if (
+                        fwd_key
+                        and str(fwd_key) in orphan_fwd_keys
+                        and str(fwd_key) not in emitted_fwd_keys
+                    ):
+                        emitted_fwd_keys.add(str(fwd_key))
+                        fwd_list.append(str(fwd_key))
                     res = {
                         "orphan": True,
                         "file_id": fid,
                         "msg_ids_to_delete": [],
-                        "map_msg_id_to_delete": finfo['map_msg_id']
+                        "map_msg_id_to_delete": finfo['map_msg_id'],
+                        "forward_keys_to_delete": fwd_list,
                     }
                     if finfo['preview_msg_id']:
                         res['msg_ids_to_delete'].append(finfo['preview_msg_id'])

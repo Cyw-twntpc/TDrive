@@ -25,8 +25,10 @@ from core_app.migrations.registry import (
     run_schema_migrations,
 )
 from core_app.migrations.schema_migrations import (
+    FORWARD_DB_MIGRATIONS,
     MAIN_DB_MIGRATIONS,
     SHARE_DB_MIGRATIONS,
+    migrate_forward_db,
     migrate_main_db,
     migrate_share_db,
 )
@@ -37,6 +39,7 @@ ensure_v200_legacy_key_providers_registered()
 
 __all__ = [
     "CURRENT_DATA_VERSION",
+    "FORWARD_DB_MIGRATIONS",
     "MIN_SUPPORTED_DATA_VERSION",
     "MAIN_DB_MIGRATIONS",
     "SHARE_DB_MIGRATIONS",
@@ -51,6 +54,7 @@ __all__ = [
     "derive_v200_file_chunk_key",
     "derive_v200_local_key",
     "ensure_v200_legacy_key_providers_registered",
+    "migrate_forward_db",
     "migrate_info_json_if_legacy",
     "migrate_main_db",
     "migrate_secure_file_if_legacy",

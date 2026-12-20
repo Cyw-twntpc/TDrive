@@ -22,6 +22,7 @@ class FileRepository(BaseRepository):
         preview_hash: str | None = None,
         map_msg_id: int | None = None,
         has_thumb: bool = False,
+        forward_key: str | None = None,
     ) -> int:
         """Create a standalone content record in files table and return its file_id."""
         with self.db.batch_write():
@@ -29,8 +30,9 @@ class FileRepository(BaseRepository):
                 cursor = conn.cursor()
                 self._execute_write(
                     cursor,
-                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb) VALUES (?, ?, ?, ?, ?, ?)",
-                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0),
+                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key),
                     score=1,
                 )
                 return cursor.lastrowid
@@ -87,7 +89,8 @@ class FileRepository(BaseRepository):
     def add_file(self, folder_id: int, name: str, modif_date_ts: float, 
                  file_id: int | None = None, file_hash: str | None = None, size: float | None = None,
                  preview_msg_id: int | None = None, preview_hash: str | None = None,
-                 map_msg_id: int | None = None, has_thumb: bool = False):
+                 map_msg_id: int | None = None, has_thumb: bool = False,
+                 forward_key: str | None = None):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
@@ -111,8 +114,9 @@ class FileRepository(BaseRepository):
                         raise ValueError("file_hash and size are required when creating new file content.")
                     
                     self._execute_write(cursor,
-                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb) VALUES (?, ?, ?, ?, ?, ?)",
-                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0), score=1
+                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key), score=1
                     )
                     target_file_id = cursor.lastrowid
                 else:
@@ -131,13 +135,33 @@ class FileRepository(BaseRepository):
                 
                 return target_file_id, ui_file_id
 
+    def count_files_by_forward_key(self, forward_key: str) -> int:
+        """Return number of files rows still referencing an immutable forward_key."""
+        if not forward_key:
+            return 0
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            cursor.execute("SELECT COUNT(*) FROM files WHERE forward_key = ?", (str(forward_key),))
+            row = cursor.fetchone()
+            return int(row[0]) if row else 0
+
+    def find_file_by_forward_key(self, forward_key: str) -> int | None:
+        """Return the first files.id referencing forward_key, or None."""
+        if not forward_key:
+            return None
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            cursor.execute("SELECT id FROM files WHERE forward_key = ? LIMIT 1", (str(forward_key),))
+            row = cursor.fetchone()
+            return int(row["id"]) if row else None
+
     def get_file_details(self, map_id: int) -> dict | None:
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT m.id as map_id, m.name, f.id as file_id, f.size, f.hash, f.preview_msg_id, f.preview_hash,
-                       f.map_msg_id as map_msg_id
+                       f.map_msg_id as map_msg_id, f.forward_key as forward_key
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id = ?
@@ -154,7 +178,8 @@ class FileRepository(BaseRepository):
                 "hash": row['hash'],
                 "preview_msg_id": row['preview_msg_id'],
                 "preview_hash": row['preview_hash'],
-                "map_msg_id": row['map_msg_id']
+                "map_msg_id": row['map_msg_id'],
+                "forward_key": row['forward_key'],
             }
 
     def update_file_map_msg_id(self, file_id: int, msg_id: int | None):
@@ -304,7 +329,8 @@ class FileRepository(BaseRepository):
         {cte_prefix}
         SELECT 
             'folder' as type, f.id, f.parent_id, f.name, f.total_size as size, f.modif_date,
-            COALESCE(f.folder_type, 'normal') as folder_type, f.icon_data as icon_data
+            COALESCE(f.folder_type, 'normal') as folder_type, f.icon_data as icon_data,
+            NULL as forward_key
         FROM matched s
         JOIN folders f ON s.item_id = f.id
         WHERE s.item_type = 'folder' AND COALESCE(f.folder_type, 'normal') != 'shared_root' {ancestry_filter_folder}
@@ -313,7 +339,8 @@ class FileRepository(BaseRepository):
         
         SELECT 
             'file' as type, m.id, m.folder_id as parent_id, m.name, fl.size, m.modif_date,
-            NULL as folder_type, NULL as icon_data
+            NULL as folder_type, NULL as icon_data,
+            fl.forward_key as forward_key
         FROM matched s
         JOIN file_folder_map m ON s.item_id = m.id
         JOIN files fl ON m.file_id = fl.id
@@ -340,7 +367,8 @@ class FileRepository(BaseRepository):
                     files_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
                         "raw_size": row['size'], "size": self._format_size(row['size']),
-                        "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm)
+                        "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
+                        "forward_key": row['forward_key'],
                     })
                 
                 count += 1
@@ -391,7 +419,8 @@ class FileRepository(BaseRepository):
                 m.name AS name,
                 f.id AS content_id,
                 f.size AS size,
-                f.hash AS hash
+                f.hash AS hash,
+                f.forward_key AS forward_key
             FROM file_folder_map m
             JOIN files f ON m.file_id = f.id
             WHERE m.id = ?

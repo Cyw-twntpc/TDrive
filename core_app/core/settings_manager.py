@@ -42,7 +42,26 @@ class SettingsManager:
         "viewMode": "list",
         "sortKey": "name",
         "sortOrder": "asc",
-        "sidebarCollapsed": False
+        "sidebarCollapsed": False,
+        "ingestTempDir": "",
+        "lastIngestFolderId": None,
+        "ingestProxy": "",
+        "clipboardWatchMediaUrls": False,
+        "ytdlpAutoUpdate": True,
+        "defaultIngestSubtitleMode": "embed",
+        "ingestEmbedMetadata": True,
+        "ingestEmbedChapters": True,
+        "ingestEmbedThumbnail": True,
+        "ingestCropAudioThumbnail": True,
+        "ingestRemoveSourceData": False,
+        "ingestSponsorBlock": False,
+        "ingestIncludeAutoSubs": True,
+        "ingestSpeedLimitKbps": 0,
+        "lastIngestTrackMode": "av",
+        "lastIngestSaveMode": "cloud",
+        "lastIngestSubtitleMode": "",
+        "lastIngestSubtitleLangs": [],
+        "lastIngestSplitChapters": False
     }
 
     def __init__(self, settings_dir="file/user_data", settings_filename="settings.json"):

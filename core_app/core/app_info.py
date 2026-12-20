@@ -60,6 +60,13 @@ VENDOR_COMPONENTS: Dict[str, Dict] = {
         "approx_size_bytes": 177678889,
         "sha256": "8a1e991f37e28847ac2b80cb022256a531b99fba08be1da9ed2caac74e929817",
     },
+    "ffmpeg": {
+        "id": "ffmpeg",
+        "archive_name": "ffmpeg.zip",
+        "marker_files": ("ffmpeg.exe", "ffprobe.exe"),
+        "approx_size_bytes": 68788764,
+        "sha256": "6d0a9d6c1bcd236d40959d52b1d07a1e452e27b681dde452b8eec0bca06fc671",
+    },
 }
 
 

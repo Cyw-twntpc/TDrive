@@ -18,10 +18,10 @@ This package centralizes TDrive data-structure migrations (schema migrations) an
 | Data Category | Current (`v2.2+`) Spec | Application Entry Point |
 | :--- | :--- | :--- |
 | **Local credentials & session** (`local`) | `PBKDF2-HMAC-SHA256`, `600,000` iterations, salt = `SHA-256("tdrive-salt-{api_id}")`, pepper + HWID, `AES-256-GCM` | `AuthService` -> `migrate_info_json_if_legacy()` / `decrypt_secure_data_compat()`; `SessionManager` -> `migrate_secure_file_if_legacy()`; `crypto_handler.decrypt_secure_data` -> `try_decrypt_legacy_secure_payload()` |
-| **Cloud DB snapshots & map files** (`cloud_db`) | `PBKDF2-HMAC-SHA256`, `600,000` iterations, per-account domain salt `SHA-256("tdrive-cloud-db-v2:{api_id}")`, `AES-256-GCM` | `MetadataManager` / `ShareMetadataManager` -> `decrypt_with_migrations(..., scope="cloud_db")` |
+| **Cloud DB snapshots & map files** (`cloud_db`) | `PBKDF2-HMAC-SHA256`, `600,000` iterations, per-account domain salt `SHA-256("tdrive-cloud-db-v2:{api_id}")`, `AES-256-GCM` | `MetadataManager` / `ShareMetadataManager` / `ForwardMetadataManager` -> `decrypt_with_migrations(..., scope="cloud_db")` |
 | **File chunks & encrypted cache** (`file_chunk`) | `HMAC-SHA256(key=salt, msg=b"tdrive-file-key-v2:" + password)`, `AES-256-GCM`; `PreviewCacheManager` hash index `SHA-256("tdrive-cache-v2:" + hash)` | `file_processor.decrypt_bytes_and_write(..., file_hash=...)` / `telegram_comms` / `StreamBuffer` / `PreviewCacheManager` -> `decrypt_with_migrations(..., scope="file_chunk", ...)` |
 | **Global message ID** | 64-bit `(group_index << 32) \| raw_msg_id` (`group_index >= 1`) | `core_app/core/utils.py` |
-| **SQLite schema** (`main_db` / `share_db`) | Includes `folders.folder_type`, `folders.icon_data`, `folders.thumbs_db_*`, `files.thumb_src_folder_id`, `files.has_thumb`, and `idx_trash_type_item` | `DatabaseConnection._create_tables` -> `migrate_main_db(cursor)`; `ShareDatabaseConnection._create_tables` -> `migrate_share_db(cursor)` |
+| **SQLite schema** (`main_db` / `share_db` / `forward_db`) | Includes `folders.folder_type`, `folders.icon_data`, `folders.thumbs_db_*`, `files.thumb_src_folder_id`, `files.has_thumb`, `files.forward_key` (`idx_files_forward_key`), `forwarded_media.forward_key` (`idx_fwd_key`), and `idx_trash_type_item` | `DatabaseConnection._create_tables` -> `migrate_main_db(cursor)`; `ShareDatabaseConnection._create_tables` -> `migrate_share_db(cursor)`; `ForwardDatabaseConnection._create_tables` -> `migrate_forward_db(cursor)` |
 | **WAL backup log** | Binary length + CRC32 frame format, with `PRAGMA user_version` and `.bak.epoch` | `TransactionLogger.replay()` |
 
 ---
@@ -29,7 +29,7 @@ This package centralizes TDrive data-structure migrations (schema migrations) an
 ## 3. Module Structure & Extension Rules (for future `v2 -> v3+`)
 
 - `registry.py`: Defines `MIN_SUPPORTED_DATA_VERSION`, `CURRENT_DATA_VERSION`, the `SchemaMigration` data structure, and `run_schema_migrations()` (runs only steps where `version > MIN_SUPPORTED_DATA_VERSION`).
-- `schema_migrations.py`: Holds `MAIN_DB_MIGRATIONS` and `SHARE_DB_MIGRATIONS`. All SQL migration functions must be **idempotent** (for example, check `PRAGMA table_info` before running `ALTER TABLE`).
+- `schema_migrations.py`: Holds `MAIN_DB_MIGRATIONS`, `SHARE_DB_MIGRATIONS`, and `FORWARD_DB_MIGRATIONS`. All SQL migration functions must be **idempotent** (for example, check `PRAGMA table_info` before running `ALTER TABLE`).
 - `crypto_migrations.py`: Manages legacy key-derivation providers by domain (`local`, `cloud_db`, `file_chunk`). When upgrading algorithms to a future `v3`, move the current `v2` key-derivation logic here and register it as a fallback provider. Do not add fallback branches directly to `crypto_handler.py`, `metadata_manager.py`, or `dispatcher.py`.
 
 > When adding a migration function or changing `MIN_SUPPORTED_DATA_VERSION`, update the compatibility history below in the same change.
@@ -42,6 +42,7 @@ This package centralizes TDrive data-structure migrations (schema migrations) an
 | :--- | :--- | :--- | :--- | :--- |
 | **`v1`** | 2025 - 2026-12 | Non-bit-packed 32-bit message IDs; early SQLite snapshots without `folder_type` / `thumb_src_folder_id` columns and without `.bak.epoch` WAL | **Dropped / unsupported** | Removed after the project minimum compatibility baseline was raised to `v2` on 2026-12-08. |
 | **`v2`** | 2026-12-08 | 64-bit global message IDs (`group_index >= 1`); complete `folders`/`files`/`trash_metadata` indexes and `VACUUM` + WAL epoch mechanism; `v2.2+` strengthened KDFs (`600,000` iterations, domain-separated cloud salt `tdrive-cloud-db-v2:{api_id}`, `HMAC-SHA256` chunks) | **Current baseline & minimum supported version** | Application code uses hooks in `core_app/migrations/`, preserving an extension surface for future `v3+`. |
+| **`v2+ (forward_key)`** | 2026-12-20 | Idempotent `main_add_files_forward_key` migration adding immutable `files.forward_key TEXT DEFAULT NULL` + `idx_files_forward_key`, plus `forwarded_media.forward_key TEXT NOT NULL UNIQUE` and `migrate_forward_db` hook for `forward_db` (replaces unreleased `forward_ref_id` autoincrement cross-DB key) | **Active schema extension** | Backward-compatible with existing `v2` snapshots (`forward_key` defaults to `NULL`). |
 
 ### 4.1 v2.0.0 -> v2.2+ Seamless Crypto Migration (2026-12-09)
 

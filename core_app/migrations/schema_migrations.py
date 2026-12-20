@@ -1,14 +1,33 @@
-"""Declarative SQLite schema migrations for main_db and share_db (v2 baseline)."""
+"""Declarative SQLite schema migrations for main_db, share_db, and forward_db (v2 baseline)."""
 
 import sqlite3
 from typing import List, Tuple
 
 from core_app.migrations.registry import SchemaMigration, run_schema_migrations
 
+
+def _migrate_main_add_files_forward_key(cursor: sqlite3.Cursor) -> None:
+    """Idempotently add immutable files.forward_key column and partial lookup index."""
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
+    if "forward_key" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN forward_key TEXT DEFAULT NULL")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_files_forward_key "
+        "ON files(forward_key) WHERE forward_key IS NOT NULL"
+    )
+
+
 # Clean v2 baseline: all pre-v2 (v1) column additions have been retired.
 # Future v3+ schema migrations must be appended here as idempotent SchemaMigration steps.
-MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()
+MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
+    SchemaMigration(
+        version=3,
+        name="main_add_files_forward_key",
+        apply=_migrate_main_add_files_forward_key,
+    ),
+)
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()
+FORWARD_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()
 
 
 def migrate_main_db(cursor: sqlite3.Cursor) -> List[str]:
@@ -19,3 +38,8 @@ def migrate_main_db(cursor: sqlite3.Cursor) -> List[str]:
 def migrate_share_db(cursor: sqlite3.Cursor) -> List[str]:
     """Apply registered v2+ schema migrations to share_db prior to index/trigger setup."""
     return run_schema_migrations(cursor, SHARE_DB_MIGRATIONS, db_name="share_db")
+
+
+def migrate_forward_db(cursor: sqlite3.Cursor) -> List[str]:
+    """Apply registered v2+ schema migrations to forward_db prior to index setup."""
+    return run_schema_migrations(cursor, FORWARD_DB_MIGRATIONS, db_name="forward_db")

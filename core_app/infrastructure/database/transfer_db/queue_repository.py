@@ -177,6 +177,16 @@ class QueueRepository:
             with conn:
                 conn.execute('DELETE FROM task_progress WHERE sub_task_id = ?', (sub_task_id,))
 
+    def get_completed_parts_details(self, sub_task_id: str) -> List[List[Any]]:
+        """Return ordered [part_num, message_id, part_hash] entries persisted for a sub-task."""
+        with self.db.locked_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'SELECT part_num, message_id, part_hash FROM task_progress WHERE sub_task_id = ? ORDER BY part_num',
+                (sub_task_id,),
+            )
+            return [[row['part_num'], row['message_id'], row['part_hash']] for row in cursor.fetchall()]
+
     def delete_task(self, task_id: str):
         with self.db.locked_connection() as conn:
             with conn:
@@ -220,10 +230,11 @@ class QueueRepository:
                 for row in main_rows:
                     task = dict(row)
                     task['is_folder'] = bool(task['is_folder'])
-                    task_data = {'task_id': task['task_id'], 'type': task['type'], 'is_folder': task['is_folder'], 'status': task['status'], 'total_size': task['total_size'], 'created_at': task['created_at'], 'updated_at': task['updated_at'], 'error_message': task['error_message'], 'file_path': task['local_path'] if task['type'] == 'upload' else None, 'parent_id': task['remote_id'] if task['type'] == 'upload' else None, 'save_path': task['local_path'] if task['type'] == 'download' else None, 'db_id': task['remote_id'] if task['type'] == 'download' else None, 'child_tasks': {}}
+                    is_upload_like = task['type'] in ('upload', 'web_ingest')
+                    task_data = {'task_id': task['task_id'], 'type': task['type'], 'is_folder': task['is_folder'], 'status': task['status'], 'total_size': task['total_size'], 'created_at': task['created_at'], 'updated_at': task['updated_at'], 'error_message': task['error_message'], 'file_path': task['local_path'] if is_upload_like else None, 'parent_id': task['remote_id'] if is_upload_like else None, 'save_path': task['local_path'] if task['type'] == 'download' else None, 'db_id': task['remote_id'] if task['type'] == 'download' else None, 'child_tasks': {}}
                     if not task['is_folder']:
                         task_data.update({'file_hash': None, 'transferred_parts': [], 'split_files_info': [], 'file_details': None})
-                    target_dict = result['uploads'] if task['type'] == 'upload' else result['downloads']
+                    target_dict = result['uploads'] if is_upload_like else result['downloads']
                     target_dict[task['task_id']] = task_data
                     tasks_map[task['task_id']] = task_data
                 cursor.execute('SELECT * FROM sub_tasks')
@@ -235,8 +246,9 @@ class QueueRepository:
                     if main_id not in tasks_map:
                         continue
                     main_task = tasks_map[main_id]
-                    sub_data = {'status': st['status'], 'file_path': st['local_path'], 'save_path': st['local_path'], 'parent_id': st['remote_id'], 'db_id': st['remote_id'], 'total_size': st['total_size'], 'preview_msg_id': st.get('preview_msg_id'), 'transferred_parts': []}
-                    if main_task['type'] == 'upload':
+                    is_upload_like = main_task['type'] in ('upload', 'web_ingest')
+                    sub_data = {'status': st['status'], 'file_path': st['local_path'], 'save_path': st['local_path'], 'parent_id': st['remote_id'], 'db_id': st['remote_id'], 'total_size': st['total_size'], 'preview_msg_id': st.get('preview_msg_id'), 'stage': st.get('stage'), 'transferred_parts': []}
+                    if is_upload_like:
                         sub_data['file_hash'] = st['file_hash']
                         sub_data['split_files_info'] = []
                     if st.get('file_details_json'):
@@ -245,9 +257,10 @@ class QueueRepository:
                         main_task['child_tasks'][st['sub_task_id']] = sub_data
                         sub_tasks_map[st['sub_task_id']] = sub_data
                     else:
-                        if main_task['type'] == 'upload':
+                        if is_upload_like:
                             main_task['file_hash'] = sub_data['file_hash']
                             main_task['file_details'] = sub_data.get('file_details')
+                            main_task['stage'] = sub_data.get('stage')
                         elif main_task['type'] == 'download':
                             main_task['file_details'] = sub_data.get('file_details')
                         sub_tasks_map[st['sub_task_id']] = main_task
@@ -276,7 +289,8 @@ class QueueRepository:
                 main_task = dict(main_row)
                 is_folder = bool(main_task['is_folder'])
                 task_type = main_task['type']
-                task_data = {'task_id': main_task['task_id'], 'type': task_type, 'is_folder': is_folder, 'status': main_task['status'], 'total_size': main_task['total_size'], 'created_at': main_task['created_at'], 'updated_at': main_task['updated_at'], 'error_message': main_task['error_message'], 'file_path': main_task['local_path'] if task_type == 'upload' else None, 'parent_id': main_task['remote_id'] if task_type == 'upload' else None, 'save_path': main_task['local_path'] if task_type == 'download' else None, 'db_id': main_task['remote_id'] if task_type == 'download' else None, 'child_tasks': {}}
+                is_upload_like = task_type in ('upload', 'web_ingest')
+                task_data = {'task_id': main_task['task_id'], 'type': task_type, 'is_folder': is_folder, 'status': main_task['status'], 'total_size': main_task['total_size'], 'created_at': main_task['created_at'], 'updated_at': main_task['updated_at'], 'error_message': main_task['error_message'], 'file_path': main_task['local_path'] if is_upload_like else None, 'parent_id': main_task['remote_id'] if is_upload_like else None, 'save_path': main_task['local_path'] if task_type == 'download' else None, 'db_id': main_task['remote_id'] if task_type == 'download' else None, 'child_tasks': {}}
                 if not is_folder:
                     task_data.update({'file_hash': None, 'transferred_parts': [], 'split_files_info': [], 'file_details': None})
                 cursor.execute('SELECT * FROM sub_tasks WHERE main_task_id = ?', (task_id,))
@@ -284,8 +298,8 @@ class QueueRepository:
                 for s_row in cursor.fetchall():
                     st = dict(s_row)
                     sub_id = st['sub_task_id']
-                    sub_data = {'status': st['status'], 'file_path': st['local_path'], 'save_path': st['local_path'], 'parent_id': st['remote_id'], 'db_id': st['remote_id'], 'total_size': st['total_size'], 'preview_msg_id': st.get('preview_msg_id'), 'transferred_parts': []}
-                    if task_type == 'upload':
+                    sub_data = {'status': st['status'], 'file_path': st['local_path'], 'save_path': st['local_path'], 'parent_id': st['remote_id'], 'db_id': st['remote_id'], 'total_size': st['total_size'], 'preview_msg_id': st.get('preview_msg_id'), 'stage': st.get('stage'), 'transferred_parts': []}
+                    if is_upload_like:
                         sub_data['file_hash'] = st['file_hash']
                         sub_data['split_files_info'] = []
                     if st.get('file_details_json'):
@@ -294,8 +308,9 @@ class QueueRepository:
                         task_data['child_tasks'][sub_id] = sub_data
                         sub_tasks_refs[sub_id] = sub_data
                     else:
-                        if task_type == 'upload':
+                        if is_upload_like:
                             task_data['file_hash'] = sub_data['file_hash']
+                            task_data['stage'] = sub_data.get('stage')
                         task_data['file_details'] = sub_data.get('file_details')
                         sub_tasks_refs[sub_id] = task_data
                 cursor.execute('\n                SELECT p.* FROM task_progress p\n                JOIN sub_tasks s ON p.sub_task_id = s.sub_task_id\n                WHERE s.main_task_id = ?\n                ORDER BY p.part_num\n            ', (task_id,))
@@ -337,4 +352,59 @@ class QueueRepository:
                     )
             except Exception as e:
                 logger.error(f'Error pausing sub-tasks for {main_task_id}: {e}')
+
+    def update_sub_task_details(self, sub_task_id: str, file_details: Dict[str, Any]) -> None:
+        """Persist updated file_details_json metadata (e.g., stream Range resume state) for a sub-task."""
+        payload = json.dumps(file_details) if file_details is not None else None
+        with self.db.locked_connection() as conn:
+            with conn:
+                conn.execute(
+                    'UPDATE sub_tasks SET file_details_json = ? WHERE sub_task_id = ?',
+                    (payload, sub_task_id),
+                )
+
+    def add_ingest_history(
+        self,
+        normalized_url: str,
+        file_hash: Optional[str],
+        file_name: str,
+        target_folder_id: int,
+        created_at: Optional[float] = None,
+    ) -> int:
+        """Record a completed ingest source URL for persistent duplicate-URL prompts."""
+        ts = float(created_at) if created_at is not None else time.time()
+        with self.db.locked_connection() as conn:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO ingest_history (normalized_url, file_hash, file_name, target_folder_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (str(normalized_url), file_hash, str(file_name), int(target_folder_id), ts),
+                )
+                return int(cursor.lastrowid)
+
+    def find_ingest_history_by_url(self, normalized_url: str) -> List[Dict[str, Any]]:
+        """Look up historical ingest entries for a normalized URL, newest first."""
+        if not normalized_url:
+            return []
+        with self.db.locked_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'SELECT * FROM ingest_history WHERE normalized_url = ? ORDER BY created_at DESC, id DESC',
+                (str(normalized_url),),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def delete_ingest_history_by_hash(self, file_hash: str) -> int:
+        """Delete ingest_history rows associated with a permanently deleted file_hash."""
+        if not file_hash:
+            return 0
+        with self.db.locked_connection() as conn:
+            with conn:
+                cursor = conn.execute(
+                    'DELETE FROM ingest_history WHERE file_hash = ?',
+                    (str(file_hash),),
+                )
+                return int(cursor.rowcount or 0)
 

@@ -222,6 +222,13 @@ def get_app_data_dir() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def get_user_data_dir() -> Path:
+    """Return the writable user_data directory (%LOCALAPPDATA%\\TDrive\\user_data when frozen, else file/user_data)."""
+    if getattr(sys, "frozen", False):
+        return get_app_data_dir() / "user_data"
+    return get_app_data_dir() / "file" / "user_data"
+
+
 def _compute_default_vendor_dir() -> Path:
     """Compute the default writable directory where runtime vendor components live."""
     if getattr(sys, "frozen", False):

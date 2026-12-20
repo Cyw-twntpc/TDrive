@@ -57,7 +57,7 @@ class FolderRepository(BaseRepository):
             folder_rows = cursor.fetchall()
 
             cursor.execute("""
-                SELECT m.id, m.name, f.size, m.modif_date, f.preview_msg_id 
+                SELECT m.id, m.name, f.size, m.modif_date, f.preview_msg_id, f.forward_key
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.folder_id = ?
@@ -113,7 +113,8 @@ class FolderRepository(BaseRepository):
                 "id": row['id'], "name": row['name'], "raw_size": row['size'],
                 "size": self._format_size(row['size']),
                 "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
-                "preview_msg_id": row['preview_msg_id']
+                "preview_msg_id": row['preview_msg_id'],
+                "forward_key": row['forward_key'],
             }
             for row in file_rows
         ]
@@ -287,13 +288,13 @@ class FolderRepository(BaseRepository):
               )
             SELECT
               fh.id, 'folder' as type, fh.name, SUBSTR(fh.path, LENGTH(:root_name) + 2) as relative_path,
-              NULL as size, NULL as hash, NULL as file_id
+              NULL as size, NULL as hash, NULL as file_id, NULL as forward_key
             FROM folder_hierarchy fh WHERE fh.id != :folder_id
             UNION ALL
             SELECT
               m.id, 'file' as type, m.name,
               CASE WHEN fh.id = :folder_id THEN m.name ELSE SUBSTR(fh.path, LENGTH(:root_name) + 2) || '/' || m.name END as relative_path,
-              f.size, f.hash, f.id as file_id
+              f.size, f.hash, f.id as file_id, f.forward_key
             FROM file_folder_map m
             JOIN files f ON m.file_id = f.id
             JOIN folder_hierarchy fh ON m.folder_id = fh.id;
