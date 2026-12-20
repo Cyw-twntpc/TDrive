@@ -2,10 +2,10 @@ import asyncio
 import inspect
 import logging
 import os
-import platform
 import time
 from typing import Dict, Any, List, Callable, Optional
 
+from core_app.core import utils
 from core_app.core.app_info import APP_VERSION, OFFICE_DOCUMENT_EXTENSIONS
 from core_app.core.errors import ErrorCode
 from core_app.core.shared_state import SharedState
@@ -13,14 +13,18 @@ from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
+from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
+from core_app.infrastructure.telegram.forward_metadata_manager import ForwardMetadataManager
 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
 
 from core_app.application.auth.auth_service import AuthService
 from core_app.application.file_system.file_service import FileService
+from core_app.application.ingest.ingest_service import IngestService
 from core_app.application.share.share_service import ShareService
+from core_app.application.sync.sync_manager import SyncManager
 from core_app.application.transfer.transfer_service import TransferService
 from core_app.application.file_system.thumbnail.manager import ThumbnailManager
 from core_app.application.preview.buffer import StreamBuffer
@@ -33,6 +37,10 @@ from core_app.application.file_system.preview_cache_manager import PreviewCacheM
 from core_app.application.system.vendor_manager import VendorComponentManager
 from core_app.application.system.update_manager import UpdateManager
 from core_app.presentation.web_bridge.media_playback_coordinator import MediaPlaybackCoordinator
+from core_app.presentation.web_bridge.service_diagnostics import (
+    clear_service_preview_cache,
+    collect_system_diagnostics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,16 +60,19 @@ class TDriveService:
 
         self._shared_state = SharedState(loop=resolved_loop)
 
-        # Initialize Data Layer
-        self.db_handler = DatabaseConnection()
+        # Initialize Data Layer with injected application-layer SyncManager instances
+        self.db_handler = DatabaseConnection(sync_manager=SyncManager())
         self.file_repo = FileRepository(self.db_handler)
         self.folder_repo = FolderRepository(self.db_handler)
         self.trash_repo = TrashRepository(self.db_handler)
         self.metadata_manager = MetadataManager(self.db_handler, self._shared_state)
         self._shared_state.metadata_manager = self.metadata_manager
-        self.share_db_handler = ShareDatabaseConnection()
+        self.share_db_handler = ShareDatabaseConnection(sync_manager=SyncManager())
         self.share_metadata_manager = ShareMetadataManager(self.share_db_handler, self._shared_state)
         self._shared_state.share_metadata_manager = self.share_metadata_manager
+        self.forward_db_handler = ForwardDatabaseConnection(sync_manager=SyncManager())
+        self.forward_metadata_manager = ForwardMetadataManager(self.forward_db_handler, self._shared_state)
+        self._shared_state.forward_metadata_manager = self.forward_metadata_manager
         
         # Initialize Thumbnail Manager (Shared Instance)
         self.thumb_manager = ThumbnailManager()
@@ -105,6 +116,16 @@ class TDriveService:
         )
         self.vendor_manager = VendorComponentManager()
         self.update_manager = UpdateManager()
+        self.ingest_service = IngestService(
+            shared_state=self._shared_state,
+            main_db=self.db_handler,
+            forward_db=self.forward_db_handler,
+            transfer_db=self._transfer_service.controller.transfer_db,
+            transfer_service=self._transfer_service,
+            vendor_manager=self.vendor_manager,
+            metadata_manager=self.metadata_manager,
+            video_streamer=self.video_player,
+        )
         self._media_coordinator = MediaPlaybackCoordinator(self)
 
     # --- Helper: Progress Adapter ---
@@ -116,6 +137,22 @@ class TDriveService:
         accumulated_deltas = {}
 
         def adapter(*args, **kwargs):
+            if len(args) == 1 and isinstance(args[0], dict):
+                payload = dict(args[0])
+                payload.setdefault("id", payload.get("task_id"))
+                payload.setdefault("name", payload.get("file_name") or "Media Ingest")
+                payload.setdefault("task_type", payload.get("type", "web_ingest"))
+                if "transferred" not in payload:
+                    if payload.get("downloaded_bytes") is not None:
+                        payload["transferred"] = int(payload["downloaded_bytes"])
+                    elif payload.get("uploaded_bytes") is not None:
+                        payload["transferred"] = int(payload["uploaded_bytes"])
+                if "total" not in payload and payload.get("total_bytes"):
+                    payload["total"] = int(payload["total_bytes"])
+                payload.setdefault("todayTraffic", self._transfer_service.controller.get_today_traffic())
+                bridge_emit_signal(payload)
+                return
+
             current_time = time.time()
             data = {}
             should_emit = True
@@ -164,6 +201,9 @@ class TDriveService:
                     
                     if args[3] > 0:
                         data["total"] = args[3]
+                    for opt_key in ("task_type", "ingest_strategy", "stage", "stage_progress", "source_domain"):
+                        if opt_key in kwargs:
+                            data[opt_key] = kwargs[opt_key]
 
             # Type 2: Delta Update (Progress)
             elif len(args) == 3:
@@ -293,6 +333,19 @@ class TDriveService:
 
         if getattr(self, "vendor_manager", None) and self.vendor_manager.is_installed("vlc"):
             self._schedule_background_task(asyncio.to_thread(prewarm_vlc_runtime))
+
+        if getattr(self, "ingest_service", None) is not None:
+            self._schedule_background_task(asyncio.to_thread(self.ingest_service.startup_cleanup))
+
+            async def _ensure_ingest_tools_bg():
+                try:
+                    await self.ingest_service.ensure_ingest_tools()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Background ingest tools ensure skipped: %s", exc)
+
+            self._schedule_background_task(_ensure_ingest_tools_bg())
             
     async def _disconnect_worker_bots(self):
         """Disconnect and clear all worker bot clients in the shared pool."""
@@ -335,7 +388,7 @@ class TDriveService:
             _collect_pending_task(getattr(defrag_worker, "timer_task", None))
             defrag_worker.stop()
 
-        for handler_attr in ("db_handler", "share_db_handler"):
+        for handler_attr in ("db_handler", "share_db_handler", "forward_db_handler"):
             handler = getattr(self, handler_attr, None)
             sync_mgr = getattr(handler, "sync_manager", None) if handler is not None else None
             if sync_mgr is not None:
@@ -370,6 +423,27 @@ class TDriveService:
         # pause tasks spawned during shutdown are captured, cancelled, and drained together.
         if transfer_service is not None:
             transfer_service.shutdown()
+
+        vendor_mgr = getattr(self, "vendor_manager", None)
+        if vendor_mgr is not None:
+            active_vendor = getattr(vendor_mgr, "_active_tasks", None)
+            if isinstance(active_vendor, dict):
+                for task in list(active_vendor.values()):
+                    if isinstance(task, asyncio.Future) and task is not current_task and not task.done():
+                        _collect_pending_task(task)
+                        task.cancel()
+
+        update_mgr = getattr(self, "update_manager", None)
+        if update_mgr is not None:
+            upd_task = getattr(update_mgr, "_active_task", None)
+            if isinstance(upd_task, asyncio.Future) and upd_task is not current_task and not upd_task.done():
+                _collect_pending_task(upd_task)
+                upd_task.cancel()
+
+        ingest_svc = getattr(self, "ingest_service", None)
+        if ingest_svc is not None and callable(getattr(ingest_svc, "cancel_all_tasks", None)):
+            for task in ingest_svc.cancel_all_tasks() or ():
+                _collect_pending_task(task)
 
         self.stop_audio_stream()
         self.stop_video_stream()
@@ -423,6 +497,17 @@ class TDriveService:
         has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
         return has_sync_dirty or has_wal_ops
 
+    def _has_unsynced_forward_db_changes(self) -> bool:
+        """Return True if ForwardDatabaseConnection SyncManager or WAL holds un-synced mutations."""
+        forward_db = getattr(self, "forward_db_handler", None)
+        if forward_db is None:
+            return False
+        sync_mgr = getattr(forward_db, "sync_manager", None)
+        txn_logger = getattr(forward_db, "transaction_logger", None)
+        has_sync_dirty = bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
+        has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        return has_sync_dirty or has_wal_ops
+
     CLOSE_SYNC_TIMEOUT_SECONDS = 15.0
     CLOSE_DISCONNECT_TIMEOUT_SECONDS = 5.0
 
@@ -451,10 +536,14 @@ class TDriveService:
 
             needs_db_sync_before = self._has_unsynced_db_changes()
             needs_share_db_sync_before = self._has_unsynced_share_db_changes()
+            needs_forward_db_sync_before = self._has_unsynced_forward_db_changes()
             await self._cancel_and_drain_tasks()
             needs_db_sync = needs_db_sync_before or self._has_wal_pending_ops(getattr(self, "db_handler", None))
             needs_share_db_sync = needs_share_db_sync_before or self._has_wal_pending_ops(
                 getattr(self, "share_db_handler", None)
+            )
+            needs_forward_db_sync = needs_forward_db_sync_before or self._has_wal_pending_ops(
+                getattr(self, "forward_db_handler", None)
             )
 
             if getattr(self, "audio_player", None):
@@ -506,13 +595,23 @@ class TDriveService:
                             ),
                             timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
                         )
+                    if needs_forward_db_sync and getattr(self, "forward_metadata_manager", None):
+                        logger.info("Syncing forward database to cloud before shutdown...")
+                        await asyncio.wait_for(
+                            self.forward_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=self.CLOSE_SYNC_TIMEOUT_SECONDS,
+                        )
                 except asyncio.TimeoutError:
                     logger.warning("Timed out syncing database to cloud during shutdown.")
                 except Exception as e:
                     logger.error(f"Failed to sync DB on exit: {e}")
 
             TransferDatabaseConnection.close_all()
-            for handler_attr in ("db_handler", "share_db_handler"):
+            for handler_attr in ("db_handler", "share_db_handler", "forward_db_handler"):
                 handler = getattr(self, handler_attr, None)
                 close_fn = getattr(handler, "close", None) if handler is not None else None
                 if callable(close_fn):
@@ -541,6 +640,9 @@ class TDriveService:
                     logger.warning("Timed out disconnecting main Telegram client during shutdown.")
                 except Exception as e:
                     logger.error(f"Error during Telegram client disconnection: {e}", exc_info=True)
+
+            # Yield briefly so closed sockets/transports settle their final IOCP callbacks before teardown.
+            await asyncio.sleep(0.05)
 
             logger.info("TDriveService has been closed.")
         finally:
@@ -656,6 +758,14 @@ class TDriveService:
         """Warm preview cache for an adjacent gallery image without returning base64 over QWebChannel."""
         await self._file_service.preview_service.preload_image(map_id)
 
+    async def get_thumbnails(self, folder_id: int) -> Dict[str, Any]:
+        """Fetch base64 thumbnail payloads for items inside folder_id."""
+        return await self._file_service.get_thumbnails(folder_id)
+
+    async def get_preview(self, map_id: int) -> Dict[str, Any]:
+        """Fetch image preview payload for map_id."""
+        return await self._file_service.get_preview(map_id)
+
     # --- Preview Delegates ---
     async def _check_document_runtime_ready(self, map_id: int) -> Optional[Dict[str, Any]]:
         """Ensure LibreOffice is installed before converting non-PDF Office documents."""
@@ -761,6 +871,10 @@ class TDriveService:
         share_meta_mgr = getattr(self, "share_metadata_manager", None)
         if share_sync_mgr is not None and share_meta_mgr is not None and getattr(share_sync_mgr, "_sync_callback", None) is None:
             share_sync_mgr.set_callback(share_meta_mgr._trigger_background_sync, self._shared_state.loop)
+        fwd_sync_mgr = getattr(getattr(self, "forward_db_handler", None), "sync_manager", None)
+        fwd_meta_mgr = getattr(self, "forward_metadata_manager", None)
+        if fwd_sync_mgr is not None and fwd_meta_mgr is not None and getattr(fwd_sync_mgr, "_sync_callback", None) is None:
+            fwd_sync_mgr.set_callback(fwd_meta_mgr._trigger_background_sync, self._shared_state.loop)
 
         # initialize_drive() already calls initialize_db() internally
         result = await self._auth_service.initialize_drive()
@@ -791,6 +905,7 @@ class TDriveService:
 
             needs_db_sync = self._has_unsynced_db_changes()
             needs_share_db_sync = self._has_unsynced_share_db_changes()
+            needs_forward_db_sync = self._has_unsynced_forward_db_changes()
 
             await self._cancel_and_drain_tasks()
 
@@ -810,6 +925,16 @@ class TDriveService:
                         logger.info("Syncing share database to cloud before logout...")
                         await asyncio.wait_for(
                             self.share_metadata_manager.sync_db_to_cloud(
+                                self._shared_state.client,
+                                self._shared_state.group_id,
+                                self._shared_state.api_id,
+                            ),
+                            timeout=15.0,
+                        )
+                    if needs_forward_db_sync and getattr(self, "forward_metadata_manager", None):
+                        logger.info("Syncing forward database to cloud before logout...")
+                        await asyncio.wait_for(
+                            self.forward_metadata_manager.sync_db_to_cloud(
                                 self._shared_state.client,
                                 self._shared_state.group_id,
                                 self._shared_state.api_id,
@@ -848,6 +973,12 @@ class TDriveService:
 
             if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
                 self.share_db_handler.reset_in_memory_db()
+
+            if getattr(self, "forward_metadata_manager", None) and hasattr(self.forward_metadata_manager, "reset_state"):
+                self.forward_metadata_manager.reset_state()
+
+            if getattr(self, "forward_db_handler", None) and hasattr(self.forward_db_handler, "reset_in_memory_db"):
+                self.forward_db_handler.reset_in_memory_db()
 
             if getattr(self, "_share_service", None) and hasattr(self._share_service, "reset_caches"):
                 self._share_service.reset_caches()
@@ -939,6 +1070,10 @@ class TDriveService:
     def get_transfer_config(self) -> Dict[str, Any]:
         return self._transfer_service.get_transfer_config()
 
+    def get_all_file_statuses(self) -> Dict[str, Any]:
+        """Return live file transfer watch statuses keyed by task/file ID."""
+        return self._transfer_service.watcher.get_all_statuses()
+
     def upload_files(self, parent_id: int, files: List[Dict], progress_callback: Callable) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)
         task_coro = self._transfer_service.upload_files(parent_id, files, adapter)
@@ -958,37 +1093,53 @@ class TDriveService:
         return {"success": True}
 
     def cancel_transfer(self, task_id: str) -> Dict[str, Any]:
+        if getattr(self, "ingest_service", None) is not None and self.ingest_service.is_ingest_task(task_id):
+            self._schedule_background_task(self.ingest_service.cancel_ingest_task(task_id))
+            return {"success": True}
         return self._transfer_service.cancel_transfer(task_id)
 
     def pause_transfer(self, task_id: str, progress_callback: Callable) -> Dict[str, Any]:
+        if getattr(self, "ingest_service", None) is not None and self.ingest_service.is_ingest_task(task_id):
+            self._schedule_background_task(self.ingest_service.pause_ingest_task(task_id))
+            adapter = self._create_progress_adapter(progress_callback)
+            adapter(task_id, '', -1, -1, 'paused', 0)
+            return {"success": True}
         self._transfer_service.pause_transfer(task_id)
-        
+
         # Use adapter to send immediate status update with -1 to preserve UI progress
         adapter = self._create_progress_adapter(progress_callback)
         adapter(task_id, '', -1, -1, 'paused', 0)
-        
+
         return {"success": True}
 
     def resume_transfer(self, task_id: str, progress_callback: Callable) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)
-        
+
         # Preserve existing UI progress instead of resetting bar to 0 B before resume runs
         adapter(task_id, '', -1, -1, 'queued', 0)
-        
+
+        if getattr(self, "ingest_service", None) is not None and self.ingest_service.is_ingest_task(task_id):
+            self._schedule_background_task(self.ingest_service.resume_or_retry_ingest_task(task_id))
+            return {"success": True}
+
         # Schedule the actual resume operation
         task_coro = self._transfer_service.resume_transfer(task_id, adapter)
         self._schedule_background_task(task_coro)
-        
+
         return {"success": True}
 
     def get_incomplete_transfers(self) -> Dict[str, Dict]:
         return self._transfer_service.get_incomplete_transfers()
 
     def remove_transfer_history(self, task_id: str) -> Dict[str, Any]:
+        if getattr(self, "ingest_service", None) is not None and str(task_id).startswith("ingest_"):
+            self.ingest_service.ytdlp_pipeline.cleanup_task_dir(task_id)
         return self._transfer_service.remove_transfer_history(task_id)
 
     async def remove_transfer_history_async(self, task_id: str) -> Dict[str, Any]:
         """Asynchronously remove transfer history and reclaim orphaned upload chunks if incomplete."""
+        if getattr(self, "ingest_service", None) is not None and str(task_id).startswith("ingest_"):
+            self.ingest_service.ytdlp_pipeline.cleanup_task_dir(task_id)
         return await self._transfer_service.remove_transfer_history_async(task_id)
 
     def reorder_queued_tasks(self, ordered_task_ids: list[str]) -> Dict[str, Any]:
@@ -1023,49 +1174,7 @@ class TDriveService:
     # --- Diagnostics & Maintenance ---
     def get_system_diagnostics(self) -> Dict[str, Any]:
         """Collect sanitized runtime health, storage group, bot pool, and cache metrics."""
-        state = self._shared_state
-        client = getattr(state, "client", None)
-        is_connected = bool(client and hasattr(client, "is_connected") and client.is_connected())
-        pool = list(getattr(state, "clients_pool", None) or [])
-        bots_connected = sum(
-            1 for bot in pool
-            if bot and hasattr(bot, "is_connected") and bot.is_connected()
-        )
-        group_map = getattr(state, "group_id_map", None) or {}
-
-        preview_bytes = 0
-        if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "get_total_size"):
-            try:
-                preview_bytes = int(self._preview_cache.get_total_size() or 0)
-            except Exception as exc:
-                logger.warning(f"Failed to query preview cache size: {exc}")
-
-        thumb_bytes = 0
-        thumb_path = getattr(getattr(self, "thumb_manager", None), "db_path", None)
-        if thumb_path and os.path.exists(thumb_path):
-            try:
-                thumb_bytes = int(os.path.getsize(thumb_path))
-            except OSError as exc:
-                logger.warning(f"Failed to stat thumbnail cache db: {exc}")
-
-        return {
-            "success": True,
-            "app_version": APP_VERSION,
-            "connected": is_connected,
-            "relay_ready": bool(getattr(state, "relay_channel_id", None) and getattr(state, "relay_invite_hash", None)),
-            "storage_groups_count": len(group_map),
-            "active_group_index": int(getattr(state, "active_group_index", 1) or 1),
-            "group_msg_count": int(getattr(state, "current_group_msg_count", 0) or 0),
-            "max_group_messages": int(getattr(state, "max_group_messages", 995000) or 995000),
-            "worker_bots_total": len(pool),
-            "worker_bots_connected": bots_connected,
-            "has_pending_db_sync": bool(self._has_unsynced_db_changes() or self._has_unsynced_share_db_changes()),
-            "preview_cache_bytes": preview_bytes,
-            "thumb_cache_bytes": thumb_bytes,
-            "components": self.vendor_manager.get_all_statuses() if getattr(self, "vendor_manager", None) else {},
-            "platform": f"{platform.system()} {platform.release()}".strip(),
-            "python_version": platform.python_version(),
-        }
+        return collect_system_diagnostics(self)
 
     async def force_cloud_sync(self) -> Dict[str, Any]:
         """Immediately flush both main_db and share_db metadata snapshots to Telegram."""
@@ -1076,7 +1185,9 @@ class TDriveService:
 
         synced_main = False
         synced_share = False
+        synced_forward = False
         share_needed = bool(getattr(self, "share_metadata_manager", None) and getattr(state, "relay_channel_id", None))
+        forward_needed = bool(getattr(self, "forward_metadata_manager", None) and self._has_unsynced_forward_db_changes())
         try:
             synced_main = bool(
                 await self.metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
@@ -1085,11 +1196,16 @@ class TDriveService:
                 synced_share = bool(
                     await self.share_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
                 )
-            overall_ok = bool(synced_main and (synced_share or not share_needed))
+            if forward_needed:
+                synced_forward = bool(
+                    await self.forward_metadata_manager.sync_db_to_cloud(client, state.group_id, state.api_id)
+                )
+            overall_ok = bool(synced_main and (synced_share or not share_needed) and (synced_forward or not forward_needed))
             result: Dict[str, Any] = {
                 "success": overall_ok,
                 "synced_main": synced_main,
                 "synced_share": synced_share,
+                "synced_forward": synced_forward,
             }
             if not overall_ok:
                 result["error_code"] = ErrorCode.INTERNAL_ERROR
@@ -1105,15 +1221,7 @@ class TDriveService:
 
     def clear_preview_cache(self) -> Dict[str, Any]:
         """Purge decrypted/encrypted local preview caches on disk and in memory."""
-        cleared = {"cleared_entries": 0, "freed_bytes": 0}
-        if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "clear_all"):
-            cleared = self._preview_cache.clear_all()
-        if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
-            self.buffer.clear()
-        if getattr(self, "_file_service", None) and hasattr(self._file_service, "clear_memory_caches"):
-            self._file_service.clear_memory_caches()
-        self._invalidate_media_proxy_caches()
-        return {"success": True, **cleared}
+        return clear_service_preview_cache(self)
 
     # --- Runtime Components & Auto-Update ---
     def get_components_status(self) -> Dict[str, Any]:
@@ -1185,3 +1293,137 @@ class TDriveService:
         target = installer_path or getattr(self, "_pending_update_installer_path", "") or None
         self._pending_update_installer_path = ""
         return self.update_manager.launch_installer(target)
+
+    # --- Telegram Browser & Media Ingest ---
+    async def list_tg_dialogs(self, search_query: str = "") -> Dict[str, Any]:
+        """List accessible Telegram dialogs excluding TDrive internal storage/relay/forward channels."""
+        client = await utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "dialogs": []}
+        dialogs = await self.ingest_service.tg_browser_service.list_dialogs(client, search_query=search_query)
+        return {"success": True, "dialogs": dialogs}
+
+    async def list_tg_forum_topics(self, chat_id: int) -> Dict[str, Any]:
+        """List forum topics for a Telegram supergroup/forum."""
+        client = await utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "topics": []}
+        topics = await self.ingest_service.tg_browser_service.list_forum_topics(client, int(chat_id))
+        return {"success": True, "topics": topics}
+
+    async def list_tg_messages(
+        self,
+        chat_id: int,
+        topic_id: Optional[int] = None,
+        offset_id: int = 0,
+        limit: int = 40,
+        media_filter: str = "all",
+        search_query: str = "",
+    ) -> Dict[str, Any]:
+        """Fetch paginated Telegram messages/media for Timeline or Media Grid modes."""
+        client = await utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "messages": []}
+        res = await self.ingest_service.tg_browser_service.list_messages(
+            client,
+            chat_id=int(chat_id),
+            topic_id=topic_id,
+            offset_id=int(offset_id),
+            limit=int(limit),
+            media_filter=str(media_filter or "all"),
+            search_query=str(search_query or ""),
+        )
+        return {"success": True, **res}
+
+    def resolve_tg_link(self, link: str) -> Optional[Dict[str, Any]]:
+        """Parse t.me/ or tg:// links synchronously."""
+        return self.ingest_service.tg_browser_service.resolve_tg_link(link)
+
+    async def resolve_tg_target(self, link: str) -> Optional[Dict[str, Any]]:
+        """Parse a Telegram link and resolve public usernames to a numeric chat_id (None when unresolvable)."""
+        client = await utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return self.ingest_service.tg_browser_service.resolve_tg_link(link)
+        return await self.ingest_service.tg_browser_service.resolve_tg_target(client, link)
+
+    def get_original_tg_source(self, map_id: int) -> Optional[Dict[str, Any]]:
+        """Look up original (src_chat_id, src_msg_id) metadata for a forwarded drive file."""
+        return self.ingest_service.tg_browser_service.get_original_source_for_file(int(map_id))
+
+    async def prepare_tg_video_preview(self, chat_id: int, msg_id: int, title: str = "Telegram Video") -> Dict[str, Any]:
+        """Ensure VideoStreamer is running and return a token-gated /tg_preview/ streaming URL."""
+        if not self.video_player:
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        if not self.video_player.runner:
+            await self.video_player.start()
+        url = self.video_player.get_tg_preview_url(int(chat_id), int(msg_id))
+        if not url:
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        return {"success": True, "url": url, "title": str(title or f"tg_{msg_id}")}
+
+    def classify_ingest_url(self, raw_input: str) -> Dict[str, Any]:
+        """Classify omnibox or clipboard URL input in <10ms."""
+        return self.ingest_service.url_router.classify(raw_input)
+
+    async def parse_ingest_url(
+        self,
+        url: str,
+        cookies: Optional[List[Dict[str, Any]]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Parse a web URL or direct media endpoint for ingest confirmation."""
+        return await self.ingest_service.parse_url(url, cookies=cookies, headers=headers)
+
+    async def enqueue_web_ingest(self, **kwargs) -> Dict[str, Any]:
+        """Queue a Strategy 1/2/3 web ingest task."""
+        return await self.ingest_service.enqueue_web_ingest(**kwargs)
+
+    async def enqueue_mse_mux_ingest(self, session, **kwargs) -> Dict[str, Any]:
+        """Losslessly mux captured MSE buffers and save to disk or cloud."""
+        return await self.ingest_service.enqueue_mse_mux_ingest(session, **kwargs)
+
+    async def enqueue_telegram_ingest(
+        self,
+        items: List[Dict[str, Any]],
+        target_folder_id: Optional[int] = None,
+        mode: str = "forward",
+    ) -> Dict[str, Any]:
+        """Queue a Strategy 4 Telegram forward or encrypted re-upload ingest batch."""
+        return await self.ingest_service.enqueue_telegram_ingest(
+            items=items, target_folder_id=target_folder_id, mode=mode
+        )
+
+    async def cancel_ingest_task(self, task_id: str) -> Dict[str, Any]:
+        """Cancel an active web/TG ingest background task."""
+        return await self.ingest_service.cancel_ingest_task(task_id)
+
+    def get_ingest_tools_status(self) -> Dict[str, Any]:
+        """Return availability status of FFmpeg, yt-dlp, and Deno tools."""
+        return self.ingest_service.get_ingest_tools_status()
+
+    async def update_ytdlp_tool(self, force: bool = True) -> Dict[str, Any]:
+        """Download and verify latest yt-dlp binary via GitHub SHA2-256SUMS."""
+        return await self.ingest_service.update_ytdlp(force=force)
+
+    async def ensure_ingest_tools(
+        self,
+        force_update_ytdlp: bool = False,
+        progress_callback=None,
+    ) -> Dict[str, Any]:
+        """Ensure managed yt-dlp (+ Deno) and FFmpeg binaries are installed via forced download."""
+        return await self.ingest_service.ensure_ingest_tools(
+            force_update_ytdlp=bool(force_update_ytdlp),
+            progress_callback=progress_callback,
+        )
+
+    def get_ingest_task_log(self, task_id: str) -> Dict[str, Any]:
+        """Fetch persisted yt-dlp/ffmpeg diagnostic log tail for a failed or active ingest task."""
+        return self.ingest_service.get_ingest_task_log(task_id)
+
+    async def recover_unfinished_ingests(self) -> Dict[str, Any]:
+        """Resume interrupted recoverable web_ingest tasks."""
+        return await self.ingest_service.recover_unfinished_ingests()
+
+    async def retry_failed_ingests(self) -> Dict[str, Any]:
+        """Retry failed web_ingest tasks holding persisted ingest options."""
+        return await self.ingest_service.retry_failed_ingests()
