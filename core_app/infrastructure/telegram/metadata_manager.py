@@ -807,7 +807,7 @@ class MetadataManager:
                     if not map_data:
                         messages_to_delete.discard(map_msg_id)
                         continue
-                    for file_key, file_info in map_data.items():
+                    for _file_key, file_info in map_data.items():
                         if isinstance(file_info, dict):
                             if 'c' in file_info:
                                 # Handle chunk lists (list of lists)

@@ -129,10 +129,11 @@ class BrowserMseMixin:
         self._mse_drain_timer.stop()
         page = rec.get("page")
         if page is not None:
-            def _after_final_drain(raw_json, r=rec, opts=dict(save_opts or {})):
+            def _after_final_drain(raw_json, r=rec, opts=None):
+                resolved_opts = dict(save_opts or {}) if opts is None else opts
                 self._on_mse_drain_result(r, raw_json)
                 page.runJavaScript("if (window.__tdriveMseSetEnabled) window.__tdriveMseSetEnabled(false);")
-                self._finalize_mse_save(r, opts)
+                self._finalize_mse_save(r, resolved_opts)
 
             page.runJavaScript(
                 "window.__tdriveMseDrain ? window.__tdriveMseDrain() : ''",

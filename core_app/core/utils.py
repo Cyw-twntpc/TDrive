@@ -205,8 +205,9 @@ def check_path_exists(path: str) -> bool:
 
 def get_resource_path(relative_path: Union[str, Path]) -> Path:
     """Resolve an application resource path across source runs and PyInstaller bundles."""
-    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
-        base_path = Path(sys._MEIPASS)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        base_path = Path(meipass)
     else:
         base_path = Path(__file__).resolve().parents[2]
     return base_path / relative_path
@@ -271,7 +272,7 @@ def get_vendor_search_dirs() -> list[Path]:
     return ordered
 
 
-_extracted_cache = {}
+_extracted_cache: dict[str, str] = {}
 _EXTRACT_LOCKS_GUARD = threading.Lock()
 _EXTRACT_LOCKS: dict[str, threading.Lock] = {}
 

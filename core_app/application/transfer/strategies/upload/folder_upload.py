@@ -95,7 +95,7 @@ class UploadFolderMixin:
                                 "errors.FOLDER_EXISTS_NOT_FOUND",
                                 "Folder already exists but could not be found.",
                             )
-                        )
+                        ) from None
                     root_remote_id = found['id']
 
                 path_to_remote_id = {local_folder_normalized: root_remote_id}

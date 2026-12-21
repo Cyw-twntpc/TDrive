@@ -175,7 +175,7 @@ def decrypt_with_migrations(
                 return crypto_handler.decrypt(encrypted_data, fallback_key)
             except ValueError as exc:
                 last_exc = exc
-        raise last_exc
+        raise last_exc from None
 
 
 def try_decrypt_legacy_secure_payload(
@@ -272,15 +272,16 @@ def _atomic_write_text(path: str, content: str) -> None:
     parent_dir = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(parent_dir, exist_ok=True)
     tmp_path = os.path.join(parent_dir, f".{os.path.basename(path)}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    replaced = False
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
-        tmp_path = None
+        replaced = True
     finally:
-        if tmp_path and os.path.exists(tmp_path):
+        if not replaced and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:

@@ -54,8 +54,9 @@ def _extract_country_code(payload: Any, key: str) -> Optional[str]:
 
 
 class AuthService:
-    def __init__(self, shared_state: 'SharedState'):
+    def __init__(self, shared_state: 'SharedState', *, init_timeout: float = 45.0):
         self.shared_state = shared_state
+        self._init_timeout: float = init_timeout
         self._cached_ip_country: Optional[str] = None
         self._client_lock: Optional[asyncio.Lock] = None
         self._client_lock_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -552,7 +553,7 @@ class AuthService:
 
         try:
             logger.info("Initializing TDrive...")
-            async with asyncio.timeout(45):
+            async with asyncio.timeout(self._init_timeout):
                 groups = await self._discover_and_mute_storage_groups(client)
                 if not groups:
                     logger.error("Failed to find or create any TDrive storage group.")

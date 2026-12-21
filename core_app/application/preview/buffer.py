@@ -330,11 +330,15 @@ class StreamBuffer:
                     # Store raw Telegram ciphertext directly on disk asynchronously (zero re-encryption)
                     cache_ref = self._preview_cache
 
-                    async def _persist_chunk_bg():
+                    async def _persist_chunk_bg(
+                        _cache_ref=cache_ref,
+                        _encrypted_data=encrypted_data,
+                        _decrypted_len=len(decrypted_data),
+                    ):
                         try:
                             await asyncio.to_thread(
-                                cache_ref.put_chunk,
-                                file_id, chunk_idx, encrypted_data, category, file_hash, len(decrypted_data),
+                                _cache_ref.put_chunk,
+                                file_id, chunk_idx, _encrypted_data, category, file_hash, _decrypted_len,
                             )
                         except Exception as cache_exc:
                             logger.debug("Background chunk cache write skipped for %s/%s: %s", file_id, chunk_idx, cache_exc)

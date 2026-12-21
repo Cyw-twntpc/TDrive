@@ -4,7 +4,7 @@ import asyncio
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 BYTES_PER_MB = 1024 * 1024
 MAX_SPEED_LIMIT_MBPS = 1024.0
@@ -28,13 +28,21 @@ def clamp_speed_limit_mbps(value: Any, default: float = 0.0) -> float:
 class AsyncRateLimiter:
     """Shared async token-bucket rate limiter supporting dynamic runtime rate changes."""
 
-    def __init__(self, limit_mbps: float = 0.0):
+    def __init__(
+        self,
+        limit_mbps: float = 0.0,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ):
         self._lock = threading.Lock()
+        self._clock = clock
+        self._sleeper = sleeper
         self._limit_mbps = 0.0
         self._rate_bytes_per_sec = 0.0
         self._capacity_bytes = 0.0
         self._tokens = 0.0
-        self._last_refill = time.monotonic()
+        self._last_refill = self._clock()
         self._generation = 0
         self.set_limit_mbps(limit_mbps)
 
@@ -64,7 +72,7 @@ class AsyncRateLimiter:
             self._rate_bytes_per_sec = rate
             self._capacity_bytes = max(65536.0, min(rate, 512 * 1024.0)) if rate > 0.0 else 0.0
             self._tokens = self._capacity_bytes
-            self._last_refill = time.monotonic()
+            self._last_refill = self._clock()
             self._generation += 1
             return normalized
 
@@ -81,7 +89,7 @@ class AsyncRateLimiter:
                 if rate <= 0.0:
                     return
 
-                now = time.monotonic()
+                now = self._clock()
                 elapsed = max(0.0, now - self._last_refill)
                 self._last_refill = now
                 if elapsed > 0.0:
@@ -97,4 +105,4 @@ class AsyncRateLimiter:
                     sleep_for = min(remaining / rate, _MAX_SLEEP_SLICE_SEC)
 
             if sleep_for > 0.0:
-                await asyncio.sleep(sleep_for)
+                await self._sleeper(sleep_for)

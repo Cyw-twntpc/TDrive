@@ -313,8 +313,8 @@ class ShareMetadataManager:
                         logger.error("Share DB integrity check failed. Aborting cloud sync.")
                         return False
 
-                    def _send_snapshot():
-                        file_obj = io.BytesIO(encrypted_data)
+                    def _send_snapshot(_data=encrypted_data):
+                        file_obj = io.BytesIO(_data)
                         file_obj.name = f"tdrive_share_snapshot_{int(time.time())}.bin"
                         return client.send_file(group_id, file=file_obj, caption=SHARE_SNAPSHOT_TAG)
 

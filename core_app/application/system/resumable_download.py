@@ -271,7 +271,7 @@ async def download_with_resume(
                 window_bytes = 0
                 speed_bps = 0.0
 
-                def _emit_now(force: bool = False) -> None:
+                def _emit_now(cur_downloaded: int, force: bool = False, _total: int = total_bytes, _resumed: bool = resumed) -> None:
                     nonlocal last_emit_ts, window_start_ts, window_bytes, speed_bps
                     if on_progress is None:
                         return
@@ -285,16 +285,16 @@ async def download_with_resume(
                         window_start_ts = now
                         window_bytes = 0
                     last_emit_ts = now
-                    pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                    pct = (cur_downloaded / _total * 100.0) if _total > 0 else 0.0
                     on_progress({
-                        "downloaded_bytes": downloaded,
-                        "total_bytes": total_bytes,
+                        "downloaded_bytes": cur_downloaded,
+                        "total_bytes": _total,
                         "progress": min(100.0, round(pct, 2)),
                         "speed_bps": int(speed_bps),
-                        "resumed": resumed,
+                        "resumed": _resumed,
                     })
 
-                _emit_now(force=True)
+                _emit_now(downloaded, force=True)
                 with open(part_path, write_mode) as fh:
                     async for chunk in resp.content.iter_chunked(chunk_size):
                         if not chunk:
@@ -303,7 +303,7 @@ async def download_with_resume(
                         chunk_len = len(chunk)
                         downloaded += chunk_len
                         window_bytes += chunk_len
-                        _emit_now(force=False)
+                        _emit_now(downloaded, force=False)
                     fh.flush()
 
                 if total_bytes > 0 and downloaded < total_bytes:
@@ -311,7 +311,7 @@ async def download_with_resume(
                         f"Incomplete download: received {downloaded} of {total_bytes} bytes"
                     )
 
-                _emit_now(force=True)
+                _emit_now(downloaded, force=True)
                 return {
                     "success": True,
                     "downloaded_bytes": downloaded,

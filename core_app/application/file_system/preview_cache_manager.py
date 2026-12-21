@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Optional
+from typing import Callable, Mapping, Optional
 
 from core_app.core import crypto_handler
 from core_app.core.settings_manager import SettingsManager
@@ -57,7 +57,16 @@ def _derive_key(source_hash: str) -> bytes:
 class PreviewCacheManager:
     """SQLite-indexed, encrypted file-backed LRU cache with per-category quotas and read tracking."""
 
-    def __init__(self, db_path: str = DB_PATH):
+    def __init__(
+        self,
+        db_path: str = DB_PATH,
+        *,
+        max_total_cache_bytes: Optional[int] = None,
+        category_quotas: Optional[dict[str, int]] = None,
+        min_free_disk_bytes: Optional[int] = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ):
         if db_path in (
             "./file/user_data/local_previews.db",
             "file/user_data/local_previews.db",
@@ -72,27 +81,31 @@ class PreviewCacheManager:
         self._lock = threading.Lock()
         self._closed = False
         self._conn: Optional[sqlite3.Connection] = None
+        self._clock: Callable[[], float] = clock
+        self._wall_clock: Callable[[], float] = wall_clock
         self._pending_touches: dict[str, tuple[float, int]] = {}
-        self._last_touch_flush: float = time.monotonic()
+        self._last_touch_flush: float = self._clock()
         self._in_flight_paths: set[str] = set()
         self._mutation_epoch: int = 0
-        try:
-            limit_gb = int(SettingsManager().get("previewCacheLimitGb", 3) or 3)
-        except (TypeError, ValueError):
-            limit_gb = 3
-        limit_gb = max(MIN_CACHE_LIMIT_GB, min(MAX_CACHE_LIMIT_GB, limit_gb))
-        self._max_total_cache_bytes = limit_gb * 1024 * 1024 * 1024
+        self._category_quotas: dict[str, int] = dict(CATEGORY_QUOTAS if category_quotas is None else category_quotas)
+        self._min_free_disk_bytes: int = (
+            MIN_FREE_DISK_BYTES if min_free_disk_bytes is None else max(0, int(min_free_disk_bytes))
+        )
+        if max_total_cache_bytes is not None:
+            self._max_total_cache_bytes = max(0, int(max_total_cache_bytes))
+        else:
+            try:
+                limit_gb = int(SettingsManager().get("previewCacheLimitGb", 3) or 3)
+            except (TypeError, ValueError):
+                limit_gb = 3
+            limit_gb = max(MIN_CACHE_LIMIT_GB, min(MAX_CACHE_LIMIT_GB, limit_gb))
+            self._max_total_cache_bytes = limit_gb * 1024 * 1024 * 1024
         os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
         os.makedirs(self._blob_dir, exist_ok=True)
         self._init_db()
 
     def _resolve_total_cap(self) -> int:
-        """Return active global cache cap in bytes, honoring test overrides on module constants."""
-        if (
-            MAX_TOTAL_CACHE_SIZE != _DEFAULT_MAX_TOTAL_CACHE_SIZE
-            or MAX_CACHE_SIZE != _DEFAULT_MAX_TOTAL_CACHE_SIZE
-        ):
-            return min(MAX_TOTAL_CACHE_SIZE, MAX_CACHE_SIZE)
+        """Return active instance global cache cap in bytes."""
         return self._max_total_cache_bytes
 
     def set_max_cache_size_gb(self, limit_gb: int) -> int:
@@ -134,7 +147,7 @@ class PreviewCacheManager:
             rows,
         )
         self._pending_touches.clear()
-        self._last_touch_flush = time.monotonic()
+        self._last_touch_flush = self._clock()
 
     @staticmethod
     def _safe_unlink(path: str) -> None:
@@ -245,9 +258,9 @@ class PreviewCacheManager:
             )
             conn.commit()
 
-    def _delete_row_and_blob(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+    def _delete_row_and_blob(self, conn: sqlite3.Connection, row: Mapping[str, object] | sqlite3.Row) -> None:
         conn.execute("DELETE FROM preview_cache WHERE cache_key = ?", (row["cache_key"],))
-        self._safe_unlink(self._abs_blob_path(row["rel_path"]))
+        self._safe_unlink(self._abs_blob_path(str(row["rel_path"])))
 
     def _delete_rows_and_blobs(self, conn: sqlite3.Connection, rows) -> None:
         if not rows:
@@ -270,7 +283,7 @@ class PreviewCacheManager:
     ) -> bool:
         """Enforce per-category quota, global cap, and disk free-space watermark using LRU read order."""
         total_cap = self._resolve_total_cap()
-        base_cat_cap = CATEGORY_QUOTAS.get(category, total_cap)
+        base_cat_cap = self._category_quotas.get(category, total_cap)
         if total_cap > _DEFAULT_MAX_TOTAL_CACHE_SIZE:
             scaled_cat_cap = int(base_cat_cap * (total_cap / _DEFAULT_MAX_TOTAL_CACHE_SIZE))
             cat_cap = min(scaled_cat_cap, total_cap)
@@ -344,7 +357,7 @@ class PreviewCacheManager:
                 free_bytes = shutil.disk_usage(self._blob_dir).free
             except OSError:
                 break
-            if free_bytes - incoming_size >= MIN_FREE_DISK_BYTES:
+            if free_bytes - incoming_size >= self._min_free_disk_bytes:
                 break
             rows = conn.execute(
                 """SELECT cache_key, rel_path, stored_size
@@ -358,7 +371,7 @@ class PreviewCacheManager:
                 logger.warning(
                     "Low disk space (%d free bytes < %d reserve); skipping disk cache write for %s",
                     free_bytes,
-                    MIN_FREE_DISK_BYTES,
+                    self._min_free_disk_bytes,
                     exclude_key,
                 )
                 return False
@@ -395,7 +408,7 @@ class PreviewCacheManager:
         norm_abs = os.path.normpath(abs_path)
         norm_tmp = os.path.normpath(tmp_path)
         digest = _hash_digest(source_hash) if source_hash else ""
-        now = time.time()
+        now = self._wall_clock()
         registered = False
         write_epoch = 0
 
@@ -438,6 +451,11 @@ class PreviewCacheManager:
                     return False
                 conn = self._ensure_conn()
                 try:
+                    # Re-enforce quotas under commit lock to close TOCTOU cap overshoot across concurrent writers.
+                    if not self._evict_for_write(conn, len(stored_payload), category, cache_key):
+                        conn.commit()
+                        self._safe_unlink(abs_path)
+                        return False
                     if old_row and os.path.normpath(old_row["rel_path"]) != os.path.normpath(rel_path):
                         self._safe_unlink(self._abs_blob_path(old_row["rel_path"]))
                     self._pending_touches.pop(cache_key, None)
@@ -500,7 +518,7 @@ class PreviewCacheManager:
         norm_abs = os.path.normpath(abs_path)
         norm_tmp = os.path.normpath(tmp_path)
         digest = _hash_digest(source_hash) if source_hash else ""
-        now = time.time()
+        now = self._wall_clock()
         registered = False
         write_epoch = 0
 
@@ -539,6 +557,11 @@ class PreviewCacheManager:
                     return False
                 conn = self._ensure_conn()
                 try:
+                    # Re-enforce quotas under commit lock to close TOCTOU cap overshoot across concurrent writers.
+                    if not self._evict_for_write(conn, len(encrypted_data), category, cache_key):
+                        conn.commit()
+                        self._safe_unlink(abs_path)
+                        return False
                     self._pending_touches.pop(cache_key, None)
                     conn.execute(
                         """INSERT OR REPLACE INTO preview_cache
@@ -641,14 +664,14 @@ class PreviewCacheManager:
                         conn.commit()
             return None
 
-        now = time.time()
+        now = self._wall_clock()
         with self._lock:
             if self._closed:
                 return None
             prev_delta = self._pending_touches.get(cache_key, (0.0, 0))[1]
             new_delta = prev_delta + 1
             self._pending_touches[cache_key] = (now, new_delta)
-            if len(self._pending_touches) >= 32 or (time.monotonic() - self._last_touch_flush) >= 15.0:
+            if len(self._pending_touches) >= 32 or (self._clock() - self._last_touch_flush) >= 15.0:
                 conn = self._ensure_conn()
                 self._flush_pending_touches_locked(conn)
                 conn.commit()
@@ -716,13 +739,13 @@ class PreviewCacheManager:
                         conn.commit()
             return None
 
-        now = time.time()
+        now = self._wall_clock()
         with self._lock:
             if self._closed:
                 return None
             prev_delta = self._pending_touches.get(cache_key, (0.0, 0))[1]
             self._pending_touches[cache_key] = (now, prev_delta + 1)
-            if len(self._pending_touches) >= 32 or (time.monotonic() - self._last_touch_flush) >= 15.0:
+            if len(self._pending_touches) >= 32 or (self._clock() - self._last_touch_flush) >= 15.0:
                 conn = self._ensure_conn()
                 self._flush_pending_touches_locked(conn)
                 conn.commit()

@@ -237,7 +237,7 @@ def get_localized_text(key: str, fallback: str = "", locale_dir: Optional[str] =
             data = _load_locale_json(locale_path)
             if data is None:
                 continue
-            current = data
+            current: Any = data
             for part in key.split("."):
                 if isinstance(current, dict) and part in current:
                     current = current[part]

@@ -442,7 +442,7 @@ class BotManager:
 
         logger.info(f"[_invite] Inviting {username} to group {group_id}...")
         t_rpc = time.time()
-        for attempt in range(2):
+        for _attempt in range(2):
             try:
                 await client(InviteToChannelRequest(channel=group_id, users=[bot_entity]))
                 logger.info(f"[_invite] Invite OK in {time.time() - t_rpc:.1f}s for group {group_id}")
@@ -459,7 +459,7 @@ class BotManager:
 
         logger.info(f"[_invite] Promoting {username} in group {group_id}...")
         t_rpc = time.time()
-        for attempt in range(2):
+        for _attempt in range(2):
             try:
                 await client(EditAdminRequest(channel=group_id, user_id=bot_entity, admin_rights=rights, rank="Worker Node"))
                 logger.info(f"[_invite] Promote OK in {time.time() - t_rpc:.1f}s for group {group_id}")

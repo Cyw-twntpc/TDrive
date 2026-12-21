@@ -226,5 +226,5 @@ def decrypt(encrypted_data: bytes, key: bytes) -> bytes:
         decryptor = cipher.decryptor()
         plaintext = decryptor.update(ciphertext) + decryptor.finalize()
         return plaintext
-    except InvalidTag:
-        raise ValueError("Decryption failed: The ciphertext is invalid or the key is incorrect. Data may be tampered with.")
+    except InvalidTag as exc:
+        raise ValueError("Decryption failed: The ciphertext is invalid or the key is incorrect. Data may be tampered with.") from exc

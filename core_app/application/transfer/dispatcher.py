@@ -280,11 +280,11 @@ class TransferDispatcher:
                 if file_handle is not None:
                     await loop.run_in_executor(
                         None,
-                        lambda: fp.decrypt_bytes_and_write(
-                            encrypted_bytes,
+                        lambda _enc=encrypted_bytes, _off=offset: fp.decrypt_bytes_and_write(
+                            _enc,
                             final_path,
                             key,
-                            offset,
+                            _off,
                             file_handle=file_handle,
                             write_lock=write_lock,
                             file_hash=file_hash,
@@ -293,11 +293,11 @@ class TransferDispatcher:
                 else:
                     await loop.run_in_executor(
                         None,
-                        lambda: fp.decrypt_bytes_and_write(
-                            encrypted_bytes,
+                        lambda _enc=encrypted_bytes, _off=offset: fp.decrypt_bytes_and_write(
+                            _enc,
                             final_path,
                             key,
-                            offset,
+                            _off,
                             file_hash=file_hash,
                         ),
                     )

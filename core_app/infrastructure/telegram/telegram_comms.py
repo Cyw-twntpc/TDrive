@@ -375,15 +375,15 @@ async def upload_data_as_file(client, group_id: int, data_bytes: bytes, original
             base_offset = uploaded_accumulated
             plain_chunk_len = len(chunk_view)
             
-            async def _upload_chunk():
-                f = io.BytesIO(encrypted_chunk)
+            async def _upload_chunk(_enc=encrypted_chunk, _base=base_offset):
+                f = io.BytesIO(_enc)
                 f.name = "chunk.txt"
                 return await client.send_file(
                     group_id,
                     file=f,
                     force_document=True,
                     progress_callback=(
-                        lambda c, _t: progress_callback(min(total_size, base_offset + c), total_size)
+                        lambda c, _t, _b=_base: progress_callback(min(total_size, _b + c), total_size)
                     ) if progress_callback else None
                 )
 

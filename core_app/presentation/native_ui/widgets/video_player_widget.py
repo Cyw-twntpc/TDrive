@@ -2,6 +2,12 @@ import sys
 import logging
 import threading
 
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+                               QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
+                               QStyle, QStyleOptionSlider, QSizePolicy, QMenu)
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QRectF, QPropertyAnimation, QVariantAnimation, QParallelAnimationGroup, QPauseAnimation, QSequentialAnimationGroup
+from PySide6.QtGui import QAction, QCursor, QPainter, QColor, QPen, QPalette
+
 from core_app.application.preview import vlc_runtime
 from core_app.core.settings_manager import get_localized_text
 
@@ -11,12 +17,6 @@ logger = logging.getLogger(__name__)
 def _load_vlc_module():
     """Delegate lazy VLC binary extraction and import to the shared runtime loader."""
     return vlc_runtime.load_vlc_module()
-
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-                               QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
-                               QStyle, QStyleOptionSlider, QSizePolicy, QMenu)
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QRectF, QPropertyAnimation, QVariantAnimation, QParallelAnimationGroup, QPauseAnimation, QSequentialAnimationGroup
-from PySide6.QtGui import QAction, QCursor, QPainter, QColor, QPen, QPalette
 
 class LoadingSpinner(QWidget):
     def __init__(self, parent=None):
