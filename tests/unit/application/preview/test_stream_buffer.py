@@ -1,0 +1,483 @@
+"""
+Unit tests for StreamBuffer:
+- _get_chunk_map: success, no metadata_manager, no client, empty chunks
+- _get_chunk: cache hit, download and cache, active download dedup, chunk not in map
+- _add_to_cache: LRU eviction
+- read: zero length, offset past end, seek detection
+"""
+
+import asyncio
+import pytest
+from unittest.mock import MagicMock, AsyncMock, patch
+
+from core_app.application.preview.buffer import StreamBuffer
+from core_app.core.utils import encode_global_msg_id
+
+
+def _g(raw_id: int, group_index: int = 1) -> int:
+    return encode_global_msg_id(group_index, raw_id)
+
+
+@pytest.fixture
+def mock_shared_state():
+    state = MagicMock()
+    state.client = AsyncMock()
+    state.group_id = 10001
+    state.api_id = 12345
+    state.metadata_manager = AsyncMock()
+    return state
+
+
+@pytest.fixture
+def buffer(mock_shared_state):
+    return StreamBuffer(shared_state=mock_shared_state, cache_size_mb=1)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# _get_chunk_map
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestGetChunkMap:
+    @pytest.mark.asyncio
+    async def test_success(self, buffer, mock_shared_state):
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[1, _g(9001), "hash1"], [2, _g(9002), "hash2"]]
+        )
+        result = await buffer._get_chunk_map(42)
+        assert result == {1: _g(9001), 2: _g(9002)}
+
+    @pytest.mark.asyncio
+    async def test_no_metadata_manager(self, mock_shared_state):
+        mock_shared_state.metadata_manager = None
+        buf = StreamBuffer(shared_state=mock_shared_state, cache_size_mb=1)
+        result = await buf._get_chunk_map(42)
+        assert result == {}
+
+    @pytest.mark.asyncio
+    async def test_no_client(self, mock_shared_state):
+        mock_shared_state.client = None
+        buf = StreamBuffer(shared_state=mock_shared_state, cache_size_mb=1)
+        result = await buf._get_chunk_map(42)
+        assert result == {}
+
+    @pytest.mark.asyncio
+    async def test_empty_chunks(self, buffer, mock_shared_state):
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(return_value=[])
+        result = await buffer._get_chunk_map(42)
+        assert result == {}
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# _get_chunk
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestGetChunk:
+    @pytest.mark.asyncio
+    async def test_cache_hit(self, buffer):
+        buffer._cache[(10, 0)] = b"cached_data"
+        result = await buffer._get_chunk(10, 0, "hash", {1: _g(9001)})
+        assert result == b"cached_data"
+
+    @pytest.mark.asyncio
+    async def test_download_and_cache(self, buffer, mock_shared_state):
+        decrypted = b"fresh_downloaded"
+        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+            mock_comms.download_data_as_bytes = AsyncMock(return_value=decrypted)
+            result = await buffer._get_chunk(10, 0, "hash", {1: _g(9001)})
+        assert result == decrypted
+        assert (10, 0) in buffer._cache
+
+    @pytest.mark.asyncio
+    async def test_chunk_not_in_map_raises(self, buffer):
+        with pytest.raises(KeyError):
+            await buffer._get_chunk(10, 0, "hash", {})
+
+    @pytest.mark.asyncio
+    async def test_download_failure_propagates(self, buffer, mock_shared_state):
+        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+            mock_comms.download_data_as_bytes = AsyncMock(return_value=None)
+            with pytest.raises(IOError):
+                await buffer._get_chunk(10, 0, "hash", {1: _g(9001)})
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# _add_to_cache
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestAddToCache:
+    @pytest.mark.asyncio
+    async def test_lru_eviction(self, buffer):
+        buffer.cache_capacity = 100
+        await buffer._add_to_cache((1, 0), b"a" * 60)
+        await buffer._add_to_cache((2, 0), b"b" * 60)
+        assert (1, 0) not in buffer._cache
+        assert (2, 0) in buffer._cache
+
+    @pytest.mark.asyncio
+    async def test_add_to_cache_tracks_size(self, buffer):
+        await buffer._add_to_cache((1, 0), b"hello")
+        assert buffer.current_cache_size == 5
+
+    @pytest.mark.asyncio
+    async def test_overwrite_same_key_does_not_double_count_size(self, buffer):
+        await buffer._add_to_cache((1, 0), b"a" * 100)
+        assert buffer.current_cache_size == 100
+        await buffer._add_to_cache((1, 0), b"b" * 150)
+        assert buffer.current_cache_size == 150
+
+    @pytest.mark.asyncio
+    async def test_invalidate_file_and_clear_reset_cache_and_readaheads(self, buffer):
+        await buffer._add_to_cache((1, 0), b"a" * 40)
+        await buffer._add_to_cache((1, 1), b"b" * 30)
+        await buffer._add_to_cache((2, 0), b"c" * 20)
+
+        async def hang():
+            await asyncio.sleep(10)
+
+        t1 = asyncio.create_task(hang())
+        t2 = asyncio.create_task(hang())
+        buffer._active_readaheads[(1, 2)] = t1
+        buffer._active_readaheads[(2, 1)] = t2
+
+        buffer.invalidate_file(1)
+        await asyncio.sleep(0)
+        assert (1, 0) not in buffer._cache and (1, 1) not in buffer._cache
+        assert (2, 0) in buffer._cache
+        assert buffer.current_cache_size == 20
+        assert t1.cancelled() or t1.cancelling() or t1.done()
+
+        buffer.clear()
+        await asyncio.sleep(0)
+        assert len(buffer._cache) == 0
+        assert buffer.current_cache_size == 0
+        assert t2.cancelled() or t2.cancelling() or t2.done()
+
+    @pytest.mark.asyncio
+    async def test_disk_chunk_cache_zero_reencryption_corrupt_fallback_and_idle_eviction(
+        self, mock_shared_state, tmp_path
+    ):
+        import time
+        from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+        from core_app.core import crypto_handler as cr
+
+        pcm = PreviewCacheManager(db_path=str(tmp_path / "previews.db"))
+        try:
+            buf = StreamBuffer(shared_state=mock_shared_state, cache_size_mb=1, preview_cache=pcm)
+            file_hash = "f" * 64
+            plaintext = b"stream_audio_payload_12345"
+            key = cr.generate_key(file_hash[:32], file_hash[-32:])
+            raw_ciphertext = cr.encrypt(plaintext, key)
+            chunk_map = {1: _g(9100)}
+
+            with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+                mock_comms.download_encrypted_chunk = AsyncMock(return_value=raw_ciphertext)
+                res1 = await buf._get_chunk(42, 0, file_hash, chunk_map, category="audio_chunk")
+                assert res1 == plaintext
+                assert mock_comms.download_encrypted_chunk.call_count == 1
+
+                # Verify raw Telegram ciphertext was persisted verbatim (zero re-encryption)
+                blob_path = pcm._blob_dir + "/audio_chunk/chunk_42_0.enc"
+                with open(blob_path, "rb") as f:
+                    assert f.read() == raw_ciphertext
+
+                # Clear Tier 1 memory cache; next _get_chunk must hit Tier 2 disk cache
+                buf.clear()
+                res2 = await buf._get_chunk(42, 0, file_hash, chunk_map, category="audio_chunk")
+                assert res2 == plaintext
+                assert mock_comms.download_encrypted_chunk.call_count == 1
+
+                # Corrupt disk blob -> auto-evicts corrupt file and re-downloads from Telegram
+                buf.clear()
+                with open(blob_path, "wb") as f:
+                    f.write(b"corrupt")
+                res3 = await buf._get_chunk(42, 0, file_hash, chunk_map, category="audio_chunk")
+                assert res3 == plaintext
+                assert mock_comms.download_encrypted_chunk.call_count == 2
+
+            # Idle eviction drops stale entries while retaining fresh chunks
+            await buf._add_to_cache((42, 1), b"fresh_chunk")
+            buf._cache_timestamps[(42, 0)] = time.monotonic() - 400.0
+            assert buf.evict_idle(max_idle_seconds=300.0) == 1
+            assert (42, 0) not in buf._cache
+            assert (42, 1) in buf._cache
+            assert buf.current_cache_size == len(b"fresh_chunk")
+        finally:
+            pcm.close()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# read
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestReadStreamBuffer:
+    @pytest.mark.asyncio
+    async def test_zero_length_returns_empty(self, buffer):
+        result = await buffer.read(1, 0, 0, 100, "hash")
+        assert result == b""
+
+    @pytest.mark.asyncio
+    async def test_offset_past_end_returns_empty(self, buffer):
+        result = await buffer.read(1, 200, 10, 100, "hash")
+        assert result == b""
+
+    @pytest.mark.asyncio
+    async def test_read_single_cached_chunk(self, buffer, mock_shared_state):
+        {1: _g(9001)}
+        buffer._cache[(1, 0)] = b"full_chunk_data_here"
+        buffer.chunk_size = 8 * 1024 * 1024
+
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(return_value=[[1, _g(9001), "h"]])
+        result = await buffer.read(1, 0, 20, 100, "hash")
+        assert result == b"full_chunk_data_here"[:20]
+
+    @pytest.mark.asyncio
+    async def test_read_empty_chunk_map_raises(self, buffer, mock_shared_state):
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(return_value=[])
+        with pytest.raises(KeyError):
+            await buffer.read(1, 0, 10, 100, "hash")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# P0 Seek Detection & Download Deduplication Tests
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestStreamBufferSeekAndDeduplication:
+    @pytest.mark.asyncio
+    async def test_seek_jump_cancels_old_readahead(self, buffer, mock_shared_state):
+        file_id = 99
+        buffer.chunk_size = 100
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[i + 1, _g(9000 + i), f"h_{i}"] for i in range(15)]
+        )
+
+        # Mock readahead task to hang
+        async def dummy_coro():
+            await asyncio.sleep(10)
+
+        mock_task = asyncio.create_task(dummy_coro())
+        buffer._active_readaheads[(file_id, 1)] = mock_task
+        buffer._last_chunk_requested[file_id] = 0
+
+        buffer._cache[(file_id, 10)] = b"x" * 100
+
+        # Jump from chunk 0 to chunk 10 (>1 chunk jump)
+        await buffer.read(file_id=file_id, offset=1000, length=10, file_size=1500, file_hash="hash")
+        await asyncio.sleep(0)
+
+        # Verify old readahead task was cancelled
+        assert mock_task.cancelled() or mock_task.cancelling() or mock_task.done()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_downloads_deduplicated(self, buffer, mock_shared_state):
+        file_id = 55
+        chunk_idx = 0
+        chunk_map = {1: _g(8888)}
+        expected_data = b"dedup_chunk_payload"
+
+        async def delayed_download(*args, **kwargs):
+            await asyncio.sleep(0.05)
+            return expected_data
+
+        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+            mock_comms.download_data_as_bytes = AsyncMock(side_effect=delayed_download)
+
+            task1 = asyncio.create_task(buffer._get_chunk(file_id, chunk_idx, "hash", chunk_map))
+            task2 = asyncio.create_task(buffer._get_chunk(file_id, chunk_idx, "hash", chunk_map))
+
+            res1, res2 = await asyncio.gather(task1, task2)
+            assert res1 == expected_data
+            assert res2 == expected_data
+            assert mock_comms.download_data_as_bytes.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_download_failure_clears_active_downloads(self, buffer, mock_shared_state):
+        file_id = 77
+        chunk_idx = 0
+        chunk_map = {1: _g(9999)}
+
+        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+            mock_comms.download_data_as_bytes = AsyncMock(side_effect=RuntimeError("Network error"))
+
+            with pytest.raises(RuntimeError):
+                await buffer._get_chunk(file_id, chunk_idx, "hash", chunk_map)
+
+            lock_key = f"{file_id}_{chunk_idx}"
+            assert lock_key not in buffer._active_downloads
+
+    @pytest.mark.asyncio
+    async def test_chunk_map_cached_across_reads_and_cleared_on_invalidate(self, buffer, mock_shared_state):
+        file_id = 88
+        buffer.chunk_size = 100
+        buffer._cache[(file_id, 0)] = b"x" * 100
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(return_value=[[1, _g(9001), "h1"]])
+
+        await buffer.read(file_id=file_id, offset=0, length=10, file_size=100, file_hash="hash")
+        await buffer.read(file_id=file_id, offset=10, length=10, file_size=100, file_hash="hash")
+        assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 1
+        assert len(buffer._active_readaheads) == 0
+
+        buffer.invalidate_file(file_id)
+        buffer._cache[(file_id, 0)] = b"x" * 100
+        await buffer.read(file_id=file_id, offset=20, length=10, file_size=100, file_hash="hash")
+        assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_get_chunk_prefers_worker_bot_and_fails_over_to_main(self, buffer, mock_shared_state):
+        bot1 = AsyncMock()
+        bot1.is_connected = MagicMock(return_value=True)
+        bot1.tdrive_worker_name = "bot1"
+        mock_shared_state.clients_pool = [bot1]
+
+        seen_clients = []
+
+        async def fake_dl(client, target_gid, ids, file_hash):
+            seen_clients.append(client)
+            if client is bot1:
+                raise OSError("bot1 failed")
+            return b"main_fallback_bytes"
+
+        with patch("core_app.application.preview.buffer.telegram_comms.download_data_as_bytes", side_effect=fake_dl):
+            res = await buffer._get_chunk(12, 0, "hash", {1: _g(9123)})
+
+        assert res == b"main_fallback_bytes"
+        assert seen_clients == [bot1, mock_shared_state.client]
+
+    @pytest.mark.asyncio
+    async def test_trailer_probe_preserves_readahead_and_last_chunk(self, buffer, mock_shared_state):
+        file_id = 199
+        buffer.chunk_size = 100
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[i + 1, _g(9200 + i), f"h_{i}"] for i in range(15)]
+        )
+
+        async def dummy_coro():
+            await asyncio.sleep(10)
+
+        mock_task = asyncio.create_task(dummy_coro())
+        buffer._active_readaheads[(file_id, 1)] = mock_task
+        buffer._last_chunk_requested[file_id] = 0
+        buffer._cache[(file_id, 14)] = b"z" * 100
+
+        try:
+            data = await buffer.read(file_id=file_id, offset=1450, length=20, file_size=1500, file_hash="hash")
+            await asyncio.sleep(0)
+            assert data == b"z" * 20
+            assert not mock_task.cancelled() and not mock_task.done()
+            assert buffer._last_chunk_requested[file_id] == 0
+        finally:
+            mock_task.cancel()
+            await asyncio.gather(mock_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_read_with_readahead_false_skips_background_readahead(self, buffer, mock_shared_state):
+        file_id = 101
+        buffer.chunk_size = 100
+        buffer._cache[(file_id, 0)] = b"a" * 100
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[i + 1, _g(9300 + i), f"h_{i}"] for i in range(3)]
+        )
+
+        res = await buffer.read(file_id=file_id, offset=0, length=20, file_size=300, file_hash="hash", readahead=False)
+        assert res == b"a" * 20
+        assert len(buffer._active_readaheads) == 0
+
+    @pytest.mark.asyncio
+    async def test_prewarm_stream_fetches_head_and_tail_chunks_for_mp4(self, buffer, mock_shared_state):
+        buffer.chunk_size = 100
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[i + 1, _g(9400 + i), f"h_{i}"] for i in range(4)]
+        )
+        fetched_chunks = []
+
+        async def fake_get_chunk(file_id, chunk_idx, file_hash, chunk_map, category="video_chunk"):
+            fetched_chunks.append((file_id, chunk_idx, category))
+            return b"x" * 100
+
+        with patch.object(buffer, "_get_chunk", side_effect=fake_get_chunk):
+            await buffer.prewarm_stream(1, 350, "h_mp4", file_name="clip.mp4", category="video_chunk")
+            await buffer.prewarm_stream(2, 350, "h_m4a", file_name="song.m4a", category="audio_chunk")
+            await buffer.prewarm_stream(3, 350, "h_mkv", file_name="movie.mkv", category="video_chunk")
+            await buffer.prewarm_stream(4, 350, "h_mp3", file_name="track.mp3", category="audio_chunk")
+
+        assert [c for c in fetched_chunks if c[0] == 1] == [(1, 0, "video_chunk"), (1, 3, "video_chunk")]
+        assert [c for c in fetched_chunks if c[0] == 2] == [(2, 0, "audio_chunk"), (2, 3, "audio_chunk")]
+        assert [c for c in fetched_chunks if c[0] == 3] == [(3, 0, "video_chunk")]
+        assert [c for c in fetched_chunks if c[0] == 4] == [(4, 0, "audio_chunk")]
+
+    @pytest.mark.asyncio
+    async def test_select_stream_clients_skips_cooled_down_bot_and_failover_marks_cooldown(
+        self, mock_shared_state, tmp_path
+    ):
+        from telethon.errors import FloodWaitError
+        from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+        from core_app.core import crypto_handler as cr
+
+        pcm = PreviewCacheManager(db_path=str(tmp_path / "previews.db"))
+        try:
+            buf = StreamBuffer(shared_state=mock_shared_state, cache_size_mb=1, preview_cache=pcm)
+            bot1 = AsyncMock()
+            bot1.is_connected = MagicMock(return_value=True)
+            bot1.tdrive_worker_name = "bot1"
+            bot2 = AsyncMock()
+            bot2.is_connected = MagicMock(return_value=True)
+            bot2.tdrive_worker_name = "bot2"
+            mock_shared_state.clients_pool = [bot1, bot2]
+            mock_shared_state.bot_cooldown_until = {}
+
+            file_hash = "e" * 64
+            plaintext = b"fast_failover_payload"
+            ciphertext = cr.encrypt(plaintext, cr.generate_key(file_hash[:32], file_hash[-32:]))
+            seen = []
+
+            async def fake_enc_dl(client, group_id, raw_msg_id):
+                seen.append(client)
+                if client is bot1:
+                    raise FloodWaitError(request=None, capture=25)
+                return ciphertext
+
+            with patch(
+                "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk", side_effect=fake_enc_dl
+            ):
+                res = await buf._get_chunk(50, 0, file_hash, {1: _g(9500)})
+
+            assert res == plaintext
+            assert seen == [bot1, bot2]
+            assert id(bot1) in mock_shared_state.bot_cooldown_until
+            assert bot1 not in buf._select_stream_clients()
+        finally:
+            pcm.close()
+
+    @pytest.mark.asyncio
+    async def test_cancel_readaheads_and_clear_resolves_active_downloads(self, buffer):
+        """cancel_readaheads cancels targeted tasks without evicting cache; clear fails active download futures."""
+        await buffer._add_to_cache((1, 0), b"keep_me")
+
+        async def hang():
+            await asyncio.sleep(10)
+
+        t1 = asyncio.create_task(hang())
+        t2 = asyncio.create_task(hang())
+        buffer._active_readaheads[(1, 1)] = t1
+        buffer._active_readaheads[(2, 1)] = t2
+
+        buffer.cancel_readaheads(1)
+        await asyncio.sleep(0)
+        assert t1.cancelled() or t1.done()
+        assert not t2.done()
+        assert (1, 0) in buffer._cache
+
+        loop = asyncio.get_running_loop()
+        pending_fut = loop.create_future()
+        buffer._active_downloads["1_2"] = pending_fut
+
+        buffer.clear()
+        await asyncio.sleep(0)
+        assert t2.cancelled() or t2.done()
+        assert pending_fut.done()
+        assert isinstance(pending_fut.exception(), RuntimeError)
+        assert len(buffer._active_downloads) == 0

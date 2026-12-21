@@ -1,0 +1,166 @@
+"""
+Tests for conftest.py fixtures and test infrastructure.
+"""
+
+import os
+import socket
+import pytest
+import aiohttp
+from PySide6.QtWidgets import QApplication
+
+from tests.conftest import _compute_manifest, _create_zip_backup, _restore_from_zip_backup
+
+
+def test_backup_and_restore_manifest_and_zip(tmp_path):
+    """Test helper functions for file/ backup and restore guard."""
+    file_dir = tmp_path / "file_test"
+    file_dir.mkdir()
+    (file_dir / "test.txt").write_text("hello world")
+
+    manifest = _compute_manifest(str(file_dir))
+    assert "test.txt" in manifest
+    assert len(manifest["test.txt"]) == 64  # SHA-256 length
+
+    zip_path = tmp_path / "backup.zip"
+    _create_zip_backup(str(file_dir), str(zip_path))
+    assert zip_path.exists()
+
+    # Modify file
+    (file_dir / "test.txt").write_text("modified content")
+    (file_dir / "new.txt").write_text("new file")
+
+    # Restore from zip
+    _restore_from_zip_backup(str(file_dir), str(zip_path))
+    assert (file_dir / "test.txt").read_text() == "hello world"
+    assert not (file_dir / "new.txt").exists()
+
+
+def test_strict_network_guard_socket():
+    """Verify strict_network_guard blocks non-loopback socket connections."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        with pytest.raises(RuntimeError, match="StrictNetworkGuard: Blocked outgoing network connection"):
+            s.connect(("8.8.8.8", 53))
+
+
+@pytest.mark.asyncio
+async def test_strict_network_guard_aiohttp():
+    """Verify strict_network_guard blocks aiohttp requests."""
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(RuntimeError, match="StrictNetworkGuard: Blocked outgoing aiohttp"):
+            await session.get("https://example.com")
+
+
+@pytest.mark.asyncio
+async def test_mock_telethon_client_fixture(mock_telethon_client):
+    """Verify mock_telethon_client methods and responses."""
+    assert mock_telethon_client.is_connected() is True
+    assert await mock_telethon_client.connect() is True
+    assert await mock_telethon_client.is_user_authorized() is True
+
+    res_send = await mock_telethon_client.send_file(123, "test.dat")
+    assert res_send.id == 12345
+
+    res_down = await mock_telethon_client.download_media(123)
+    assert res_down == "/tmp/mock_file.dat"
+
+    res_up = await mock_telethon_client.upload_file("test.dat")
+    assert res_up.name == "mock_upload"
+
+    dialogs = await mock_telethon_client.get_dialogs()
+    assert len(dialogs) == 1
+
+    messages = []
+    async for msg in mock_telethon_client.iter_messages():
+        messages.append(msg)
+    assert len(messages) == 1
+    assert messages[0].text == "mock message"
+
+
+def test_in_memory_db_fixture(in_memory_db):
+    """Verify in_memory_db fixture provides isolated main_db and transfer_db."""
+    main_db = in_memory_db.main_db
+    transfer_db = in_memory_db.transfer_db
+
+    assert main_db.db_path == ":memory:"
+    assert main_db.run_integrity_check() is True
+
+    # Test main_db root folders initialized
+    conn = main_db._get_conn()
+    cursor = conn.cursor()
+    cursor.execute("SELECT name FROM folders WHERE parent_id IS NULL")
+    rows = [r[0] for r in cursor.fetchall()]
+    assert "TDrive" in rows
+    assert "Recycle Bin" in rows
+
+    # Test transfer_db connection
+    t_conn = transfer_db._get_conn()
+    t_cursor = t_conn.cursor()
+    t_cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    tables = [r[0] for r in t_cursor.fetchall()]
+    assert "main_tasks" in tables
+    assert "sub_tasks" in tables
+    t_conn.close()
+
+
+def test_qapp_fixture(qapp):
+    """Verify qapp fixture returns QApplication instance."""
+    assert isinstance(qapp, QApplication)
+    assert QApplication.instance() is qapp
+
+
+def test_web_bridge_fixture(web_bridge):
+    """Verify web_bridge fixture binds TDriveService, ApiBridge, and SharedState."""
+    assert web_bridge.service is not None
+    assert web_bridge.bridge is not None
+    assert web_bridge.shared_state is not None
+    assert web_bridge.shared_state.is_logged_in is True
+    assert web_bridge.shared_state.client is not None
+
+    # Test bridge slot call
+    os_sep = web_bridge.bridge.get_os_sep()
+    assert os_sep == os.sep
+
+
+def test_performance_tracker_fixture(performance_tracker):
+    """Verify performance_tracker tracks execution metrics."""
+    # Do a small amount of work
+    x = [i * i for i in range(100000)]
+    assert len(x) == 100000
+
+    metrics = performance_tracker.stop()
+    assert "execution_time_ms" in metrics
+    assert "peak_memory_mb" in metrics
+    assert "cpu_utilization" in metrics
+    assert metrics["execution_time_ms"] >= 0.0
+    assert metrics["peak_memory_mb"] > 0.0
+
+
+def test_isolated_user_data_paths_fixture(isolated_user_data_paths):
+    """Verify isolated_user_data_paths fixture redirects default paths to temp directory."""
+    from core_app.infrastructure.database.main_db.transaction_logger import TransactionLogger
+    from core_app.application.file_system.thumbnail.manager import ThumbnailManager
+    from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+    from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
+    from core_app.core.settings_manager import SettingsManager
+    from core_app.application.auth.session_manager import SessionManager
+
+    tx = TransactionLogger()
+    assert tx.log_path.startswith(isolated_user_data_paths)
+
+    thumb = ThumbnailManager()
+    assert thumb.db_path.startswith(isolated_user_data_paths)
+    thumb.close()
+
+    preview = PreviewCacheManager()
+    assert preview._db_path.startswith(isolated_user_data_paths)
+
+    transfer = TransferDatabaseConnection()
+    assert transfer.db_path.startswith(isolated_user_data_paths)
+
+    settings = SettingsManager()
+    assert settings.settings_dir.startswith(isolated_user_data_paths)
+
+    session_path = SessionManager.get_session_path(123456)
+    assert session_path.startswith(isolated_user_data_paths)
+
+    assert os.path.exists(isolated_user_data_paths)

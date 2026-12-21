@@ -1,0 +1,418 @@
+"""
+Tests for VideoStreamer.handle_stream HTTP handler.
+
+Covers: token auth, Range header parsing, streaming loop, error handling.
+Source: core_app/application/preview/video/player.py:48-134
+"""
+
+import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
+from aiohttp import web
+
+from core_app.application.preview.video.player import VideoStreamer
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _make_streamer(token="test_token_123", file_info=None):
+    """Build a VideoStreamer with mocked internals."""
+    buffer = AsyncMock()
+    db = MagicMock()
+    streamer = VideoStreamer.__new__(VideoStreamer)
+    streamer.buffer = buffer
+    streamer.db = db
+    streamer.app = web.Application()
+    streamer.runner = None
+    streamer.site = None
+    streamer.port = 9999
+    streamer.session_token = token
+
+    async def fake_get_file_info(map_id):
+        return file_info
+
+    streamer._get_file_info = fake_get_file_info
+    return streamer, buffer
+
+
+def _make_request(token="test_token_123", file_id=42, headers=None):
+    """Build a manual mock aiohttp Request."""
+    hdrs = dict(headers) if headers else {}
+    transport = MagicMock()
+    transport.is_closing.return_value = False
+
+    req = MagicMock()
+    req.method = "GET"
+    req.match_info = {"file_id": str(file_id)}
+    req.headers = hdrs
+    req.query = {"token": token}
+    req.transport = transport
+    return req
+
+
+class _FakeStreamResponse:
+    """Captures StreamResponse(status=..., headers=...) constructor args."""
+
+    def __init__(self, status=200, headers=None):
+        self.status = status
+        self.headers = dict(headers) if headers else {}
+        self.prepare = AsyncMock()
+        self.write = AsyncMock()
+        self.write_eof = AsyncMock()
+
+
+def _patch_stream_response():
+    """Return a patch context that replaces web.StreamResponse with _FakeStreamResponse."""
+    return patch(
+        "core_app.application.preview.video.player.web.StreamResponse",
+        _FakeStreamResponse,
+    )
+
+
+FILE_INFO = {
+    "content_id": 100,
+    "size": 1024,
+    "hash": "abc123",
+    "name": "test_video.mp4",
+}
+
+FILE_INFO_SMALL = {
+    "content_id": 200,
+    "size": 50,
+    "hash": "def456",
+    "name": "small.txt",
+}
+
+
+# ─── Tests ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_invalid_token_returns_403():
+    streamer, _ = _make_streamer(token="correct_token", file_info=FILE_INFO)
+    req = _make_request(token="wrong_token", file_id=42)
+
+    resp = await streamer.handle_stream(req)
+    assert resp.status == 403
+    assert "Forbidden" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_no_range_header_returns_200():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"x" * 1024)
+    req = _make_request(file_id=42)
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 200
+    assert resp.headers["Accept-Ranges"] == "bytes"
+    assert resp.headers["Content-Length"] == "1024"
+    assert resp.headers["Content-Type"] == "video/mp4"
+    assert resp.headers.get("Content-Range") is None
+
+
+@pytest.mark.asyncio
+async def test_range_start_end_returns_206():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"x" * 101)
+    req = _make_request(file_id=42, headers={"Range": "bytes=100-200"})
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == "bytes 100-200/1024"
+    assert resp.headers["Content-Length"] == "101"
+
+
+@pytest.mark.asyncio
+async def test_range_open_ended_returns_206():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"x" * 524)
+    req = _make_request(file_id=42, headers={"Range": "bytes=500-"})
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == "bytes 500-1023/1024"
+    assert resp.headers["Content-Length"] == "524"
+
+
+@pytest.mark.asyncio
+async def test_suffix_range_returns_206():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"x" * 200)
+    req = _make_request(file_id=42, headers={"Range": "bytes=-200"})
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == "bytes 824-1023/1024"
+    assert resp.headers["Content-Length"] == "200"
+
+
+@pytest.mark.asyncio
+async def test_file_not_found_returns_404():
+    streamer, _ = _make_streamer(file_info=None)
+    req = _make_request(file_id=999)
+
+    resp = await streamer.handle_stream(req)
+    assert resp.status == 404
+    assert "File not found" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_buffer_read_returns_empty_breaks_streaming():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"")
+    req = _make_request(file_id=42, headers={"Range": "bytes=0-100"})
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 206
+    assert buffer.read.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_normal_streaming_complete():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO_SMALL)
+    buffer.read = AsyncMock(return_value=b"y" * 50)
+    req = _make_request(file_id=200)
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    resp.write.assert_awaited_once_with(b"y" * 50)
+    call_args = buffer.read.call_args[0]
+    assert call_args[0] == 200  # content_id
+    assert call_args[1] == 0  # offset
+    assert call_args[4] == "def456"  # file_hash
+
+
+@pytest.mark.asyncio
+async def test_connection_error_returns_empty_response():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(side_effect=ConnectionResetError("peer reset"))
+    req = _make_request(file_id=42)
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 200
+    assert getattr(resp, "body", None) is None
+
+
+@pytest.mark.asyncio
+async def test_malformed_range_falls_back_to_200():
+    """Malformed Range header triggers ValueError; parsing falls back,
+    but since range_header is truthy, status is still 206 with full range."""
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"x" * 1024)
+    req = _make_request(file_id=42, headers={"Range": "invalid"})
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    # range_header is truthy → status=206, but parsing failed so it falls back to full range
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == "bytes 0-1023/1024"
+    assert resp.headers["Content-Length"] == "1024"
+
+
+@pytest.mark.asyncio
+async def test_range_clamped_to_file_size():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"x" * 1024)
+    req = _make_request(file_id=42, headers={"Range": "bytes=0-9999"})
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == "bytes 0-1023/1024"
+    assert resp.headers["Content-Length"] == "1024"
+
+
+@pytest.mark.asyncio
+async def test_unknown_mime_type_defaults_to_octet_stream():
+    file_info = {
+        "content_id": 300,
+        "size": 100,
+        "hash": "ghi",
+        "name": "data.xyzunknown",
+    }
+    streamer, buffer = _make_streamer(file_info=file_info)
+    buffer.read = AsyncMock(return_value=b"z" * 100)
+    req = _make_request(file_id=300)
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 200
+    assert resp.headers["Content-Type"] == "application/octet-stream"
+
+
+@pytest.mark.asyncio
+async def test_stream_routes_audio_and_video_to_separate_cache_categories():
+    audio_info = {"content_id": 401, "size": 64, "hash": "h_a", "name": "song.mp3"}
+    video_info = {"content_id": 402, "size": 64, "hash": "h_v", "name": "clip.mp4"}
+
+    audio_streamer, audio_buf = _make_streamer(file_info=audio_info)
+    audio_buf.read = AsyncMock(return_value=b"a" * 64)
+    with _patch_stream_response():
+        await audio_streamer.handle_stream(_make_request(file_id=401))
+    assert audio_buf.read.call_args.kwargs["category"] == "audio_chunk"
+
+    video_streamer, video_buf = _make_streamer(file_info=video_info)
+    video_buf.read = AsyncMock(return_value=b"v" * 64)
+    with _patch_stream_response():
+        await video_streamer.handle_stream(_make_request(file_id=402))
+    assert video_buf.read.call_args.kwargs["category"] == "video_chunk"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename,expected_mime",
+    [
+        ("song.flac", "audio/flac"),
+        ("track.ogg", "audio/ogg"),
+        ("note.opus", "audio/ogg"),
+        ("album.m4a", "audio/mp4"),
+    ],
+)
+async def test_audio_explicit_mime_types(filename, expected_mime):
+    info = {"content_id": 500, "size": 32, "hash": "h", "name": filename}
+    streamer, buf = _make_streamer(file_info=info)
+    buf.read = AsyncMock(return_value=b"x" * 32)
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(_make_request(file_id=500))
+    assert resp.status == 200
+    assert resp.headers["Content-Type"] == expected_mime
+
+
+@pytest.mark.asyncio
+async def test_range_out_of_bounds_and_zero_size_handling():
+    streamer, _ = _make_streamer(file_info=FILE_INFO)
+    resp_oob = await streamer.handle_stream(_make_request(file_id=42, headers={"Range": "bytes=2000-2500"}))
+    assert resp_oob.status == 416
+    assert resp_oob.headers["Content-Range"] == "bytes */1024"
+
+    resp_zero_suffix = await streamer.handle_stream(_make_request(file_id=42, headers={"Range": "bytes=-0"}))
+    assert resp_zero_suffix.status == 416
+
+    zero_info = {"content_id": 600, "size": 0, "hash": "h0", "name": "empty.mp3"}
+    zero_streamer, _ = _make_streamer(file_info=zero_info)
+    resp_zero_full = await zero_streamer.handle_stream(_make_request(file_id=600))
+    assert resp_zero_full.status == 200
+    assert resp_zero_full.headers["Content-Length"] == "0"
+    assert resp_zero_full.headers["Content-Type"] == "audio/mpeg"
+
+    resp_zero_range = await zero_streamer.handle_stream(_make_request(file_id=600, headers={"Range": "bytes=0-10"}))
+    assert resp_zero_range.status == 416
+    assert resp_zero_range.headers["Content-Range"] == "bytes */0"
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_rejects_trashed_files(in_memory_db):
+    import time
+    from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+    from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
+
+    cur = in_memory_db.main_db._get_conn().cursor()
+    cur.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'")
+    root_id = cur.fetchone()["id"]
+    file_repo = FileRepository(in_memory_db.main_db)
+    _, active_map = file_repo.add_file(root_id, "active.mp3", time.time(), file_hash="h_act", size=1024)
+    _, trashed_map = file_repo.add_file(root_id, "deleted.mp3", time.time(), file_hash="h_del", size=1024)
+    TrashRepository(in_memory_db.main_db).soft_delete_item(trashed_map, "file")
+
+    streamer = VideoStreamer(AsyncMock(), in_memory_db.main_db)
+    assert await streamer._get_file_info(active_map) is not None
+    assert await streamer._get_file_info(trashed_map) is None
+
+
+@pytest.mark.asyncio
+async def test_p1_video_streamer_stop_restart_and_image_mime():
+    """P1 2.3 & 2.4: stop() resets runner/site/port & caches for clean restart and detects PNG/WEBP/GIF MIMEs."""
+    preview_svc = MagicMock()
+    preview_svc.get_preview_bytes = AsyncMock(
+        side_effect=[
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 10,
+            b"GIF89a" + b"\x00" * 10,
+            b"RIFF\x12\x00\x00\x00WEBP" + b"\x00" * 10,
+        ]
+    )
+    fs = MagicMock()
+    fs.preview_service = preview_svc
+
+    streamer = VideoStreamer(AsyncMock(), MagicMock())
+    streamer.attach_file_service(fs)
+    streamer.cache_doc_bytes(1, False, b"%PDF-1.4")
+    streamer._file_info_cache[1] = (999999.0, {"id": 1})
+
+    await streamer.start()
+    first_port = streamer.port
+    assert isinstance(first_port, int) and first_port > 0
+
+    for idx, expected_mime in enumerate(["image/png", "image/gif", "image/webp"], start=1):
+        req = MagicMock()
+        req.query = {"token": streamer.session_token}
+        req.match_info = {"map_id": str(idx)}
+        resp = await streamer.handle_preview_image(req)
+        assert resp.status == 200
+        assert resp.headers["Content-Type"] == expected_mime
+
+    await streamer.stop()
+    assert streamer.runner is None
+    assert streamer.site is None
+    assert streamer.port is None
+    assert len(streamer._doc_bytes_cache) == 0
+    assert len(streamer._file_info_cache) == 0
+
+    await streamer.start()
+    try:
+        assert isinstance(streamer.port, int) and streamer.port > 0
+    finally:
+        await streamer.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename,expected_mime",
+    [
+        ("movie.mkv", "video/x-matroska"),
+        ("clip.ts", "video/mp2t"),
+        ("camera.m2ts", "video/mp2t"),
+        ("stream.flv", "video/x-flv"),
+        ("mobile.m4v", "video/mp4"),
+    ],
+)
+async def test_video_explicit_mime_types_and_write_eof(filename, expected_mime):
+    info = {"content_id": 700, "size": 64, "hash": "hv", "name": filename}
+    streamer, buf = _make_streamer(file_info=info)
+    buf.read = AsyncMock(return_value=b"v" * 64)
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(_make_request(file_id=700))
+    assert resp.status == 200
+    assert resp.headers["Content-Type"] == expected_mime
+    resp.write_eof.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_backend_error_closes_transport_and_returns_prepared_response():
+    """Errors after prepare() must close transport rather than returning a second web.Response."""
+    streamer, buf = _make_streamer(file_info=FILE_INFO)
+    buf.read = AsyncMock(side_effect=ConnectionError("Telegram client not connected"))
+    req = _make_request(file_id=42)
+
+    with _patch_stream_response():
+        resp = await streamer.handle_stream(req)
+
+    assert isinstance(resp, _FakeStreamResponse)
+    req.transport.close.assert_called_once()
+    resp.write_eof.assert_not_awaited()
