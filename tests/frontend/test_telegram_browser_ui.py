@@ -248,3 +248,100 @@ def test_public_tme_link_resolution_and_invalid_chat_id_guard(tg_ui_env):
             break
     jump_calls = env.eval_json("window.__jumpCalls")
     assert jump_calls == [{"cid": -100555666, "mid": 456, "tid": None}]
+
+
+def test_tg_browser_pagination_single_chat_selection_and_local_mode(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    res = env.eval_json(
+        """(() => {
+            const origList = ApiService.listTgMessages;
+            const origEnqueue = ApiService.enqueueTelegramIngest;
+            const listCalls = [];
+            const enqueueCalls = [];
+            ApiService.listTgMessages = async (chatId, opts) => {
+                listCalls.push({ chatId, opts });
+                if (opts.offset_id === 0) {
+                    return {
+                        success: true,
+                        messages: [{ msg_id: 20, chat_id: Number(chatId), media_type: 'video', file_name: 'a.mp4', file_size: 100 }],
+                        next_offset_id: 20,
+                        has_more: true,
+                    };
+                }
+                return {
+                    success: true,
+                    messages: [{ msg_id: 10, chat_id: Number(chatId), media_type: 'video', file_name: 'b.mp4', file_size: 100 }],
+                    next_offset_id: 10,
+                    has_more: false,
+                };
+            };
+            ApiService.enqueueTelegramIngest = async (payload) => {
+                enqueueCalls.push(payload);
+                return { success: true };
+            };
+            window.__tgAuditDone = false;
+            window.__tgAuditOut = null;
+            (async () => {
+                await TelegramBrowser.loadMessages(-1001, null);
+                const loadMoreVisible1 = !document.getElementById('tg-load-more-wrap').classList.contains('hidden');
+                await TelegramBrowser.loadMoreMessages();
+                const msgIdsAfterAppend = TelegramBrowser._messages.map(m => m.msg_id);
+                const loadMoreVisible2 = !document.getElementById('tg-load-more-wrap').classList.contains('hidden');
+
+                // Selecting a message and switching chats must clear _selectedMap.
+                TelegramBrowser._selectedMap.set('-1001:20', TelegramBrowser._messages[0]);
+                await TelegramBrowser.loadMessages(-1002, null);
+                const selAfterSwitch = TelegramBrowser._selectedMap.size;
+
+                // Local download mode toggles fields and sends mode='local' + local_dir.
+                TelegramBrowser._selectedMap.set('-1002:20', { chat_id: -1002, msg_id: 20, file_name: 'a.mp4', file_size: 100 });
+                const localRadio = document.querySelector('input[name="tg-ingest-mode"][value="local"]');
+                localRadio.checked = true;
+                TelegramBrowser.openDrawer();
+                document.getElementById('tg-local-dir-input').value = 'D:/TGDownloads';
+                const cloudHidden = document.getElementById('tg-cloud-folder-field').classList.contains('hidden');
+                const localVisible = !document.getElementById('tg-local-dir-field').classList.contains('hidden');
+                await TelegramBrowser.confirmIngest();
+
+                // Check TransferView._getIngestMeta for mse_capture and tg_local.
+                const metaLocal = TransferView._getIngestMeta({ ingestStrategy: 'tg_local', saveMode: 'local', type: 'download', stage: 'fetching' });
+                const metaMseLocal = TransferView._getIngestMeta({ ingestStrategy: 'mse_capture', saveMode: 'local', type: 'download', stage: 'muxing' });
+                const metaMseCloud = TransferView._getIngestMeta({ ingestStrategy: 'mse_capture', saveMode: 'cloud', type: 'upload', stage: 'muxing' });
+
+                ApiService.listTgMessages = origList;
+                ApiService.enqueueTelegramIngest = origEnqueue;
+                window.__tgAuditOut = {
+                    loadMoreVisible1,
+                    msgIdsAfterAppend,
+                    loadMoreVisible2,
+                    selAfterSwitch,
+                    cloudHidden,
+                    localVisible,
+                    enqueueCalls,
+                    metaLocalStages: metaLocal.stages,
+                    metaMseLocalStages: metaMseLocal.stages,
+                    metaMseCloudStages: metaMseCloud.stages,
+                };
+                window.__tgAuditDone = true;
+            })();
+            return { started: true };
+        })()"""
+    )
+    assert res["started"] is True
+    for _ in range(50):
+        QCoreApplication.processEvents()
+        if env.eval("window.__tgAuditDone === true"):
+            break
+    out = env.eval_json("window.__tgAuditOut")
+    assert out["loadMoreVisible1"] is True
+    assert out["msgIdsAfterAppend"] == [20, 10]
+    assert out["loadMoreVisible2"] is False
+    assert out["selAfterSwitch"] == 0
+    assert out["cloudHidden"] is True
+    assert out["localVisible"] is True
+    assert out["enqueueCalls"][0]["mode"] == "local"
+    assert out["enqueueCalls"][0]["local_dir"] == "D:/TGDownloads"
+    assert out["enqueueCalls"][0]["target_folder_id"] is None
+    assert out["metaLocalStages"] == ["fetching"]
+    assert out["metaMseLocalStages"] == ["muxing"]
+    assert out["metaMseCloudStages"] == ["muxing", "uploading"]

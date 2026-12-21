@@ -159,3 +159,52 @@ test('TransferModel.checkAndArchive moves completed feedbackShown items once que
     assert.equal(out.remaining, 0);
     assert.equal(out.archived, 2);
 });
+
+test('TransferModel routes local web_ingest and tg_local tasks into downloads map', () => {
+    const ctx = setupTransferContext({ 'transfer.unknown_name': 'Unknown' });
+    const out = vm.runInContext(
+        `TransferModel.updateTask({
+            id: 'ing_loc_1',
+            task_type: 'web_ingest',
+            ingest_strategy: 'tg_local',
+            save_mode: 'local',
+            local_path: 'D:\\\\Downloads\\\\movie.mp4',
+            source_domain: 't.me',
+            name: 'movie.mp4',
+            status: 'transferring',
+            stage: 'fetching',
+            stage_progress: 40,
+            progress: 40,
+        });
+        TransferModel.restoreTasks({
+            'ing_loc_2': {
+                type: 'web_ingest',
+                save_path: 'D:\\\\Downloads\\\\clip.webm',
+                total_size: 1234,
+                status: 'completed',
+                created_at: 1700000000,
+                updated_at: 1700000010,
+                file_details: { save_mode: 'local', ingest_strategy: 'mse_capture', title: 'clip.webm' },
+            },
+        }, 'download');
+        ({
+            inDownloads1: TransferModel.downloads.has('ing_loc_1'),
+            inUploads1: TransferModel.uploads.has('ing_loc_1'),
+            type1: TransferModel.downloads.get('ing_loc_1')?.type,
+            saveMode1: TransferModel.downloads.get('ing_loc_1')?.saveMode,
+            localPath1: TransferModel.downloads.get('ing_loc_1')?.localPath,
+            histName2: TransferModel.downloadHistory.get('ing_loc_2')?.name,
+            histSaveMode2: TransferModel.downloadHistory.get('ing_loc_2')?.saveMode,
+            histStrat2: TransferModel.downloadHistory.get('ing_loc_2')?.ingestStrategy,
+        })`,
+        ctx
+    );
+    assert.equal(out.inDownloads1, true);
+    assert.equal(out.inUploads1, false);
+    assert.equal(out.type1, 'download');
+    assert.equal(out.saveMode1, 'local');
+    assert.equal(out.localPath1, 'D:\\Downloads\\movie.mp4');
+    assert.equal(out.histName2, 'clip.webm');
+    assert.equal(out.histSaveMode2, 'local');
+    assert.equal(out.histStrat2, 'mse_capture');
+});
