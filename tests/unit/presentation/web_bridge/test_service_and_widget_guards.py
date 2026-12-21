@@ -801,6 +801,106 @@ class TestVideoStreamerEdgePaths:
         )
         assert (await streamer.handle_tg_preview(zero_rng)).status == 416
 
+    @pytest.mark.asyncio
+    async def test_video_streamer_tg_avatar_and_full_thumb_cache(self):
+        from aiohttp.test_utils import make_mocked_request
+        from core_app.application.preview.video.player import VideoStreamer
+
+        client = MagicMock()
+        client.is_connected = MagicMock(return_value=True)
+        buf = MagicMock()
+        buf.shared_state = MagicMock(client=client)
+        streamer = VideoStreamer(buf, db_handler=MagicMock())
+        streamer.session_token = "tok_ok"
+
+        # Bad token and malformed /tg_avatar/ entity IDs are rejected up front.
+        bad_avatar = make_mocked_request(
+            "GET", "/tg_avatar/1?token=bad", match_info={"entity_id": "1"}
+        )
+        assert (await streamer.handle_tg_avatar(bad_avatar)).status == 403
+        bad_entity = make_mocked_request(
+            "GET", "/tg_avatar/abc?token=tok_ok", match_info={"entity_id": "abc"}
+        )
+        assert (await streamer.handle_tg_avatar(bad_entity)).status == 400
+
+        # Disconnected client yields 503 until connectivity is restored.
+        client.is_connected.return_value = False
+        offline_req = make_mocked_request(
+            "GET", "/tg_avatar/-1001?token=tok_ok", match_info={"entity_id": "-1001"}
+        )
+        assert (await streamer.handle_tg_avatar(offline_req)).status == 503
+        client.is_connected.return_value = True
+
+        # Cache hit serves bytes without touching Telethon RPCs.
+        client.download_profile_photo = AsyncMock(return_value=b"\x89PNG\r\n\x1a\navatar")
+        streamer._put_cached_tg_avatar(-1001, b"\xff\xd8\xff\xe0cached")
+        cache_req = make_mocked_request(
+            "GET", "/tg_avatar/-1001?token=tok_ok", match_info={"entity_id": "-1001"}
+        )
+        cached_resp = await streamer.handle_tg_avatar(cache_req)
+        assert cached_resp.status == 200
+        assert cached_resp.body == b"\xff\xd8\xff\xe0cached"
+        assert cached_resp.content_type == "image/jpeg"
+        client.download_profile_photo.assert_not_awaited()
+
+        # Fresh download is cached and returned with detected MIME type.
+        live_req = make_mocked_request(
+            "GET", "/tg_avatar/-1002?token=tok_ok", match_info={"entity_id": "-1002"}
+        )
+        live_resp = await streamer.handle_tg_avatar(live_req)
+        assert live_resp.status == 200
+        assert live_resp.body == b"\x89PNG\r\n\x1a\navatar"
+        assert live_resp.content_type == "image/png"
+        client.download_profile_photo.assert_awaited_once_with(
+            -1002, file=bytes, download_big=False
+        )
+        assert streamer._get_cached_tg_avatar(-1002) == (True, b"\x89PNG\r\n\x1a\navatar")
+
+        # Missing avatar returns 404 and negative-caches to suppress duplicate RPCs.
+        client.download_profile_photo = AsyncMock(return_value=None)
+        missing_req = make_mocked_request(
+            "GET", "/tg_avatar/-1003?token=tok_ok", match_info={"entity_id": "-1003"}
+        )
+        assert (await streamer.handle_tg_avatar(missing_req)).status == 404
+        assert (await streamer.handle_tg_avatar(missing_req)).status == 404
+        assert client.download_profile_photo.await_count == 1
+        assert streamer._get_cached_tg_avatar(-1003) == (True, None)
+
+        # Avatar download exceptions (e.g. invalid peer) also return 404 and negative-cache.
+        client.download_profile_photo = AsyncMock(side_effect=ValueError("invalid peer"))
+        error_req = make_mocked_request(
+            "GET", "/tg_avatar/-1004?token=tok_ok", match_info={"entity_id": "-1004"}
+        )
+        assert (await streamer.handle_tg_avatar(error_req)).status == 404
+        assert (await streamer.handle_tg_avatar(error_req)).status == 404
+        assert client.download_profile_photo.await_count == 1
+        assert streamer._get_cached_tg_avatar(-1004) == (True, None)
+
+        # ?full=1 downloads full media and caches independently from the thumbnail.
+        msg = SimpleNamespace(id=55, photo=object())
+        client.get_messages = AsyncMock(return_value=msg)
+        client.download_media = AsyncMock(side_effect=[b"\xff\xd8thumb", b"\x89PNG\r\n\x1a\nfull"])
+        thumb_req = make_mocked_request(
+            "GET", "/tg_thumb/1/55?token=tok_ok", match_info={"chat_id": "1", "msg_id": "55"}
+        )
+        full_req = make_mocked_request(
+            "GET",
+            "/tg_thumb/1/55?token=tok_ok&full=1",
+            match_info={"chat_id": "1", "msg_id": "55"},
+        )
+        assert (await streamer.handle_tg_thumb(thumb_req)).status == 200
+        assert (await streamer.handle_tg_thumb(full_req)).status == 200
+        calls = client.download_media.await_args_list
+        assert calls[0].args == (msg,)
+        assert calls[0].kwargs == {"thumb": -1, "file": bytes}
+        assert calls[1].args == (msg,)
+        assert calls[1].kwargs == {"file": bytes}
+        assert streamer._get_cached_tg_thumb(1, 55) == b"\xff\xd8thumb"
+        assert streamer._get_cached_tg_thumb(1, 55, full=True) == b"\x89PNG\r\n\x1a\nfull"
+        # Cached full response does not trigger another RPC.
+        assert (await streamer.handle_tg_thumb(full_req)).status == 200
+        assert client.download_media.await_count == 2
+
 
 class TestForwardMetadataManagerCoverage:
     @pytest.mark.asyncio

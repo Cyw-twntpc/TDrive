@@ -326,6 +326,7 @@ class TestForwardedDownloadStreamAndProxy:
             interceptor = LocalMediaRequestInterceptor(service_stub)
             assert interceptor.is_url_allowed(QUrl(streamer.get_tg_thumb_url(-100500, 55))) is True
             assert interceptor.is_url_allowed(QUrl(streamer.get_tg_preview_url(-100500, 55))) is True
+            assert interceptor.is_url_allowed(QUrl(streamer.get_tg_avatar_url(-100500))) is True
             assert interceptor.is_url_allowed(QUrl(f"http://127.0.0.1:{streamer.port}/evil/path")) is False
 
             async with aiohttp.ClientSession() as session:

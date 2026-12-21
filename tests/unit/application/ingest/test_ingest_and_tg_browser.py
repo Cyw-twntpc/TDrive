@@ -244,6 +244,254 @@ class TestTelegramBrowserService:
         assert [m["msg_id"] for m in res_vid["messages"]] == [101, 104]
         assert res_vid["has_more"] is False
 
+    def test_dialog_preview_pinned_participants_and_avatar_fields(self, in_memory_db):
+        streamer = MagicMock()
+        streamer.get_tg_avatar_url.side_effect = lambda eid: f"http://127.0.0.1:9/tg_avatar/{eid}"
+        svc = TelegramBrowserService(
+            SharedState(),
+            main_db=in_memory_db["main_db"],
+            forward_db=in_memory_db["forward_db"],
+            video_streamer=streamer,
+        )
+
+        class ChatPhoto:
+            pass
+
+        class UserProfilePhotoEmpty:
+            pass
+
+        msg = SimpleNamespace(
+            message="  hello \n   world  ",
+            date=datetime.datetime(2026, 1, 1, 12, 0, 0),
+            out=False,
+            media=object(),
+            photo=object(),
+            sender=SimpleNamespace(first_name="Alice", last_name="Lee"),
+        )
+        entity = SimpleNamespace(
+            title="DevGroup",
+            photo=ChatPhoto(),
+            participants_count=42,
+            forum=True,
+            username="devgrp",
+            noforwards=True,
+        )
+        dialog = SimpleNamespace(
+            id=-10020,
+            name="DevGroup",
+            entity=entity,
+            is_channel=False,
+            is_group=True,
+            unread_count=3,
+            pinned=True,
+            message=msg,
+            date=msg.date,
+        )
+        item = svc._dialog_to_dict(dialog, set(), "all", "")
+        assert item["pinned"] is True
+        assert item["participants_count"] == 42
+        assert item["has_photo"] is True
+        assert item["avatar_url"] == "http://127.0.0.1:9/tg_avatar/-10020"
+        assert item["last_message_text"] == "hello world"
+        assert item["last_message_media_type"] == "photo"
+        assert item["last_message_date"] == msg.date.timestamp()
+        assert item["last_message_out"] is False
+        assert item["last_message_sender"] == "Alice Lee"
+
+        entity_empty = SimpleNamespace(
+            title="NoPhoto", photo=UserProfilePhotoEmpty(), participants_count="bad"
+        )
+        dialog2 = SimpleNamespace(
+            id=-10021,
+            name="NoPhoto",
+            entity=entity_empty,
+            is_channel=True,
+            is_group=False,
+            unread_count=0,
+        )
+        item2 = svc._dialog_to_dict(dialog2, set(), "all", "")
+        assert item2["has_photo"] is False
+        assert item2["avatar_url"] == ""
+        assert item2["participants_count"] is None
+        assert item2["pinned"] is False
+        assert item2["last_message_text"] == ""
+        assert item2["last_message_media_type"] is None
+        assert item2["last_message_out"] is False
+        assert item2["last_message_sender"] == ""
+
+    @pytest.mark.asyncio
+    async def test_rich_message_fields_sticker_doc_poll_webpage_reply_and_service(self, in_memory_db):
+        class DocumentAttributeSticker:
+            def __init__(self, alt=""):
+                self.alt = alt
+
+        class MessageActionPinMessage:
+            pass
+
+        streamer = MagicMock()
+        streamer.get_tg_thumb_url.side_effect = lambda cid, mid, full=False: (
+            f"http://127.0.0.1:9/tg_thumb/{cid}/{mid}" + ("?full=1" if full else "")
+        )
+        streamer.get_tg_preview_url.side_effect = (
+            lambda cid, mid: f"http://127.0.0.1:9/tg_preview/{cid}/{mid}"
+        )
+        streamer.get_tg_avatar_url.side_effect = lambda eid: f"http://127.0.0.1:9/tg_avatar/{eid}"
+        svc = TelegramBrowserService(
+            SharedState(),
+            main_db=in_memory_db["main_db"],
+            forward_db=in_memory_db["forward_db"],
+            video_streamer=streamer,
+        )
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        msgs = [
+            SimpleNamespace(
+                id=501,
+                message="doc no thumb",
+                date=now,
+                media=object(),
+                document=SimpleNamespace(attributes=[], thumbs=None),
+                file=SimpleNamespace(name="no_thumb.pdf", size=10, mime_type="application/pdf"),
+            ),
+            SimpleNamespace(
+                id=500,
+                message="doc with thumb",
+                date=now,
+                media=object(),
+                document=SimpleNamespace(attributes=[], thumbs=[object()]),
+                file=SimpleNamespace(name="thumb.pdf", size=10, mime_type="application/pdf"),
+            ),
+            SimpleNamespace(
+                id=499,
+                message="",
+                date=now,
+                media=object(),
+                sticker=SimpleNamespace(alt="😀"),
+                document=SimpleNamespace(
+                    attributes=[DocumentAttributeSticker(alt="😀")], thumbs=[]
+                ),
+                file=SimpleNamespace(name="s.webp", size=5, mime_type="image/webp"),
+            ),
+            SimpleNamespace(
+                id=498,
+                message="poll",
+                date=now,
+                media=SimpleNamespace(
+                    poll=SimpleNamespace(
+                        question="Best?",
+                        closed=True,
+                        quiz=True,
+                        answers=[SimpleNamespace(text="A"), SimpleNamespace(text="B")],
+                    ),
+                    results=SimpleNamespace(
+                        total_voters=4,
+                        results=[SimpleNamespace(voters=3), SimpleNamespace(voters=1)],
+                    ),
+                ),
+            ),
+            SimpleNamespace(
+                id=497,
+                message="web",
+                date=now,
+                media=SimpleNamespace(
+                    webpage=SimpleNamespace(
+                        url="https://example.com",
+                        site_name="Example",
+                        title="Hello",
+                        description="D" * 300,
+                    )
+                ),
+            ),
+            SimpleNamespace(
+                id=496, message="", date=now, media=None, action=MessageActionPinMessage()
+            ),
+            SimpleNamespace(
+                id=495,
+                message="reply text",
+                date=now,
+                out=True,
+                media=object(),
+                photo=object(),
+                grouped_id=1234567890123456789,
+                sender_id=777,
+                sender=SimpleNamespace(first_name="Alice", last_name="Lee", photo=object()),
+                reply_to=SimpleNamespace(reply_to_msg_id=480),
+            ),
+            SimpleNamespace(
+                id=493,
+                message="second reply",
+                date=now,
+                media=None,
+                reply_to=SimpleNamespace(reply_to_msg_id=480),
+            ),
+        ]
+        client = MagicMock()
+        client.iter_messages = MagicMock(return_value=_aiter(msgs))
+        client.get_messages = AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=480, message="Original text", sender=SimpleNamespace(title="Bob")
+                )
+            ]
+        )
+        res = await svc.list_messages(client, -10020, limit=40)
+        by_id = {m["msg_id"]: m for m in res["messages"]}
+
+        assert by_id[501]["thumb_url"] == ""
+        assert by_id[500]["thumb_url"] == "http://127.0.0.1:9/tg_thumb/-10020/500"
+        assert by_id[501]["full_image_url"] == ""
+        assert by_id[499]["media_type"] is None
+        assert by_id[499]["media_subtype"] == "sticker"
+        assert by_id[499]["has_media"] is False
+        assert by_id[499]["sticker_alt"] == "😀"
+        assert by_id[499]["thumb_url"] != ""
+        assert by_id[498]["media_subtype"] == "poll"
+        assert by_id[498]["poll"] == {
+            "question": "Best?",
+            "closed": True,
+            "quiz": True,
+            "total_voters": 4,
+            "options": [
+                {"text": "A", "voters": 3, "percent": 75},
+                {"text": "B", "voters": 1, "percent": 25},
+            ],
+        }
+        assert by_id[497]["media_subtype"] == "webpage"
+        assert len(by_id[497]["webpage"]["description"]) == 240
+        assert by_id[497]["webpage"]["title"] == "Hello"
+        assert by_id[496]["media_subtype"] == "service"
+        assert by_id[496]["service_text"] == "Pinned a message"
+        reply_msg = by_id[495]
+        assert reply_msg["is_outgoing"] is True
+        assert reply_msg["sender_id"] == 777
+        assert reply_msg["sender_name"] == "Alice Lee"
+        assert reply_msg["sender_avatar_url"] == "http://127.0.0.1:9/tg_avatar/777"
+        assert isinstance(reply_msg["grouped_id"], str)
+        assert reply_msg["grouped_id"] == "1234567890123456789"
+        assert reply_msg["reply_to_msg_id"] == 480
+        assert reply_msg["reply_preview"] == {
+            "msg_id": 480,
+            "sender_name": "Bob",
+            "text": "Original text",
+            "media_subtype": None,
+        }
+        client.get_messages.assert_awaited_once_with(-10020, ids=[480])
+        required_keys = {
+            "msg_id", "chat_id", "text", "date", "has_media", "media_type", "file_name",
+            "file_size", "mime_type", "duration_sec", "width", "height", "noforwards",
+            "thumb_url", "preview_url", "media_subtype", "is_outgoing", "sender_id",
+            "sender_name", "sender_avatar_url", "grouped_id", "reply_to_msg_id",
+            "reply_preview", "forwarded_from", "full_image_url", "audio_title",
+            "audio_performer", "sticker_alt", "poll", "webpage", "service_text",
+        }
+        assert required_keys.issubset(reply_msg.keys())
+
+        # A failing batched reply RPC must never fail list_messages; preview stays None.
+        client.get_messages = AsyncMock(side_effect=RuntimeError("rpc down"))
+        client.iter_messages = MagicMock(return_value=_aiter([msgs[-1]]))
+        res_err = await svc.list_messages(client, -10020, limit=40)
+        assert res_err["messages"][0]["reply_to_msg_id"] == 480
+        assert res_err["messages"][0]["reply_preview"] is None
+
     @pytest.mark.asyncio
     async def test_resolve_tg_link_target_and_original_source(self, in_memory_db):
         svc = TelegramBrowserService(
