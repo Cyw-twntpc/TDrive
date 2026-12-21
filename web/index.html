@@ -447,31 +447,52 @@
 
             <!-- Telegram Resource Browser Page -->
             <div id="page-telegram" class="page-view hidden">
-                <header class="top-bar tg-top-bar">
-                    <div class="top-bar-left tg-title-wrap">
-                        <i class="fab fa-telegram-plane tg-title-icon"></i>
-                        <span class="trash-header-title" data-i18n="telegram.page_title"></span>
-                    </div>
-                    <div class="top-bar-right tg-header-actions">
-                        <div class="tg-jump-group">
-                            <input type="text" id="tg-jump-input" data-i18n-placeholder="telegram.jump_placeholder" spellcheck="false" autocomplete="off">
-                            <button id="tg-jump-btn" type="button" class="btn btn-secondary" data-i18n="telegram.jump_btn"></button>
-                        </div>
-                        <div class="tg-view-switcher" role="group">
-                            <button type="button" class="tg-view-btn active" data-tg-view="timeline" data-i18n="telegram.view_timeline"></button>
-                            <button type="button" class="tg-view-btn" data-tg-view="grid" data-i18n="telegram.view_grid"></button>
-                        </div>
-                    </div>
-                </header>
                 <div class="tg-workspace">
                     <aside class="tg-sidebar" id="tg-sidebar">
-                        <div class="tg-sidebar-search">
-                            <i class="fas fa-search"></i>
-                            <input type="text" id="tg-dialog-search" data-i18n-placeholder="telegram.search_dialogs" spellcheck="false" autocomplete="off">
+                        <div class="tg-sidebar-header">
+                            <div class="tg-sidebar-search">
+                                <i class="fas fa-search"></i>
+                                <input type="text" id="tg-dialog-search" data-i18n-placeholder="telegram.search_dialogs" spellcheck="false" autocomplete="off">
+                                <button id="tg-jump-toggle-btn" type="button" class="tg-search-action-btn" data-i18n-tooltip="telegram.jump_toggle_tooltip">
+                                    <i class="fas fa-link"></i>
+                                </button>
+                            </div>
+                            <div class="tg-jump-bar hidden" id="tg-jump-bar">
+                                <input type="text" id="tg-jump-input" data-i18n-placeholder="telegram.jump_placeholder" spellcheck="false" autocomplete="off">
+                                <button id="tg-jump-btn" type="button" class="btn btn-secondary" data-i18n="telegram.jump_btn"></button>
+                            </div>
+                        </div>
+                        <div class="tg-dialog-tabs" role="tablist">
+                            <button type="button" class="tg-dialog-tab active" data-tg-dialog-filter="all" data-i18n="telegram.dialog_filter_all"></button>
+                            <button type="button" class="tg-dialog-tab" data-tg-dialog-filter="channel" data-i18n="telegram.dialog_filter_channel"></button>
+                            <button type="button" class="tg-dialog-tab" data-tg-dialog-filter="group" data-i18n="telegram.dialog_filter_group"></button>
+                            <button type="button" class="tg-dialog-tab" data-tg-dialog-filter="private" data-i18n="telegram.dialog_filter_private"></button>
+                            <button type="button" class="tg-dialog-tab" data-tg-dialog-filter="saved" data-i18n="telegram.dialog_filter_saved"></button>
                         </div>
                         <div id="tg-dialog-list" class="tg-dialog-list"></div>
                     </aside>
                     <section class="tg-main-pane">
+                        <header class="tg-chat-header" id="tg-chat-header">
+                            <div class="tg-chat-header-info">
+                                <div id="tg-chat-header-avatar" class="tg-avatar tg-avatar-md"></div>
+                                <div class="tg-chat-header-titles">
+                                    <div id="tg-chat-header-title" class="tg-chat-header-title" data-i18n="telegram.page_title"></div>
+                                    <div id="tg-chat-header-subtitle" class="tg-chat-header-subtitle"></div>
+                                </div>
+                            </div>
+                            <div class="tg-chat-header-actions">
+                                <div class="tg-view-switcher" role="group">
+                                    <button type="button" class="tg-view-btn active" data-tg-view="timeline" data-i18n="telegram.view_timeline"></button>
+                                    <button type="button" class="tg-view-btn" data-tg-view="grid" data-i18n="telegram.view_grid"></button>
+                                </div>
+                                <button id="tg-select-all-btn" type="button" class="tg-header-icon-btn" data-i18n-tooltip="telegram.btn_select_all_media">
+                                    <i class="fas fa-check-double"></i>
+                                </button>
+                                <button id="tg-refresh-chat-btn" type="button" class="tg-header-icon-btn" data-i18n-tooltip="telegram.btn_refresh">
+                                    <i class="fas fa-sync-alt"></i>
+                                </button>
+                            </div>
+                        </header>
                         <div class="tg-filter-bar">
                             <div class="tg-filter-pills" id="tg-filter-pills">
                                 <button type="button" class="tg-filter-pill active" data-tg-filter="all" data-i18n="telegram.filter_all"></button>
@@ -483,14 +504,21 @@
                             <div class="tg-msg-search-wrap">
                                 <i class="fas fa-search"></i>
                                 <input type="text" id="tg-msg-search" data-i18n-placeholder="telegram.search_messages" spellcheck="false" autocomplete="off">
+                                <button id="tg-msg-search-clear" type="button" class="tg-search-clear-btn hidden"><i class="fas fa-times"></i></button>
                             </div>
                         </div>
                         <div id="tg-message-container" class="tg-message-container view-timeline">
+                            <div id="tg-load-more-wrap" class="tg-load-more-wrap hidden">
+                                <button id="tg-load-more-btn" type="button" class="btn btn-secondary tg-load-more-pill" data-i18n="telegram.btn_load_older"></button>
+                            </div>
                             <div id="tg-empty-prompt" class="tg-empty-prompt" data-i18n="telegram.select_chat_prompt"></div>
                             <div id="tg-message-list" class="tg-message-list"></div>
-                            <div id="tg-load-more-wrap" class="tg-load-more-wrap hidden">
-                                <button id="tg-load-more-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_load_more"></button>
-                            </div>
+                        </div>
+                        <button id="tg-scroll-bottom-btn" type="button" class="tg-scroll-bottom-btn hidden" data-i18n-tooltip="telegram.btn_scroll_bottom">
+                            <i class="fas fa-chevron-down"></i>
+                        </button>
+                        <div id="tg-readonly-footer" class="tg-readonly-footer">
+                            <i class="fas fa-eye"></i><span data-i18n="telegram.readonly_bar_hint"></span>
                         </div>
                         <div id="tg-selection-dock" class="tg-selection-dock hidden">
                             <span id="tg-selected-count" class="tg-selected-count">0</span>
@@ -547,6 +575,27 @@
                             <button id="tg-confirm-ingest-btn" type="button" class="btn" data-i18n="telegram.btn_confirm_ingest"></button>
                         </div>
                     </aside>
+                </div>
+                <div id="tg-photo-lightbox" class="tg-photo-lightbox hidden" role="dialog" aria-modal="true">
+                    <div class="tg-lightbox-backdrop" id="tg-lightbox-backdrop"></div>
+                    <div class="tg-lightbox-topbar">
+                        <button id="tg-lightbox-zoom-btn" type="button" class="tg-lightbox-icon-btn" data-i18n-tooltip="telegram.lightbox_zoom">
+                            <i class="fas fa-magnifying-glass-plus"></i>
+                        </button>
+                        <button id="tg-lightbox-close-btn" type="button" class="tg-lightbox-icon-btn" data-i18n-tooltip="telegram.lightbox_close">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    </div>
+                    <button id="tg-lightbox-prev-btn" type="button" class="tg-lightbox-nav tg-lightbox-prev" data-i18n-tooltip="telegram.lightbox_prev">
+                        <i class="fas fa-chevron-left"></i>
+                    </button>
+                    <div class="tg-lightbox-stage">
+                        <img id="tg-lightbox-img" alt="">
+                    </div>
+                    <button id="tg-lightbox-next-btn" type="button" class="tg-lightbox-nav tg-lightbox-next" data-i18n-tooltip="telegram.lightbox_next">
+                        <i class="fas fa-chevron-right"></i>
+                    </button>
+                    <div id="tg-lightbox-caption" class="tg-lightbox-caption"></div>
                 </div>
             </div>
         </main>
@@ -2022,7 +2071,9 @@
     <script type="text/javascript" src="js/modules/system/component_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/update_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/system_manager.js?v=5"></script>
-    <script type="text/javascript" src="js/modules/telegram/telegram_browser.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_media_viewer.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_message_renderer.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_browser.js?v=2"></script>
     <script type="text/javascript" src="js/modules/shell/nav_shell.js?v=1"></script>
     <script type="text/javascript" src="js/modules/shell/drag_drop_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/shell/shortcuts_and_events.js?v=1"></script>
