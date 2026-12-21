@@ -3,6 +3,7 @@
 import logging
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -577,8 +578,9 @@ class IsolatedBrowserContext(QObject):
         self.profile = QWebEngineProfile("tdrive_browser_profile", self)
         self.profile.setPersistentStoragePath(str(root_dir))
         self.profile.setCachePath(str(root_dir / "cache"))
-        if user_agent:
-            self.profile.setHttpUserAgent(user_agent)
+        self._user_agent: str = str(user_agent or _DEFAULT_DESKTOP_UA)
+        if self._user_agent:
+            self.profile.setHttpUserAgent(self._user_agent)
 
         settings = self.profile.settings()
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
@@ -590,6 +592,7 @@ class IsolatedBrowserContext(QObject):
         self.profile.setUrlRequestInterceptor(self.interceptor)
         self.profile.downloadRequested.connect(self._on_download_requested)
 
+        self._cookie_lock = threading.Lock()
         self._cookie_jar: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         cookie_store = self.profile.cookieStore()
         if cookie_store is not None:
@@ -629,25 +632,29 @@ class IsolatedBrowserContext(QObject):
         if converted is None:
             return
         key, rec = converted
-        self._cookie_jar[key] = rec
+        with self._cookie_lock:
+            self._cookie_jar[key] = rec
 
     def _on_cookie_removed(self, cookie: QNetworkCookie) -> None:
         converted = self._cookie_to_dict(cookie)
         if converted is None:
             return
         key, _rec = converted
-        self._cookie_jar.pop(key, None)
+        with self._cookie_lock:
+            self._cookie_jar.pop(key, None)
 
     def get_cookies_for_url(self, url: str) -> List[Dict[str, Any]]:
-        """Return matching non-expired cookies from the isolated WebEngine cookie store for url."""
+        """Return matching non-expired cookies from the isolated WebEngine cookie store for url (thread-safe)."""
         parsed = urlparse(str(url or "").strip())
         host = (parsed.hostname or "").lower()
         scheme = parsed.scheme.lower()
         if not host:
             return []
         now_ts = int(time.time())
+        with self._cookie_lock:
+            snapshot = list(self._cookie_jar.values())
         matched: List[Dict[str, Any]] = []
-        for rec in list(self._cookie_jar.values()):
+        for rec in snapshot:
             c_domain = str(rec.get("domain") or "").lower()
             bare_domain = c_domain.lstrip(".")
             if not bare_domain:
@@ -663,8 +670,8 @@ class IsolatedBrowserContext(QObject):
         return matched
 
     def get_user_agent(self) -> str:
-        """Return the active desktop HTTP User-Agent configured on the isolated profile."""
-        return str(self.profile.httpUserAgent() or _DEFAULT_DESKTOP_UA)
+        """Return the active desktop HTTP User-Agent configured on the isolated profile (thread-safe)."""
+        return self._user_agent or _DEFAULT_DESKTOP_UA
 
     def set_proxy(self, proxy_url: str) -> QNetworkProxy:
         """Update and apply the ingestProxy configuration to Qt WebEngine immediately."""
@@ -704,7 +711,8 @@ class IsolatedBrowserContext(QObject):
 
     def clear_browser_session(self) -> None:
         """Clear cookies and HTTP cache for this isolated browser profile."""
-        self._cookie_jar.clear()
+        with self._cookie_lock:
+            self._cookie_jar.clear()
         try:
             cookie_store = self.profile.cookieStore()
             if cookie_store is not None:

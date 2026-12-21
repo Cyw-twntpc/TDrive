@@ -46,6 +46,22 @@ class WebIngestRunnerMixin:
         return safe
 
     @staticmethod
+    def _build_external_srt_filename(target_stem: str, srt_src: Path, raw_primary_stem: str = "") -> str:
+        """Preserve language suffixes (e.g. .zh-TW.srt, .en.srt) when renaming external subtitles."""
+        srt_name = srt_src.name
+        if raw_primary_stem and srt_name.startswith(raw_primary_stem):
+            tail = srt_name[len(raw_primary_stem):]
+            if tail.lower().endswith(".srt"):
+                return f"{target_stem}{tail}"
+        if srt_name.lower().endswith(".srt"):
+            base_no_ext = srt_name[:-4]
+            if "." in base_no_ext:
+                lang_part = base_no_ext.rsplit(".", 1)[1].strip()
+                if lang_part and len(lang_part) <= 24:
+                    return f"{target_stem}.{lang_part}.srt"
+        return f"{target_stem}{srt_src.suffix}"
+
+    @staticmethod
     def _unique_local_path(dest_dir: Path, filename: str) -> Path:
         candidate = dest_dir / filename
         if not candidate.exists():
@@ -269,10 +285,12 @@ class WebIngestRunnerMixin:
             await asyncio.to_thread(shutil.move, str(output_path), str(final_local))
             moved_paths.append(final_local)
         first_local = moved_paths[0]
+        raw_primary_stem = Path(raw_outputs[0]).stem if raw_outputs else ""
         for srt in mux_res.get("external_srt_paths") or []:
             srt_src = Path(srt)
             if srt_src.is_file():
-                srt_dst = self._unique_local_path(dest_dir, f"{first_local.stem}{srt_src.suffix}")
+                srt_name = self._build_external_srt_filename(first_local.stem, srt_src, raw_primary_stem)
+                srt_dst = self._unique_local_path(dest_dir, srt_name)
                 await asyncio.to_thread(shutil.move, str(srt_src), str(srt_dst))
         self.ytdlp_pipeline.cleanup_task_dir(task_id)
         return str(first_local), first_local.name
@@ -441,27 +459,13 @@ class WebIngestRunnerMixin:
                 await finalize_res
         for idx, extra_path in enumerate(raw_outputs[1:], start=2):
             sub_id = f"{task_id}_ch_{idx}"
-            sub_now = time.time()
             extra_size = os.path.getsize(extra_path) if os.path.exists(extra_path) else 0
-            await asyncio.to_thread(
-                self.queue_repo.create_main_task,
-                {
-                    "task_id": sub_id,
-                    "type": "upload",
-                    "is_folder": False,
-                    "status": "transferring",
-                    "total_size": extra_size,
-                    "created_at": sub_now,
-                    "updated_at": sub_now,
-                    "local_path": extra_path,
-                    "remote_id": int(folder_id),
-                },
-            )
+            # Insert ONLY a child sub_task under task_id so no duplicate upload history row is created.
             await asyncio.to_thread(
                 self.queue_repo.create_sub_tasks_bulk,
                 [{
                     "sub_task_id": sub_id,
-                    "main_task_id": sub_id,
+                    "main_task_id": task_id,
                     "status": "transferring",
                     "local_path": extra_path,
                     "remote_id": int(folder_id),
@@ -478,7 +482,7 @@ class WebIngestRunnerMixin:
             )
             await upload_strategy._upload_single_file(
                 client,
-                sub_id,
+                task_id,
                 sub_id,
                 extra_path,
                 folder_id,
@@ -490,10 +494,57 @@ class WebIngestRunnerMixin:
                 raise mod._IngestPipelineError(extra_cb.error_code)
             finalize_fn = getattr(upload_strategy, "_finalize_thumbnails", None)
             if callable(finalize_fn):
-                finalize_res = finalize_fn(client, sub_id)
+                finalize_res = finalize_fn(client, task_id)
                 if inspect.isawaitable(finalize_res):
                     await finalize_res
-            await asyncio.to_thread(self.queue_repo.complete_sub_task, sub_id, sub_id, time.time())
+            await asyncio.to_thread(self.queue_repo.complete_sub_task, task_id, sub_id, time.time())
+
+        # Upload external SRT subtitle files (preserving language suffixes) before cleaning task_dir.
+        primary_stem = Path(primary_output).stem
+        for idx, srt in enumerate(mux_res.get("external_srt_paths") or [], start=1):
+            srt_src = Path(srt)
+            if not srt_src.is_file():
+                continue
+            srt_name = self._build_external_srt_filename(primary_stem, srt_src, primary_stem)
+            srt_upload_path = srt_src.with_name(srt_name)
+            if srt_upload_path != srt_src:
+                if srt_upload_path.exists():
+                    srt_upload_path = srt_src
+                else:
+                    await asyncio.to_thread(srt_src.rename, srt_upload_path)
+            srt_size = srt_upload_path.stat().st_size if srt_upload_path.exists() else 0
+            srt_sub_id = f"{task_id}_srt_{idx}"
+            await asyncio.to_thread(
+                self.queue_repo.create_sub_tasks_bulk,
+                [{
+                    "sub_task_id": srt_sub_id,
+                    "main_task_id": task_id,
+                    "status": "transferring",
+                    "local_path": str(srt_upload_path),
+                    "remote_id": int(folder_id),
+                    "total_size": srt_size,
+                    "file_hash": None,
+                }],
+            )
+            srt_cb = self._make_upload_progress_adapter(
+                task_id=task_id,
+                strategy=chosen_strategy,
+                domain=domain,
+                file_name=srt_upload_path.name,
+                total_bytes=srt_size,
+            )
+            await upload_strategy._upload_single_file(
+                client,
+                task_id,
+                srt_sub_id,
+                str(srt_upload_path),
+                folder_id,
+                srt_cb,
+                is_new_task=True,
+            )
+            if srt_cb.error_code:
+                logger.warning("External subtitle upload failed for %s: %s", srt_upload_path.name, srt_cb.error_code)
+            await asyncio.to_thread(self.queue_repo.complete_sub_task, task_id, srt_sub_id, time.time())
 
         file_hash = await asyncio.to_thread(lambda: (self.queue_repo.get_task(task_id) or {}).get("file_hash"))
         await asyncio.to_thread(
@@ -700,6 +751,18 @@ class WebIngestRunnerMixin:
                         include_auto_subs=include_auto_subs,
                     )
 
+                if resolved_mode == "local" and saved_local_path:
+                    actual_size = os.path.getsize(saved_local_path) if os.path.exists(saved_local_path) else 0
+                    await asyncio.to_thread(
+                        self.queue_repo.update_task_local_path,
+                        task_id,
+                        saved_local_path,
+                        actual_size if actual_size >= 0 else None,
+                    )
+                    watcher = getattr(self.transfer_service, "watcher", None)
+                    if watcher is not None and callable(getattr(watcher, "add_watch", None)):
+                        watcher.add_watch(task_id, saved_local_path, "local")
+
                 await self._drain_stage_updates()
                 await asyncio.to_thread(self.queue_repo.complete_sub_task, task_id, task_id, time.time())
                 self._emit_progress(
@@ -722,12 +785,16 @@ class WebIngestRunnerMixin:
             except asyncio.CancelledError:
                 if task_id in self._paused_task_ids:
                     self._paused_task_ids.discard(task_id)
-                    await self._mark_task_paused(task_id, chosen_strategy, domain, safe_title)
+                    await self._mark_task_paused(
+                        task_id, chosen_strategy, domain, safe_title, save_mode=resolved_mode
+                    )
                 else:
                     if chosen_strategy == "memory_stream":
                         await self.stream_pipeline.discard_task_chunks(task_id)
                     self.ytdlp_pipeline.cleanup_task_dir(task_id)
-                    await self._mark_task_cancelled(task_id, chosen_strategy, domain, safe_title)
+                    await self._mark_task_cancelled(
+                        task_id, chosen_strategy, domain, safe_title, save_mode=resolved_mode
+                    )
                 raise
             except Exception as exc:
                 err_code = str(exc) if str(exc) else ErrorCode.TASK_FAILED
@@ -751,6 +818,7 @@ class WebIngestRunnerMixin:
                     self._build_ingest_progress(
                         task_id=task_id,
                         strategy=chosen_strategy,
+                        save_mode=resolved_mode,
                         stage="failed",
                         stage_progress=0,
                         domain=domain,

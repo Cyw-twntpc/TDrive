@@ -102,6 +102,7 @@ class IngestService(
         self.file_repo = FileRepository(self.main_db)
         self._progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None
         self._refresh_callback: Optional[Callable[[List[int]], None]] = None
+        self._request_context_provider: Optional[Callable[[str], tuple]] = None
         self._active_ingest_tasks: Dict[str, asyncio.Task] = {}
         self._paused_task_ids: Set[str] = set()
         self._stage_update_tasks: Set[asyncio.Task] = set()
@@ -114,6 +115,10 @@ class IngestService(
     def set_refresh_callback(self, callback: Optional[Callable[[List[int]], None]]) -> None:
         """Register callback invoked when ingested files should refresh target folders in UI."""
         self._refresh_callback = callback
+
+    def set_request_context_provider(self, provider: Optional[Callable[[str], tuple]]) -> None:
+        """Register a thread-safe provider returning live (cookies, headers) for retry/resume."""
+        self._request_context_provider = provider
 
     def _emit_progress(self, payload: Dict[str, Any]) -> None:
         cb = self._progress_callback

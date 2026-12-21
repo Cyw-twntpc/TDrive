@@ -175,13 +175,13 @@ class FilesTransferServiceMixin:
         return self._transfer_service.get_incomplete_transfers()
 
     def remove_transfer_history(self, task_id: str) -> Dict[str, Any]:
-        if getattr(self, "ingest_service", None) is not None and str(task_id).startswith("ingest_"):
+        if getattr(self, "ingest_service", None) is not None and str(task_id).startswith(("ingest_", "tg_ingest_")):
             self.ingest_service.ytdlp_pipeline.cleanup_task_dir(task_id)
         return self._transfer_service.remove_transfer_history(task_id)
 
     async def remove_transfer_history_async(self, task_id: str) -> Dict[str, Any]:
         """Asynchronously remove transfer history and reclaim orphaned upload chunks if incomplete."""
-        if getattr(self, "ingest_service", None) is not None and str(task_id).startswith("ingest_"):
+        if getattr(self, "ingest_service", None) is not None and str(task_id).startswith(("ingest_", "tg_ingest_")):
             self.ingest_service.ytdlp_pipeline.cleanup_task_dir(task_id)
         return await self._transfer_service.remove_transfer_history_async(task_id)
 

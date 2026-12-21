@@ -21,6 +21,7 @@ class IngestTaskFileDetails(TypedDict, total=False):
     uploaded_parts: list
     bytes_uploaded: int
     ingest_options: Dict[str, Any]
+    tg_ingest_options: Dict[str, Any]
     last_log: str
     time_frame: List[float]
     split_chapters: bool

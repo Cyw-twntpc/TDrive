@@ -138,27 +138,56 @@ class IngestTaskRegistryMixin:
 
     async def cancel_ingest_task(self, task_id: str) -> Dict[str, Any]:
         """Cancel a queued or running ingest background task."""
+        details = await asyncio.to_thread(self.queue_repo.get_sub_task_file_details, task_id) or {}
+        save_mode = str(details.get("save_mode") or "cloud")
+        strategy = str(details.get("ingest_strategy") or "")
         task = self._active_ingest_tasks.pop(str(task_id), None)
         if task is not None and not task.done():
             task.cancel()
         else:
             # A paused or failed Strategy 2 task keeps its uploaded chunks; a real cancel must release them.
-            details = await asyncio.to_thread(self.queue_repo.get_sub_task_file_details, task_id) or {}
-            if details.get("ingest_strategy") == "memory_stream":
+            if strategy == "memory_stream":
                 await self.stream_pipeline.discard_task_chunks(task_id)
+            self._cleanup_tg_local_part_files(task_id, details)
         await asyncio.to_thread(self.queue_repo.update_main_task_status, task_id, "cancelled", time.time(), "")
         await asyncio.to_thread(self.queue_repo.update_sub_task_status, task_id, "cancelled")
         self.ytdlp_pipeline.cleanup_task_dir(task_id)
-        self._emit_progress({
+        payload: Dict[str, Any] = {
             "task_id": task_id,
             "type": "web_ingest",
             "task_type": "web_ingest",
+            "save_mode": save_mode,
             "status": "cancelled",
             "stage": "cancelled",
             "stage_progress": 0,
             "progress": 0,
-        })
+        }
+        if strategy:
+            payload["ingest_strategy"] = strategy
+        self._emit_progress(payload)
         return {"success": True, "task_id": task_id}
+
+    @staticmethod
+    def _cleanup_tg_local_part_files(task_id: str, details: Optional[Dict[str, Any]]) -> None:
+        """Delete staged .part files created for a cancelled tg_local download task."""
+        if not isinstance(details, dict):
+            return
+        opts = details.get("tg_ingest_options") or {}
+        local_dir = str(opts.get("local_dir") or "").strip()
+        if not local_dir:
+            return
+        from pathlib import Path
+
+        dest = Path(local_dir)
+        if not dest.is_dir():
+            return
+        prefix = f".tdrive_{task_id}_"
+        for entry in list(dest.iterdir()):
+            if entry.is_file() and entry.name.startswith(prefix) and entry.name.endswith(".part"):
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _schedule_stage_update(self, task_id: str, stage: str) -> None:
         """Schedule a tracked DB stage update without spawning unmanaged background tasks."""
@@ -337,6 +366,7 @@ class IngestTaskRegistryMixin:
         domain: str,
         file_name: str,
         *,
+        save_mode: Optional[str] = None,
         error_msg: str = "",
         error_code: Optional[str] = None,
         error_detail: Optional[str] = None,
@@ -352,6 +382,7 @@ class IngestTaskRegistryMixin:
             self._build_ingest_progress(
                 task_id=task_id,
                 strategy=strategy,
+                save_mode=save_mode,
                 stage=status,
                 stage_progress=0,
                 domain=domain,
@@ -365,29 +396,48 @@ class IngestTaskRegistryMixin:
             )
         )
 
-    async def _mark_task_cancelled(self, task_id: str, strategy: str, domain: str, file_name: str) -> None:
+    async def _mark_task_cancelled(
+        self,
+        task_id: str,
+        strategy: str,
+        domain: str,
+        file_name: str,
+        *,
+        save_mode: Optional[str] = None,
+    ) -> None:
         """Persist terminal cancelled state to DB and notify listeners safely."""
-        await self._mark_task_terminal(task_id, "cancelled", strategy, domain, file_name)
+        await self._mark_task_terminal(task_id, "cancelled", strategy, domain, file_name, save_mode=save_mode)
 
-    async def _mark_task_paused(self, task_id: str, strategy: str, domain: str, file_name: str) -> None:
+    async def _mark_task_paused(
+        self,
+        task_id: str,
+        strategy: str,
+        domain: str,
+        file_name: str,
+        *,
+        save_mode: Optional[str] = None,
+    ) -> None:
         """Persist paused state while preserving partial temp files for later resume."""
-        await self._mark_task_terminal(task_id, "paused", strategy, domain, file_name)
+        await self._mark_task_terminal(task_id, "paused", strategy, domain, file_name, save_mode=save_mode)
 
     def is_ingest_task(self, task_id: str) -> bool:
-        """Return True if task_id belongs to an active or persisted web_ingest job."""
+        """Return True if task_id belongs to an active or persisted web_ingest or tg_ingest job."""
         tid = str(task_id or "").strip()
         if not tid:
             return False
-        if tid in self._active_ingest_tasks or tid.startswith("ingest_"):
+        if tid in self._active_ingest_tasks or tid.startswith(("ingest_", "tg_ingest_")):
             return True
         task = self.queue_repo.get_task(tid)
         return bool(task and task.get("type") == "web_ingest")
 
     async def pause_ingest_task(self, task_id: str) -> Dict[str, Any]:
-        """Pause a running ingest task while retaining .part files for lossless yt-dlp resume."""
+        """Pause a running ingest task while retaining .part files for lossless yt-dlp/TG resume."""
         tid = str(task_id or "").strip()
         if not tid:
             return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+        details = await asyncio.to_thread(self.queue_repo.get_sub_task_file_details, tid) or {}
+        save_mode = str(details.get("save_mode") or "cloud")
+        strategy = str(details.get("ingest_strategy") or "")
         task = self._active_ingest_tasks.get(tid)
         if task is not None and not task.done():
             self._paused_task_ids.add(tid)
@@ -395,14 +445,18 @@ class IngestTaskRegistryMixin:
         else:
             await asyncio.to_thread(self.queue_repo.update_main_task_status, tid, "paused", time.time(), "")
             await asyncio.to_thread(self.queue_repo.update_sub_task_status, tid, "paused")
-        self._emit_progress({
+        payload: Dict[str, Any] = {
             "task_id": tid,
             "type": "web_ingest",
             "task_type": "web_ingest",
+            "save_mode": save_mode,
             "status": "paused",
             "stage": "paused",
             "stage_progress": 0,
-        })
+        }
+        if strategy:
+            payload["ingest_strategy"] = strategy
+        self._emit_progress(payload)
         return {"success": True, "task_id": tid}
 
     def get_ingest_task_log(self, task_id: str) -> Dict[str, Any]:
@@ -423,19 +477,27 @@ class IngestTaskRegistryMixin:
         }
 
     def get_recoverable_ingest_tasks(self) -> List[Dict[str, Any]]:
-        """List paused, failed, or interrupted web_ingest tasks that hold persisted resume options."""
-        uploads = (self.queue_repo.get_all_tasks() or {}).get("uploads") or {}
+        """List paused, failed, or interrupted web_ingest / tg_ingest tasks holding persisted resume options."""
+        all_tasks = self.queue_repo.get_all_tasks() or {}
+        combined: Dict[str, Dict[str, Any]] = {}
+        combined.update(all_tasks.get("uploads") or {})
+        combined.update(all_tasks.get("downloads") or {})
         recoverable: List[Dict[str, Any]] = []
-        for tid, task in uploads.items():
+        for tid, task in combined.items():
             if task.get("type") != "web_ingest":
                 continue
             status = str(task.get("status") or "").lower()
             if status not in ("paused", "failed", "transferring", "queued"):
                 continue
             details = self.queue_repo.get_sub_task_file_details(tid) or task.get("file_details") or {}
-            opts = details.get("ingest_options") if isinstance(details, dict) else None
-            if isinstance(opts, dict) and opts.get("url"):
-                recoverable.append({"task_id": tid, "status": status, "options": dict(opts)})
+            if not isinstance(details, dict):
+                continue
+            web_opts = details.get("ingest_options")
+            tg_opts = details.get("tg_ingest_options")
+            if isinstance(web_opts, dict) and web_opts.get("url"):
+                recoverable.append({"task_id": tid, "status": status, "kind": "web", "options": dict(web_opts)})
+            elif isinstance(tg_opts, dict) and tg_opts.get("items"):
+                recoverable.append({"task_id": tid, "status": status, "kind": "telegram", "options": dict(tg_opts)})
         return recoverable
 
     async def resume_or_retry_ingest_task(self, task_id: str) -> Dict[str, Any]:
@@ -450,12 +512,49 @@ class IngestTaskRegistryMixin:
         if not isinstance(details, dict):
             task = await asyncio.to_thread(self.queue_repo.get_task, tid)
             details = (task or {}).get("file_details") or {}
-        opts = details.get("ingest_options") if isinstance(details, dict) else None
+        if not isinstance(details, dict):
+            details = {}
+
+        tg_opts = details.get("tg_ingest_options")
+        if isinstance(tg_opts, dict) and tg_opts.get("items"):
+            return await self.enqueue_telegram_ingest(
+                items=list(tg_opts.get("items") or []),
+                target_folder_id=tg_opts.get("target_folder_id"),
+                mode=str(tg_opts.get("mode") or "forward"),
+                local_dir=tg_opts.get("local_dir"),
+                reuse_task_id=tid,
+            )
+
+        opts = details.get("ingest_options")
         if not isinstance(opts, dict) or not opts.get("url"):
+            # Emit failed progress so a UI that optimistically switched to 'queued' never hangs.
+            await self._mark_task_terminal(
+                tid,
+                "failed",
+                str(details.get("ingest_strategy") or "ytdlp_mux"),
+                str(details.get("source_domain") or ""),
+                str(details.get("title") or tid),
+                save_mode=str(details.get("save_mode") or "cloud"),
+                error_msg=ErrorCode.PATH_NOT_FOUND,
+                error_code=ErrorCode.PATH_NOT_FOUND,
+            )
             return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
+
+        url = str(opts.get("url") or "")
+        cookies = None
+        headers = None
+        provider = getattr(self, "_request_context_provider", None)
+        if callable(provider):
+            try:
+                ctx = provider(url)
+                if isinstance(ctx, tuple) and len(ctx) == 2:
+                    cookies, headers = ctx
+            except Exception as exc:
+                logger.debug("Live request context lookup skipped on retry for %s: %s", tid, exc)
+
         tf = opts.get("time_frame")
         return await self.enqueue_web_ingest(
-            url=str(opts.get("url") or ""),
+            url=url,
             target_folder_id=opts.get("target_folder_id"),
             strategy=opts.get("strategy"),
             format_id=str(opts.get("format_id") or "bestvideo+bestaudio/best"),
@@ -466,6 +565,8 @@ class IngestTaskRegistryMixin:
             subtitle_langs=opts.get("subtitle_langs"),
             title=opts.get("title"),
             thumbnail_url=opts.get("thumbnail_url"),
+            cookies=cookies,
+            headers=headers,
             allow_duplicate=True,
             save_mode=str(opts.get("save_mode") or "cloud"),
             local_dir=opts.get("local_dir"),

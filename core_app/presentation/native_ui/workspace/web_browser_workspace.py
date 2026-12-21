@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from typing import Any, Dict, List
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlparse
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
@@ -77,6 +78,8 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self._bookmarks: List[Dict[str, str]] = []
         self._ensuring_tools = False
         self._disposed = False
+        self._ctx_cache_lock = threading.Lock()
+        self._request_headers_cache: Dict[str, Tuple[str, Dict[str, str]]] = {}
 
         self._build_ui()
         self._tool_status_updated.connect(self.download_panel.set_tool_status)
@@ -651,6 +654,36 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
             self.navigate_tab_record(rec, target_url)
         return res
 
+    def _remember_request_context(
+        self, url: str, referer: str = "", extra_headers: Optional[Dict[str, str]] = None
+    ) -> None:
+        clean_url = str(url or "").strip()
+        if not clean_url:
+            return
+        safe_extra = {
+            str(k): str(v)
+            for k, v in (extra_headers or {}).items()
+            if str(k).lower() != "cookie" and v
+        }
+        with self._ctx_cache_lock:
+            self._request_headers_cache[clean_url] = (str(referer or "").strip(), safe_extra)
+            while len(self._request_headers_cache) > 128:
+                oldest = next(iter(self._request_headers_cache))
+                self._request_headers_cache.pop(oldest, None)
+
+    def get_request_context_for_url(self, url: str) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+        """Thread-safe lookup returning live cookies and cached Referer/headers for retry/resume."""
+        clean_url = str(url or "").strip()
+        if not clean_url:
+            return [], {}
+        with self._ctx_cache_lock:
+            referer, extra_headers = self._request_headers_cache.get(clean_url, ("", {}))
+            extra_headers = dict(extra_headers)
+        cookies, headers = self._build_request_context(
+            clean_url, referer=referer, extra_headers=extra_headers
+        )
+        return cookies, headers
+
     def _on_ingest_submitted(self, payload: Dict[str, Any]) -> None:
         if not (self._service and self._loop and self._loop.is_running()):
             return
@@ -658,6 +691,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         target_url = str(req.get("url") or "").strip()
         if target_url and self._callable_accepts_kwargs(self._service.enqueue_web_ingest, ("cookies", "headers")):
             referer, extra_headers = self._lookup_candidate_context(target_url)
+            self._remember_request_context(target_url, referer=referer, extra_headers=extra_headers)
             cookies, headers = self._build_request_context(
                 target_url, referer=referer, extra_headers=extra_headers
             )

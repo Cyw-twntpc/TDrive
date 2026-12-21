@@ -583,6 +583,8 @@ class MainWindow(QMainWindow):
             self.bridge.open_workspace_requested.connect(self._on_open_workspace_requested)
         if hasattr(self.bridge, "page_transition_ready"):
             self.bridge.page_transition_ready.connect(self._on_page_transition_ready)
+        if hasattr(self.bridge, "ingest_proxy_changed"):
+            self.bridge.ingest_proxy_changed.connect(self._on_ingest_proxy_changed)
 
         from core_app.presentation.native_ui.widgets.clipboard_prompt_card import ClipboardPromptCard
         from core_app.presentation.native_ui.workspace.transition_veil import WorkspaceTransitionVeil
@@ -786,7 +788,16 @@ class MainWindow(QMainWindow):
             ws.apply_theme(self._current_theme)
             self.stacked_widget.addWidget(ws)
             self.browser_workspace = ws
+            ingest_svc = getattr(self.tdrive_service, "ingest_service", None)
+            if ingest_svc is not None and callable(getattr(ingest_svc, "set_request_context_provider", None)):
+                ingest_svc.set_request_context_provider(ws.get_request_context_for_url)
         return self.browser_workspace
+
+    def _on_ingest_proxy_changed(self, proxy_url: str) -> None:
+        ws = getattr(self, "browser_workspace", None)
+        ctx = getattr(ws, "_browser_ctx", None) if ws is not None else None
+        if ctx is not None:
+            ctx._proxy_url = str(proxy_url or "").strip()
 
     def _on_nav_rail_state_changed(self, state: dict) -> None:
         if isinstance(state, dict):
@@ -1050,6 +1061,9 @@ class MainWindow(QMainWindow):
         if ws is None:
             return
         self.browser_workspace = None
+        ingest_svc = getattr(self.tdrive_service, "ingest_service", None)
+        if ingest_svc is not None and callable(getattr(ingest_svc, "set_request_context_provider", None)):
+            ingest_svc.set_request_context_provider(None)
         try:
             if getattr(self, "_return_widget", None) is ws:
                 self._return_widget = self.web_view

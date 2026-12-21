@@ -130,6 +130,29 @@ class QueueRepository:
             with conn:
                 conn.execute('UPDATE main_tasks SET total_size = ? WHERE task_id = ?', (new_size, task_id))
 
+    def update_task_local_path(self, task_id: str, local_path: str, total_size: Optional[int] = None) -> None:
+        """Persist final resolved local output path (and optional byte size) on main and primary sub task."""
+        with self.db.locked_connection() as conn:
+            with conn:
+                if total_size is not None and int(total_size) >= 0:
+                    conn.execute(
+                        'UPDATE main_tasks SET local_path = ?, total_size = ? WHERE task_id = ?',
+                        (str(local_path), int(total_size), task_id),
+                    )
+                    conn.execute(
+                        'UPDATE sub_tasks SET local_path = ?, total_size = ? WHERE sub_task_id = ?',
+                        (str(local_path), int(total_size), task_id),
+                    )
+                else:
+                    conn.execute(
+                        'UPDATE main_tasks SET local_path = ? WHERE task_id = ?',
+                        (str(local_path), task_id),
+                    )
+                    conn.execute(
+                        'UPDATE sub_tasks SET local_path = ? WHERE sub_task_id = ?',
+                        (str(local_path), task_id),
+                    )
+
     def update_sub_task_status(self, sub_task_id: str, status: str):
         with self.db.locked_connection() as conn:
             with conn:
@@ -299,13 +322,22 @@ class QueueRepository:
                         main_task['child_tasks'][st['sub_task_id']] = sub_data
                         sub_tasks_map[st['sub_task_id']] = sub_data
                     else:
-                        if is_upload_like:
-                            main_task['file_hash'] = sub_data['file_hash']
-                            main_task['file_details'] = sub_data.get('file_details')
-                            main_task['stage'] = sub_data.get('stage')
-                        elif main_task['type'] == 'download':
-                            main_task['file_details'] = sub_data.get('file_details')
-                        sub_tasks_map[st['sub_task_id']] = main_task
+                        # Ignore helper child sub-tasks (_enc_, _ch_, _srt_) so they never overwrite primary metadata.
+                        is_primary = st['sub_task_id'] == main_id
+                        if is_primary:
+                            if is_upload_like:
+                                main_task['file_hash'] = sub_data['file_hash']
+                                main_task['file_details'] = sub_data.get('file_details')
+                                main_task['stage'] = sub_data.get('stage')
+                            elif main_task['type'] == 'download':
+                                main_task['file_details'] = sub_data.get('file_details')
+                            sub_tasks_map[st['sub_task_id']] = main_task
+                # Route local-destination web_ingest / tg_local tasks into the Downloads bucket.
+                for tid, tdata in list(result['uploads'].items()):
+                    details = tdata.get('file_details')
+                    if tdata.get('type') == 'web_ingest' and isinstance(details, dict) and details.get('save_mode') == 'local':
+                        tdata['save_path'] = tdata.get('file_path')
+                        result['downloads'][tid] = result['uploads'].pop(tid)
                 cursor.execute('SELECT * FROM task_progress ORDER BY sub_task_id, part_num')
                 for row in cursor.fetchall():
                     sub_id = row['sub_task_id']
@@ -350,11 +382,18 @@ class QueueRepository:
                         task_data['child_tasks'][sub_id] = sub_data
                         sub_tasks_refs[sub_id] = sub_data
                     else:
-                        if is_upload_like:
-                            task_data['file_hash'] = sub_data['file_hash']
-                            task_data['stage'] = sub_data.get('stage')
-                        task_data['file_details'] = sub_data.get('file_details')
-                        sub_tasks_refs[sub_id] = task_data
+                        if sub_id == task_id:
+                            if is_upload_like:
+                                task_data['file_hash'] = sub_data['file_hash']
+                                task_data['stage'] = sub_data.get('stage')
+                            task_data['file_details'] = sub_data.get('file_details')
+                            sub_tasks_refs[sub_id] = task_data
+                if (
+                    task_data.get('type') == 'web_ingest'
+                    and isinstance(task_data.get('file_details'), dict)
+                    and task_data['file_details'].get('save_mode') == 'local'
+                ):
+                    task_data['save_path'] = main_task['local_path']
                 cursor.execute('\n                SELECT p.* FROM task_progress p\n                JOIN sub_tasks s ON p.sub_task_id = s.sub_task_id\n                WHERE s.main_task_id = ?\n                ORDER BY p.part_num\n            ', (task_id,))
                 for p_row in cursor.fetchall():
                     sid = p_row['sub_task_id']

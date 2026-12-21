@@ -152,6 +152,18 @@ class MseMuxRunnerMixin:
                         if inspect.isawaitable(finalize_res):
                             await finalize_res
 
+                if resolved_mode == "local" and saved_local_path:
+                    actual_size = Path(saved_local_path).stat().st_size if Path(saved_local_path).exists() else 0
+                    await asyncio.to_thread(
+                        self.queue_repo.update_task_local_path,
+                        task_id,
+                        saved_local_path,
+                        actual_size if actual_size >= 0 else None,
+                    )
+                    watcher = getattr(self.transfer_service, "watcher", None)
+                    if watcher is not None and callable(getattr(watcher, "add_watch", None)):
+                        watcher.add_watch(task_id, saved_local_path, "local")
+
                 await self._drain_stage_updates()
                 await asyncio.to_thread(self.queue_repo.complete_sub_task, task_id, task_id, time.time())
                 self._emit_progress(
@@ -171,7 +183,9 @@ class MseMuxRunnerMixin:
                 if resolved_mode == "cloud" and folder_id is not None:
                     self._emit_refresh(int(folder_id))
             except asyncio.CancelledError:
-                await self._mark_task_cancelled(task_id, "mse_capture", domain, safe_title)
+                await self._mark_task_cancelled(
+                    task_id, "mse_capture", domain, safe_title, save_mode=resolved_mode
+                )
                 raise
             except Exception as exc:
                 err_code = str(getattr(exc, "error_code", "") or str(exc) or ErrorCode.TASK_FAILED)
@@ -182,6 +196,7 @@ class MseMuxRunnerMixin:
                     "mse_capture",
                     domain,
                     safe_title,
+                    save_mode=resolved_mode,
                     error_msg=err_code,
                     error_code=err_code,
                     error_detail=detail,
