@@ -1,0 +1,38 @@
+repos:
+  - repo: local
+    hooks:
+      - id: uv-lock-check
+        name: uv lock --check
+        entry: uv lock --check
+        language: system
+        pass_filenames: false
+
+      - id: ruff-check
+        name: ruff check (bug-catching rules)
+        entry: uv run --frozen ruff check core_app main.py scripts tests
+        language: system
+        pass_filenames: false
+
+      - id: ruff-format-check-tests
+        name: ruff format --check (tests/)
+        entry: uv run --frozen ruff format --check tests/
+        language: system
+        pass_filenames: false
+
+      - id: flake8-pyflakes
+        name: flake8 --select=F
+        entry: uv run --frozen flake8 --select=F --exclude=core_app/vendor core_app main.py scripts
+        language: system
+        pass_filenames: false
+
+      - id: mypy-core
+        name: mypy (strict-clean core modules)
+        entry: uv run --frozen mypy core_app/core core_app/migrations core_app/application/ingest/url_router.py core_app/application/file_system/preview_cache_manager.py
+        language: system
+        pass_filenames: false
+
+      - id: node-js-unit
+        name: node --test (web/js unit tests)
+        entry: node --test tests/frontend_js/test_transfer_model.test.mjs tests/frontend_js/test_i18n_and_country_codes.test.mjs tests/frontend_js/test_audio_queue_store.test.mjs tests/frontend_js/test_file_list_and_gallery_logic.test.mjs
+        language: system
+        pass_filenames: false

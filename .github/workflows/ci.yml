@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_mutation:
+        description: "Run mutation testing on pure-Python core modules"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff + flake8)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dev dependencies
+        run: uv sync --frozen --only-group dev
+      - name: Run ruff check
+        run: uv run --frozen ruff check core_app main.py scripts tests
+      - name: Run flake8 (F rules)
+        run: uv run --frozen flake8 --select=F --exclude=core_app/vendor core_app main.py scripts
+
+  format:
+    name: Format (ruff format --check)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dev dependencies
+        run: uv sync --frozen --only-group dev
+      - name: Check formatting on tests
+        run: uv run --frozen ruff format --check tests/
+
+  typecheck:
+    name: Typecheck (mypy core)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Run mypy on strict-clean core modules
+        run: >-
+          uv run --frozen mypy
+          core_app/core
+          core_app/migrations
+          core_app/application/ingest/url_router.py
+          core_app/application/file_system/preview_cache_manager.py
+
+  unit-and-property:
+    name: Unit & Property Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Verify uv.lock integrity
+        run: uv lock --check
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Run pure unit and property tests
+        run: >-
+          uv run --frozen pytest
+          -m "(unit or property) and not gui and not windows_only and not slow"
+          --randomly-seed=1
+          --cov=core_app --cov=main --cov-report=term-missing
+
+  integration-and-e2e:
+    name: Integration, E2E & GUI Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Run integration, e2e, GUI, and Windows-only tests
+        run: >-
+          uv run --frozen pytest tests/ --ignore=tests/frontend
+          -m "integration or e2e or gui or windows_only or slow"
+          --tb=short
+
+  frontend-js-unit:
+    name: Frontend JS Unit Tests (Node.js)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Run zero-dependency Node.js unit tests
+        run: node --test tests/frontend_js/*.test.mjs
+
+  frontend:
+    name: Frontend QtWebEngine Tests (Windows)
+    runs-on: windows-latest
+    env:
+      QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Run frontend tests (without --cov to avoid Windows IOCP 0x80000003)
+        run: uv run --frozen pytest tests/frontend/ -p no:randomly -v --tb=short
+
+  packaging-contract:
+    name: Packaging & Vendor Contracts (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Run packaging contract tests
+        run: >-
+          uv run --frozen pytest
+          tests/unit/core/test_packaging_contracts.py
+          tests/unit/core/test_packaging_and_crypto_perf.py
+          -v --tb=short
+
+  mutation:
+    name: Mutation Testing (Ubuntu)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_mutation)
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dev + mutation dependencies
+        run: uv sync --frozen --group dev --group mutation
+      - name: Run mutmut on pure-Python core modules
+        run: uv run --frozen mutmut run
+      - name: Enforce mutation score threshold
+        if: always()
+        run: |
+          uv run --frozen mutmut results | tee mutmut_results.txt
+          uv run --frozen python scripts/check_mutation_score.py --mutmut-text mutmut_results.txt --min-score 75.0

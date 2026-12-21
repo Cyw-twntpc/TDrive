@@ -9,8 +9,15 @@ AGENTS.md
 core_app/vendor/
 .ignore
 .agents/
-tests/
 .hypothesis/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+.coverage
+.coverage.*
+htmlcov/
+.mutmut-cache
+*.cr.sqlite
 build/
 dist/

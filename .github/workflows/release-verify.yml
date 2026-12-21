@@ -1,0 +1,38 @@
+name: Release Verify
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frozen-smoke-and-os-real:
+    name: Frozen Build Smoke Test & Real OS Boundaries (Windows)
+    runs-on: windows-latest
+    env:
+      QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Build PyInstaller onedir bundle
+        run: uv run --frozen python scripts/build_installer.py --skip-inno
+      - name: Verify isolated frozen executable smoke test
+        run: uv run --frozen python scripts/verify_frozen_build.py --dist-dir dist/TDrive
+      - name: Run real Windows OS boundary tests
+        run: uv run --frozen pytest -m os_real -v --tb=short
