@@ -1,0 +1,23 @@
+{
+  "api_id": "990001",
+  "chunk_password": "golden-chunk-password",
+  "chunk_salt": "golden-chunk-salt",
+  "expected_chunk_plaintext_utf8": "TDRIVE_GOLDEN_V200_CHUNK_PAYLOAD",
+  "expected_info_payload": {
+    "api_hash": "0123456789abcdef0123456789abcdef",
+    "group_id": -1001234567890
+  },
+  "expected_session_payload": {
+    "phone": "+10000000000",
+    "session": "SYNTHETIC_GOLDEN_SESSION_V200"
+  },
+  "sha256": {
+    "v2.0.0/legacy_chunk.enc": "4326e799c85329ae268f960e973815f07d8f497eb551d36525d5f922a0b920bb",
+    "v2.0.0/legacy_info.json": "720beedf8a9f64cb5d1a332866b19404b27c04a67ba6344b5428f132ed47a6ba",
+    "v2.0.0/legacy_main_db.sqlite": "b91b302240c39254d6e62d4927390f119513573f1d5f1ad32d8d1b2d8f08e15e",
+    "v2.0.0/legacy_session.enc": "a242e906f031dee7e157cc1469fd9a9c6b0aeeb3ba3de8771226c1375fb6e1f3",
+    "v2.3.0/stalled_transfer_history.db": "fa72bf4b93eb99717d9ac9a99b74dddd7935dac7d92446454a7b6aba418b94b9"
+  },
+  "synthetic_hwid": "synthetic-golden-hwid-v200-0000",
+  "synthetic_pepper": "synthetic-golden-pepper-v200-0000"
+}
