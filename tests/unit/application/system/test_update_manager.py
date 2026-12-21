@@ -321,6 +321,7 @@ class TestAppVersionResolution:
 
 
 class TestP1FailClosedUpdateVerification:
+    @pytest.mark.windows_only
     @pytest.mark.asyncio
     async def test_fail_closed_cached_check_download_and_launch_validation(self, tmp_path):
         """P1 2.5: Refuse unverified/corrupted installers on check, download, and launch (fail-closed)."""
@@ -398,6 +399,7 @@ class TestP1FailClosedUpdateVerification:
         assert "/RESTARTAPPLICATIONS" not in args_passed
         assert "/LAUNCHAFTER" in args_passed
 
+    @pytest.mark.windows_only
     @pytest.mark.asyncio
     async def test_rejects_untrusted_and_http_urls_and_handles_64bit_hinstance(self, tmp_path, monkeypatch):
         """Security & Win64 fix: updater rejects HTTP/untrusted hosts and handles HINSTANCE > 2**31."""

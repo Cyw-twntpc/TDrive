@@ -322,6 +322,29 @@ def isolated_user_data_paths():
 
     mp.setattr(shutil, "rmtree", patched_rmtree)
 
+    # 9. Provide an in-memory keyring backend on headless non-Windows CI runners
+    # so crypto_handler._get_pepper() never fails with NoKeyringError.
+    if sys.platform != "win32":
+        import keyring
+        import keyring.errors
+
+        mem_keyring: dict[tuple[str, str], str] = {}
+
+        def _fake_get_password(service_name, username):
+            return mem_keyring.get((service_name, username))
+
+        def _fake_set_password(service_name, username, password):
+            mem_keyring[(service_name, username)] = password
+
+        def _fake_delete_password(service_name, username):
+            if (service_name, username) not in mem_keyring:
+                raise keyring.errors.PasswordDeleteError(f"Missing keyring entry: {service_name}/{username}")
+            del mem_keyring[(service_name, username)]
+
+        mp.setattr(keyring, "get_password", _fake_get_password)
+        mp.setattr(keyring, "set_password", _fake_set_password)
+        mp.setattr(keyring, "delete_password", _fake_delete_password)
+
     yield temp_user_data_dir
 
     mp.undo()
@@ -769,6 +792,9 @@ _GUI_UNIT_BASENAMES = frozenset(
         "test_service_and_widget_guards.py",
         "test_media_coordinator_and_crypto.py",
         "test_web_browser_workspace.py",
+        "test_conftest_fixtures.py",
+        "test_storage_integrity_security.py",
+        "test_bridge_mixin_error_paths.py",
     }
 )
 

@@ -200,6 +200,7 @@ async def test_service_and_bridge_audio_playlist_integration(web_bridge, tmp_pat
     states = []
     bridge.audio_state_changed.connect(lambda payload: states.append(json.loads(payload)))
 
+    service.vendor_manager.is_installed = MagicMock(return_value=True)
     service.video_player.runner = object()
     service.video_player.get_stream_url = MagicMock(return_value="http://127.0.0.1:8888/stream/1?token=t")
 
@@ -268,6 +269,7 @@ async def test_play_audio_stale_request_ignored_on_rapid_switch(web_bridge):
             await allow_first_resume.wait()
         service.video_player.runner = object()
 
+    service.vendor_manager.is_installed = MagicMock(return_value=True)
     service.video_player.runner = None
     service.video_player.start = controlled_start
     service.video_player.get_stream_url = MagicMock(
@@ -281,7 +283,7 @@ async def test_play_audio_stale_request_ignored_on_rapid_switch(web_bridge):
     )
 
     task1 = asyncio.create_task(service.play_audio(seeded["song1_map"]))
-    await first_entered.wait()
+    await asyncio.wait_for(first_entered.wait(), timeout=5.0)
 
     res2 = await service.play_audio(seeded["song2_map"])
     assert res2["success"] is True
@@ -301,7 +303,7 @@ async def test_play_audio_stale_request_ignored_on_rapid_switch(web_bridge):
     allow_first_resume.clear()
     service.video_player.runner = None
     task3 = asyncio.create_task(service.play_audio(seeded["song1_map"]))
-    await first_entered.wait()
+    await asyncio.wait_for(first_entered.wait(), timeout=5.0)
     service.control_audio("stop", 0)
     allow_first_resume.set()
     res3 = await task3
@@ -423,6 +425,7 @@ async def test_play_audio_rejects_trashed_or_missing_and_opus_indexed(web_bridge
     all_ids = {item["id"] for item in file_repo.get_all_audio_files()}
     assert opus_map in all_ids
 
+    web_bridge.service.vendor_manager.is_installed = MagicMock(return_value=True)
     res_trashed = await web_bridge.service.play_audio(seeded["trashed_song_map"])
     assert res_trashed["success"] is False
     assert res_trashed["error_code"] == ErrorCode.PATH_NOT_FOUND
@@ -438,6 +441,7 @@ async def test_audio_player_uses_low_network_caching_and_service_prewarms(web_br
 
     seeded = _seed_audio_library(web_bridge.main_db)
     service = web_bridge.service
+    service.vendor_manager.is_installed = MagicMock(return_value=True)
     service.video_player.runner = object()
     service.video_player.get_stream_url = MagicMock(return_value="http://127.0.0.1:8888/stream/1?token=t")
 
@@ -609,6 +613,7 @@ async def test_service_audio_stream_cancel_and_m4a_tail_preload(web_bridge):
     orig_loop = service._shared_state.loop
     service._shared_state.loop = asyncio.get_running_loop()
     try:
+        service.vendor_manager.is_installed = MagicMock(return_value=True)
         service.video_player.runner = object()
         service.video_player.get_stream_url = MagicMock(
             side_effect=lambda fid: f"http://127.0.0.1:8888/stream/{fid}?token=t"
