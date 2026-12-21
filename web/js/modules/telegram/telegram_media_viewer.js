@@ -165,6 +165,60 @@ const TelegramMediaViewer = {
         return tile;
     },
 
+    /** Format a byte count through UIManager with a local fallback. */
+    _formatFileSize(bytes) {
+        const num = Number(bytes) || 0;
+        if (num <= 0) return '';
+        const ui = this._getUIManager();
+        if (ui && typeof ui.formatBytes === 'function') return ui.formatBytes(num);
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let idx = 0;
+        let value = num;
+        while (value >= 1024 && idx < units.length - 1) {
+            value /= 1024;
+            idx += 1;
+        }
+        return `${parseFloat(value.toFixed(1))} ${units[idx]}`;
+    },
+
+    /** Build a thumbnail-failure card that always shows a typed icon plus filename and size. */
+    createFileFallbackCard(msg, variant = 'bubble') {
+        const info = msg || {};
+        const mode = String(variant || 'bubble');
+        const card = document.createElement('div');
+        card.className = `tg-file-fallback-card${mode === 'album' ? ' is-album' : ''}${mode === 'grid' ? ' is-grid' : ''}`;
+        const fallbackName = `${info.media_subtype || info.media_type || 'file'}_${info.msg_id || ''}`;
+        const fileName = String(info.file_name || info.audio_title || fallbackName);
+        const iconMsg = { ...info, file_name: info.file_name || fileName };
+        card.appendChild(this.createFileIconElement(iconMsg, mode === 'album' ? 'tg-file-icon-sm' : ''));
+
+        const meta = document.createElement('div');
+        meta.className = 'tg-file-fallback-meta';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'tg-file-fallback-name';
+        nameEl.textContent = fileName;
+        nameEl.title = fileName;
+        meta.appendChild(nameEl);
+
+        let sizeText = this._formatFileSize(info.file_size);
+        if (!sizeText) {
+            const metaInfo = this.getFileIconMeta(
+                fileName,
+                info.media_subtype || info.media_type || '',
+                info.mime_type || ''
+            );
+            sizeText = String(info.mime_type || metaInfo.extension || '');
+        }
+        if (sizeText) {
+            const sizeEl = document.createElement('div');
+            sizeEl.className = 'tg-file-fallback-size';
+            sizeEl.textContent = sizeText;
+            meta.appendChild(sizeEl);
+        }
+        card.appendChild(meta);
+        return card;
+    },
+
     /** Attach a JS error listener that swaps a broken media thumbnail for a typed fallback. */
     attachThumbFallback(imgEl, msg, containerEl, mode = 'tile') {
         if (!imgEl) return;
@@ -182,6 +236,10 @@ const TelegramMediaViewer = {
                     return;
                 }
                 containerEl.appendChild(this.createFileIconElement(msg, 'tg-file-icon-sm'));
+                return;
+            }
+            if (mode === 'bubble' || mode === 'album') {
+                containerEl.appendChild(this.createFileFallbackCard(msg, mode));
                 return;
             }
             containerEl.appendChild(this.createFileIconElement(msg, mode === 'compact' ? 'tg-file-icon-sm' : ''));

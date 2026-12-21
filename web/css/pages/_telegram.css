@@ -159,6 +159,40 @@
     color: var(--text-tertiary);
 }
 
+.tg-dialog-loading,
+.tg-msg-loading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 12px;
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+}
+
+.tg-dialog-loading::before,
+.tg-msg-loading::before {
+    content: '';
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 2px solid var(--border-subtle);
+    border-top-color: var(--accent);
+    animation: tg-loading-spin 0.8s linear infinite;
+    flex-shrink: 0;
+}
+
+.tg-msg-loading {
+    align-self: center;
+    margin: 8px 0;
+}
+
+@keyframes tg-loading-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
 .tg-dialog-item {
     display: flex;
     align-items: center;
@@ -620,8 +654,21 @@
     display: flex;
     align-items: flex-end;
     gap: 8px;
-    max-width: 72%;
+    width: 100%;
+    max-width: none;
     min-width: 0;
+    padding: 3px 12px 3px 44px;
+    border-radius: 10px;
+    position: relative;
+    transition: background-color 0.14s ease;
+}
+
+.tg-msg-row > .tg-bubble {
+    max-width: 72%;
+}
+
+.tg-msg-row.selected {
+    background: var(--accent-soft);
 }
 
 .tg-msg-row.is-incoming {
@@ -725,6 +772,35 @@
     white-space: pre-wrap;
     word-break: break-word;
     overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+}
+
+.tg-doc-name,
+.tg-webpage-title,
+.tg-webpage-desc,
+.tg-webpage-site,
+.tg-poll-question,
+.tg-poll-option-text {
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+}
+
+.tg-message-list.is-selecting .tg-bubble-text,
+.tg-message-list.is-selecting .tg-doc-name {
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: pointer;
+}
+
+.tg-msg-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    word-break: break-all;
 }
 
 .tg-bubble-footer {
@@ -782,12 +858,64 @@
 
 .tg-media-photo.tg-thumb-fallback,
 .tg-media-video.tg-thumb-fallback {
-    padding: 10px;
-    min-width: 120px;
-    min-height: 64px;
+    padding: 10px 12px;
+    min-width: 220px;
+    max-width: 340px;
+    display: block;
+}
+
+.tg-media-photo.tg-thumb-fallback .tg-media-play-badge,
+.tg-media-video.tg-thumb-fallback .tg-media-play-badge,
+.tg-album-thumb.tg-thumb-fallback ~ .tg-media-play-badge {
+    display: none;
+}
+
+.tg-file-fallback-card {
     display: flex;
     align-items: center;
+    gap: 10px;
+    min-width: 0;
+    width: 100%;
+}
+
+.tg-file-fallback-card.is-album {
+    flex-direction: column;
     justify-content: center;
+    text-align: center;
+    padding: 10px 8px;
+    gap: 6px;
+}
+
+.tg-file-fallback-meta {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.tg-file-fallback-card.is-album .tg-file-fallback-meta {
+    align-items: center;
+    width: 100%;
+}
+
+.tg-file-fallback-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+}
+
+.tg-file-fallback-size {
+    font-size: 10.5px;
+    color: var(--text-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
 }
 
 .tg-media-play-badge {
@@ -844,7 +972,8 @@
 .tg-album-grid[data-count="2"],
 .tg-album-grid[data-count="3"],
 .tg-album-grid[data-count="4"] {
-    grid-template-columns: repeat(2, 1fr);
+    width: min(320px, 100%);
+    grid-template-columns: repeat(2, minmax(120px, 1fr));
 }
 
 .tg-album-grid[data-count="5"],
@@ -853,7 +982,8 @@
 .tg-album-grid[data-count="8"],
 .tg-album-grid[data-count="9"],
 .tg-album-grid[data-count="10"] {
-    grid-template-columns: repeat(3, 1fr);
+    width: min(360px, 100%);
+    grid-template-columns: repeat(3, minmax(100px, 1fr));
 }
 
 .tg-album-tile {
@@ -943,6 +1073,12 @@
     display: flex;
     align-items: center;
     justify-content: center;
+}
+
+.tg-album-thumb.tg-thumb-fallback {
+    padding: 6px;
+    box-sizing: border-box;
+    overflow: hidden;
 }
 
 /* Inline audio / voice card */
@@ -1079,6 +1215,10 @@
     min-width: 200px;
     max-width: 340px;
     padding: 4px 0;
+    cursor: default;
+}
+
+.tg-message-list.is-selecting .tg-doc-card {
     cursor: pointer;
 }
 
@@ -1230,10 +1370,11 @@
     border-left: 3px solid var(--accent);
     padding: 3px 0 3px 9px;
     max-width: 340px;
-    margin-bottom: 4px;
+    margin-top: 6px;
+    margin-bottom: 2px;
     color: inherit;
     text-decoration: none;
-    cursor: pointer;
+    cursor: default;
 }
 
 .tg-webpage-site {
@@ -1334,41 +1475,89 @@
     width: 22px;
     height: 22px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.92);
-    border: 1px solid var(--border-strong);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     opacity: 0;
-    transition: opacity 0.15s ease;
+    pointer-events: none;
+    transition: opacity 0.14s ease;
     z-index: 4;
     cursor: pointer;
+    background: transparent;
 }
 
-:root[data-theme="dark"] .tg-select-badge {
-    background: rgba(31, 38, 51, 0.92);
+.tg-bubble > .tg-select-badge {
+    top: 50%;
+    right: auto;
+    left: -34px;
+    transform: translateY(-50%);
 }
 
-.tg-msg-check {
-    width: 14px;
-    height: 14px;
+.tg-album-tile > .tg-select-badge,
+.tg-grid-card > .tg-select-badge {
+    top: 8px;
+    right: 8px;
+    width: 26px;
+    height: 26px;
+    background: rgba(15, 23, 42, 0.42);
+    border: 1px solid #FFFFFF;
+}
+
+.tg-select-badge .tg-msg-check {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
     margin: 0;
+    opacity: 0;
     cursor: pointer;
-    accent-color: var(--accent);
+    z-index: 2;
 }
 
-.tg-msg-card:hover > .tg-select-badge,
-.tg-album-tile:hover > .tg-select-badge,
-.tg-grid-card:hover > .tg-select-badge,
+.tg-check-circle {
+    width: 22px;
+    height: 22px;
+    box-sizing: border-box;
+    border: 2px solid var(--border-strong);
+    background: var(--surface-canvas);
+    color: transparent;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+    pointer-events: none;
+}
+
+.tg-msg-card.selected > .tg-select-badge .tg-check-circle,
+.tg-msg-check:checked + .tg-check-circle {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #FFFFFF;
+}
+
+.tg-msg-row.is-selectable:not(.just-deselected):hover .tg-bubble > .tg-select-badge,
+.tg-album-tile:not(.just-deselected):hover > .tg-select-badge,
+.tg-grid-card:not(.just-deselected):hover > .tg-select-badge,
 .tg-msg-card.selected > .tg-select-badge,
+.tg-msg-row.selected .tg-bubble > .tg-select-badge,
 .tg-album-tile.selected > .tg-select-badge,
 .tg-grid-card.selected > .tg-select-badge,
 .tg-message-list.is-selecting .tg-select-badge,
 .tg-select-badge.always-visible {
     opacity: 1;
+    pointer-events: auto;
 }
 
-.tg-msg-card.selected,
+.tg-msg-row.just-deselected .tg-bubble > .tg-select-badge,
+.tg-album-tile.just-deselected > .tg-select-badge,
+.tg-grid-card.just-deselected > .tg-select-badge {
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
 .tg-album-tile.selected,
 .tg-grid-card.selected {
     outline: 2px solid var(--accent);
@@ -1701,7 +1890,16 @@
     }
 
     .tg-msg-row {
-        max-width: 86%;
+        max-width: none;
+        padding: 3px 8px 3px 38px;
+    }
+
+    .tg-bubble > .tg-select-badge {
+        left: -30px;
+    }
+
+    .tg-album-grid {
+        max-width: 100%;
     }
 
     .tg-message-container.view-timeline #tg-message-list {

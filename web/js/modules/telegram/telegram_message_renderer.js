@@ -40,6 +40,93 @@ const TelegramMessageRenderer = {
         return `${parseFloat(value.toFixed(1))} ${units[idx]}`;
     },
 
+    /** Return True when the user currently has a non-empty text selection. */
+    _hasTextSelection() {
+        return Boolean(typeof window !== 'undefined' && window.getSelection && window.getSelection().toString().length > 0);
+    },
+
+    /** Return True while the active multi-select mode has at least one selected item. */
+    _isSelecting(ctx) {
+        return Boolean(ctx && typeof ctx.isSelecting === 'function' && ctx.isSelecting());
+    },
+
+    /** Consume the click that immediately follows a triggered long-press once. */
+    _consumeLongPress(el, event) {
+        if (!el || el.dataset.tgLongPressed !== '1') return false;
+        delete el.dataset.tgLongPressed;
+        if (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+        }
+        return true;
+    },
+
+    /** Hide a selection circle on hover immediately after unchecking until mouseleave. */
+    _markJustDeselected(host) {
+        if (!host) return;
+        host.classList.add('just-deselected');
+        if (host._tgDeselectCleanup) {
+            host.removeEventListener('mouseleave', host._tgDeselectCleanup);
+        }
+        const cleanup = () => {
+            host.classList.remove('just-deselected');
+            host.removeEventListener('mouseleave', cleanup);
+            host._tgDeselectCleanup = null;
+        };
+        host._tgDeselectCleanup = cleanup;
+        host.addEventListener('mouseleave', cleanup);
+    },
+
+    /** Clear a stale just-deselected hover suppression when a host becomes selected again. */
+    _clearJustDeselected(host) {
+        if (!host) return;
+        host.classList.remove('just-deselected');
+        if (host._tgDeselectCleanup) {
+            host.removeEventListener('mouseleave', host._tgDeselectCleanup);
+            host._tgDeselectCleanup = null;
+        }
+    },
+
+    /** Resolve the closest row/card host that owns selection hover suppression classes. */
+    _selectionHost(el) {
+        if (!el || typeof el.closest !== 'function') return el || null;
+        return el.closest('.tg-msg-row, .tg-grid-card, .tg-album-tile') || el;
+    },
+
+    /** Apply a selection toggle and immediately hide the hover circle when deselecting. */
+    _toggleSelectionWithPolish(el, msg, ctx, explicitChecked = null) {
+        if (!msg || !ctx || typeof ctx.onToggleSelect !== 'function') return;
+        const key = `${msg.chat_id}:${msg.msg_id}`;
+        let nextChecked;
+        if (explicitChecked === null || explicitChecked === undefined) {
+            const currently = ctx.selectedMap && typeof ctx.selectedMap.has === 'function'
+                ? ctx.selectedMap.has(key)
+                : Boolean(el && el.classList && el.classList.contains('selected'));
+            nextChecked = !currently;
+        } else {
+            nextChecked = Boolean(explicitChecked);
+        }
+        ctx.onToggleSelect(msg, nextChecked);
+        const host = this._selectionHost(el);
+        if (nextChecked) {
+            this._clearJustDeselected(host);
+        } else {
+            this._markJustDeselected(host);
+        }
+    },
+
+    /** Bind the shared right-click hook on a row/card-like element. */
+    _bindContextMenu(el, msg, ctx) {
+        if (!el || !msg) return;
+        el.addEventListener('contextmenu', (e) => {
+            if (!ctx || typeof ctx.onContextMenu !== 'function') return;
+            e.preventDefault();
+            e.stopPropagation();
+            ctx.onContextMenu(e, msg);
+        });
+    },
+
     /** Format a Unix timestamp (seconds) as 24-hour HH:MM local time. */
     formatTime(unixSec) {
         const num = Number(unixSec);
@@ -177,47 +264,215 @@ const TelegramMessageRenderer = {
         return entries;
     },
 
-    /** Build a selection badge checkbox for an ingestible media message. */
+    /** Trim trailing punctuation while preserving balanced parentheses in a URL match. */
+    _trimLinkTrailing(url) {
+        let candidate = String(url || '');
+        while (candidate.length > 0) {
+            const last = candidate[candidate.length - 1];
+            if (last === '.' || last === ',' || last === ';' || last === ':' || last === '!' || last === '?') {
+                candidate = candidate.slice(0, -1);
+                continue;
+            }
+            if (last === ')') {
+                const opens = (candidate.match(/\(/g) || []).length;
+                const closes = (candidate.match(/\)/g) || []).length;
+                if (closes > opens) {
+                    candidate = candidate.slice(0, -1);
+                    continue;
+                }
+            }
+            break;
+        }
+        return candidate;
+    },
+
+    /** Normalize matched URLs so bare t.me/ links open via the HTTPS route. */
+    _normalizeLinkUrl(url) {
+        const raw = String(url || '').trim();
+        if (!raw) return '';
+        if (/^(?:https?:\/\/|tg:\/\/)/i.test(raw)) return raw;
+        if (/^(?:www\.)?(?:t\.me|telegram\.me)\//i.test(raw)) return `https://${raw}`;
+        return raw;
+    },
+
+    /** Append plain text with safe DOM-only anchor elements for URLs and Telegram links. */
+    _appendLinkifiedText(containerEl, text, ctx) {
+        if (!containerEl) return;
+        const raw = String(text || '');
+        if (!raw) return;
+        const urlRe = /(?:https?:\/\/[^\s<>"]+|tg:\/\/[^\s<>"]+|(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/[^\s<>"]+)/gi;
+        const appendText = (segment) => {
+            if (segment) containerEl.appendChild(document.createTextNode(segment));
+        };
+        let lastIndex = 0;
+        for (const match of raw.matchAll(urlRe)) {
+            const original = match[0];
+            const start = match.index;
+            const trimmed = this._trimLinkTrailing(original);
+            if (!trimmed) continue;
+            const normalized = this._normalizeLinkUrl(trimmed);
+            appendText(raw.slice(lastIndex, start));
+            const link = this._el('a', 'tg-msg-link', trimmed);
+            link.setAttribute('href', '#');
+            link.dataset.href = normalized;
+            link.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (this._isSelecting(ctx)) return;
+                if (ctx && typeof ctx.onOpenLink === 'function') ctx.onOpenLink(normalized);
+            });
+            containerEl.appendChild(link);
+            lastIndex = start + trimmed.length;
+        }
+        appendText(raw.slice(lastIndex));
+    },
+
+    /** Bind a 450ms pointer long-press that enters selection mode for ingestible media. */
+    _bindLongPress(el, msg, ctx) {
+        if (!el || !msg) return;
+        let timer = null;
+        let startX = 0;
+        let startY = 0;
+        const clearTimer = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        };
+        const cleanup = () => {
+            clearTimer();
+            window.removeEventListener('pointerup', onCancel, true);
+            window.removeEventListener('pointercancel', onCancel, true);
+            window.removeEventListener('scroll', onCancel, true);
+        };
+        const onCancel = () => cleanup();
+        const cancelIfMoved = (evt) => {
+            const dx = Math.abs(Number(evt.clientX) - startX);
+            const dy = Math.abs(Number(evt.clientY) - startY);
+            if (dx > 6 || dy > 6) cleanup();
+        };
+        el.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0) return;
+            if (e.target && e.target.closest
+                && e.target.closest('.tg-select-badge, a.tg-msg-link, button, input, textarea, select')) {
+                return;
+            }
+            // Rows delegate bubble content to the bubble's own long-press handler.
+            if (el.classList.contains('tg-msg-row') && e.target && e.target.closest
+                && e.target.closest('.tg-bubble')) {
+                return;
+            }
+            if (this._hasTextSelection()) return;
+            cleanup();
+            startX = Number(e.clientX) || 0;
+            startY = Number(e.clientY) || 0;
+            window.addEventListener('pointerup', onCancel, true);
+            window.addEventListener('pointercancel', onCancel, true);
+            window.addEventListener('scroll', onCancel, true);
+            timer = setTimeout(() => {
+                cleanup();
+                if (!msg.media_type || this._hasTextSelection()) return;
+                el.dataset.tgLongPressed = '1';
+                if (ctx && typeof ctx.onToggleSelect === 'function') {
+                    ctx.onToggleSelect(msg, true);
+                }
+            }, 450);
+        });
+        el.addEventListener('pointermove', (e) => {
+            if (!timer) return;
+            cancelIfMoved(e);
+        });
+        el.addEventListener('click', (e) => {
+            if (el.dataset.tgLongPressed !== '1') return;
+            this._consumeLongPress(el, e);
+        }, true);
+    },
+
+    /** Build a selection badge with a hidden native checkbox and circular visual check. */
     _makeSelectBadge(msg, ctx, selected) {
         const badge = this._el('div', 'tg-select-badge');
         const input = document.createElement('input');
         input.type = 'checkbox';
         input.className = 'tg-msg-check';
         input.checked = Boolean(selected);
+        const circle = this._el('span', 'tg-check-circle');
+        circle.appendChild(this._el('i', 'fas fa-check'));
         badge.appendChild(input);
+        badge.appendChild(circle);
+
+        const applyToggle = (nextChecked) => {
+            input.checked = Boolean(nextChecked);
+            this._toggleSelectionWithPolish(badge, msg, ctx, input.checked);
+        };
         input.addEventListener('click', (e) => e.stopPropagation());
-        input.addEventListener('change', () => {
-            if (ctx && typeof ctx.onToggleSelect === 'function') {
-                ctx.onToggleSelect(msg, input.checked);
-            }
-        });
+        input.addEventListener('change', () => applyToggle(input.checked));
         badge.addEventListener('click', (e) => {
-            if (e.target === badge) {
-                e.stopPropagation();
-                input.checked = !input.checked;
-                if (ctx && typeof ctx.onToggleSelect === 'function') {
-                    ctx.onToggleSelect(msg, input.checked);
-                }
-            }
+            e.stopPropagation();
+            if (e.target === input) return;
+            applyToggle(!input.checked);
         });
         return badge;
     },
 
-    /** Attach Ctrl/Meta toggle and Shift range selection listeners to a media card. */
+    /** Bind consistent selection, preview, long-press, and context-menu behavior to a card. */
     _bindCardSelection(cardEl, msg, ctx) {
         if (!cardEl || !msg) return;
+        this._bindLongPress(cardEl, msg, ctx);
+        this._bindContextMenu(cardEl, msg, ctx);
         cardEl.addEventListener('click', (e) => {
             if (!msg.media_type) return;
-            if (e.target && e.target.closest && e.target.closest('.tg-select-badge')) return;
-            if (e.ctrlKey || e.metaKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (ctx && typeof ctx.onToggleSelect === 'function') ctx.onToggleSelect(msg);
-            } else if (e.shiftKey) {
+            if (e.target && e.target.closest
+                && e.target.closest('.tg-select-badge, a.tg-msg-link')) return;
+            if (this._consumeLongPress(cardEl, e)) return;
+            if (this._hasTextSelection()) return;
+            if (e.shiftKey) {
                 e.preventDefault();
                 e.stopPropagation();
                 if (ctx && typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(msg);
+                return;
             }
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(cardEl, msg, ctx, null);
+                return;
+            }
+            if (this._isSelecting(ctx)) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(cardEl, msg, ctx, null);
+            }
+        });
+    },
+
+    /** Bind row-gutter selection, long-press, context menu, and Ctrl/Shift range selection. */
+    _bindRowSelection(rowEl, msg, ctx) {
+        if (!rowEl || !msg) return;
+        this._bindLongPress(rowEl, msg, ctx);
+        this._bindContextMenu(rowEl, msg, ctx);
+        rowEl.addEventListener('click', (e) => {
+            if (!msg.media_type) return;
+            if (e.target && e.target.closest
+                && e.target.closest('.tg-select-badge, a.tg-msg-link')) return;
+            if (this._consumeLongPress(rowEl, e)) return;
+            if (this._hasTextSelection()) return;
+            const insideBubble = Boolean(e.target && e.target.closest && e.target.closest('.tg-bubble'));
+            if (insideBubble) return;
+            if (e.shiftKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (ctx && typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(msg);
+                return;
+            }
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(rowEl, msg, ctx, null);
+                return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            this._toggleSelectionWithPolish(rowEl, msg, ctx, null);
         });
     },
 
@@ -242,6 +497,17 @@ const TelegramMessageRenderer = {
         btn.appendChild(this._el('span', 'tg-reply-quote-text', text));
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
+            if (e.shiftKey && msg.media_type) {
+                e.preventDefault();
+                if (ctx && typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(msg);
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey || this._isSelecting(ctx)) && msg.media_type) {
+                e.preventDefault();
+                this._toggleSelectionWithPolish(btn, msg, ctx, null);
+                return;
+            }
+            if (this._isSelecting(ctx)) return;
             if (msg.reply_to_msg_id !== undefined && msg.reply_to_msg_id !== null
                 && ctx && typeof ctx.onJumpReply === 'function') {
                 ctx.onJumpReply(msg.reply_to_msg_id);
@@ -260,22 +526,26 @@ const TelegramMessageRenderer = {
         return footer;
     },
 
-    /** Build a photo media block that opens the in-page lightbox. */
+    /** Build a photo media block with filename fallback and strict preview gating. */
     _buildPhotoMedia(msg, ctx) {
         const box = this._el('div', 'tg-media-photo');
         if (msg.thumb_url) {
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, msg, box, 'compact');
+            TelegramMediaViewer.attachThumbFallback(img, msg, box, 'bubble');
             img.src = msg.thumb_url;
             box.appendChild(img);
         } else {
             box.classList.add('tg-thumb-fallback');
-            box.appendChild(TelegramMediaViewer.createFileIconElement(msg, 'tg-file-icon-sm'));
+            box.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'bubble'));
         }
         box.addEventListener('click', (e) => {
+            if (this._consumeLongPress(box.closest('.tg-msg-card') || box, e)) return;
+            if (this._isSelecting(ctx)) return;
             if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+            if (this._hasTextSelection()) return;
+            if (box.classList.contains('tg-thumb-fallback') || !(msg.full_image_url || msg.thumb_url)) return;
             e.stopPropagation();
             if (ctx && typeof ctx.onOpenPhoto === 'function') ctx.onOpenPhoto(msg);
         });
@@ -286,18 +556,19 @@ const TelegramMessageRenderer = {
     _buildVideoMedia(msg, ctx, subtype) {
         const isGif = String(subtype || '').toLowerCase() === 'gif';
         const box = this._el('div', 'tg-media-video');
-        const thumbWrap = this._el('div', 'tg-media-thumb');
         if (msg.thumb_url) {
+            const thumbWrap = this._el('div', 'tg-media-thumb');
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, msg, thumbWrap, 'tile');
+            TelegramMediaViewer.attachThumbFallback(img, msg, box, 'bubble');
             img.src = msg.thumb_url;
             thumbWrap.appendChild(img);
+            box.appendChild(thumbWrap);
         } else {
-            thumbWrap.appendChild(TelegramMediaViewer.createFileIconElement(msg));
+            box.classList.add('tg-thumb-fallback');
+            box.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'bubble'));
         }
-        box.appendChild(thumbWrap);
         const play = this._el('div', 'tg-media-play-badge');
         play.appendChild(this._el('i', 'fas fa-play'));
         if (!isGif) play.title = this._t(ctx, 'telegram.video_play_hint', 'Click to play in video player');
@@ -309,7 +580,10 @@ const TelegramMessageRenderer = {
         const sizeText = this._formatBytes(msg.file_size);
         if (sizeText) box.appendChild(this._el('span', 'tg-media-badge tg-media-size', sizeText));
         box.addEventListener('click', (e) => {
+            if (this._consumeLongPress(box.closest('.tg-msg-card') || box, e)) return;
+            if (this._isSelecting(ctx)) return;
             if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+            if (this._hasTextSelection()) return;
             e.stopPropagation();
             if (ctx && typeof ctx.onPlayVideo === 'function') ctx.onPlayVideo(msg);
         });
@@ -346,6 +620,18 @@ const TelegramMessageRenderer = {
         btn.appendChild(this._el('i', 'fas fa-play'));
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
+            const cardHost = card.closest('.tg-msg-row') || card;
+            if (this._consumeLongPress(card.closest('.tg-msg-card') || cardHost, e)) return;
+            if (e.shiftKey) {
+                e.preventDefault();
+                if (ctx && typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(msg);
+                return;
+            }
+            if (e.ctrlKey || e.metaKey || this._isSelecting(ctx)) {
+                e.preventDefault();
+                this._toggleSelectionWithPolish(cardHost, msg, ctx, null);
+                return;
+            }
             TelegramMediaViewer.toggleAudio(card, msg);
         });
         const body = this._el('div', 'tg-audio-body');
@@ -372,6 +658,16 @@ const TelegramMessageRenderer = {
         }
         track.addEventListener('click', (e) => {
             e.stopPropagation();
+            if (e.shiftKey) {
+                e.preventDefault();
+                if (ctx && typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(msg);
+                return;
+            }
+            if (e.ctrlKey || e.metaKey || this._isSelecting(ctx)) {
+                e.preventDefault();
+                this._toggleSelectionWithPolish(card, msg, ctx, null);
+                return;
+            }
             TelegramMediaViewer.seekAudio(card, msg, track, e);
         });
         body.appendChild(track);
@@ -494,9 +790,18 @@ const TelegramMessageRenderer = {
         }
         const reply = this._buildReplyQuote(msg, ctx);
         if (reply) bubble.appendChild(reply);
-        const media = this._buildMediaElement(msg, ctx);
+        const isWebpage = subtype === 'webpage' || Boolean(msg.webpage);
+        const media = isWebpage ? null : this._buildMediaElement(msg, ctx);
         if (media) bubble.appendChild(media);
-        if (msg.text) bubble.appendChild(this._el('div', 'tg-bubble-text', msg.text));
+        if (msg.text) {
+            const textEl = this._el('div', 'tg-bubble-text');
+            this._appendLinkifiedText(textEl, msg.text, ctx);
+            bubble.appendChild(textEl);
+        }
+        if (isWebpage) {
+            const webpageCard = this._buildWebpageMedia(msg, ctx);
+            if (webpageCard) bubble.appendChild(webpageCard);
+        }
         bubble.appendChild(this._buildFooter(msg));
         if (msg.media_type) {
             bubble.appendChild(this._makeSelectBadge(msg, ctx, opts.selected));
@@ -546,13 +851,16 @@ const TelegramMessageRenderer = {
         const lastInRun = this._isLastInSenderRun(entries, idx, senderKey, flags.isChannel);
         const showAvatar = !outgoing && flags.isGroupLike && Boolean(msg.sender_name || msg.sender_id) && lastInRun;
         const row = this._el('div', `tg-msg-row ${outgoing ? 'is-outgoing' : 'is-incoming'}`);
+        if (msg.media_type) row.classList.add('is-selectable');
         if (showAvatar) row.appendChild(this._buildAvatarSlot(msg));
         const key = `${msg.chat_id}:${msg.msg_id}`;
         const selected = Boolean(ctx.selectedMap && typeof ctx.selectedMap.has === 'function' && ctx.selectedMap.has(key));
+        if (selected) row.classList.add('selected');
         const highlighted = ctx.highlightMsgId !== undefined && ctx.highlightMsgId !== null
             && Number(ctx.highlightMsgId) === Number(msg.msg_id);
         const bubble = this._buildMessageBubble(msg, ctx, { selected, highlighted, showSender, showAvatar });
         row.appendChild(bubble);
+        this._bindRowSelection(row, msg, ctx);
         state.prevSenderKey = outgoing ? null : senderKey;
         if (msg.media_type && Array.isArray(ctx.selectableOrder)) {
             ctx.selectableOrder.push({ key, msg });
@@ -563,7 +871,7 @@ const TelegramMessageRenderer = {
         return row;
     },
 
-    /** Build one album media tile with thumbnail fallback, play badge, and selection. */
+    /** Build one album media tile with thumbnail fallback, play badge, and unified selection. */
     _buildAlbumTile(item, ctx) {
         const subtype = String(item.media_subtype || '').toLowerCase();
         const key = `${item.chat_id}:${item.msg_id}`;
@@ -571,6 +879,7 @@ const TelegramMessageRenderer = {
         const tile = this._el('div', 'tg-album-tile tg-msg-card');
         tile.dataset.chatId = String(item.chat_id ?? '');
         tile.dataset.msgId = String(item.msg_id ?? '');
+        if (item.media_type) tile.classList.add('is-selectable');
         if (selected) tile.classList.add('selected');
         if (ctx.highlightMsgId !== undefined && ctx.highlightMsgId !== null
             && Number(ctx.highlightMsgId) === Number(item.msg_id)) {
@@ -581,12 +890,12 @@ const TelegramMessageRenderer = {
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, item, thumb, 'tile');
+            TelegramMediaViewer.attachThumbFallback(img, item, thumb, 'album');
             img.src = item.thumb_url;
             thumb.appendChild(img);
         } else {
             thumb.classList.add('tg-thumb-fallback');
-            thumb.appendChild(TelegramMediaViewer.createFileIconElement(item));
+            thumb.appendChild(TelegramMediaViewer.createFileFallbackCard(item, 'album'));
         }
         tile.appendChild(thumb);
         if (subtype === 'video' || subtype === 'gif') {
@@ -597,26 +906,37 @@ const TelegramMessageRenderer = {
             if (dur) tile.appendChild(this._el('span', 'tg-media-badge tg-media-duration', dur));
         }
         if (item.media_type) tile.appendChild(this._makeSelectBadge(item, ctx, selected));
+        this._bindLongPress(tile, item, ctx);
+        this._bindContextMenu(tile, item, ctx);
         tile.addEventListener('click', (e) => {
-            if (e.target && e.target.closest && e.target.closest('.tg-select-badge')) return;
-            if (e.ctrlKey || e.metaKey) {
-                if (!item.media_type) return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (typeof ctx.onToggleSelect === 'function') ctx.onToggleSelect(item);
-                return;
-            }
+            if (e.target && e.target.closest && e.target.closest('.tg-select-badge, a.tg-msg-link')) return;
+            if (this._consumeLongPress(tile, e)) return;
+            if (this._hasTextSelection()) return;
+            if (!item.media_type) return;
             if (e.shiftKey) {
-                if (!item.media_type) return;
                 e.preventDefault();
                 e.stopPropagation();
                 if (typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(item);
+                return;
+            }
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(tile, item, ctx, null);
+                return;
+            }
+            if (this._isSelecting(ctx)) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(tile, item, ctx, null);
                 return;
             }
             e.stopPropagation();
             if (subtype === 'video' || subtype === 'gif') {
                 if (typeof ctx.onPlayVideo === 'function') ctx.onPlayVideo(item);
             } else if (subtype === 'photo') {
+                if (thumb.classList.contains('tg-thumb-fallback')) return;
+                if (!(item.full_image_url || item.thumb_url)) return;
                 if (typeof ctx.onOpenPhoto === 'function') ctx.onOpenPhoto(item);
             }
         });
@@ -643,6 +963,8 @@ const TelegramMessageRenderer = {
         const lastInRun = this._isLastInSenderRun(entries, idx, senderKey, flags.isChannel);
         const showAvatar = !outgoing && flags.isGroupLike && Boolean(lead.sender_name || lead.sender_id) && lastInRun;
         const row = this._el('div', `tg-msg-row ${outgoing ? 'is-outgoing' : 'is-incoming'}`);
+        const rowMsg = lead && lead.media_type ? lead : items.find((it) => it && it.media_type);
+        if (rowMsg) row.classList.add('is-selectable');
         if (showAvatar) row.appendChild(this._buildAvatarSlot(lead));
         const bubble = this._el('div', 'tg-bubble tg-bubble-album');
         if (showSender && lead.sender_name) {
@@ -662,9 +984,14 @@ const TelegramMessageRenderer = {
             grid.appendChild(this._buildAlbumTile(item, ctx));
         }
         bubble.appendChild(grid);
-        if (lead.text) bubble.appendChild(this._el('div', 'tg-bubble-text', lead.text));
+        if (lead.text) {
+            const textEl = this._el('div', 'tg-bubble-text');
+            this._appendLinkifiedText(textEl, lead.text, ctx);
+            bubble.appendChild(textEl);
+        }
         bubble.appendChild(this._buildFooter(last));
         row.appendChild(bubble);
+        if (rowMsg) this._bindRowSelection(row, rowMsg, ctx);
         state.prevSenderKey = outgoing ? null : senderKey;
         return row;
     },
@@ -736,33 +1063,40 @@ const TelegramMessageRenderer = {
         return thumb;
     },
 
-    /** Handle a Grid card click: Ctrl/Shift selection, else open media preview. */
+    /** Handle a Grid card click: modifiers/active selection, else consistent media preview. */
     _handleGridCardClick(cardEl, msg, ctx, subtype) {
         cardEl.addEventListener('click', (e) => {
-            if (e.target && e.target.closest && e.target.closest('.tg-select-badge')) return;
-            if (e.ctrlKey || e.metaKey) {
-                if (!msg.media_type) return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (typeof ctx.onToggleSelect === 'function') ctx.onToggleSelect(msg);
-                return;
-            }
+            if (e.target && e.target.closest && e.target.closest('.tg-select-badge, a.tg-msg-link')) return;
+            if (this._consumeLongPress(cardEl, e)) return;
+            if (this._hasTextSelection()) return;
+            if (!msg.media_type) return;
             if (e.shiftKey) {
-                if (!msg.media_type) return;
                 e.preventDefault();
                 e.stopPropagation();
                 if (typeof ctx.onRangeSelect === 'function') ctx.onRangeSelect(msg);
                 return;
             }
-            if (!msg.media_type) return;
-            const mime = String(msg.mime_type || '').toLowerCase();
-            const isImageDoc = subtype === 'document' && mime.startsWith('image/');
-            if ((subtype === 'photo' || isImageDoc) && typeof ctx.onOpenPhoto === 'function') {
-                ctx.onOpenPhoto(msg);
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(cardEl, msg, ctx, null);
+                return;
+            }
+            if (this._isSelecting(ctx)) {
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleSelectionWithPolish(cardEl, msg, ctx, null);
+                return;
+            }
+            if (subtype === 'photo') {
+                const thumb = cardEl.querySelector('.tg-msg-thumb');
+                if (!thumb || thumb.classList.contains('tg-thumb-fallback')) return;
+                if (!(msg.full_image_url || msg.thumb_url)) return;
+                if (typeof ctx.onOpenPhoto === 'function') ctx.onOpenPhoto(msg);
+            } else if (subtype === 'video' || subtype === 'gif') {
+                if (typeof ctx.onPlayVideo === 'function') ctx.onPlayVideo(msg);
             } else if (subtype === 'audio' || subtype === 'voice') {
                 TelegramMediaViewer.toggleAudio(cardEl, msg);
-            } else if ((subtype === 'video' || subtype === 'gif') && typeof ctx.onPlayVideo === 'function') {
-                ctx.onPlayVideo(msg);
             }
         });
     },
@@ -775,6 +1109,7 @@ const TelegramMessageRenderer = {
         const card = this._el('div', 'tg-msg-card tg-grid-card');
         card.dataset.chatId = String(msg.chat_id ?? '');
         card.dataset.msgId = String(msg.msg_id ?? '');
+        if (msg.media_type) card.classList.add('is-selectable');
         if (selected) card.classList.add('selected');
         if (ctx.highlightMsgId !== undefined && ctx.highlightMsgId !== null
             && Number(ctx.highlightMsgId) === Number(msg.msg_id)) {
@@ -793,6 +1128,8 @@ const TelegramMessageRenderer = {
         meta.appendChild(this._el('span', '', sizeText || dateText));
         body.appendChild(meta);
         card.appendChild(body);
+        this._bindLongPress(card, msg, ctx);
+        this._bindContextMenu(card, msg, ctx);
         this._handleGridCardClick(card, msg, ctx, subtype);
         if (msg.media_type && Array.isArray(ctx.selectableOrder)) {
             ctx.selectableOrder.push({ key, msg });

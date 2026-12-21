@@ -617,6 +617,8 @@ const ApiService = {
         ApiService._fireAndForget('request_telegram_jump', String(chatId || ''), Number(msgId || 0)),
     listTgDialogs: (searchQuery = '') =>
         ApiService._callBridgeSignal('list_tg_dialogs_async', 'queryResultReady', String(searchQuery || '')),
+    listTgDialogsPage: (options = {}) =>
+        ApiService._callBridgeSignal('list_tg_dialogs_page_async', 'queryResultReady', JSON.stringify(options || {})),
     listTgForumTopics: (chatId) =>
         ApiService._callBridgeSignal('list_tg_forum_topics_async', 'queryResultReady', String(chatId || '')),
     listTgMessages: (chatId, options = {}) =>
