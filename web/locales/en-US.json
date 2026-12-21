@@ -287,6 +287,8 @@
         "badge_sniffed": "Web · Sniffed",
         "badge_tg_forward": "TG · Forward",
         "badge_tg_encrypted": "TG · Encrypted",
+        "badge_tg_local": "TG · Local Download",
+        "badge_mse_capture": "Web · MSE Capture",
         "stage_resolving": "Resolving source...",
         "stage_fetching": "Fetching media tracks...",
         "stage_muxing": "Packaging... may take several minutes",
@@ -900,7 +902,15 @@
         "btn_confirm_ingest": "Start Ingest",
         "msg_ingest_started": "Ingest queued. Track live progress in Transfers -> Uploading.",
         "msg_invalid_link": "Could not resolve that Telegram link.",
-        "topics_label": "Forum Topics"
+        "topics_label": "Forum Topics",
+        "btn_load_more": "Load More Messages",
+        "local_folder": "Local Download Folder",
+        "btn_browse_local": "Browse",
+        "mode_local": "Download Directly to Disk",
+        "mode_local_desc": "Saves selected media straight to a local folder with resume support without uploading to cloud.",
+        "btn_confirm_local_download": "Download to Disk",
+        "dialog_select_local_dir": "Select Telegram Download Folder",
+        "msg_local_download_started": "Download queued. Track live progress in Transfers -> Downloads."
     },
     "files": {
         "tg_forward_badge": "TG Direct Forward",

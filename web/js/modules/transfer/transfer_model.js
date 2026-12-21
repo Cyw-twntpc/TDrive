@@ -69,17 +69,23 @@ const TransferModel = {
                 }
             }
 
+            const isWebIngest = info.type === 'web_ingest';
+            const saveMode = info.file_details?.save_mode || (type === 'download' ? 'local' : 'cloud');
+            const localPathVal = (type === 'upload') ? info.file_path : (info.save_path || info.file_path || '');
+            const localBaseName = localPathVal ? String(localPathVal).split(/[\\/]/).filter(Boolean).pop() : '';
             const task = {
                 id: taskId,
                 name: (type === 'upload')
                     ? (uploadName || window.t('transfer.unknown_name'))
-                    : (info.file_details?.name || folderFallbackName || window.t('transfer.unknown_name')),
+                    : (isWebIngest
+                        ? (localBaseName || info.file_details?.title || window.t('transfer.unknown_name'))
+                        : (info.file_details?.name || folderFallbackName || window.t('transfer.unknown_name'))),
                 size: info.total_size || 0,
                 progress: estimatedProgress,
                 status: taskStatus,
-                parentFolderId: info.parent_id || null, 
-                localPath: (type === 'upload') ? info.file_path : info.save_path,
-                destinationDir: (type === 'download' && info.save_path) ? TransferModel._parentDirOf(info.save_path) : '',
+                parentFolderId: info.parent_id || null,
+                localPath: localPathVal,
+                destinationDir: (type === 'download' && localPathVal) ? TransferModel._parentDirOf(localPathVal) : '',
                 db_id: info.db_id,
                 isFolder: Boolean(isFolder),
                 message: resolvedMessage,
@@ -88,7 +94,8 @@ const TransferModel = {
                 startTime: info.created_at * 1000 || Date.now(),
                 completedAt: (info.status === 'completed' && info.updated_at) ? info.updated_at * 1000 : null,
                 type: type,
-                isWebIngest: info.type === 'web_ingest',
+                isWebIngest: isWebIngest,
+                saveMode: saveMode,
                 ingestStrategy: info.file_details?.ingest_strategy || '',
                 sourceDomain: info.file_details?.source_domain || '',
                 stage: info.stage || '',
@@ -97,7 +104,7 @@ const TransferModel = {
                 sleepSeconds: 0,
                 lastLog: info.file_details?.last_log || '',
                 logAvailable: Boolean(info.file_details?.last_log),
-                targetExists: true 
+                targetExists: true
             };
 
             if (task.status === 'completed') {
@@ -147,24 +154,28 @@ const TransferModel = {
 
         let task = TransferModel.downloads.get(data.id) || TransferModel.uploads.get(data.id);
         const isWebIngest = data.task_type === 'web_ingest' || data.type === 'web_ingest';
+        const isLocalIngest = isWebIngest && data.save_mode === 'local';
 
         if (!task && isWebIngest && data.id) {
+            const initialPath = data.local_path || data.source_domain || 'Web Ingest';
             task = {
                 id: data.id,
                 name: data.name || data.file_name || window.t('transfer.unknown_name'),
                 size: data.total_bytes || data.total || 0,
                 progress: 0,
                 status: data.status || 'transferring',
-                parentFolderId: data.target_folder_id || null,
-                localPath: data.source_domain || 'Web Ingest',
+                parentFolderId: isLocalIngest ? null : (data.target_folder_id || null),
+                localPath: initialPath,
+                destinationDir: (isLocalIngest && data.local_path) ? TransferModel._parentDirOf(data.local_path) : '',
                 isFolder: false,
                 message: '',
                 feedbackShown: false,
                 alertShown: false,
                 startTime: Date.now(),
                 completedAt: null,
-                type: 'upload',
+                type: isLocalIngest ? 'download' : 'upload',
                 isWebIngest: true,
+                saveMode: data.save_mode || 'cloud',
                 ingestStrategy: data.ingest_strategy || 'ytdlp_mux',
                 sourceDomain: data.source_domain || '',
                 stage: data.stage || 'resolving',
@@ -175,7 +186,11 @@ const TransferModel = {
                 logAvailable: Boolean(data.log_available || data.last_log),
                 targetExists: true,
             };
-            TransferModel.uploads.set(data.id, task);
+            if (isLocalIngest) {
+                TransferModel.downloads.set(data.id, task);
+            } else {
+                TransferModel.uploads.set(data.id, task);
+            }
             if (typeof TransferManager !== 'undefined' && typeof TransferManager.startUpdater === 'function') {
                 TransferManager.startUpdater();
             }
@@ -185,6 +200,18 @@ const TransferModel = {
 
         if (isWebIngest) {
             task.isWebIngest = true;
+            if (data.save_mode) {
+                task.saveMode = data.save_mode;
+                if (data.save_mode === 'local' && task.type !== 'download') {
+                    task.type = 'download';
+                    TransferModel.uploads.delete(task.id);
+                    TransferModel.downloads.set(task.id, task);
+                }
+            }
+            if (data.local_path) {
+                task.localPath = data.local_path;
+                task.destinationDir = TransferModel._parentDirOf(data.local_path);
+            }
             if (data.ingest_strategy) task.ingestStrategy = data.ingest_strategy;
             if (data.source_domain) task.sourceDomain = data.source_domain;
             if (data.stage) task.stage = data.stage;

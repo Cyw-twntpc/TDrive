@@ -9,7 +9,7 @@ const TransferView = {
 
     updateAllUI() {
         TransferView.updateSummaryPanel();
-        if (TransferManager.AppState.currentPage === 'transfer') TransferView.renderDashboard();
+        if (TransferManager.AppState?.currentPage === 'transfer') TransferView.renderDashboard();
         TransferView.updateMainFileListUI();
     },
 
@@ -69,7 +69,9 @@ const TransferView = {
                     : 'fas fa-sync-alt fa-spin transfer-status-svg-icon');
             badgeVisible = true;
             titleText = window.t('transfer.status_active').replace('{count}', activeCount);
-            speedText = (currentSpeed > 0) ? `${TransferManager.UIManager.formatBytes(currentSpeed)}/s` : '-- B/s';
+            speedText = (currentSpeed > 0 && TransferManager.UIManager?.formatBytes)
+                ? `${TransferManager.UIManager.formatBytes(currentSpeed)}/s`
+                : '-- B/s';
         } else if (hasPaused) {
             stateMode = 'paused';
             iconClass = 'fas fa-pause transfer-status-svg-icon';
@@ -291,20 +293,33 @@ const TransferView = {
 
     _getIngestMeta(task) {
         const strat = task.ingestStrategy || 'ytdlp_mux';
+        const isLocal = task.saveMode === 'local' || task.type === 'download';
         const badgeMap = {
             ytdlp_mux: window.t('transfer.badge_ytdlp'),
             memory_stream: window.t('transfer.badge_stream'),
             sniffed_hls: window.t('transfer.badge_sniffed'),
+            mse_capture: window.t('transfer.badge_mse_capture'),
             tg_forward: window.t('transfer.badge_tg_forward'),
             tg_encrypted: window.t('transfer.badge_tg_encrypted'),
+            tg_local: window.t('transfer.badge_tg_local'),
         };
-        const stagesMap = {
+        const cloudStagesMap = {
             ytdlp_mux: ['resolving', 'fetching', 'muxing', 'uploading'],
             sniffed_hls: ['resolving', 'fetching', 'muxing', 'uploading'],
             memory_stream: ['resolving', 'fetching', 'uploading'],
+            mse_capture: ['muxing', 'uploading'],
             tg_forward: ['forwarding'],
             tg_encrypted: ['fetching', 'uploading'],
+            tg_local: ['fetching'],
         };
+        const localStagesMap = {
+            ytdlp_mux: ['resolving', 'fetching', 'muxing'],
+            sniffed_hls: ['resolving', 'fetching', 'muxing'],
+            memory_stream: ['resolving', 'fetching'],
+            mse_capture: ['muxing'],
+            tg_local: ['fetching'],
+        };
+        const stagesMap = isLocal ? localStagesMap : cloudStagesMap;
         const stageTextMap = {
             resolving: window.t('transfer.stage_resolving'),
             fetching: window.t('transfer.stage_fetching'),
@@ -314,7 +329,7 @@ const TransferView = {
         };
         return {
             badgeLabel: badgeMap[strat] || strat,
-            stages: stagesMap[strat] || ['resolving', 'fetching', 'uploading'],
+            stages: stagesMap[strat] || (isLocal ? ['resolving', 'fetching'] : ['resolving', 'fetching', 'uploading']),
             stageLabel: stageTextMap[task.stage] || task.stage || '',
         };
     },

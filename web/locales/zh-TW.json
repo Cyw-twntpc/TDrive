@@ -287,6 +287,8 @@
         "badge_sniffed": "網頁 · 嗅探",
         "badge_tg_forward": "TG · 直接轉發",
         "badge_tg_encrypted": "TG · 加密重傳",
+        "badge_tg_local": "TG · 本地下載",
+        "badge_mse_capture": "網頁 · MSE 擷取",
         "stage_resolving": "解析來源中...",
         "stage_fetching": "擷取媒體軌道...",
         "stage_muxing": "無損封裝處理中（可能需要幾分鐘）...",
@@ -900,7 +902,15 @@
         "btn_confirm_ingest": "確認開始存入",
         "msg_ingest_started": "已加入傳輸佇列，可前往「傳輸管理 → 上傳中」追蹤進度。",
         "msg_invalid_link": "無法辨識該 Telegram 連結。",
-        "topics_label": "論壇主題 (Topics)"
+        "topics_label": "論壇主題 (Topics)",
+        "btn_load_more": "載入更多訊息",
+        "local_folder": "本地下載資料夾",
+        "btn_browse_local": "選擇資料夾",
+        "mode_local": "直接下載到本地磁碟",
+        "mode_local_desc": "直接將選取媒體下載至本地資料夾，支援斷點續傳且不佔用雲端硬碟。",
+        "btn_confirm_local_download": "開始下載到本地",
+        "dialog_select_local_dir": "選擇 Telegram 下載資料夾",
+        "msg_local_download_started": "已加入下載佇列，請於「傳輸中心 → 下載中」檢視進度。"
     },
     "files": {
         "tg_forward_badge": "TG 直接轉發",
