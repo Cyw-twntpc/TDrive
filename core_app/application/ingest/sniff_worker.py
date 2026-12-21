@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from core_app.application.ingest.proxy_utils import create_aiohttp_session, http_proxy_kwargs
+
 logger = logging.getLogger(__name__)
 
 _CANDIDATE_MEDIA_RE = re.compile(
@@ -67,11 +69,12 @@ class SniffWorker:
             return True, "DASH ContentProtection DRM detected"
         return False, ""
 
-    def _create_session(self) -> aiohttp.ClientSession:
-        if self._session_factory is not None:
-            return self._session_factory()
+    def _create_session(self, proxy: str = "") -> aiohttp.ClientSession:
         timeout = aiohttp.ClientTimeout(total=15, connect=8)
-        return aiohttp.ClientSession(timeout=timeout, trust_env=False)
+        session, _http_proxy = create_aiohttp_session(
+            proxy, timeout=timeout, session_factory=self._session_factory
+        )
+        return session
 
     async def inspect_candidate(
         self,
@@ -91,10 +94,10 @@ class SniffWorker:
             )
 
         proxy = self._proxy_getter() if self._proxy_getter else ""
-        kwargs = {"proxy": proxy} if proxy else {}
+        kwargs = http_proxy_kwargs(proxy)
 
         owns_session = session is None
-        active = session if session is not None else self._create_session()
+        active = session if session is not None else self._create_session(proxy=proxy)
         try:
             async with active.get(url, headers=req_headers, allow_redirects=True, **kwargs) as resp:
                 if resp.status >= 400:

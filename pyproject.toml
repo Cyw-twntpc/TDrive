@@ -9,6 +9,7 @@ dependencies = [
     "PySide6==6.10.1",
     "qasync==0.28.0",
     "aiohttp==3.13.3",
+    "aiohttp-socks==0.12.0",
     # Telegram & Security
     "Telethon==1.42.0",
     "cryptg==0.5.2",

@@ -79,6 +79,7 @@ class Bridge(
     telegram_jump_requested = Signal(str)
     ingest_url_received = Signal(str)
     clipboard_media_watch_toggled = Signal(bool)
+    ingest_proxy_changed = Signal(str)
 
     # --- Window Dragging Signals ---
     drag_window = Signal(int, int)

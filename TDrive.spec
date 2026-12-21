@@ -74,6 +74,8 @@ hiddenimports = sorted(set(
         'PySide6.QtNetwork',
         'qasync',
         'aiohttp',
+        'aiohttp_socks',
+        'python_socks',
         'telethon',
         'cryptg',
         'cryptography',

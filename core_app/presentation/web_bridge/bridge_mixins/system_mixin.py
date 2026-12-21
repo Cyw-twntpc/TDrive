@@ -192,6 +192,7 @@ class SystemBridgeMixin:
             proxy_str = str(val or "").strip()
             self._settings_manager.set(key, proxy_str)
             apply_ingest_proxy(proxy_str)
+            self.ingest_proxy_changed.emit(proxy_str)
             return
 
         self._settings_manager.set(key, val)
@@ -208,7 +209,9 @@ class SystemBridgeMixin:
         autostart_manager.set_autostart_enabled(bool(self._settings_manager.get("autoStartOnBoot", True)))
         from core_app.presentation.native_ui.workspace.isolated_profile import apply_ingest_proxy
 
-        apply_ingest_proxy(str(self._settings_manager.get("ingestProxy", "") or ""))
+        proxy_str = str(self._settings_manager.get("ingestProxy", "") or "").strip()
+        apply_ingest_proxy(proxy_str)
+        self.ingest_proxy_changed.emit(proxy_str)
         self._service.apply_default_runtime_settings(
             preview_cache_limit_gb=int(self._settings_manager.get("previewCacheLimitGb", 3) or 3),
             max_concurrent_transfers=self._settings_manager.get("maxConcurrentTransfers", 3),

@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 
 from core_app.application.ingest.ephemeral_cookies import EphemeralCookieFile, sweep_stale_cookie_files
+from core_app.application.ingest.proxy_utils import create_aiohttp_session, http_proxy_kwargs
 from core_app.application.ingest.process_utils import (
     YTDLP_PROGRESS_TEMPLATE,
     assign_process_to_kill_job,
@@ -435,11 +436,13 @@ class YtDlpIngestPipeline:
         if not thumb_url:
             return None
         owns_session = session is None
-        active = session if session is not None else aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=15), trust_env=False
-        )
+        if session is not None:
+            active = session
+            eff_proxy = "" if not http_proxy_kwargs(proxy) else str(proxy)
+        else:
+            active, eff_proxy = create_aiohttp_session(proxy, timeout=aiohttp.ClientTimeout(total=15))
         try:
-            kwargs = {"proxy": proxy} if proxy else {}
+            kwargs = http_proxy_kwargs(eff_proxy)
             async with active.get(str(thumb_url), **kwargs) as resp:
                 if resp.status == 200:
                     data = await resp.read()

@@ -12,6 +12,7 @@ import zipfile
 
 import aiohttp
 
+from core_app.application.ingest.proxy_utils import create_aiohttp_session, is_socks_proxy
 from core_app.application.system.resumable_download import (
     compute_file_sha256,
     download_with_resume,
@@ -253,10 +254,16 @@ class YtDlpManager:
         return removed
 
     def _create_session(self, proxy: str = "") -> aiohttp.ClientSession:
-        if self._session_factory is not None:
-            return self._session_factory()
         timeout = aiohttp.ClientTimeout(total=120, connect=20)
-        return aiohttp.ClientSession(timeout=timeout, trust_env=False)
+        session, _http_proxy = create_aiohttp_session(
+            proxy, timeout=timeout, session_factory=self._session_factory
+        )
+        return session
+
+    @staticmethod
+    def _effective_http_proxy(proxy: str = "") -> str:
+        raw = str(proxy or "").strip()
+        return "" if is_socks_proxy(raw) else raw
 
     async def _fetch_release_json(
         self,
@@ -277,7 +284,7 @@ class YtDlpManager:
             headers=headers,
             timeout_seconds=15.0,
             max_bytes=1024 * 1024,
-            proxy=proxy,
+            proxy=self._effective_http_proxy(proxy),
         )
         if not raw_text:
             return None
@@ -344,12 +351,13 @@ class YtDlpManager:
         )
 
         try:
+            eff_proxy = self._effective_http_proxy(proxy)
             async with self._create_session(proxy=proxy) as session:
                 sums_text = await fetch_text_with_timeout(
                     session,
                     sums_url,
                     headers=headers,
-                    proxy=proxy,
+                    proxy=eff_proxy,
                 )
                 checksums = parse_sha256_manifest(sums_text or "")
                 expected_sha = checksums.get(binary_filename) or checksums.get("*")
@@ -372,7 +380,7 @@ class YtDlpManager:
                     meta_path,
                     headers=headers,
                     on_progress=_on_prog,
-                    proxy=proxy,
+                    proxy=eff_proxy,
                 )
                 if not dl_res.get("success") or not part_path.is_file():
                     self._emit_state(
@@ -493,6 +501,7 @@ class YtDlpManager:
         )
 
         try:
+            eff_proxy = self._effective_http_proxy(proxy)
             async with self._create_session(proxy=proxy) as session:
                 rel = await self._fetch_release_json(session, get_deno_release_api_url(), proxy=proxy)
                 if not rel:
@@ -527,7 +536,7 @@ class YtDlpManager:
 
                 expected_sha = ""
                 if sums_url and is_trusted_download_url(sums_url, allow_local=True):
-                    sums_txt = await fetch_text_with_timeout(session, sums_url, headers=headers, proxy=proxy)
+                    sums_txt = await fetch_text_with_timeout(session, sums_url, headers=headers, proxy=eff_proxy)
                     parsed_sums = parse_sha256_manifest(sums_txt or "")
                     expected_sha = parsed_sums.get(asset_name) or parsed_sums.get("*") or ""
 
@@ -538,7 +547,7 @@ class YtDlpManager:
                     meta_path,
                     headers=headers,
                     on_progress=_on_prog,
-                    proxy=proxy,
+                    proxy=eff_proxy,
                 )
                 if not dl_res.get("success") or not part_path.is_file():
                     self._emit_state(

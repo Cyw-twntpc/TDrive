@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 
+from core_app.application.ingest.proxy_utils import create_aiohttp_session, http_proxy_kwargs
 from core_app.application.ingest.url_router import IngestUrlRouter
 from core_app.application.transfer.dispatcher import TransferDispatcher
 from core_app.core import crypto_handler, utils
@@ -37,7 +38,7 @@ def _parse_content_range(header_val: Optional[str]) -> Optional[Tuple[int, int, 
 
 
 def _apply_proxy_kwargs(proxy: str) -> Dict[str, Any]:
-    return {"proxy": proxy} if proxy else {}
+    return http_proxy_kwargs(proxy)
 
 
 def _cookies_to_header(cookies: Optional[List[Dict[str, Any]]]) -> Optional[str]:
@@ -71,11 +72,12 @@ class StreamIngestPipeline:
         self.file_repo = FileRepository(self.main_db)
         self._session_factory = session_factory
 
-    def _create_session(self) -> aiohttp.ClientSession:
-        if self._session_factory is not None:
-            return self._session_factory()
+    def _create_session(self, proxy: str = "") -> aiohttp.ClientSession:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=60)
-        return aiohttp.ClientSession(timeout=timeout, trust_env=False)
+        session, _http_proxy = create_aiohttp_session(
+            proxy, timeout=timeout, session_factory=self._session_factory
+        )
+        return session
 
     @staticmethod
     def compute_contiguous_completed_prefix(completed_part_nums: set[int]) -> int:
@@ -100,7 +102,7 @@ class StreamIngestPipeline:
             req_headers["Cookie"] = cookie_hdr
 
         owns_session = session is None
-        active_session = session if session is not None else self._create_session()
+        active_session = session if session is not None else self._create_session(proxy=proxy)
         try:
             content_length = 0
             accept_ranges = ""
@@ -191,7 +193,7 @@ class StreamIngestPipeline:
 
         normalized_url = IngestUrlRouter.normalize_url(url)
         owns_session = session is None
-        active_session = session if session is not None else self._create_session()
+        active_session = session if session is not None else self._create_session(proxy=proxy)
         uploaded_parts: List[List[Any]] = []
         placeholder_path = f"stream://{task_id}"
 
@@ -578,7 +580,7 @@ class StreamIngestPipeline:
             req_headers["Cookie"] = cookie_hdr
 
         owns_session = session is None
-        active_session = session if session is not None else self._create_session()
+        active_session = session if session is not None else self._create_session(proxy=proxy)
         downloaded = 0
         try:
             async with active_session.get(
