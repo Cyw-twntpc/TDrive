@@ -4,6 +4,7 @@ import asyncio
 import base64
 import gzip
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -269,9 +270,12 @@ class TestDocumentPreviewer:
             with pytest.raises(RuntimeError, match="valid PDF"):
                 DocumentPreviewer._process_full_document(b"docx", ".docx")
 
+        timeout_procs = []
+
         def _popen_timeout(*_a, **_kw):
             p = MagicMock(returncode=0, pid=103)
             p.communicate.side_effect = [subprocess.TimeoutExpired(cmd="soffice", timeout=90), (b"", b"")]
+            timeout_procs.append(p)
             return p
 
         with (
@@ -281,7 +285,9 @@ class TestDocumentPreviewer:
         ):
             with pytest.raises(TimeoutError, match="timed out"):
                 DocumentPreviewer._process_full_document(b"docx", ".docx")
-            run_mock.assert_called()
+            timeout_procs[0].kill.assert_called_once()
+            if sys.platform.startswith("win"):
+                run_mock.assert_called()
 
     @pytest.mark.asyncio
     async def test_get_preview_bytes_and_load_full_and_fallback(self, in_memory_db):

@@ -13,7 +13,7 @@
   },
   "sha256": {
     "v2.0.0/legacy_chunk.enc": "4326e799c85329ae268f960e973815f07d8f497eb551d36525d5f922a0b920bb",
-    "v2.0.0/legacy_info.json": "720beedf8a9f64cb5d1a332866b19404b27c04a67ba6344b5428f132ed47a6ba",
+    "v2.0.0/legacy_info.json": "e7e78ada6fd9bec06e7c659f83480d0d88135fda5ad734244f5528c04cd68373",
     "v2.0.0/legacy_main_db.sqlite": "b91b302240c39254d6e62d4927390f119513573f1d5f1ad32d8d1b2d8f08e15e",
     "v2.0.0/legacy_session.enc": "a242e906f031dee7e157cc1469fd9a9c6b0aeeb3ba3de8771226c1375fb6e1f3",
     "v2.3.0/stalled_transfer_history.db": "fa72bf4b93eb99717d9ac9a99b74dddd7935dac7d92446454a7b6aba418b94b9"

@@ -300,18 +300,33 @@ class TestPhase2SystemTelegramAndPreviewFixes:
     def test_sleep_inhibitor_uses_consistent_owner_thread(self):
         caller_threads = []
         observed_exec_threads = []
+        t1_updated = threading.Event()
+        t2_recorded = threading.Event()
 
         def fake_exec(_flags: int) -> bool:
             observed_exec_threads.append(threading.get_ident())
             return True
 
+        def _worker_update():
+            caller_threads.append(threading.get_ident())
+            inh.update(True)
+            t1_updated.set()
+            # Keep thread 1 alive until thread 2 records its ID so Linux glibc cannot reuse the pthread ID.
+            t2_recorded.wait(timeout=2)
+
+        def _worker_release():
+            t1_updated.wait(timeout=2)
+            caller_threads.append(threading.get_ident())
+            t2_recorded.set()
+            inh.release()
+
         inh = SleepInhibitor(enabled=True)
         with patch("core_app.application.system.power_manager._set_thread_execution_state", side_effect=fake_exec):
-            t1 = threading.Thread(target=lambda: (caller_threads.append(threading.get_ident()), inh.update(True)))
-            t2 = threading.Thread(target=lambda: (caller_threads.append(threading.get_ident()), inh.release()))
+            t1 = threading.Thread(target=_worker_update)
+            t2 = threading.Thread(target=_worker_release)
             t1.start()
-            t1.join(timeout=2)
             t2.start()
+            t1.join(timeout=2)
             t2.join(timeout=2)
 
         assert len(caller_threads) == 2 and caller_threads[0] != caller_threads[1]

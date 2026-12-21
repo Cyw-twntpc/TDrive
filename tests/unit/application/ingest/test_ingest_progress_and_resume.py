@@ -84,6 +84,9 @@ def _make_ingest_env(in_memory_db, tmp_path: Path, client=None):
         settings_manager=sm,
     )
     svc._progress_callback = events.append
+    svc.ytdlp_manager.is_ready = MagicMock(return_value=True)
+    svc.ytdlp_pipeline.get_ffmpeg_exe = MagicMock(return_value=str(tmp_path / "ffmpeg"))
+    svc.ensure_ingest_tools = AsyncMock(return_value={"success": True})
     qrepo = QueueRepository(transfer_db)
     file_repo = FileRepository(main_db)
     return state, root_id, sm, upload_strategy, qrepo, file_repo, events, svc

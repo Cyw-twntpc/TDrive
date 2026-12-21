@@ -1349,7 +1349,8 @@ class TestParabolicEnhancements:
             killed = terminate_process_tree_sync(fake_proc)
         assert killed is True
         fake_proc.kill.assert_called_once()
-        mock_subproc_run.assert_called()
+        if sys.platform == "win32":
+            mock_subproc_run.assert_called()
 
     def test_srt_cleaner_dedup_and_plugin_dir_generation(self, tmp_path):
         from core_app.application.ingest.srt_cleaner import (

@@ -73,12 +73,15 @@ def _encrypt_secure_blob_with_key(payload: dict, key: bytes) -> str:
 
 class TestV2FloorRulesAndDocs:
     def test_rules_and_migration_history_doc_enforce_v2_floor(self):
-        agents_text = (ROOT_DIR / "AGENTS.md").read_text(encoding="utf-8")
-        assert (
-            "Maintain backward compatibility down to `v2` stored data (`v1` legacy data is not supported)"
-            in agents_text
-        )
-        assert "core_app/migrations/" in agents_text
+        # AGENTS.md is gitignored locally; verify it when present without breaking CI checkouts.
+        agents_path = ROOT_DIR / "AGENTS.md"
+        if agents_path.is_file():
+            agents_text = agents_path.read_text(encoding="utf-8")
+            assert (
+                "Maintain backward compatibility down to `v2` stored data (`v1` legacy data is not supported)"
+                in agents_text
+            )
+            assert "core_app/migrations/" in agents_text
 
         readme_path = ROOT_DIR / "core_app" / "migrations" / "README.md"
         assert readme_path.is_file()
