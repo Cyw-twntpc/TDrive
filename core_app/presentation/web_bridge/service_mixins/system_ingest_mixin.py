@@ -154,6 +154,32 @@ class SystemIngestServiceMixin:
         dialogs = await self.ingest_service.tg_browser_service.list_dialogs(client, search_query=search_query)
         return {"success": True, "dialogs": dialogs}
 
+    async def list_tg_dialogs_page(
+        self,
+        search_query: str = "",
+        limit: int = 25,
+        offset_date: float = 0.0,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        """List one paginated page of Telegram dialogs with offset-date pagination."""
+        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        if not client:
+            return {
+                "success": False,
+                "error_code": ErrorCode.CLIENT_NOT_CONNECTED,
+                "dialogs": [],
+                "has_more": False,
+                "next_offset_date": 0.0,
+            }
+        res = await self.ingest_service.tg_browser_service.list_dialogs_page(
+            client,
+            search_query=str(search_query or ""),
+            limit=int(limit or 25),
+            offset_date=float(offset_date or 0.0),
+            force_refresh=bool(force_refresh),
+        )
+        return {"success": True, **res}
+
     async def list_tg_forum_topics(self, chat_id: int) -> Dict[str, Any]:
         """List forum topics for a Telegram supergroup/forum."""
         client = await _facade().utils.ensure_client_connected(self._shared_state)
@@ -171,6 +197,7 @@ class SystemIngestServiceMixin:
         media_filter: str = "all",
         search_query: str = "",
         around_msg_id: Optional[int] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """Fetch paginated Telegram messages/media for Timeline or Media Grid modes."""
         client = await _facade().utils.ensure_client_connected(self._shared_state)
@@ -185,6 +212,7 @@ class SystemIngestServiceMixin:
             media_filter=str(media_filter or "all"),
             search_query=str(search_query or ""),
             around_msg_id=around_msg_id,
+            force_refresh=bool(force_refresh),
         )
         return {"success": True, **res}
 

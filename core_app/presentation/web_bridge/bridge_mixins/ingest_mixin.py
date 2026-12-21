@@ -55,6 +55,36 @@ class IngestBridgeMixin:
         self._run_background_task(coro, self.queryResultReady, request_id)
 
     @Slot(str, str)
+    def list_tg_dialogs_page_async(self, options_json: str, request_id: str) -> None:
+        """Fetch one offset-paginated dialog page with optional cache bypass."""
+        async def _op():
+            try:
+                opts = json.loads(options_json) if options_json else {}
+            except (TypeError, ValueError):
+                opts = {}
+            if not isinstance(opts, dict):
+                opts = {}
+            try:
+                limit = int(opts.get("limit") or 25)
+                offset_date = float(opts.get("offset_date") or 0.0)
+            except (TypeError, ValueError):
+                return {
+                    "success": False,
+                    "error_code": ErrorCode.INVALID_OPERATION,
+                    "dialogs": [],
+                    "has_more": False,
+                    "next_offset_date": 0.0,
+                }
+            return await self._service.list_tg_dialogs_page(
+                search_query=str(opts.get("search_query") or ""),
+                limit=limit,
+                offset_date=offset_date,
+                force_refresh=bool(opts.get("force_refresh", False)),
+            )
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str)
     def list_tg_forum_topics_async(self, chat_id: str, request_id: str) -> None:
         async def _op():
             try:
@@ -81,6 +111,7 @@ class IngestBridgeMixin:
                 media_filter=str(opts.get("media_filter") or "all"),
                 search_query=str(opts.get("search_query") or ""),
                 around_msg_id=opts.get("around_msg_id"),
+                force_refresh=bool(opts.get("force_refresh", False)),
             )
 
         self._run_background_task(_op(), self.queryResultReady, request_id)

@@ -1,8 +1,12 @@
 """Read-only Telegram Resource Browser service for listing dialogs, topics, messages, and source jumps."""
 
 import asyncio
+import copy
+import datetime
 import logging
 import re
+import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import parse_qs, urlparse
 
@@ -29,6 +33,11 @@ _TME_PUBLIC_RE = re.compile(r"^/(?:s/)?([A-Za-z0-9_]{4,})(?:/(\d+))?(?:/(\d+))?/
 class TelegramBrowserService:
     """Provides read-only Telegram dialog, forum-topic, and media timeline queries while hiding internal channels."""
 
+    _DIALOG_CACHE_MAX = 16
+    _DIALOG_CACHE_TTL_SEC = 60.0
+    _MSG_CACHE_MAX = 32
+    _MSG_CACHE_TTL_SEC = 60.0
+
     def __init__(
         self,
         shared_state,
@@ -43,6 +52,45 @@ class TelegramBrowserService:
         self.file_repo = FileRepository(self.main_db)
         self.video_streamer = video_streamer
         self._rpc_sem = asyncio.Semaphore(4)
+        self._dialog_page_cache: OrderedDict[tuple[str, str, int, int], tuple[float, Dict[str, Any]]] = OrderedDict()
+        self._message_page_cache: OrderedDict[
+            tuple[int, Optional[int], str, str, int, int], tuple[float, Dict[str, Any]]
+        ] = OrderedDict()
+
+    @staticmethod
+    def _cache_get(
+        cache: "OrderedDict", key: Any, ttl_sec: float
+    ) -> Optional[Dict[str, Any]]:
+        """Return an unexpired LRU cache payload or evict stale/missing entries."""
+        entry = cache.get(key)
+        if entry is None:
+            return None
+        stored_at, payload = entry
+        if time.monotonic() - stored_at > ttl_sec:
+            cache.pop(key, None)
+            return None
+        cache.move_to_end(key)
+        return payload
+
+    @staticmethod
+    def _cache_put(
+        cache: "OrderedDict", key: Any, payload: Dict[str, Any], max_size: int
+    ) -> None:
+        """Store an isolated cache copy and enforce a bounded LRU size."""
+        cache[key] = (time.monotonic(), copy.deepcopy(payload))
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+
+    def invalidate_cache(self, chat_id: Optional[int] = None) -> None:
+        """Invalidate dialog pages and either all message pages or one chat's pages."""
+        self._dialog_page_cache.clear()
+        if chat_id is None:
+            self._message_page_cache.clear()
+            return
+        target_chat_id = int(chat_id)
+        for key in [k for k in self._message_page_cache if k[0] == target_chat_id]:
+            self._message_page_cache.pop(key, None)
 
     def get_hidden_channel_ids(self) -> Set[int]:
         """Collect TDrive internal storage, share relay, and forward vault channel IDs to hide from browsing."""
@@ -156,6 +204,90 @@ class TelegramBrowserService:
 
         return results
 
+    @staticmethod
+    def _dialog_timestamp(dialog: Any) -> float:
+        """Extract the newest timestamp available on a Telethon dialog-like object."""
+        candidates = (
+            getattr(dialog, "date", None),
+            getattr(getattr(dialog, "message", None), "date", None),
+            getattr(dialog, "last_message_date", None),
+        )
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            ts = candidate.timestamp() if hasattr(candidate, "timestamp") else float(candidate or 0.0)
+            if ts > 0:
+                return float(ts)
+        return 0.0
+
+    @classmethod
+    def _oldest_dialog_timestamp(cls, raw_dialogs: List[Any]) -> float:
+        """Resolve the oldest non-pinned dialog timestamp, falling back to all dialogs."""
+        non_pinned = [
+            cls._dialog_timestamp(dialog)
+            for dialog in raw_dialogs
+            if not bool(getattr(dialog, "pinned", False))
+        ]
+        candidates = [ts for ts in non_pinned if ts > 0]
+        if not candidates:
+            candidates = [ts for ts in (cls._dialog_timestamp(dialog) for dialog in raw_dialogs) if ts > 0]
+        return min(candidates) if candidates else 0.0
+
+    async def list_dialogs_page(
+        self,
+        client,
+        filter_type: str = "all",
+        search_query: str = "",
+        limit: int = 25,
+        offset_date: float = 0.0,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        """List one dialog page with offset-date pagination and bounded TTL caching."""
+        req_limit = max(1, min(100, int(limit or 25)))
+        offset_ts = float(offset_date or 0.0)
+        norm_filter = str(filter_type or "all").lower()
+        norm_query = str(search_query or "").strip().lower()
+        cache_key = (norm_filter, norm_query, int(offset_ts), req_limit)
+        if not force_refresh:
+            cached = self._cache_get(self._dialog_page_cache, cache_key, self._DIALOG_CACHE_TTL_SEC)
+            if cached is not None:
+                return copy.deepcopy(cached)
+        hidden_ids = await asyncio.to_thread(self.get_hidden_channel_ids)
+        raw_dialogs: List[Any] = []
+        async with self._rpc_sem:
+            if offset_ts > 0:
+                dt = datetime.datetime.fromtimestamp(offset_ts, tz=datetime.timezone.utc)
+                try:
+                    iter_res = client.iter_dialogs(limit=req_limit, offset_date=dt, ignore_pinned=True)
+                except TypeError:
+                    iter_res = client.iter_dialogs(limit=req_limit)
+            else:
+                iter_res = client.iter_dialogs(limit=req_limit)
+            if hasattr(iter_res, "__aiter__"):
+                async for dialog in iter_res:
+                    raw_dialogs.append(dialog)
+            elif isinstance(iter_res, (list, tuple)):
+                raw_dialogs.extend(iter_res)
+        results: List[Dict[str, Any]] = []
+        for dialog in raw_dialogs:
+            item = self._dialog_to_dict(dialog, hidden_ids, norm_filter, norm_query)
+            if item is not None:
+                results.append(item)
+        raw_count = len(raw_dialogs)
+        oldest_ts = self._oldest_dialog_timestamp(raw_dialogs)
+        next_offset_date = (
+            oldest_ts
+            if raw_count >= req_limit and oldest_ts > 0 and (offset_ts <= 0 or oldest_ts < offset_ts)
+            else 0.0
+        )
+        result: Dict[str, Any] = {
+            "dialogs": results,
+            "next_offset_date": next_offset_date,
+            "has_more": bool(next_offset_date > 0.0),
+        }
+        self._cache_put(self._dialog_page_cache, cache_key, result, self._DIALOG_CACHE_MAX)
+        return result
+
     def _dialog_to_dict(
         self, dialog: Any, hidden_ids: Set[int], norm_filter: str, norm_query: str
     ) -> Optional[Dict[str, Any]]:
@@ -265,8 +397,25 @@ class TelegramBrowserService:
         ]
 
     @staticmethod
+    def _is_webpage_message(msg: Any) -> bool:
+        """Detect Telegram link-preview messages that wrap a WebPage in MessageMediaWebPage."""
+        if msg is None:
+            return False
+        media = getattr(msg, "media", None)
+        if type(media).__name__ == "MessageMediaWebPage" or getattr(media, "webpage", None) is not None:
+            return True
+        if (
+            getattr(msg, "web_preview", None) is not None
+            and type(media).__name__ not in ("MessageMediaPhoto", "MessageMediaDocument")
+        ):
+            return True
+        return False
+
+    @staticmethod
     def _classify_message_media(msg: Any) -> Optional[str]:
         if getattr(msg, "media", None) is None:
+            return None
+        if TelegramBrowserService._is_webpage_message(msg):
             return None
         if TelegramBrowserService._is_sticker_message(msg):
             return None
@@ -297,6 +446,8 @@ class TelegramBrowserService:
             return "service"
         if TelegramBrowserService._is_sticker_message(msg):
             return "sticker"
+        if TelegramBrowserService._is_webpage_message(msg):
+            return "webpage"
         document = getattr(msg, "document", None)
         attrs = getattr(document, "attributes", None) or ()
         for attr in attrs:
@@ -591,11 +742,26 @@ class TelegramBrowserService:
         offset_id: int = 0,
         limit: int = 40,
         around_msg_id: Optional[int] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """Fetch paginated messages with server-side media filters and historical jump support."""
         norm_filter = str(media_filter or "all").lower()
         req_limit = max(1, int(limit or 40))
         target_msg_id = int(around_msg_id) if around_msg_id and int(around_msg_id) > 0 else 0
+        cache_key = None
+        if target_msg_id == 0:
+            cache_key = (
+                int(chat_id),
+                int(topic_id) if topic_id is not None else None,
+                norm_filter,
+                str(search_query or "").strip(),
+                int(offset_id or 0),
+                req_limit,
+            )
+            if not force_refresh:
+                cached = self._cache_get(self._message_page_cache, cache_key, self._MSG_CACHE_TTL_SEC)
+                if cached is not None:
+                    return copy.deepcopy(cached)
         # Telethon offset_id is exclusive in descending order, so target + 1 starts at target_msg_id.
         effective_offset = (target_msg_id + 1) if target_msg_id > 0 else int(offset_id or 0)
         kwargs: Dict[str, Any] = {
@@ -768,11 +934,14 @@ class TelegramBrowserService:
             if raw_messages and getattr(raw_messages[-1], "id", None) is not None
             else (min(valid_ids) if valid_ids else 0)
         )
-        return {
+        result = {
             "messages": items,
             "next_offset_id": next_offset_id,
             "has_more": bool(has_more and next_offset_id > 0),
         }
+        if cache_key is not None:
+            self._cache_put(self._message_page_cache, cache_key, result, self._MSG_CACHE_MAX)
+        return result
 
     @staticmethod
     def resolve_tg_link(url_or_ref: str) -> Optional[Dict[str, Any]]:
