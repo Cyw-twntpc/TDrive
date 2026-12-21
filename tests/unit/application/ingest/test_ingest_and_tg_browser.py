@@ -488,9 +488,158 @@ class TestTelegramBrowserService:
         # A failing batched reply RPC must never fail list_messages; preview stays None.
         client.get_messages = AsyncMock(side_effect=RuntimeError("rpc down"))
         client.iter_messages = MagicMock(return_value=_aiter([msgs[-1]]))
-        res_err = await svc.list_messages(client, -10020, limit=40)
+        res_err = await svc.list_messages(client, -10020, limit=40, force_refresh=True)
         assert res_err["messages"][0]["reply_to_msg_id"] == 480
         assert res_err["messages"][0]["reply_preview"] is None
+
+    @pytest.mark.asyncio
+    async def test_webpage_message_with_photo_doc_properties_is_not_media(self, in_memory_db):
+        class MessageMediaWebPage:
+            def __init__(self, webpage):
+                self.webpage = webpage
+
+        streamer = MagicMock()
+        streamer.get_tg_thumb_url.return_value = "http://127.0.0.1:9/tg_thumb/-10040/601"
+        svc = TelegramBrowserService(
+            SharedState(),
+            main_db=in_memory_db["main_db"],
+            forward_db=in_memory_db["forward_db"],
+            video_streamer=streamer,
+        )
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        webpage = SimpleNamespace(
+            url="https://example.com/article",
+            site_name="Example",
+            title="Article title",
+            description="Article description",
+            photo=SimpleNamespace(id=1),
+            document=SimpleNamespace(id=2),
+        )
+        media = MessageMediaWebPage(webpage)
+        webpage_msg = SimpleNamespace(
+            id=601,
+            message="Check https://example.com/article",
+            date=now,
+            media=media,
+            # Real Telethon Message.photo/document properties forward into the WebPage preview.
+            photo=webpage.photo,
+            document=webpage.document,
+            file=None,
+        )
+        plain_photo = SimpleNamespace(
+            id=602,
+            message="real photo",
+            date=now,
+            media=object(),
+            photo=object(),
+            document=None,
+            file=SimpleNamespace(name="real.jpg", size=10, mime_type="image/jpeg"),
+        )
+        assert svc._is_webpage_message(webpage_msg) is True
+        assert svc._is_webpage_message(plain_photo) is False
+        client = MagicMock()
+        client.iter_messages = MagicMock(return_value=_aiter([webpage_msg]))
+        res = await svc.list_messages(client, -10040, limit=40)
+        item = res["messages"][0]
+        assert item["media_type"] is None
+        assert item["media_subtype"] == "webpage"
+        assert item["has_media"] is False
+        assert item["thumb_url"] == ""
+        assert item["full_image_url"] == ""
+        assert item["webpage"]["url"] == "https://example.com/article"
+        streamer.get_tg_thumb_url.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_dialog_page_and_message_cache_pagination_and_force_refresh(self, in_memory_db):
+        svc = TelegramBrowserService(
+            SharedState(), main_db=in_memory_db["main_db"], forward_db=in_memory_db["forward_db"]
+        )
+        base = datetime.datetime(2026, 1, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+        def _make_dialog(idx, ts):
+            return SimpleNamespace(
+                id=-30000 - idx,
+                name=f"Chat {idx}",
+                entity=SimpleNamespace(is_self=False, title=f"Chat {idx}", username=f"chat{idx}", forum=False),
+                is_channel=True,
+                is_group=False,
+                unread_count=0,
+                pinned=False,
+                date=ts,
+                message=None,
+            )
+
+        page1 = [
+            _make_dialog(i, base + datetime.timedelta(seconds=(24 - i)))
+            for i in range(25)
+        ]
+        page2 = [
+            _make_dialog(100 + i, base - datetime.timedelta(seconds=60 * (i + 1)))
+            for i in range(10)
+        ]
+
+        def _iter_dialogs(**kwargs):
+            if kwargs.get("offset_date") is not None:
+                return _aiter(page2)
+            return _aiter(page1)
+
+        client = MagicMock()
+        client.iter_dialogs = MagicMock(side_effect=_iter_dialogs)
+        res1 = await svc.list_dialogs_page(client, limit=25)
+        assert len(res1["dialogs"]) == 25
+        assert res1["has_more"] is True
+        assert res1["next_offset_date"] == pytest.approx(base.timestamp())
+        assert client.iter_dialogs.call_count == 1
+
+        cached = await svc.list_dialogs_page(client, limit=25)
+        assert cached == res1
+        assert client.iter_dialogs.call_count == 1
+
+        forced = await svc.list_dialogs_page(client, limit=25, force_refresh=True)
+        assert forced == res1
+        assert client.iter_dialogs.call_count == 2
+
+        res2 = await svc.list_dialogs_page(client, limit=25, offset_date=res1["next_offset_date"])
+        assert len(res2["dialogs"]) == 10
+        assert res2["has_more"] is False
+        assert res2["next_offset_date"] == 0.0
+        assert client.iter_dialogs.call_count == 3
+        offset_kwargs = client.iter_dialogs.call_args_list[-1].kwargs
+        assert offset_kwargs["limit"] == 25
+        assert offset_kwargs["ignore_pinned"] is True
+        expected_dt = datetime.datetime.fromtimestamp(base.timestamp(), tz=datetime.timezone.utc)
+        assert offset_kwargs["offset_date"] == expected_dt
+
+        svc.invalidate_cache()
+        await svc.list_dialogs_page(client, limit=25)
+        assert client.iter_dialogs.call_count == 4
+
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        raw_msgs = [
+            SimpleNamespace(
+                id=900 + i, message=f"m{i}", date=now, media=object(),
+                video=None, audio=None, voice=None, photo=object(), document=None,
+                file=SimpleNamespace(name=f"p{i}.jpg", size=10, mime_type="image/jpeg"),
+            )
+            for i in range(3)
+        ]
+        msg_client = MagicMock()
+        msg_client.iter_messages = MagicMock(side_effect=lambda *a, **kw: _aiter(raw_msgs))
+        msg_res = await svc.list_messages(msg_client, -10050, limit=40)
+        assert [m["msg_id"] for m in msg_res["messages"]] == [900, 901, 902]
+        assert msg_client.iter_messages.call_count == 1
+
+        msg_cached = await svc.list_messages(msg_client, -10050, limit=40)
+        assert msg_cached == msg_res
+        assert msg_client.iter_messages.call_count == 1
+
+        msg_forced = await svc.list_messages(msg_client, -10050, limit=40, force_refresh=True)
+        assert msg_forced == msg_res
+        assert msg_client.iter_messages.call_count == 2
+
+        svc.invalidate_cache(chat_id=-10050)
+        await svc.list_messages(msg_client, -10050, limit=40)
+        assert msg_client.iter_messages.call_count == 3
 
     @pytest.mark.asyncio
     async def test_resolve_tg_link_target_and_original_source(self, in_memory_db):

@@ -762,11 +762,15 @@ def test_tg_browser_photo_lightbox_and_inline_audio_state(tg_ui_env):
                 },
                 {
                     msg_id: 502, chat_id: -1004, date: 1700000200, media_type: 'photo',
-                    media_subtype: 'photo', file_name: 'p2.jpg', thumb_url: '', full_image_url: '',
+                    media_subtype: 'photo', file_name: 'p2.jpg',
+                    thumb_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+                    full_image_url: '',
                 },
                 {
                     msg_id: 501, chat_id: -1004, date: 1700000100, media_type: 'photo',
-                    media_subtype: 'photo', file_name: 'p1.jpg', thumb_url: '', full_image_url: '',
+                    media_subtype: 'photo', file_name: 'p1.jpg',
+                    thumb_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+                    full_image_url: '',
                 },
             ];
             TelegramBrowser._viewMode = 'timeline';
@@ -1017,7 +1021,9 @@ def test_tg_browser_page_visibility_stops_audio_and_closes_lightbox(tg_ui_env):
             TelegramBrowser._messages = [
                 {
                     msg_id: 702, chat_id: -1007, date: 1700000100, media_type: 'photo',
-                    media_subtype: 'photo', file_name: 'p.jpg', thumb_url: '', full_image_url: '',
+                    media_subtype: 'photo', file_name: 'p.jpg',
+                    thumb_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+                    full_image_url: '',
                 },
                 {
                     msg_id: 701, chat_id: -1007, date: 1700000200, media_type: 'audio',
@@ -1092,3 +1098,613 @@ def test_tg_browser_page_visibility_stops_audio_and_closes_lightbox(tg_ui_env):
                 return true;
             })()"""
         )
+
+
+def test_tg_browser_text_selection_css_modes(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramBrowser._activeChatId = -3011;
+            TelegramBrowser._activeDialogMeta = { id: -3011, title: 'Text Chat', type: 'channel' };
+            TelegramBrowser._mediaFilter = 'all';
+            TelegramBrowser._searchQuery = '';
+            TelegramBrowser._highlightMsgId = null;
+            TelegramBrowser._messages = [
+                { msg_id: 801, chat_id: -3011, date: 1700000100, text: 'selectable text' },
+                { msg_id: 802, chat_id: -3011, date: 1700000200, media_type: 'photo', media_subtype: 'photo', file_name: 'p.jpg', thumb_url: '' },
+            ];
+            TelegramBrowser._viewMode = 'timeline';
+            const container = document.getElementById('tg-message-container');
+            container.classList.remove('view-grid');
+            container.classList.add('view-timeline');
+            TelegramBrowser._renderMessages();
+            const textEl = document.querySelector('#tg-message-list [data-msg-id="801"] .tg-bubble-text');
+            const listEl = document.getElementById('tg-message-list');
+            const readUserSelect = () => {
+                const cs = getComputedStyle(textEl);
+                return cs.userSelect || cs.webkitUserSelect || '';
+            };
+            const normal = readUserSelect();
+            listEl.classList.add('is-selecting');
+            const selecting = readUserSelect();
+            listEl.classList.remove('is-selecting');
+            return { normal, selecting };
+        })()"""
+    )
+    assert out["normal"] == "text"
+    assert out["selecting"] == "none"
+
+
+def test_tg_browser_linkify_and_webpage_order_non_expandable(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramMediaViewer.closeLightbox();
+            const webCalls = [];
+            const jumpCalls = [];
+            const origOpen = ApiService.openWebBrowserWorkspace;
+            const origJump = TelegramBrowser.jumpFromLink;
+            try {
+                ApiService.openWebBrowserWorkspace = (url) => { webCalls.push(url); };
+                TelegramBrowser.jumpFromLink = async (url) => { jumpCalls.push(url); };
+                TelegramBrowser._activeChatId = -3012;
+                TelegramBrowser._activeDialogMeta = { id: -3012, title: 'Links', type: 'channel' };
+                TelegramBrowser._mediaFilter = 'all';
+                TelegramBrowser._searchQuery = '';
+                TelegramBrowser._highlightMsgId = null;
+                TelegramBrowser._messages = [{
+                    msg_id: 810, chat_id: -3012, date: 1700000100,
+                    text: 'Visit https://example.com/a and https://t.me/chan/1 now',
+                    media_subtype: 'webpage',
+                    webpage: {
+                        url: 'https://example.com/a',
+                        site_name: 'Example Site',
+                        title: 'Example Title',
+                        description: 'Example description',
+                    },
+                }];
+                TelegramBrowser._viewMode = 'timeline';
+                const container = document.getElementById('tg-message-container');
+                container.classList.remove('view-grid');
+                container.classList.add('view-timeline');
+                TelegramBrowser._renderMessages();
+
+                const bubble = document.querySelector('#tg-message-list .tg-bubble[data-msg-id="810"]');
+                const links = Array.from(bubble.querySelectorAll('a.tg-msg-link'));
+                const linkHrefs = links.map((a) => a.dataset.href);
+                links[0].click();
+                links[1].click();
+                const linkCount = links.length;
+
+                const textEl = bubble.querySelector('.tg-bubble-text');
+                const webpageEl = bubble.querySelector('.tg-webpage-card');
+                const children = Array.from(bubble.children);
+                const textIdx = children.indexOf(textEl);
+                const webpageIdx = children.indexOf(webpageEl);
+                const lightbox = document.getElementById('tg-photo-lightbox');
+                const hiddenBefore = lightbox.classList.contains('hidden');
+                webpageEl.click();
+                const hiddenAfter = lightbox.classList.contains('hidden');
+                return {
+                    linkCount,
+                    linkHrefs,
+                    webCalls,
+                    jumpCalls,
+                    textIdx,
+                    webpageIdx,
+                    webpageBelowText: webpageIdx > textIdx && textIdx >= 0,
+                    hiddenBefore,
+                    hiddenAfter,
+                };
+            } finally {
+                ApiService.openWebBrowserWorkspace = origOpen;
+                TelegramBrowser.jumpFromLink = origJump;
+            }
+        })()"""
+    )
+    assert out["linkCount"] == 2
+    assert out["linkHrefs"] == ["https://example.com/a", "https://t.me/chan/1"]
+    assert out["webCalls"] == ["https://example.com/a"]
+    assert out["jumpCalls"] == ["https://t.me/chan/1"]
+    assert out["webpageBelowText"] is True
+    assert out["hiddenBefore"] is True
+    assert out["hiddenAfter"] is True
+
+
+def test_tg_browser_missing_and_broken_thumb_fallback_cards(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramMediaViewer.closeLightbox();
+            TelegramBrowser._activeChatId = -3013;
+            TelegramBrowser._activeDialogMeta = { id: -3013, title: 'Fallbacks', type: 'channel' };
+            TelegramBrowser._mediaFilter = 'all';
+            TelegramBrowser._searchQuery = '';
+            TelegramBrowser._highlightMsgId = null;
+            TelegramBrowser._messages = [
+                { msg_id: 814, chat_id: -3013, date: 1700000400, media_type: 'photo', media_subtype: 'photo', grouped_id: 'g1', file_name: 'album-b.jpg', thumb_url: '', full_image_url: '' },
+                { msg_id: 813, chat_id: -3013, date: 1700000300, media_type: 'photo', media_subtype: 'photo', grouped_id: 'g1', file_name: 'album-a.jpg', thumb_url: '', full_image_url: '' },
+                { msg_id: 812, chat_id: -3013, date: 1700000200, media_type: 'video', media_subtype: 'video', file_name: 'broken-video.mp4', mime_type: 'video/mp4', thumb_url: 'http://127.0.0.1:1/broken-video-thumb.jpg', full_image_url: '' },
+                { msg_id: 811, chat_id: -3013, date: 1700000100, media_type: 'photo', media_subtype: 'photo', file_name: 'missing-photo.jpg', thumb_url: '', full_image_url: '' },
+            ];
+            TelegramBrowser._viewMode = 'timeline';
+            const container = document.getElementById('tg-message-container');
+            container.classList.remove('view-grid');
+            container.classList.add('view-timeline');
+            TelegramBrowser._renderMessages();
+
+            const photoCard = document.querySelector('#tg-message-list [data-msg-id="811"]');
+            const missingFallbackName = photoCard.querySelector('.tg-file-fallback-card .tg-file-fallback-name')?.textContent || '';
+            const missingFallbackIcons = photoCard.querySelectorAll('.tg-file-icon-tile').length;
+
+            const videoCard = document.querySelector('#tg-message-list [data-msg-id="812"]');
+            const videoImg = videoCard.querySelector('.tg-media-video img');
+            const videoImgBefore = Boolean(videoImg);
+            if (videoImg) videoImg.dispatchEvent(new Event('error'));
+            const videoImgAfter = Boolean(videoCard.querySelector('.tg-media-video img'));
+            const brokenFallbackName = videoCard.querySelector('.tg-file-fallback-card .tg-file-fallback-name')?.textContent || '';
+
+            const albumTile = document.querySelector('#tg-message-list .tg-album-tile[data-msg-id="813"]');
+            const albumFallbackName = albumTile?.querySelector('.tg-file-fallback-card .tg-file-fallback-name')?.textContent || '';
+            const albumFallbacks = document.querySelectorAll('#tg-message-list .tg-album-tile .tg-file-fallback-card').length;
+
+            const lightbox = document.getElementById('tg-photo-lightbox');
+            photoCard.querySelector('.tg-media-photo').click();
+            const hiddenAfterPhotoClick = lightbox.classList.contains('hidden');
+            albumTile.click();
+            const hiddenAfterAlbumClick = lightbox.classList.contains('hidden');
+            return {
+                missingFallbackName,
+                missingFallbackIcons,
+                videoImgBefore,
+                videoImgAfter,
+                brokenFallbackName,
+                albumFallbackName,
+                albumFallbacks,
+                hiddenAfterPhotoClick,
+                hiddenAfterAlbumClick,
+            };
+        })()"""
+    )
+    assert out["missingFallbackName"] == "missing-photo.jpg"
+    assert out["missingFallbackIcons"] >= 1
+    assert out["videoImgBefore"] is True
+    assert out["videoImgAfter"] is False
+    assert out["brokenFallbackName"] == "broken-video.mp4"
+    assert out["albumFallbackName"] == "album-a.jpg"
+    assert out["albumFallbacks"] == 2
+    assert out["hiddenAfterPhotoClick"] is True
+    assert out["hiddenAfterAlbumClick"] is True
+
+
+def test_tg_browser_unified_selection_toggle_and_long_press(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    res = env.eval_json(
+        f"""(() => {{
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramMediaViewer.closeLightbox();
+            TelegramBrowser._chatCache.clear();
+            const playCalls = [];
+            const origPlay = ApiService.playTgPreviewVideo;
+            ApiService.playTgPreviewVideo = (...args) => {{ playCalls.push(args); }};
+            window.__tgPlayOrig = origPlay;
+            window.__tgSelectedPlayCalls = playCalls;
+            TelegramBrowser._activeChatId = -3020;
+            TelegramBrowser._activeDialogMeta = {{ id: -3020, title: 'Selection', type: 'channel' }};
+            TelegramBrowser._mediaFilter = 'all';
+            TelegramBrowser._searchQuery = '';
+            TelegramBrowser._highlightMsgId = null;
+            TelegramBrowser._messages = [
+                {{ msg_id: 822, chat_id: -3020, date: 1700000200, media_type: 'video', media_subtype: 'video', file_name: 'v.mp4', mime_type: 'video/mp4', thumb_url: {json.dumps(data_uri)}, preview_url: 'http://127.0.0.1:1/v.mp4' }},
+                {{ msg_id: 821, chat_id: -3020, date: 1700000100, media_type: 'photo', media_subtype: 'photo', file_name: 'p.jpg', thumb_url: {json.dumps(data_uri)}, full_image_url: '' }},
+            ];
+            TelegramBrowser._viewMode = 'timeline';
+            const container = document.getElementById('tg-message-container');
+            container.classList.remove('view-grid');
+            container.classList.add('view-timeline');
+            TelegramBrowser._renderMessages();
+            window.__tgSelOut = null;
+            window.__tgLpDone = false;
+            (async () => {{
+                try {{
+                    const card = (id) => document.querySelector(`#tg-message-list .tg-msg-card[data-msg-id="${{id}}"]`);
+                    const click = (node, opts = {{}}) => node.dispatchEvent(new MouseEvent(
+                        'click', Object.assign({{ bubbles: true, cancelable: true }}, opts)
+                    ));
+                    const ctrlClick = (node) => click(node, {{ ctrlKey: true }});
+                    const lightbox = () => document.getElementById('tg-photo-lightbox');
+                    const photoCard = card(821);
+                    const photoBox = photoCard.querySelector('.tg-media-photo');
+                    const photoRow = photoCard.closest('.tg-msg-row');
+
+                    ctrlClick(photoCard);
+                    const afterCtrl = TelegramBrowser._selectedMap.size;
+
+                    click(photoBox);
+                    const afterPhotoToggle = {{
+                        size: TelegramBrowser._selectedMap.size,
+                        cardSelected: photoCard.classList.contains('selected'),
+                        rowSelected: photoRow.classList.contains('selected'),
+                        checkChecked: photoCard.querySelector('.tg-msg-check').checked,
+                        rowJustDeselected: photoRow.classList.contains('just-deselected'),
+                        lightboxHidden: lightbox().classList.contains('hidden'),
+                        playCalls: playCalls.length,
+                    }};
+
+                    ctrlClick(photoCard);
+                    const afterReselect = TelegramBrowser._selectedMap.size;
+
+                    const videoCard = card(822);
+                    const videoBox = videoCard.querySelector('.tg-media-video');
+                    const videoRow = videoCard.closest('.tg-msg-row');
+                    click(videoBox);
+                    const afterVideoSelect = {{
+                        size: TelegramBrowser._selectedMap.size,
+                        playCalls: playCalls.length,
+                    }};
+
+                    click(videoBox);
+                    const afterVideoDeselect = {{
+                        size: TelegramBrowser._selectedMap.size,
+                        cardSelected: videoCard.classList.contains('selected'),
+                        rowSelected: videoRow.classList.contains('selected'),
+                        checkChecked: videoCard.querySelector('.tg-msg-check').checked,
+                        rowJustDeselected: videoRow.classList.contains('just-deselected'),
+                        playCalls: playCalls.length,
+                    }};
+
+                    TelegramBrowser.clearSelection();
+                    photoCard.dispatchEvent(new MouseEvent('pointerdown', {{
+                        bubbles: true, cancelable: true, button: 0, clientX: 60, clientY: 60,
+                    }}));
+                    await new Promise((resolve) => setTimeout(resolve, 540));
+                    const selectedSize = TelegramBrowser._selectedMap.size;
+                    const hasKey = TelegramBrowser._selectedMap.has('-3020:821');
+                    const datasetBeforeClick = photoCard.dataset.tgLongPressed || null;
+                    click(photoCard);
+                    const longPress = {{
+                        selectedSize,
+                        hasKey,
+                        datasetBeforeClick,
+                        afterClickSize: TelegramBrowser._selectedMap.size,
+                        afterClickKey: TelegramBrowser._selectedMap.has('-3020:821'),
+                        datasetAfterClick: photoCard.dataset.tgLongPressed || null,
+                        playCalls: playCalls.length,
+                    }};
+
+                    window.__tgSelOut = {{
+                        afterCtrl,
+                        afterPhotoToggle,
+                        afterReselect,
+                        afterVideoSelect,
+                        afterVideoDeselect,
+                        longPress,
+                    }};
+                }} finally {{
+                    window.__tgLpDone = true;
+                }}
+            }})();
+            return {{ started: true }};
+        }})()"""
+    )
+    assert res["started"] is True
+    try:
+        for _ in range(80):
+            QCoreApplication.processEvents()
+            if env.eval("window.__tgLpDone === true"):
+                break
+            threading.Event().wait(0.02)
+        out = env.eval_json("window.__tgSelOut")
+    finally:
+        env.eval(
+            """(() => {
+                TelegramBrowser.clearSelection();
+                TelegramMediaViewer.closeLightbox();
+                TelegramMediaViewer.stopAudio();
+                if (window.__tgPlayOrig) {
+                    ApiService.playTgPreviewVideo = window.__tgPlayOrig;
+                    delete window.__tgPlayOrig;
+                }
+                delete window.__tgSelectedPlayCalls;
+                return true;
+            })()"""
+        )
+    assert out["afterCtrl"] == 1
+    assert out["afterPhotoToggle"] == {
+        "size": 0,
+        "cardSelected": False,
+        "rowSelected": False,
+        "checkChecked": False,
+        "rowJustDeselected": True,
+        "lightboxHidden": True,
+        "playCalls": 0,
+    }
+    assert out["afterReselect"] == 1
+    assert out["afterVideoSelect"] == {"size": 2, "playCalls": 0}
+    assert out["afterVideoDeselect"] == {
+        "size": 1,
+        "cardSelected": False,
+        "rowSelected": False,
+        "checkChecked": False,
+        "rowJustDeselected": True,
+        "playCalls": 0,
+    }
+    assert out["longPress"]["selectedSize"] == 1
+    assert out["longPress"]["hasKey"] is True
+    assert out["longPress"]["datasetBeforeClick"] == "1"
+    assert out["longPress"]["afterClickSize"] == 1
+    assert out["longPress"]["afterClickKey"] is True
+    assert out["longPress"]["datasetAfterClick"] in (None, "")
+    assert out["longPress"]["playCalls"] == 0
+
+
+def test_tg_browser_context_menu_actions_and_webpage_no_preview(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    out = env.eval_json(
+        f"""(() => {{
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            ContextMenuManager.hide();
+            const webCalls = [];
+            const origOpen = ApiService.openWebBrowserWorkspace;
+            try {{
+                ApiService.openWebBrowserWorkspace = (url) => {{ webCalls.push(url); }};
+                TelegramBrowser._activeChatId = -3030;
+                TelegramBrowser._activeDialogMeta = {{ id: -3030, title: 'Menu', type: 'channel' }};
+                TelegramBrowser._mediaFilter = 'all';
+                TelegramBrowser._searchQuery = '';
+                TelegramBrowser._highlightMsgId = null;
+                TelegramBrowser._messages = [
+                    {{
+                        msg_id: 832, chat_id: -3030, date: 1700000200, text: 'Link text',
+                        media_subtype: 'webpage',
+                        webpage: {{ url: 'https://example.com/x', site_name: 'Example', title: 'Example Link', description: 'Desc' }},
+                    }},
+                    {{
+                        msg_id: 831, chat_id: -3030, date: 1700000100, text: 'Hello world',
+                        media_type: 'photo', media_subtype: 'photo', file_name: 'p.jpg',
+                        thumb_url: {json.dumps(data_uri)}, full_image_url: '',
+                    }},
+                ];
+                TelegramBrowser._viewMode = 'timeline';
+                const container = document.getElementById('tg-message-container');
+                container.classList.remove('view-grid');
+                container.classList.add('view-timeline');
+                TelegramBrowser._renderMessages();
+
+                const menu = () => document.getElementById('tdrive-context-menu');
+                const photoBubble = document.querySelector('#tg-message-list .tg-bubble[data-msg-id="831"]');
+                const photoEv = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 120, clientY: 120 }});
+                const photoNotCanceled = photoBubble.dispatchEvent(photoEv);
+                const photoOpen = Boolean(menu() && !menu().classList.contains('hidden'));
+                const photoIds = menu() ? Array.from(menu().querySelectorAll('.context-menu-item')).map((b) => b.dataset.menuId) : [];
+                menu()?.querySelector('[data-menu-id="ctx-select"]')?.click();
+                const selectedAfterMenu = Array.from(TelegramBrowser._selectedMap.keys());
+                const hiddenAfterAction = menu().classList.contains('hidden');
+                TelegramBrowser.clearSelection();
+
+                const webpageBubble = document.querySelector('#tg-message-list .tg-bubble[data-msg-id="832"]');
+                const webEv = new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 140, clientY: 140 }});
+                const webNotCanceled = webpageBubble.dispatchEvent(webEv);
+                const webIds = menu() ? Array.from(menu().querySelectorAll('.context-menu-item')).map((b) => b.dataset.menuId) : [];
+                menu()?.querySelector('[data-menu-id="ctx-open-link"]')?.click();
+                const callsAfterOpenLink = webCalls.slice();
+                ContextMenuManager.hide();
+                return {{
+                    photoNotCanceled,
+                    photoOpen,
+                    photoIds,
+                    selectedAfterMenu,
+                    hiddenAfterAction,
+                    webNotCanceled,
+                    webIds,
+                    callsAfterOpenLink,
+                }};
+            }} finally {{
+                ContextMenuManager.hide();
+                TelegramBrowser.clearSelection();
+                ApiService.openWebBrowserWorkspace = origOpen;
+            }}
+        }})()"""
+    )
+    assert out["photoNotCanceled"] is False
+    assert out["photoOpen"] is True
+    assert "ctx-copy-text" in out["photoIds"]
+    assert "ctx-preview" in out["photoIds"]
+    assert "ctx-select" in out["photoIds"]
+    assert "ctx-send-to-drive" in out["photoIds"]
+    assert "ctx-clear-selection" not in out["photoIds"]
+    assert out["selectedAfterMenu"] == ["-3030:831"]
+    assert out["hiddenAfterAction"] is True
+    assert out["webNotCanceled"] is False
+    assert "ctx-copy-text" in out["webIds"]
+    assert "ctx-open-link" in out["webIds"]
+    assert "ctx-copy-link" in out["webIds"]
+    assert "ctx-preview" not in out["webIds"]
+    assert "ctx-select" not in out["webIds"]
+    assert "ctx-send-to-drive" not in out["webIds"]
+    assert out["callsAfterOpenLink"] == ["https://example.com/x"]
+
+
+def test_tg_browser_dialog_pagination_and_chat_cache(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    res = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramBrowser._chatCache.clear();
+            TelegramBrowser._dialogs = [];
+            TelegramBrowser._dialogFilter = 'all';
+            TelegramBrowser._dialogSearchQuery = '';
+            TelegramBrowser._dialogsHasMore = false;
+            TelegramBrowser._dialogsNextOffsetDate = 0;
+            TelegramBrowser._isLoadingMoreDialogs = false;
+            const dialogCalls = [];
+            const msgCalls = [];
+            const origPage = ApiService.listTgDialogsPage;
+            const origMsgs = ApiService.listTgMessages;
+            window.__tgPageOut = null;
+            window.__tgPageDone = false;
+            (async () => {
+                try {
+                    ApiService.listTgDialogsPage = async (opts) => {
+                        dialogCalls.push(JSON.parse(JSON.stringify(opts || {})));
+                        if ((opts || {}).offset_date) {
+                            return {
+                                success: true,
+                                dialogs: [
+                                    { id: 2, title: 'Two', type: 'channel' },
+                                    { id: 3, title: 'Three', type: 'channel' },
+                                ],
+                                next_offset_date: 0,
+                                has_more: false,
+                            };
+                        }
+                        return {
+                            success: true,
+                            dialogs: [
+                                { id: 1, title: 'One', type: 'channel' },
+                                { id: 2, title: 'Two', type: 'channel' },
+                            ],
+                            next_offset_date: 1700000000,
+                            has_more: true,
+                        };
+                    };
+                    ApiService.listTgMessages = async (chatId, opts) => {
+                        msgCalls.push({ chatId: String(chatId), opts: JSON.parse(JSON.stringify(opts || {})) });
+                        const seq = msgCalls.length;
+                        return {
+                            success: true,
+                            messages: [{
+                                msg_id: 900 + seq,
+                                chat_id: Number(chatId),
+                                date: 1700000000,
+                                media_type: 'photo',
+                                media_subtype: 'photo',
+                                file_name: `c${seq}.jpg`,
+                                thumb_url: '',
+                            }],
+                            next_offset_id: 900,
+                            has_more: false,
+                        };
+                    };
+                    await TelegramBrowser.loadDialogs();
+                    const firstOptions = dialogCalls[0];
+                    const firstCount = document.querySelectorAll('#tg-dialog-list .tg-dialog-item').length;
+                    await TelegramBrowser.loadMoreDialogs();
+                    const secondOptions = dialogCalls[1];
+                    const thirdCount = document.querySelectorAll('#tg-dialog-list .tg-dialog-item').length;
+                    const idsAfterAppend = TelegramBrowser._dialogs.map((d) => d.id);
+                    await TelegramBrowser.loadMoreDialogs();
+                    const callsAfterExtraMore = dialogCalls.length;
+
+                    TelegramBrowser._activeChatId = null;
+                    TelegramBrowser._activeTopicId = null;
+                    TelegramBrowser._mediaFilter = 'all';
+                    TelegramBrowser._searchQuery = '';
+                    await TelegramBrowser.loadMessages(-3101, null);
+                    await TelegramBrowser.loadMessages(-3102, null);
+                    const callsBeforeCacheHit = msgCalls.length;
+                    await TelegramBrowser.loadMessages(-3101, null);
+                    const callsAfterCacheHit = msgCalls.length;
+                    const cachedMsgId = TelegramBrowser._messages[0]?.msg_id;
+                    const cachedCardCount = document.querySelectorAll('#tg-message-list .tg-msg-card[data-chat-id="-3101"]').length;
+                    await TelegramBrowser.loadMessages(-3101, null, { forceRefresh: true });
+                    const callsAfterForce = msgCalls.length;
+                    const forceOpt = msgCalls[msgCalls.length - 1].opts.force_refresh === true;
+                    const forcedMsgId = TelegramBrowser._messages[0]?.msg_id;
+
+                    const cacheKey = TelegramBrowser._chatCacheKey(-3101, null, 'all', '');
+                    const cachedEntry = TelegramBrowser._chatCache.get(cacheKey);
+                    if (cachedEntry) cachedEntry.cachedAt = Date.now() - 31000;
+                    await TelegramBrowser.loadMessages(-3101, null);
+                    const callsAfterStale = msgCalls.length;
+                    const staleOpt = msgCalls[msgCalls.length - 1].opts.force_refresh === true;
+
+                    for (let i = 0; i < 21; i += 1) {
+                        TelegramBrowser._chatCacheSet(`lru_${i}`, {
+                            messages: [], nextOffsetId: 0, hasMore: false, cachedAt: Date.now(),
+                        });
+                    }
+                    const lruSize = TelegramBrowser._chatCache.size;
+                    const hasOldest = TelegramBrowser._chatCache.has('lru_0');
+                    const hasNewest = TelegramBrowser._chatCache.has('lru_20');
+
+                    window.__tgPageOut = {
+                        firstOptions,
+                        firstCount,
+                        secondOptions,
+                        thirdCount,
+                        idsAfterAppend,
+                        callsAfterExtraMore,
+                        callsBeforeCacheHit,
+                        callsAfterCacheHit,
+                        cachedMsgId,
+                        cachedCardCount,
+                        callsAfterForce,
+                        forceOpt,
+                        forcedMsgId,
+                        callsAfterStale,
+                        staleOpt,
+                        lruSize,
+                        hasOldest,
+                        hasNewest,
+                    };
+                } finally {
+                    ApiService.listTgDialogsPage = origPage;
+                    ApiService.listTgMessages = origMsgs;
+                    TelegramBrowser._chatCache.clear();
+                    TelegramBrowser._dialogs = [];
+                    TelegramBrowser._dialogsHasMore = false;
+                    TelegramBrowser._dialogsNextOffsetDate = 0;
+                    TelegramBrowser._dialogSearchQuery = '';
+                    TelegramBrowser._messages = [];
+                    TelegramBrowser._selectedMap.clear();
+                    TelegramBrowser._activeChatId = null;
+                    TelegramBrowser._activeTopicId = null;
+                    TelegramBrowser._viewMode = 'timeline';
+                    TelegramBrowser._hasMore = false;
+                    TelegramBrowser._nextOffsetId = 0;
+                    TelegramBrowser._renderMessages();
+                    TelegramBrowser._renderDialogs();
+                    window.__tgPageDone = true;
+                }
+            })();
+            return { started: true };
+        })()"""
+    )
+    assert res["started"] is True
+    for _ in range(100):
+        QCoreApplication.processEvents()
+        if env.eval("window.__tgPageDone === true"):
+            break
+        threading.Event().wait(0.02)
+    out = env.eval_json("window.__tgPageOut")
+    assert out["firstOptions"] == {"search_query": "", "limit": 25, "offset_date": 0, "force_refresh": False}
+    assert out["firstCount"] == 2
+    assert out["secondOptions"]["offset_date"] == 1700000000
+    assert out["secondOptions"]["limit"] == 25
+    assert out["thirdCount"] == 3
+    assert out["idsAfterAppend"] == [1, 2, 3]
+    assert out["callsAfterExtraMore"] == 2
+    assert out["callsBeforeCacheHit"] == 2
+    assert out["callsAfterCacheHit"] == 2
+    assert out["cachedMsgId"] == 901
+    assert out["cachedCardCount"] >= 1
+    assert out["callsAfterForce"] == 3
+    assert out["forceOpt"] is True
+    assert out["forcedMsgId"] == 903
+    assert out["callsAfterStale"] == 4
+    assert out["staleOpt"] is True
+    assert out["lruSize"] == 20
+    assert out["hasOldest"] is False
+    assert out["hasNewest"] is True

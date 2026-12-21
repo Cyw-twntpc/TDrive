@@ -280,6 +280,9 @@ class TestTDriveServiceFacadeCoverage:
             retry_failed_ingests=AsyncMock(return_value={"success": True}),
             tg_browser_service=MagicMock(
                 list_dialogs=AsyncMock(return_value=[]),
+                list_dialogs_page=AsyncMock(
+                    return_value={"dialogs": [], "next_offset_date": 0.0, "has_more": False}
+                ),
                 list_forum_topics=AsyncMock(return_value=[]),
                 list_messages=AsyncMock(return_value={"messages": []}),
                 resolve_tg_link=MagicMock(return_value={"chat_id": -1001}),
@@ -346,13 +349,44 @@ class TestTDriveServiceFacadeCoverage:
             AsyncMock(return_value=MagicMock()),
         ):
             assert (await svc.list_tg_dialogs("q"))["success"] is True
+            page_res = await svc.list_tg_dialogs_page("q", limit=25, offset_date=123.5, force_refresh=True)
+            assert page_res == {
+                "success": True,
+                "dialogs": [],
+                "next_offset_date": 0.0,
+                "has_more": False,
+            }
+            page_kwargs = svc.ingest_service.tg_browser_service.list_dialogs_page.call_args.kwargs
+            assert page_kwargs == {
+                "search_query": "q",
+                "limit": 25,
+                "offset_date": 123.5,
+                "force_refresh": True,
+            }
             assert (await svc.list_tg_forum_topics(-1001))["success"] is True
             assert (await svc.list_tg_messages(-1001))["success"] is True
+            assert (await svc.list_tg_messages(-1001, force_refresh=True))["success"] is True
+            msg_kwargs = svc.ingest_service.tg_browser_service.list_messages.call_args.kwargs
+            assert msg_kwargs == {
+                "chat_id": -1001,
+                "topic_id": None,
+                "offset_id": 0,
+                "limit": 40,
+                "media_filter": "all",
+                "search_query": "",
+                "around_msg_id": None,
+                "force_refresh": True,
+            }
             assert (await svc.resolve_tg_target("https://t.me/x"))["chat_id"] == -1001
         with patch(
             "core_app.presentation.web_bridge.app_service.utils.ensure_client_connected", AsyncMock(return_value=None)
         ):
             assert (await svc.list_tg_dialogs("q"))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
+            page_down = await svc.list_tg_dialogs_page("q")
+            assert page_down["success"] is False
+            assert page_down["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
+            assert page_down["dialogs"] == []
+            assert page_down["has_more"] is False
             assert (await svc.list_tg_forum_topics(-1001))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             assert (await svc.list_tg_messages(-1001))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             assert svc.resolve_tg_link("https://t.me/x")["chat_id"] == -1001
