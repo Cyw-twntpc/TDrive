@@ -457,7 +457,41 @@ def _resolve_app_root() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _run_smoke_test() -> int:
+    """Verify bundled resources and QtWebEngine startup/teardown in an isolated smoke test."""
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+    from core_app.core.app_info import APP_VERSION
+    from core_app.core.utils import get_resource_path
+
+    required_paths = [
+        get_resource_path("VERSION"),
+        get_resource_path("web/index.html"),
+        get_resource_path("web/locales/zh-TW.json"),
+        get_resource_path("web/locales/en-US.json"),
+    ]
+    missing = [str(p) for p in required_paths if not p.is_file()]
+    if missing:
+        print(f"TDRIVE_SMOKE_FAIL missing={missing}", file=sys.stderr)
+        return 2
+
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    app = QApplication.instance() or QApplication(sys.argv)
+    profile = QWebEngineProfile()
+    page = QWebEnginePage(profile)
+    page.setHtml("<html><body>ok</body></html>")
+    app.processEvents()
+    page.deleteLater()
+    profile.deleteLater()
+    app.processEvents()
+    is_frozen = bool(getattr(sys, "frozen", False))
+    print(f"TDRIVE_SMOKE_OK version={APP_VERSION} frozen={is_frozen}")
+    return 0
+
+
 def main():
+    if "--smoke-test" in sys.argv[1:]:
+        raise SystemExit(_run_smoke_test())
+
     # Browser/shell URL protocol launches often inherit a read-only CWD such as System32 or Program Files.
     os.chdir(_resolve_app_root())
 

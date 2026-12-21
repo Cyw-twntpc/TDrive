@@ -13,7 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core_app.core.app_info import APP_VERSION, VENDOR_COMPONENTS, get_vendor_download_url
+from core_app.core.app_info import APP_VERSION, VENDOR_COMPONENTS, get_vendor_download_url  # noqa: E402
 
 
 def compute_sha256(file_path: Path) -> str:
