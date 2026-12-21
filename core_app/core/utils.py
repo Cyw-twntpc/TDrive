@@ -1,8 +1,10 @@
 import asyncio
+import ctypes
 import inspect
 import logging
 import os
 import shutil
+import socket
 import stat
 import sys
 import threading
@@ -106,6 +108,127 @@ def _client_is_connected(client) -> bool:
     return bool(res)
 
 
+_NETWORK_ERRNOS = frozenset(
+    {
+        10050,  # WSAENETDOWN
+        10051,  # WSAENETUNREACH
+        10052,  # WSAENETRESET
+        10053,  # WSAECONNABORTED
+        10054,  # WSAECONNRESET
+        10060,  # WSAETIMEDOUT
+        10061,  # WSAECONNREFUSED
+        10064,  # WSAEHOSTDOWN
+        10065,  # WSAEHOSTUNREACH
+        11001,  # WSAHOST_NOT_FOUND
+        11002,  # WSATRY_AGAIN
+    }
+)
+_LOCAL_FS_OS_ERRORS = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+    FileExistsError,
+)
+
+
+def has_network_connectivity() -> bool:
+    """Return False when the OS reports no active network connection (Windows WinINet check).
+
+    Uses InternetGetConnectedState without opening sockets so it stays fast and works
+    cleanly inside strict offline test sandboxes. Fails open on non-Windows platforms.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        flags = ctypes.c_ulong(0)
+        return bool(ctypes.windll.wininet.InternetGetConnectedState(ctypes.byref(flags), 0))
+    except Exception:
+        return True
+
+
+def is_network_disconnect_error(exc: BaseException, shared_state: Optional['SharedState'] = None) -> bool:
+    """Return True when exc (or its cause chain) represents a network disconnect rather than a local/business error."""
+    try:
+        import aiohttp
+
+        aiohttp_client_err: tuple[type[BaseException], ...] = (aiohttp.ClientError,)
+    except Exception:
+        aiohttp_client_err = ()
+
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    depth = 0
+    saw_local_or_domain_error = False
+
+    while cur is not None and depth < 5 and id(cur) not in seen:
+        seen.add(id(cur))
+        depth += 1
+
+        if isinstance(cur, _LOCAL_FS_OS_ERRORS):
+            return False
+        if cur.__class__.__name__ == "ItemAlreadyExistsError":
+            return False
+        if isinstance(cur, ValueError) and "hash mismatch" in str(cur).lower():
+            return False
+
+        if isinstance(cur, (ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror, socket.timeout)):
+            return True
+        if aiohttp_client_err and isinstance(cur, aiohttp_client_err):
+            return True
+        if isinstance(cur, OSError):
+            err_code = getattr(cur, "winerror", None) or getattr(cur, "errno", None)
+            if err_code in _NETWORK_ERRNOS:
+                return True
+        if isinstance(cur, (ValueError, TypeError, KeyError, RuntimeError)):
+            msg = str(cur).lower()
+            if "no connected clients" in msg or "client not connected" in msg or "connection lost" in msg:
+                return True
+            saw_local_or_domain_error = True
+
+        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        cur = nxt if isinstance(nxt, BaseException) else None
+
+    if not saw_local_or_domain_error and shared_state is not None:
+        client = getattr(shared_state, "client", None)
+        if client is not None and not _client_is_connected(client):
+            return True
+    return False
+
+
+def _get_reconnect_wake_event(shared_state: 'SharedState') -> asyncio.Event:
+    """Return a per-loop asyncio.Event used to wake reconnect backoff immediately when online."""
+    loop = asyncio.get_running_loop()
+    event = getattr(shared_state, "_reconnect_wake_event", None)
+    event_loop = getattr(shared_state, "_reconnect_wake_loop", None)
+    if not isinstance(event, asyncio.Event) or event_loop is not loop:
+        event = asyncio.Event()
+        try:
+            shared_state._reconnect_wake_event = event
+            shared_state._reconnect_wake_loop = loop
+        except AttributeError:
+            pass
+    return event
+
+
+def wake_reconnect_loop(shared_state: Optional['SharedState']) -> None:
+    """Wake an active Telegram reconnect backoff wait immediately (thread-safe)."""
+    if shared_state is None:
+        return
+    event = getattr(shared_state, "_reconnect_wake_event", None)
+    event_loop = getattr(shared_state, "_reconnect_wake_loop", None)
+    if not isinstance(event, asyncio.Event) or event_loop is None or event_loop.is_closed():
+        return
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is event_loop:
+        event.set()
+    elif event_loop.is_running():
+        event_loop.call_soon_threadsafe(event.set)
+
+
 async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[TelegramClient]:
     """Serialize Telegram client reconnection behind a single-flight lock per event loop."""
     if _client_is_connected(shared_state.client):
@@ -167,8 +290,30 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
                     except Exception as disc_err:
                         logger.debug(f"Failed disconnecting failed reconnect client: {disc_err}")
                 logger.error(f"Telegram reconnection attempt failed: {e}. Retrying in {retry_delay} seconds...")
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, max_retry_delay)
+                wake_event = _get_reconnect_wake_event(shared_state)
+                wake_event.clear()
+                sleep_task = asyncio.create_task(asyncio.sleep(retry_delay))
+                wake_task = asyncio.create_task(wake_event.wait())
+                try:
+                    done, _pending = await asyncio.wait(
+                        {sleep_task, wake_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for pending_task in (sleep_task, wake_task):
+                        if not pending_task.done():
+                            pending_task.cancel()
+                    await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+
+                if sleep_task.cancelled() and wake_task not in done:
+                    raise asyncio.CancelledError() from None
+                if wake_task in done and not wake_task.cancelled():
+                    logger.info("Reconnect backoff woken early by network online signal.")
+                    retry_delay = 5
+                else:
+                    if sleep_task.done() and not sleep_task.cancelled():
+                        sleep_task.result()
+                    retry_delay = min(retry_delay * 2, max_retry_delay)
     except asyncio.CancelledError:
         logger.info("Telegram reconnection cancelled.")
         if shared_state.connection_emitter:

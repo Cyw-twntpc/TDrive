@@ -220,14 +220,14 @@ class TransferController:
 
     # --- State Management ---
 
-    def mark_paused(self, task_id: str):
-        self.queue_repo.update_main_task_status(task_id, "paused", time.time())
+    def mark_paused(self, task_id: str, error_code: str = ""):
+        self.queue_repo.update_main_task_status(task_id, "paused", time.time(), error_code=error_code)
 
     def mark_failed(self, task_id: str, error_code: str = ""):
         self.queue_repo.update_main_task_status(task_id, "failed", time.time(), error_code=error_code)
 
     def mark_resumed(self, task_id: str):
-        self.queue_repo.update_main_task_status(task_id, "queued", time.time())
+        self.queue_repo.update_main_task_status(task_id, "queued", time.time(), error_code="")
 
     def update_task_total_size(self, task_id: str, new_size: int):
         self.queue_repo.update_main_task_total_size(task_id, new_size)

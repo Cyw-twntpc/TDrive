@@ -160,6 +160,14 @@
                 <img id="browser-overlay-snapshot-img" alt="">
             </div>
 
+            <div id="connection-lost-overlay" class="modal-overlay hidden" role="status" aria-live="polite">
+                <div class="loading-content" style="color: #F8FAFC; text-align: center;">
+                    <i class="fas fa-wifi-slash" style="font-size: 48px; margin-bottom: 18px; color: var(--danger);"></i>
+                    <p style="font-size: 18px; font-weight: 600;"><span data-i18n="main.conn_lost"></span></p>
+                    <p style="font-size: 14px; color: #94A3B8; margin-top: 8px;"><span data-i18n="main.conn_reconnecting"></span></p>
+                </div>
+            </div>
+
             <!-- Files Page -->
             <div id="page-files" class="page-view active">
                 <header class="top-bar">
@@ -303,6 +311,11 @@
                     </div>
                 </header>
                 <div class="transfer-dashboard-body">
+
+                    <div id="transfer-offline-banner" class="transfer-offline-banner hidden" role="status" aria-live="polite">
+                        <i class="fas fa-wifi-slash"></i>
+                        <span data-i18n="transfer.offline_banner"></span>
+                    </div>
 
                     <!-- Hero KPI Section -->
                     <div class="hero-section">
@@ -1491,14 +1504,6 @@
 
     <div id="blocking-overlay" class="modal-overlay hidden" style="z-index: 9998; background-color: rgba(15, 23, 42, 0.22);">
         <!-- Generic overlay to block UI interactions -->
-    </div>
-
-    <div id="connection-lost-overlay" class="modal-overlay hidden" style="z-index: 10000; background-color: rgba(2, 6, 23, 0.72);">
-        <div class="loading-content" style="color: #F8FAFC; text-align: center;">
-            <i class="fas fa-wifi-slash" style="font-size: 48px; margin-bottom: 18px; color: var(--danger);"></i>
-            <p style="font-size: 18px; font-weight: 600;"><span data-i18n="main.conn_lost"></span></p>
-            <p style="font-size: 14px; color: #94A3B8; margin-top: 8px;"><span data-i18n="main.conn_reconnecting"></span></p>
-        </div>
     </div>
 
     <div id="interaction-lock-overlay"></div>

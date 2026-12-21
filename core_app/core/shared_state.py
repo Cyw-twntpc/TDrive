@@ -41,6 +41,9 @@ class SharedState:
                 self._loop = None
         # Emitter for sending connection status updates to the UI.
         self.connection_emitter: Optional[Callable] = None
+        # Per-loop event used to wake reconnect backoff immediately on online notifications.
+        self._reconnect_wake_event: Optional[asyncio.Event] = None
+        self._reconnect_wake_loop: Optional[asyncio.AbstractEventLoop] = None
 
         # --- Task Management ---
         # Stores references to active background tasks to prevent garbage collection.

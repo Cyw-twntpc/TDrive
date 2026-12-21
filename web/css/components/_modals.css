@@ -250,7 +250,16 @@
     scrollbar-width: thin;
 }
 
-/* Connection Lost Overlay */
+/* Connection Lost Overlay (scoped to cloud pages inside .main-content) */
+#connection-lost-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 950;
+    border-radius: inherit;
+    background-color: rgba(2, 6, 23, 0.76);
+    backdrop-filter: blur(4px);
+}
+
 #connection-lost-overlay .loading-content {
     display: flex;
     flex-direction: column;
@@ -258,4 +267,10 @@
     justify-content: center;
     color: #D2D9E4;
     text-align: center;
+}
+
+/* Disable folder-tree context sidebar while offline; keep main nav rail accessible */
+body.is-offline #context-sidebar {
+    pointer-events: none;
+    opacity: 0.5;
 }

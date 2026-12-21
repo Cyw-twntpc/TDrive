@@ -21,6 +21,8 @@ class LifecycleServiceMixin:
 
     MEMORY_CACHE_IDLE_TTL_SECONDS = 300.0
     MEMORY_CACHE_SWEEP_INTERVAL_SECONDS = 60.0
+    NETWORK_MONITOR_INTERVAL_SECONDS = 3.0
+    NETWORK_PING_INTERVAL_SECONDS = 15.0
     CLOSE_SYNC_TIMEOUT_SECONDS = 15.0
     CLOSE_DISCONNECT_TIMEOUT_SECONDS = 5.0
 
@@ -51,6 +53,192 @@ class LifecycleServiceMixin:
         finally:
             if getattr(self, "_memory_cache_cleanup_task", None) is asyncio.current_task():
                 self._memory_cache_cleanup_task = None
+
+    async def _network_monitor_loop(self) -> None:
+        """Actively monitor OS connectivity, Telethon transport state, and periodic pings."""
+        import random
+        import time as _time
+
+        from telethon import TelegramClient, functions
+
+        from core_app.core import utils
+
+        self._network_monitor_task = asyncio.current_task()
+        last_ping_ts = _time.monotonic()
+        try:
+            while True:
+                await asyncio.sleep(self.NETWORK_MONITOR_INTERVAL_SECONDS)
+                ss = getattr(self, "_shared_state", None)
+                if ss is None or not getattr(ss, "is_logged_in", False):
+                    continue
+                client = getattr(ss, "client", None)
+                if client is None:
+                    continue
+
+                os_online = utils.has_network_connectivity()
+                client_connected = utils._client_is_connected(client)
+                if not os_online or not client_connected:
+                    self.handle_network_disconnected(
+                        reason="os_offline" if not os_online else "client_disconnected"
+                    )
+                    last_ping_ts = _time.monotonic()
+                    continue
+
+                if getattr(self, "_is_network_offline", False):
+                    continue
+
+                now = _time.monotonic()
+                if now - last_ping_ts >= self.NETWORK_PING_INTERVAL_SECONDS:
+                    last_ping_ts = now
+                    if isinstance(client, TelegramClient):
+                        try:
+                            await asyncio.wait_for(
+                                client(functions.PingRequest(ping_id=random.getrandbits(63))),
+                                timeout=5.0,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as ping_exc:
+                            if utils.is_network_disconnect_error(ping_exc, ss):
+                                logger.warning("Telegram keepalive ping failed: %s", ping_exc)
+                                self.handle_network_disconnected(reason="ping_failed")
+        except asyncio.CancelledError:
+            return
+        finally:
+            if getattr(self, "_network_monitor_task", None) is asyncio.current_task():
+                self._network_monitor_task = None
+
+    def _pause_active_ingest_for_disconnect(self) -> None:
+        """Pause any running web/telegram ingest tasks and record them for auto-resume."""
+        ingest_svc = getattr(self, "ingest_service", None)
+        if ingest_svc is None:
+            return
+        active_map = getattr(ingest_svc, "_active_ingest_tasks", None)
+        if not isinstance(active_map, dict) or not active_map:
+            return
+        paused_ids = getattr(self, "_network_paused_ingest_ids", None)
+        if not isinstance(paused_ids, set):
+            paused_ids = set()
+            self._network_paused_ingest_ids = paused_ids
+        for tid, task in list(active_map.items()):
+            if task is not None and not task.done():
+                paused_ids.add(tid)
+                pause_fn = getattr(ingest_svc, "pause_ingest_task", None)
+                if callable(pause_fn):
+                    self._schedule_background_task(pause_fn(tid))
+
+    def _resume_network_paused_ingest(self) -> None:
+        """Resume ingest tasks previously paused due to a network disconnect."""
+        paused_ids = getattr(self, "_network_paused_ingest_ids", None)
+        if not isinstance(paused_ids, set) or not paused_ids:
+            return
+        to_resume = list(paused_ids)
+        paused_ids.clear()
+        ingest_svc = getattr(self, "ingest_service", None)
+        resume_fn = getattr(ingest_svc, "resume_or_retry_ingest_task", None) if ingest_svc else None
+        if not callable(resume_fn):
+            return
+        for tid in to_resume:
+            self._schedule_background_task(resume_fn(tid))
+
+    async def _on_network_restored(self) -> None:
+        """Unlock cloud UI, recover worker bots, and auto-resume disconnect-paused transfers."""
+        self._is_network_offline = False
+        ss = getattr(self, "_shared_state", None)
+        if ss is not None and getattr(ss, "connection_emitter", None):
+            try:
+                ss.connection_emitter("restored")
+            except Exception as exc:
+                logger.debug("Failed emitting restored connection status: %s", exc)
+
+        if ss is not None:
+            try:
+                from core_app.infrastructure.telegram.bot_manager import BotManager
+
+                bot_mgr = BotManager()
+                if callable(getattr(bot_mgr, "recover_lost_bots", None)):
+                    self._schedule_background_task(bot_mgr.recover_lost_bots(ss))
+            except Exception as exc:
+                logger.debug("Skipped worker bot recovery after reconnect: %s", exc)
+
+        transfer_svc = getattr(self, "_transfer_service", None)
+        resume_fn = getattr(transfer_svc, "resume_network_paused_transfers", None) if transfer_svc else None
+        if callable(resume_fn):
+            try:
+                resume_fn()
+            except Exception as exc:
+                logger.warning("Failed resuming network-paused transfers: %s", exc)
+        self._resume_network_paused_ingest()
+
+    async def _background_reconnect_loop(self) -> None:
+        """Reconnect Telegram in the background and restore UI/transfers once connected."""
+        from core_app.core import utils
+
+        self._network_reconnect_task = asyncio.current_task()
+        try:
+            ss = getattr(self, "_shared_state", None)
+            if ss is None:
+                return
+            client = await utils.ensure_client_connected(ss)
+            if client is not None and utils._client_is_connected(client):
+                await self._on_network_restored()
+            else:
+                self._is_network_offline = False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Background reconnect loop failed: %s", exc, exc_info=True)
+            self._is_network_offline = False
+        finally:
+            if getattr(self, "_network_reconnect_task", None) is asyncio.current_task():
+                self._network_reconnect_task = None
+
+    def handle_network_disconnected(self, reason: str = "network_lost") -> None:
+        """Idempotently shield cloud pages, auto-pause active transfers, and start reconnection."""
+        existing_reconn = getattr(self, "_network_reconnect_task", None)
+        if getattr(self, "_is_network_offline", False) and isinstance(existing_reconn, asyncio.Future) and not existing_reconn.done():
+            return
+
+        self._is_network_offline = True
+        logger.warning("Network disconnect detected (%s); shielding cloud UI and pausing transfers.", reason)
+
+        ss = getattr(self, "_shared_state", None)
+        if ss is not None and getattr(ss, "connection_emitter", None):
+            try:
+                ss.connection_emitter("lost")
+            except Exception as exc:
+                logger.debug("Failed emitting lost connection status: %s", exc)
+
+        transfer_svc = getattr(self, "_transfer_service", None)
+        pause_fn = getattr(transfer_svc, "pause_all_for_disconnect", None) if transfer_svc else None
+        if callable(pause_fn):
+            try:
+                pause_fn()
+            except Exception as exc:
+                logger.warning("Failed pausing active transfers on disconnect: %s", exc)
+        self._pause_active_ingest_for_disconnect()
+
+        if ss is not None and not (isinstance(existing_reconn, asyncio.Future) and not existing_reconn.done()):
+            reconn_coro = self._background_reconnect_loop()
+            reconn_task = ss.create_background_task(reconn_coro)
+            if isinstance(reconn_task, asyncio.Future):
+                self._network_reconnect_task = reconn_task
+            elif (
+                reconn_task is not None
+                and inspect.iscoroutine(reconn_coro)
+                and getattr(reconn_coro, "cr_frame", None) is not None
+            ):
+                reconn_coro.close()
+
+    def report_network_status(self, is_online: bool) -> Dict[str, Any]:
+        """Handle immediate browser offline/online events reported from QtWebEngine."""
+        from core_app.core import utils
+
+        if not is_online:
+            self.handle_network_disconnected(reason="browser_offline")
+        else:
+            utils.wake_reconnect_loop(getattr(self, "_shared_state", None))
+        return {"success": True}
 
     async def start_background_services(self):
         """Starts background tasks safely decoupled from synchronous initialization phases."""
@@ -102,6 +290,19 @@ class LifecycleServiceMixin:
                     logger.debug("Background ingest tools ensure skipped: %s", exc)
 
             self._schedule_background_task(_ensure_ingest_tools_bg())
+
+        existing_net_mon = getattr(self, "_network_monitor_task", None)
+        if not (isinstance(existing_net_mon, asyncio.Future) and not existing_net_mon.done()):
+            net_mon_coro = self._network_monitor_loop()
+            net_mon_task = self._shared_state.create_background_task(net_mon_coro)
+            if isinstance(net_mon_task, asyncio.Future):
+                self._network_monitor_task = net_mon_task
+            elif (
+                net_mon_task is not None
+                and inspect.iscoroutine(net_mon_coro)
+                and getattr(net_mon_coro, "cr_frame", None) is not None
+            ):
+                net_mon_coro.close()
 
         # Schedule idempotent v2.3.0 compatibility repairs (orphaned thumbnails + active video backfill).
         existing_compat = getattr(self, "_v230_compat_repair_task", None)
@@ -238,6 +439,13 @@ class LifecycleServiceMixin:
         self._v230_compat_repair_task = None
 
         self._memory_cache_cleanup_task = None
+        for net_attr in ("_network_monitor_task", "_network_reconnect_task"):
+            net_task = getattr(self, net_attr, None)
+            if isinstance(net_task, asyncio.Future) and net_task is not current_task and not net_task.done():
+                _collect_pending_task(net_task)
+                net_task.cancel()
+            setattr(self, net_attr, None)
+        self._is_network_offline = False
 
         if tasks_to_wait:
             try:

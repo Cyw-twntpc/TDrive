@@ -376,3 +376,39 @@ class TestAuthServiceLogoutHardening:
             res = await auth.perform_logout()
 
         assert res == {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+    @pytest.mark.asyncio
+    async def test_check_startup_login_network_error_with_saved_creds_does_not_mark_expired(self):
+        """Exhausting startup connect retries with ConnectionError returns network_error, not expired_session."""
+        from core_app.core.errors import ErrorCode
+
+        auth = AuthService(SharedState())
+        fake_client = MagicMock()
+        fake_client.connect = AsyncMock(side_effect=ConnectionError("offline"))
+        fake_client.is_connected.return_value = False
+
+        with (
+            patch.object(auth, "_get_saved_api_credentials", return_value=(12345, "hash123")),
+            patch("core_app.application.auth.auth_service.SessionManager.load_session", return_value="sess"),
+            patch("core_app.application.auth.auth_service.TelegramClient", return_value=fake_client),
+            patch("core_app.application.auth.auth_service.asyncio.sleep", AsyncMock()),
+        ):
+            res = await auth.check_startup_login()
+
+        assert res == {"logged_in": False, "network_error": True, "error_code": ErrorCode.CONNECTION_FAILED}
+        assert "expired_session" not in res
+        assert fake_client.connect.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_check_startup_login_no_creds_and_os_offline_returns_network_error(self):
+        """When OS reports no network and no credentials exist, startup returns network_error."""
+        from core_app.core.errors import ErrorCode
+
+        auth = AuthService(SharedState())
+        with (
+            patch.object(auth, "_get_saved_api_credentials", return_value=(None, None)),
+            patch("core_app.application.auth.auth_service.utils.has_network_connectivity", return_value=False),
+        ):
+            res = await auth.check_startup_login()
+
+        assert res == {"logged_in": False, "network_error": True, "error_code": ErrorCode.CONNECTION_FAILED}

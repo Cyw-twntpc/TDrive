@@ -1,4 +1,8 @@
 {
+    "startup": {
+        "offline_title": "無網路連線",
+        "offline_message": "偵測不到網路連線，無法開啟 TDrive。請檢查您的網路狀態後再試。"
+    },
     "window": {
         "minimize": "最小化",
         "maximize": "最大化",
@@ -258,6 +262,8 @@
         "status_completed": "傳輸完成",
         "eta_days": "> 1 天",
         "lbl_paused": "已暫停",
+        "paused_offline": "網路中斷，已自動暫停",
+        "offline_banner": "網路連線已中斷，進行中的傳輸已自動暫停，恢復連線後將自動續傳。",
         "lbl_failed": "傳輸失敗",
         "lbl_queued": "等待中...",
         "lbl_pause": "暫停",

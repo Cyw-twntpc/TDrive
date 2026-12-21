@@ -17,7 +17,7 @@ import logging
 import time
 
 from PySide6.QtCore import QObject, Qt
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from qasync import QEventLoop
 
@@ -26,7 +26,7 @@ from core_app.application.system.autostart_manager import (
     resolve_initial_autostart_setting,
 )
 from core_app.core import logger_config
-from core_app.core.settings_manager import SettingsManager
+from core_app.core.settings_manager import SettingsManager, get_localized_text
 from core_app.core.utils import get_app_data_dir
 from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
@@ -73,6 +73,7 @@ class AppController(QObject):
         self._pending_ingest_payload = initial_ingest_payload
         self._autostart_launch = bool(autostart_launch)
         self._pending_external_activation = False
+        self._startup_aborted = False
         self._last_tray_audio_sig = None
         self.tdrive_service = TDriveService(loop=self.loop)
 
@@ -259,8 +260,26 @@ class AppController(QObject):
             self._tray_manager.hide()
         self.app.quit()
 
+    def _show_startup_offline_dialog(self) -> None:
+        """Display a native critical dialog informing the user that TDrive cannot start offline."""
+        title = get_localized_text("startup.offline_title", "無網路連線")
+        message = get_localized_text(
+            "startup.offline_message",
+            "偵測不到網路連線，無法開啟 TDrive。請檢查您的網路狀態後再試。",
+        )
+        QMessageBox.critical(None, title, message)
+
     def start(self):
         login_status = self.loop.run_until_complete(self.tdrive_service.check_startup_login())
+
+        if login_status.get("network_error"):
+            logger.warning("Startup aborted due to network error; showing offline dialog.")
+            if self.splash:
+                self.splash.close()
+                self.splash = None
+            self._startup_aborted = True
+            self._show_startup_offline_dialog()
+            return
 
         if login_status.get("logged_in"):
             tray_available = self._tray_manager is not None and self._tray_manager.is_available()
@@ -591,7 +610,8 @@ def main():
     with loop:
         try:
             controller.start()
-            loop.run_forever()
+            if not getattr(controller, "_startup_aborted", False):
+                loop.run_forever()
         finally:
             try:
                 if hasattr(tray_manager, "cleanup"):

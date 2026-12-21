@@ -1,4 +1,8 @@
 {
+    "startup": {
+        "offline_title": "No Network Connection",
+        "offline_message": "No network connection detected. TDrive cannot start while offline. Please check your connection and try again."
+    },
     "window": {
         "minimize": "Minimize",
         "maximize": "Maximize",
@@ -258,6 +262,8 @@
         "status_completed": "Transfer completed",
         "eta_days": "> 1 day",
         "lbl_paused": "Paused",
+        "paused_offline": "Paused (offline)",
+        "offline_banner": "Network connection lost. Active transfers are automatically paused and will resume once reconnected.",
         "lbl_failed": "Failed",
         "lbl_queued": "Queued...",
         "lbl_pause": "Pause",

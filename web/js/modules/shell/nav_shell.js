@@ -282,15 +282,19 @@ window.NavShell = {
             }
 
             let loadPromise = Promise.resolve();
+            const isOffline = Boolean(typeof UIManager !== 'undefined' && UIManager._isOffline);
+            if (typeof UIManager !== 'undefined' && typeof UIManager.syncConnectionOverlayForPage === 'function') {
+                UIManager.syncConnectionOverlayForPage(pageId);
+            }
             if (pageId === 'transfer') {
                 TransferView.updateAllUI();
-            } else if (pageId === 'trash') {
+            } else if (pageId === 'trash' && !isOffline) {
                 loadPromise = Promise.resolve(TrashHandler.loadTrashItems());
-            } else if (pageId === 'shared') {
+            } else if (pageId === 'shared' && !isOffline) {
                 if (typeof ShareController !== 'undefined') {
                     loadPromise = Promise.resolve(ShareController.loadShares());
                 }
-            } else if (pageId === 'telegram') {
+            } else if (pageId === 'telegram' && !isOffline) {
                 if (typeof TelegramBrowser !== 'undefined') {
                     loadPromise = Promise.resolve(TelegramBrowser.onActivate());
                 }

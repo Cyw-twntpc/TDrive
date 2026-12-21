@@ -208,6 +208,21 @@ document.addEventListener('DOMContentLoaded', () => {
         if (window.tdrive_bridge.connection_status_changed) {
             window.tdrive_bridge.connection_status_changed.connect((status) => UIManager.handleConnectionStatus(status));
         }
+        if (!window.__tdriveNetworkListenersBound) {
+            window.__tdriveNetworkListenersBound = true;
+            window.addEventListener('offline', () => {
+                UIManager.handleConnectionStatus('lost');
+                ApiService.reportNetworkStatus(false);
+            });
+            window.addEventListener('online', () => {
+                // Keep cloud pages shielded until backend confirms Telegram reconnection succeeded.
+                ApiService.reportNetworkStatus(true);
+            });
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                UIManager.handleConnectionStatus('lost');
+                ApiService.reportNetworkStatus(false);
+            }
+        }
         if (window.tdrive_bridge.telegram_jump_requested && typeof window.tdrive_bridge.telegram_jump_requested.connect === 'function') {
             window.tdrive_bridge.telegram_jump_requested.connect((payloadJson) => {
                 try {

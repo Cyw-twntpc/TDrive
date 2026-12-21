@@ -248,7 +248,24 @@ class TestMainAppController:
             ctrl.handle_clipboard_media_url("https://example.com/ignored.mp4")
             mw.show_clipboard_prompt.assert_not_called()
 
-            # Startup branches: logged in vs logged out
+            # Startup branches: offline abort vs logged in vs logged out
+            svc.check_startup_login = AsyncMock(
+                return_value={"logged_in": False, "network_error": True, "error_code": "CONNECTION_FAILED"}
+            )
+            ctrl.splash = MagicMock()
+            with (
+                patch.object(ctrl, "_show_startup_offline_dialog") as show_offline,
+                patch.object(ctrl, "show_login_window") as show_login,
+                patch.object(ctrl, "show_main_window") as show_main,
+            ):
+                ctrl.start()
+                show_offline.assert_called_once()
+                show_login.assert_not_called()
+                show_main.assert_not_called()
+                assert ctrl._startup_aborted is True
+                assert ctrl.splash is None
+            ctrl._startup_aborted = False
+
             svc.check_startup_login = AsyncMock(return_value={"logged_in": False, "api_id": 1, "api_hash": "h"})
             with patch.object(ctrl, "show_login_window") as show_login:
                 ctrl.start()

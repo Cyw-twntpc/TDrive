@@ -23,9 +23,9 @@ class DownloadStrategy(TransferStrategy):
     async def download_items(self, items: List[Dict], destination_dir: str, progress_callback: Callable):
         client = await utils.ensure_client_connected(self.context.shared_state)
         if not client:
-            logger.error("Download failed: Client not connected.")
+            logger.warning("Download paused: Client not connected.")
             for item in items:
-                progress_callback(item['task_id'], item.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.CONNECTION_FAILED)
+                progress_callback(item['task_id'], item.get('name', ''), 0, 0, 'paused', 0, error_code=ErrorCode.CONNECTION_FAILED)
             return
 
         loop = asyncio.get_running_loop()
@@ -248,6 +248,23 @@ class DownloadStrategy(TransferStrategy):
             logger.info(f"Folder download cancelled: {main_task_id}")
             raise
         except Exception as e:
+            if utils.is_network_disconnect_error(e, self.context.shared_state):
+                logger.warning(f"Download folder paused due to network disconnect: {e}")
+                pause_fn = getattr(self.context, "pause_for_network_disconnect", None)
+                if callable(pause_fn):
+                    pause_fn(main_task_id, folder_item.get('name', ''), progress_callback)
+                else:
+                    await self.context.controller.mark_paused_async(
+                        main_task_id, error_code=ErrorCode.CONNECTION_FAILED
+                    )
+                    progress_callback(
+                        main_task_id, folder_item.get('name', ''), -1, 0, 'paused', 0,
+                        error_code=ErrorCode.CONNECTION_FAILED,
+                    )
+                emitter = getattr(self.context.shared_state, "connection_emitter", None)
+                if callable(emitter):
+                    emitter("lost")
+                return
             logger.error(f"Download folder failed: {e}", exc_info=True)
             await self.context.controller.mark_failed_async(main_task_id, ErrorCode.TASK_FAILED)
             progress_callback(main_task_id, folder_item.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)
@@ -538,6 +555,27 @@ class DownloadStrategy(TransferStrategy):
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    if utils.is_network_disconnect_error(e, self.context.shared_state):
+                        logger.warning(f"Download paused due to network disconnect {save_path}: {e}")
+                        pause_fn = getattr(self.context, "pause_for_network_disconnect", None)
+                        if callable(pause_fn):
+                            pause_fn(main_task_id, file_details.get('name', ''), progress_callback)
+                        else:
+                            await self.context.controller.mark_paused_async(
+                                main_task_id, error_code=ErrorCode.CONNECTION_FAILED
+                            )
+                            progress_callback(
+                                main_task_id, file_details.get('name', ''), -1, 0, 'paused', 0,
+                                error_code=ErrorCode.CONNECTION_FAILED,
+                            )
+                        emitter = getattr(self.context.shared_state, "connection_emitter", None)
+                        if callable(emitter):
+                            emitter("lost")
+                        if main_task_id != sub_task_id:
+                            cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
+                            if callable(cancel_fn):
+                                cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
+                        return
                     logger.error(f"Download failed {save_path}: {e}")
                     await self.context.controller.mark_sub_task_failed_async(main_task_id, sub_task_id, ErrorCode.TASK_FAILED)
                     progress_callback(main_task_id, file_details.get('name', ''), 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)

@@ -159,6 +159,8 @@ class TransferService:
         # Tracking active sub-tasks for cancellation
         self._active_sub_tasks: Dict[str, set] = defaultdict(set)
         self._cancelled_task_ids: set[str] = set()
+        self._network_paused_task_ids: set[str] = set()
+        self._progress_callback: Optional[Callable] = None
         
         self._refresh_callback: Optional[Callable] = None
         self._last_refresh_time = 0
@@ -399,10 +401,16 @@ class TransferService:
 
     # --- Task Control & Cleanup ---
 
+    def set_progress_callback(self, callback: Optional[Callable]) -> None:
+        """Store the UI progress callback used for network auto-pause/auto-resume notifications."""
+        self._progress_callback = callback
+
     def cancel_transfer(self, task_id: str) -> Dict[str, Any]:
         if not hasattr(self, "_cancelled_task_ids") or self._cancelled_task_ids is None:
             self._cancelled_task_ids = set()
         self._cancelled_task_ids.add(task_id)
+        if hasattr(self, "_network_paused_task_ids") and isinstance(self._network_paused_task_ids, set):
+            self._network_paused_task_ids.discard(task_id)
         self.pause_transfer(task_id)
         self.watcher.remove_watch(task_id)
         
@@ -438,11 +446,26 @@ class TransferService:
         except Exception as e:
             logger.error(f"Error during cleanup for task {task_info.get('task_id')}: {e}", exc_info=True)
 
-    def pause_transfer(self, task_id: str, sync_sub_tasks: bool = False):
+    def pause_transfer(
+        self,
+        task_id: str,
+        sync_sub_tasks: bool = False,
+        *,
+        error_code: str = "",
+        preserve_network_pause_flag: bool = False,
+    ):
+        if not preserve_network_pause_flag and isinstance(getattr(self, "_network_paused_task_ids", None), set):
+            self._network_paused_task_ids.discard(task_id)
         ctrl = getattr(self, "controller", None)
         if ctrl is not None:
             try:
-                ctrl.mark_paused(task_id)
+                if error_code:
+                    try:
+                        ctrl.mark_paused(task_id, error_code=error_code)
+                    except TypeError:
+                        ctrl.mark_paused(task_id)
+                else:
+                    ctrl.mark_paused(task_id)
             except Exception as e:
                 logger.debug(f"Failed to mark task {task_id} paused in DB: {e}")
 
@@ -489,6 +512,81 @@ class TransferService:
                     ctrl.queue_repo.pause_active_sub_tasks(task_id)
 
         logger.debug(f"Task {task_id} marked as paused (Sub-tasks cancelled: {len(sub_tasks)}).")
+
+    def pause_for_network_disconnect(
+        self,
+        task_id: str,
+        name: str = "",
+        progress_callback: Optional[Callable] = None,
+    ) -> None:
+        """Pause a transfer because network connectivity dropped and mark it for auto-resume."""
+        if not isinstance(getattr(self, "_network_paused_task_ids", None), set):
+            self._network_paused_task_ids = set()
+        self._network_paused_task_ids.add(task_id)
+        self.pause_transfer(
+            task_id,
+            error_code=ErrorCode.CONNECTION_FAILED,
+            preserve_network_pause_flag=True,
+        )
+        cb = progress_callback or getattr(self, "_progress_callback", None)
+        if callable(cb):
+            cb(task_id, name, -1, -1, "paused", 0, error_code=ErrorCode.CONNECTION_FAILED)
+
+    def pause_all_for_disconnect(self, progress_callback: Optional[Callable] = None) -> list[str]:
+        """Auto-pause all transferring/queued tasks when network drops without touching manual pauses."""
+        ctrl = getattr(self, "controller", None)
+        if ctrl is None:
+            return []
+        try:
+            all_tasks = ctrl.get_incomplete_transfers() or {}
+        except Exception as exc:
+            logger.warning("Failed listing incomplete transfers during disconnect pause: %s", exc)
+            return []
+
+        paused_ids: list[str] = []
+        for bucket in ("uploads", "downloads"):
+            bucket_map = all_tasks.get(bucket) or {}
+            for task_id, info in list(bucket_map.items()):
+                if not isinstance(info, dict):
+                    continue
+                if info.get("status") not in ("transferring", "queued", "pending"):
+                    continue
+                if info.get("type") == "web_ingest":
+                    continue
+                name = info.get("file_details", {}).get("name") if isinstance(info.get("file_details"), dict) else ""
+                if not name:
+                    raw_path = info.get("file_path") or info.get("save_path") or ""
+                    name = os.path.basename(raw_path) if raw_path else ""
+                self.pause_for_network_disconnect(task_id, name, progress_callback=progress_callback)
+                paused_ids.append(task_id)
+        return paused_ids
+
+    def resume_network_paused_transfers(self, progress_callback: Optional[Callable] = None) -> list[str]:
+        """Auto-resume only tasks previously paused by a network disconnect."""
+        tracked = getattr(self, "_network_paused_task_ids", None)
+        if not isinstance(tracked, set) or not tracked:
+            return []
+        task_ids = list(tracked)
+        tracked.clear()
+
+        cb = progress_callback or getattr(self, "_progress_callback", None)
+        if not callable(cb):
+            return []
+
+        resumed_ids: list[str] = []
+        for task_id in task_ids:
+            try:
+                task_info = self.controller.get_task(task_id)
+            except Exception as exc:
+                logger.debug("Failed loading task %s for auto-resume: %s", task_id, exc)
+                continue
+            if not task_info or task_info.get("status") != "paused":
+                continue
+            name = task_info.get("name", "")
+            cb(task_id, name, -1, -1, "queued", 0)
+            self.shared_state.create_background_task(self.resume_transfer(task_id, cb))
+            resumed_ids.append(task_id)
+        return resumed_ids
 
     # --- Resume Logic (Complex, kept here for now as it orchestrates both) ---
 
@@ -585,8 +683,7 @@ class TransferService:
             await self.controller.mark_resumed_async(task_id)
             client = await utils.ensure_client_connected(self.shared_state)
             if not client:
-                await self.controller.mark_failed_async(task_id, ErrorCode.CONNECTION_FAILED)
-                progress_callback(task_id, task_info.get('name', ''), 0, task_info.get('total_size', 0), 'failed', 0, error_code=ErrorCode.CONNECTION_FAILED)
+                self.pause_for_network_disconnect(task_id, task_info.get('name', ''), progress_callback)
                 return
 
             initial_progress = self._compute_initial_resume_progress(task_info)
@@ -615,6 +712,13 @@ class TransferService:
 
                 failed_exceptions = [res for res in results if isinstance(res, Exception)]
                 if failed_exceptions:
+                    if any(utils.is_network_disconnect_error(exc, self.shared_state) for exc in failed_exceptions):
+                        logger.warning(f"Resume task {task_id} paused due to network disconnect: {failed_exceptions}")
+                        self.pause_for_network_disconnect(task_id, task_info.get('name', ''), progress_callback)
+                        emitter = getattr(self.shared_state, "connection_emitter", None)
+                        if callable(emitter):
+                            emitter("lost")
+                        return
                     logger.error(f"Resume task {task_id} encountered sub-task exceptions: {failed_exceptions}")
                     await self.controller.mark_failed_async(task_id, ErrorCode.TASK_FAILED)
                     progress_callback(task_id, task_info.get('name', ''), 0, task_info.get('total_size', 0), 'failed', 0, error_code=ErrorCode.TASK_FAILED)

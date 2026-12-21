@@ -374,7 +374,7 @@ const TransferView = {
         
         if (speedEl) {
             if (task.status === 'paused') {
-                speedEl.textContent = window.t('transfer.lbl_paused');
+                speedEl.textContent = task.message || window.t('transfer.lbl_paused');
                 speedEl.style.color = '#f59e0b';
                 if (btn && btn.dataset.lastStatus !== 'paused') {
                     btn.innerHTML = '<i class="fas fa-play"></i>';

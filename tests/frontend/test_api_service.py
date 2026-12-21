@@ -415,10 +415,38 @@ def test_ui_manager_progress_and_lock(js_page):
 
 
 def test_ui_manager_handle_connection_status(js_page):
-    js_page.eval("UIManager.handleConnectionStatus('lost');")
+    js_page.eval("AppState.currentPage = 'files'; UIManager.handleConnectionStatus('lost');")
     assert js_page.eval("document.getElementById('connection-lost-overlay').classList.contains('hidden')") is False
-    js_page.eval("UIManager.handleConnectionStatus('connected');")
+    assert js_page.eval("document.getElementById('transfer-offline-banner').classList.contains('hidden')") is False
+    # Switching to transfer page hides cloud overlay while keeping offline banner visible
+    js_page.eval("UIManager.syncConnectionOverlayForPage('transfer');")
     assert js_page.eval("document.getElementById('connection-lost-overlay').classList.contains('hidden')") is True
+    assert js_page.eval("document.getElementById('transfer-offline-banner').classList.contains('hidden')") is False
+    # Switching to trash (cloud page) shows overlay again
+    js_page.eval("UIManager.syncConnectionOverlayForPage('trash');")
+    assert js_page.eval("document.getElementById('connection-lost-overlay').classList.contains('hidden')") is False
+    # Restored hides both overlay and banner
+    js_page.eval("AppState.currentPage = 'files'; UIManager.handleConnectionStatus('connected');")
+    assert js_page.eval("document.getElementById('connection-lost-overlay').classList.contains('hidden')") is True
+    assert js_page.eval("document.getElementById('transfer-offline-banner').classList.contains('hidden')") is True
+
+
+def test_transfer_model_maps_offline_pause_message(js_page):
+    res = js_page.eval("""
+        (() => {
+            TransferModel.reset();
+            TransferModel.addUpload({ task_id: 'u_off_1', name: 'movie.mp4', size: 100, localPath: 'C:/movie.mp4', parentFolderId: 1 });
+            TransferModel.updateTask({ id: 'u_off_1', status: 'paused', error_code: 'CONNECTION_FAILED' });
+            const offlineMsg = TransferModel.uploads.get('u_off_1').message;
+            TransferModel.updateTask({ id: 'u_off_1', status: 'paused' });
+            const manualMsg = TransferModel.uploads.get('u_off_1').message;
+            TransferModel.reset();
+            return JSON.stringify({ offlineMsg, manualMsg });
+        })()
+    """)
+    data = json.loads(res)
+    assert data["offlineMsg"] and "transfer.paused_offline" not in data["offlineMsg"]
+    assert data["manualMsg"] == ""
 
 
 def test_ui_manager_handle_backend_error_prefers_explicit_message(js_page):

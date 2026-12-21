@@ -220,8 +220,8 @@ class TestUploadFiles:
             await strategy.upload_files(1, items, progress)
             assert progress.call_count == 2
             calls = {c[0][0]: c for c in progress.call_args_list}
-            assert calls["t1"][0][4] == "failed"
-            assert calls["t2"][0][4] == "failed"
+            assert calls["t1"][0][4] == "paused"
+            assert calls["t2"][0][4] == "paused"
 
     @pytest.mark.asyncio
     async def test_upload_files_registers_tasks_and_starts_gather(self, mock_strategy_context, tmp_path):
@@ -264,14 +264,14 @@ class TestUploadFiles:
 class TestUploadFolderRecursive:
     @pytest.mark.asyncio
     async def test_client_not_connected_marks_failed(self, mock_strategy_context):
+        mock_strategy_context.pause_for_network_disconnect = MagicMock()
         with patch("core_app.application.transfer.strategies.upload_strategy.utils") as mock_utils:
             mock_utils.ensure_client_connected = AsyncMock(return_value=None)
             strategy = UploadStrategy(mock_strategy_context)
             progress = MagicMock()
             await strategy.upload_folder_recursive(1, "/tmp/fake", "task_f", progress)
-            mock_strategy_context.controller.mark_failed_async.assert_awaited_once()
-            last_call = progress.call_args_list[-1]
-            assert last_call[0][4] == "failed"
+            mock_strategy_context.pause_for_network_disconnect.assert_called_once()
+            mock_strategy_context.controller.mark_failed_async.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_empty_folder_skips_upload(self, mock_strategy_context):
@@ -594,7 +594,7 @@ class TestTransferFailureCallbacks:
             progress = MagicMock()
             await strategy.upload_files(1, [{"task_id": "t_nc", "local_path": "/tmp/a.txt"}], progress)
         progress.assert_called_once()
-        assert progress.call_args[0][4] == "failed"
+        assert progress.call_args[0][4] == "paused"
         assert progress.call_args.kwargs["error_code"] == ErrorCode.CONNECTION_FAILED
 
     @pytest.mark.asyncio
@@ -638,7 +638,7 @@ class TestTransferFailureCallbacks:
                 [{"task_id": "dl1", "type": "file", "db_id": 1, "name": "f.txt"}], "/tmp", progress
             )
         progress.assert_called_once()
-        assert progress.call_args[0][4] == "failed"
+        assert progress.call_args[0][4] == "paused"
         assert progress.call_args.kwargs["error_code"] == ErrorCode.CONNECTION_FAILED
 
     @pytest.mark.asyncio
@@ -663,6 +663,53 @@ class TestTransferFailureCallbacks:
         failed_calls = [c for c in progress.call_args_list if len(c[0]) >= 5 and c[0][4] == "failed"]
         assert len(failed_calls) == 1
         assert failed_calls[0].kwargs["error_code"] == ErrorCode.TASK_FAILED
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_connection_error_pauses_instead_of_failing(self, mock_strategy_context, tmp_path):
+        f = tmp_path / "net.bin"
+        f.write_bytes(b"hello world")
+        mock_strategy_context.shared_state.loop = asyncio.get_running_loop()
+        mock_strategy_context.shared_state.connection_emitter = MagicMock()
+        mock_strategy_context._active_sub_tasks["t_up_net"] = set()
+        mock_strategy_context.pause_for_network_disconnect = MagicMock()
+        mock_strategy_context.file_repo.find_file_by_hash.return_value = None
+        strategy = UploadStrategy(mock_strategy_context)
+        progress = MagicMock()
+        with patch(
+            "core_app.application.transfer.dispatcher.TransferDispatcher.dispatch_upload",
+            AsyncMock(side_effect=ConnectionError("network dropped")),
+        ):
+            await strategy._upload_single_file(AsyncMock(), "t_up_net", "t_up_net", str(f), 1, progress)
+        mock_strategy_context.pause_for_network_disconnect.assert_called_once()
+        mock_strategy_context.controller.mark_sub_task_failed_async.assert_not_awaited()
+        mock_strategy_context.shared_state.connection_emitter.assert_called_with("lost")
+
+    @pytest.mark.asyncio
+    async def test_download_single_item_connection_error_pauses_instead_of_failing(
+        self, mock_strategy_context, tmp_path
+    ):
+        mock_strategy_context.shared_state.loop = asyncio.get_running_loop()
+        mock_strategy_context.shared_state.connection_emitter = MagicMock()
+        mock_strategy_context._active_sub_tasks["t_dl_net"] = set()
+        mock_strategy_context.pause_for_network_disconnect = MagicMock()
+        strategy = DownloadStrategy(mock_strategy_context)
+        progress = MagicMock()
+        details = {
+            "name": "clip.bin",
+            "size": 100,
+            "hash": "h",
+            "chunks": [{"part_num": 1, "message_id": 10, "part_hash": "ph"}],
+        }
+        with patch(
+            "core_app.application.transfer.dispatcher.TransferDispatcher.dispatch_download",
+            AsyncMock(side_effect=ConnectionError("network dropped")),
+        ):
+            await strategy._download_single_item(
+                AsyncMock(), "t_dl_net", "t_dl_net", str(tmp_path / "clip.bin"), details, progress
+            )
+        mock_strategy_context.pause_for_network_disconnect.assert_called_once()
+        mock_strategy_context.controller.mark_sub_task_failed_async.assert_not_awaited()
+        mock_strategy_context.shared_state.connection_emitter.assert_called_with("lost")
 
 
 class TestTransferOptimizations:

@@ -6,6 +6,7 @@ Source: core_app/presentation/web_bridge/app_service.py:189-263
 """
 
 import asyncio
+from types import SimpleNamespace
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -605,3 +606,88 @@ def test_resume_transfer_preserves_progress_and_adapter_flushes_deltas():
     assert len(stream_events) == 2
     assert stream_events[-1]["status"] == "paused"
     assert stream_events[-1]["delta"] == 25
+
+
+@pytest.mark.asyncio
+async def test_handle_network_disconnect_and_restore_cycle():
+    """Active disconnect pauses transfers, shields UI, reconnects, restores UI, and resumes paused tasks."""
+    service = TDriveService.__new__(TDriveService)
+    events = []
+    ss = SimpleNamespace(
+        client=MagicMock(),
+        is_logged_in=True,
+        connection_emitter=events.append,
+        create_background_task=lambda coro: asyncio.create_task(coro),
+    )
+    service._shared_state = ss
+    service._schedule_background_task = lambda coro: asyncio.create_task(coro)
+    transfer_svc = MagicMock()
+    transfer_svc.pause_all_for_disconnect = MagicMock(return_value=["t1"])
+    transfer_svc.resume_network_paused_transfers = MagicMock(return_value=["t1"])
+    service._transfer_service = transfer_svc
+    service._is_network_offline = False
+    service._network_reconnect_task = None
+
+    reconnected_client = MagicMock()
+    reconnected_client.is_connected.return_value = True
+
+    with (
+        patch("core_app.core.utils.ensure_client_connected", AsyncMock(return_value=reconnected_client)),
+        patch("core_app.infrastructure.telegram.bot_manager.BotManager.recover_lost_bots", AsyncMock()),
+    ):
+        service.handle_network_disconnected(reason="test")
+        # Duplicate disconnect while reconnect is in flight is idempotent
+        service.handle_network_disconnected(reason="duplicate")
+        reconn_task = service._network_reconnect_task
+        assert reconn_task is not None
+        await reconn_task
+        await asyncio.sleep(0)
+
+    assert events == ["lost", "restored"]
+    transfer_svc.pause_all_for_disconnect.assert_called_once()
+    transfer_svc.resume_network_paused_transfers.assert_called_once()
+    assert service._is_network_offline is False
+
+
+def test_transfer_service_auto_pause_and_selective_auto_resume():
+    """Only network-paused tasks are auto-resumed; manually paused tasks remain paused."""
+    from core_app.application.transfer.transfer_service import TransferService
+    from core_app.core.errors import ErrorCode
+
+    svc = TransferService.__new__(TransferService)
+    svc.shared_state = SimpleNamespace(loop=None, active_tasks={}, create_background_task=lambda c: c.close())
+    svc._active_sub_tasks = {}
+    svc._network_paused_task_ids = set()
+    svc._cancelled_task_ids = set()
+    emitted = []
+    svc._progress_callback = lambda *a, **kw: emitted.append((a, kw))
+
+    tasks = {
+        "uploads": {
+            "u_active": {"status": "transferring", "file_path": "a.bin"},
+            "u_manual": {"status": "paused", "file_path": "b.bin"},
+        },
+        "downloads": {
+            "d_queued": {"status": "queued", "file_details": {"name": "c.bin"}},
+        },
+    }
+    ctrl = MagicMock()
+    ctrl.get_incomplete_transfers.return_value = tasks
+    ctrl.get_task.side_effect = lambda tid: {
+        "u_active": {"status": "paused", "name": "a.bin"},
+        "u_manual": {"status": "paused", "name": "b.bin"},
+        "d_queued": {"status": "paused", "name": "c.bin"},
+    }.get(tid)
+    svc.controller = ctrl
+
+    paused = svc.pause_all_for_disconnect()
+    assert set(paused) == {"u_active", "d_queued"}
+    assert svc._network_paused_task_ids == {"u_active", "d_queued"}
+    assert any(kw.get("error_code") == ErrorCode.CONNECTION_FAILED and a[4] == "paused" for a, kw in emitted)
+
+    # Manual pause clears auto-resume eligibility for d_queued
+    svc.pause_transfer("d_queued")
+    assert svc._network_paused_task_ids == {"u_active"}
+
+    resumed = svc.resume_network_paused_transfers()
+    assert resumed == ["u_active"]

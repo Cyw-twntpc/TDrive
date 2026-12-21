@@ -283,6 +283,8 @@ class FilesTransferServiceMixin:
                 self._transfer_service.set_file_status_callback(file_status_cb)
             if folder_refresh_cb is not None:
                 self._transfer_service.set_refresh_callback(folder_refresh_cb)
+            if transfer_progress_cb is not None and callable(getattr(self._transfer_service, "set_progress_callback", None)):
+                self._transfer_service.set_progress_callback(self._create_progress_adapter(transfer_progress_cb))
         if getattr(self, "_share_service", None) is not None and folder_refresh_cb is not None:
             self._share_service.set_refresh_callback(folder_refresh_cb)
         if getattr(self, "audio_player", None) is not None and audio_state_cb is not None:
@@ -318,6 +320,8 @@ class FilesTransferServiceMixin:
         if ts is not None:
             if folder_refresh_cb is not None and getattr(ts, "_refresh_callback", None) == folder_refresh_cb and hasattr(ts, "set_refresh_callback"):
                 ts.set_refresh_callback(None)
+            if callable(getattr(ts, "set_progress_callback", None)):
+                ts.set_progress_callback(None)
             watcher = getattr(ts, "watcher", None)
             if file_status_cb is not None and watcher is not None and getattr(watcher, "_callback", None) == file_status_cb:
                 watcher._callback = None

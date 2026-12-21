@@ -149,6 +149,9 @@ class AuthService:
     async def check_startup_login(self) -> Dict[str, Any]:
         api_id, api_hash = await asyncio.to_thread(self._get_saved_api_credentials)
         if not (api_id and api_hash):
+            if not utils.has_network_connectivity():
+                logger.warning("Startup aborted: no network connectivity detected (no saved credentials).")
+                return {"logged_in": False, "network_error": True, "error_code": ErrorCode.CONNECTION_FAILED}
             logger.info("No saved API credentials found. Login required.")
             return {"logged_in": False}
             
@@ -202,6 +205,9 @@ class AuthService:
                 await client.disconnect()
             self.shared_state.client = None
             self.shared_state.is_logged_in = False
+            if utils.is_network_disconnect_error(e):
+                logger.warning("Startup login aborted due to network connectivity failure.")
+                return {"logged_in": False, "network_error": True, "error_code": ErrorCode.CONNECTION_FAILED}
             if api_id and api_hash:
                 return {"logged_in": False, "expired_session": True, "api_id": api_id, "api_hash": api_hash}
             return {"logged_in": False}

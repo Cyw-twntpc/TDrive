@@ -218,10 +218,17 @@ class UploadFolderMixin:
 
             client = await mod.utils.ensure_client_connected(self.context.shared_state)
             if not client:
-                await self.context.controller.mark_failed_async(main_task_id, ErrorCode.CLIENT_NOT_CONNECTED)
-                progress_callback(
-                    main_task_id, base_folder_name, 0, 0, 'failed', 0, error_code=ErrorCode.CLIENT_NOT_CONNECTED
-                )
+                pause_fn = getattr(self.context, "pause_for_network_disconnect", None)
+                if callable(pause_fn):
+                    pause_fn(main_task_id, base_folder_name, progress_callback)
+                else:
+                    await self.context.controller.mark_paused_async(
+                        main_task_id, error_code=ErrorCode.CONNECTION_FAILED
+                    )
+                    progress_callback(
+                        main_task_id, base_folder_name, -1, total_size, 'paused', 0,
+                        error_code=ErrorCode.CONNECTION_FAILED,
+                    )
                 return
 
             try:
@@ -265,6 +272,23 @@ class UploadFolderMixin:
                 logger.info(f"Folder upload cancelled/paused: {main_task_id}")
                 raise
             except Exception as e:
+                if mod.utils.is_network_disconnect_error(e, self.context.shared_state):
+                    logger.warning(f"Folder upload paused due to network disconnect: {e}")
+                    pause_fn = getattr(self.context, "pause_for_network_disconnect", None)
+                    if callable(pause_fn):
+                        pause_fn(main_task_id, base_folder_name, progress_callback)
+                    else:
+                        await self.context.controller.mark_paused_async(
+                            main_task_id, error_code=ErrorCode.CONNECTION_FAILED
+                        )
+                        progress_callback(
+                            main_task_id, base_folder_name, -1, total_size, 'paused', 0,
+                            error_code=ErrorCode.CONNECTION_FAILED,
+                        )
+                    emitter = getattr(self.context.shared_state, "connection_emitter", None)
+                    if callable(emitter):
+                        emitter("lost")
+                    return
                 logger.error(f"Folder upload failed: {e}", exc_info=True)
                 await self.context.controller.mark_failed_async(main_task_id, ErrorCode.TASK_FAILED)
                 progress_callback(main_task_id, base_folder_name, 0, 0, 'failed', 0, error_code=ErrorCode.TASK_FAILED)

@@ -27,12 +27,12 @@ class UploadFileBatchMixin:
         mod = _facade()
         client = await mod.utils.ensure_client_connected(self.context.shared_state)
         if not client:
-            logger.error("Upload failed: Client not connected.")
+            logger.warning("Upload paused: Client not connected.")
             for item in upload_items:
                 progress_callback(
                     item['task_id'],
                     os.path.basename(item['local_path']),
-                    0, 0, 'failed', 0,
+                    0, 0, 'paused', 0,
                     error_code=ErrorCode.CONNECTION_FAILED,
                 )
             return
@@ -430,6 +430,27 @@ class UploadFileBatchMixin:
                     logger.info(f"Upload task cancelled: {file_name}")
                     raise
                 except Exception as e:
+                    if mod.utils.is_network_disconnect_error(e, self.context.shared_state):
+                        logger.warning(f"Upload paused due to network disconnect '{file_name}': {e}")
+                        pause_fn = getattr(self.context, "pause_for_network_disconnect", None)
+                        if callable(pause_fn):
+                            pause_fn(main_task_id, file_name, progress_callback)
+                        else:
+                            await self.context.controller.mark_paused_async(
+                                main_task_id, error_code=ErrorCode.CONNECTION_FAILED
+                            )
+                            progress_callback(
+                                main_task_id, file_name, -1, total_size, 'paused', 0,
+                                error_code=ErrorCode.CONNECTION_FAILED,
+                            )
+                        emitter = getattr(self.context.shared_state, "connection_emitter", None)
+                        if callable(emitter):
+                            emitter("lost")
+                        if main_task_id != sub_task_id:
+                            cancel_fn = getattr(self.context, "cancel_sibling_sub_tasks", None)
+                            if callable(cancel_fn):
+                                cancel_fn(main_task_id, exclude_sub_id=sub_task_id)
+                        return
                     logger.error(f"File upload error '{file_name}': {e}", exc_info=True)
                     await self.context.controller.mark_sub_task_failed_async(
                         main_task_id, sub_task_id, ErrorCode.TASK_FAILED

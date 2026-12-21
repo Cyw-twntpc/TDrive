@@ -653,4 +653,6 @@ const ApiService = {
         ApiService._callBridgeSignal('get_ingest_task_log_async', 'queryResultReady', String(taskId || '')),
     recoverUnfinishedIngests: () =>
         ApiService._callBridgeSignal('recover_unfinished_ingests_async', 'queryResultReady'),
+    reportNetworkStatus: (isOnline) =>
+        ApiService._fireAndForget('report_network_status', Boolean(isOnline)),
 };

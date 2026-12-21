@@ -350,6 +350,12 @@ class SystemBridgeMixin:
 
         self._fire_and_forget(_op())
 
+    @Slot(bool)
+    def report_network_status(self, is_online: bool):
+        """Receive immediate browser offline/online notifications from QtWebEngine."""
+        if self._service is not None and callable(getattr(self._service, "report_network_status", None)):
+            self._service.report_network_status(bool(is_online))
+
     @Slot(str, result=bool)
     def open_external_url(self, url: str) -> bool:
         """Open a validated HTTPS URL in the user's default system browser."""

@@ -58,10 +58,15 @@ const TransferModel = {
             const uploadName = (info.file_path || '').split(/[\\/]/).filter(Boolean).pop();
 
             const errCode = info.error_code || info.error_message || '';
+            const taskStatus = ['transferring', 'queued', 'pending'].includes(info.status) ? 'paused' : info.status;
             let resolvedMessage = info.message || '';
             if (errCode) {
-                const translated = window.t('errors.' + errCode);
-                resolvedMessage = (translated && translated !== 'errors.' + errCode) ? translated : errCode;
+                if (taskStatus === 'paused' && errCode === 'CONNECTION_FAILED') {
+                    resolvedMessage = window.t('transfer.paused_offline');
+                } else {
+                    const translated = window.t('errors.' + errCode);
+                    resolvedMessage = (translated && translated !== 'errors.' + errCode) ? translated : errCode;
+                }
             }
 
             const task = {
@@ -71,7 +76,7 @@ const TransferModel = {
                     : (info.file_details?.name || folderFallbackName || window.t('transfer.unknown_name')),
                 size: info.total_size || 0,
                 progress: estimatedProgress,
-                status: ['transferring', 'queued', 'pending'].includes(info.status) ? 'paused' : info.status,
+                status: taskStatus,
                 parentFolderId: info.parent_id || null, 
                 localPath: (type === 'upload') ? info.file_path : info.save_path,
                 destinationDir: (type === 'download' && info.save_path) ? TransferModel._parentDirOf(info.save_path) : '',
@@ -249,7 +254,15 @@ const TransferModel = {
         }
         
         if (data.speed !== undefined) task.speed = data.speed;
-        if (data.error_code) task.message = window.t('errors.' + data.error_code);
+        if (data.error_code) {
+            if (task.status === 'paused' && data.error_code === 'CONNECTION_FAILED') {
+                task.message = window.t('transfer.paused_offline');
+            } else {
+                task.message = window.t('errors.' + data.error_code);
+            }
+        } else if (task.status === 'paused' && data.status === 'paused') {
+            task.message = '';
+        }
 
         if (task.status === 'failed' && !task.alertShown) {
             const safeName = UIManager.escapeHtml(task.name || '');

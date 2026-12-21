@@ -277,6 +277,19 @@ const UIManager = {
         UIModals.showAlert(title, message, 'btn-primary', null, showOptions);
     },
 
+    _isOffline: false,
+    _cloudPages: new Set(['files', 'trash', 'shared', 'telegram']),
+
+    syncConnectionOverlayForPage(pageId) {
+        const activePage = pageId || (typeof AppState !== 'undefined' && AppState.currentPage) || 'files';
+        const shouldShield = Boolean(this._isOffline && this._cloudPages.has(activePage));
+        this.toggleModal('connection-lost-overlay', shouldShield);
+        const banner = document.getElementById('transfer-offline-banner');
+        if (banner) {
+            banner.classList.toggle('hidden', !this._isOffline);
+        }
+    },
+
     handleConnectionStatus(status) {
         if (status === 'bot_limit_reached') {
             if (!this._botLimitNotified) {
@@ -287,6 +300,10 @@ const UIManager = {
             }
             return;
         }
-        this.toggleModal('connection-lost-overlay', status === 'lost');
+        this._isOffline = (status === 'lost');
+        if (document.body && document.body.classList) {
+            document.body.classList.toggle('is-offline', this._isOffline);
+        }
+        this.syncConnectionOverlayForPage();
     }
 };

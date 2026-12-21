@@ -15,6 +15,24 @@
     gap: 16px;
 }
 
+.transfer-offline-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: var(--radius-md);
+    background-color: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: #f59e0b;
+    font-size: 13px;
+    font-weight: 500;
+    flex-shrink: 0;
+}
+
+.transfer-offline-banner.hidden {
+    display: none;
+}
+
 .hero-section,
 .tabs-container,
 .completed-filter-bar,
