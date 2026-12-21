@@ -559,7 +559,7 @@ class UpdateManager:
             return validation
         target = Path(validation["installer_path"])
 
-        args = "/SILENT /CLOSEAPPLICATIONS /SP- /SUPPRESSMSGBOXES /FASTUPDATE /SKIPVENDORDOWNLOAD /LAUNCHAFTER"
+        args = "/SILENT /CLOSEAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER"
         if sys.platform != "win32":
             return {
                 "success": False,

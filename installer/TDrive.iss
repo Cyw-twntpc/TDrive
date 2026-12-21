@@ -50,6 +50,7 @@ AllowNoIcons=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+DisableWelcomePage=no
 DisableProgramGroupPage=yes
 CloseApplications=force
 RestartApplications=no
@@ -69,10 +70,9 @@ Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional
 
 [CustomMessages]
 english.LaunchAtStartup=Start TDrive automatically when Windows starts
-english.FastUpdateCheckBox=Fast update mode (Keep existing settings and skip optional component downloads)
-english.FastUpdateMemo=Update mode:%n      Fast update (existing settings and installed runtimes preserved)
+english.FastUpdateCheckBox=Fast update mode
+english.FastUpdateDesc=Keep existing settings and installed engines, and start updating immediately.
 english.TypeFull=Full installation (Recommended - includes media, FFmpeg, and Office engines)
-english.TypeFast=Fast update (Core only - preserves existing settings and skips extra engine downloads)
 english.TypeCompact=Core application only (Download extra engines on demand later)
 english.TypeCustom=Custom installation
 english.CompCore=TDrive Core Application
@@ -81,10 +81,9 @@ english.CompFfmpeg=FFmpeg Media Engine (~69 MB - Video thumbnails, muxing, and w
 english.CompLibreOffice=LibreOffice Document Engine (~178 MB - Word/Excel/PPT preview)
 #if FileExists(CompilerPath + "Languages\ChineseTraditional.isl")
 chinesetraditional.LaunchAtStartup=開機時自動啟動 TDrive
-chinesetraditional.FastUpdateCheckBox=快速更新模式（保留既有設定並略過額外元件下載）
-chinesetraditional.FastUpdateMemo=更新模式：%n      快速更新（保留既有設定與已安裝的擴充元件）
+chinesetraditional.FastUpdateCheckBox=快速更新模式
+chinesetraditional.FastUpdateDesc=保留既有設定與已安裝的擴充元件，直接開始安裝更新。
 chinesetraditional.TypeFull=完整安裝（建議選項 - 包含媒體、FFmpeg 與 Office 引擎）
-chinesetraditional.TypeFast=快速更新（僅更新核心程式，保留既有設定並略過元件下載）
 chinesetraditional.TypeCompact=僅安裝核心程式（日後需要時再自動下載額外元件）
 chinesetraditional.TypeCustom=自訂安裝
 chinesetraditional.CompCore=TDrive 核心應用程式
@@ -95,12 +94,11 @@ chinesetraditional.CompLibreOffice=LibreOffice 文件引擎（約 178 MB - Word/
 
 [Types]
 Name: "full"; Description: "{cm:TypeFull}"
-Name: "fast"; Description: "{cm:TypeFast}"
 Name: "compact"; Description: "{cm:TypeCompact}"
 Name: "custom"; Description: "{cm:TypeCustom}"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "{cm:CompCore}"; Types: full fast compact custom; Flags: fixed
+Name: "core"; Description: "{cm:CompCore}"; Types: full compact custom; Flags: fixed
 Name: "vlc"; Description: "{cm:CompVlc}"; Types: full; ExtraDiskSpaceRequired: 140000000
 Name: "ffmpeg"; Description: "{cm:CompFfmpeg}"; Types: full; ExtraDiskSpaceRequired: 170000000
 Name: "libreoffice"; Description: "{cm:CompLibreOffice}"; Types: full; ExtraDiskSpaceRequired: 550000000
@@ -136,13 +134,18 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall runasoriginaluser; Check: ShouldRelaunchAfterSilentUpdate
 
 [Code]
+const
+  BM_CLICK = $00F5;
+
 var
   DownloadPage: TDownloadWizardPage;
   VlcArchiveDownloaded: Boolean;
   FfmpegArchiveDownloaded: Boolean;
   LibreOfficeArchiveDownloaded: Boolean;
   ExistingInstallDetected: Boolean;
+  FastUpdateAutoStarted: Boolean;
   FastUpdateCheckBox: TNewCheckBox;
+  FastUpdateDescLabel: TNewStaticText;
 
 function HasCommandLineSwitch(const SwitchName: String): Boolean;
 var
@@ -161,21 +164,44 @@ end;
 
 function IsExistingInstallation: Boolean;
 var
-  AppIdNormalized: String;
-  UninstallSubkey: String;
+  AppIdPrimary: String;
+  AppIdLegacy: String;
+  PrimarySubkey: String;
+  LegacySubkey: String;
 begin
-  AppIdNormalized := '{#MyAppId}';
-  StringChange(AppIdNormalized, '{{', '{');
-  StringChange(AppIdNormalized, '}}', '}');
-  UninstallSubkey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppIdNormalized + '_is1';
-  Result := RegKeyExists(HKEY_LOCAL_MACHINE, UninstallSubkey) or
-            RegKeyExists(HKEY_CURRENT_USER, UninstallSubkey);
+  // Inno Setup unescapes '{{' to '{' while keeping '}}' literal in the Uninstall key name.
+  AppIdPrimary := '{#MyAppId}';
+  StringChange(AppIdPrimary, '{{', '{');
+  PrimarySubkey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppIdPrimary + '_is1';
+
+  // Also check single-brace form in case a future release normalizes the trailing '}}'.
+  AppIdLegacy := AppIdPrimary;
+  StringChange(AppIdLegacy, '}}', '}');
+  LegacySubkey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppIdLegacy + '_is1';
+
+  Result := RegKeyExists(HKEY_LOCAL_MACHINE, PrimarySubkey) or
+            RegKeyExists(HKEY_CURRENT_USER, PrimarySubkey) or
+            RegKeyExists(HKEY_LOCAL_MACHINE, LegacySubkey) or
+            RegKeyExists(HKEY_CURRENT_USER, LegacySubkey);
 end;
 
 function IsFastUpdateMode: Boolean;
 begin
   Result := HasCommandLineSwitch('/FASTUPDATE') or
             (Assigned(FastUpdateCheckBox) and FastUpdateCheckBox.Visible and FastUpdateCheckBox.Checked);
+end;
+
+procedure UpdateWelcomeNextButtonCaption;
+begin
+  if IsFastUpdateMode then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)
+  else
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonNext);
+end;
+
+procedure FastUpdateCheckBoxClick(Sender: TObject);
+begin
+  UpdateWelcomeNextButtonCaption;
 end;
 
 function ShouldRelaunchAfterSilentUpdate: Boolean;
@@ -227,16 +253,33 @@ begin
   FfmpegArchiveDownloaded := False;
   LibreOfficeArchiveDownloaded := False;
   ExistingInstallDetected := IsExistingInstallation;
+  FastUpdateAutoStarted := False;
+
+  // Shrink WelcomeLabel2 to its content height so controls placed below stay visible.
+  WizardForm.WelcomeLabel2.AutoSize := True;
 
   FastUpdateCheckBox := TNewCheckBox.Create(WizardForm);
   FastUpdateCheckBox.Parent := WizardForm.WelcomePage;
+  FastUpdateCheckBox.Font.Assign(WizardForm.WelcomeLabel2.Font);
   FastUpdateCheckBox.Left := WizardForm.WelcomeLabel2.Left;
   FastUpdateCheckBox.Top := WizardForm.WelcomeLabel2.Top + WizardForm.WelcomeLabel2.Height + ScaleY(16);
   FastUpdateCheckBox.Width := WizardForm.WelcomeLabel2.Width;
-  FastUpdateCheckBox.Height := ScaleY(24);
+  FastUpdateCheckBox.Height := ScaleY(22);
   FastUpdateCheckBox.Caption := ExpandConstant('{cm:FastUpdateCheckBox}');
   FastUpdateCheckBox.Visible := ExistingInstallDetected;
   FastUpdateCheckBox.Checked := ExistingInstallDetected or HasCommandLineSwitch('/FASTUPDATE');
+  FastUpdateCheckBox.OnClick := @FastUpdateCheckBoxClick;
+
+  FastUpdateDescLabel := TNewStaticText.Create(WizardForm);
+  FastUpdateDescLabel.Parent := WizardForm.WelcomePage;
+  FastUpdateDescLabel.Font.Assign(WizardForm.WelcomeLabel2.Font);
+  FastUpdateDescLabel.Left := FastUpdateCheckBox.Left + ScaleX(20);
+  FastUpdateDescLabel.Top := FastUpdateCheckBox.Top + FastUpdateCheckBox.Height + ScaleY(2);
+  FastUpdateDescLabel.Width := WizardForm.WelcomeLabel2.Width - ScaleX(20);
+  FastUpdateDescLabel.WordWrap := True;
+  FastUpdateDescLabel.AutoSize := True;
+  FastUpdateDescLabel.Caption := ExpandConstant('{cm:FastUpdateDesc}');
+  FastUpdateDescLabel.Visible := ExistingInstallDetected;
 
   DownloadPage := CreateDownloadPage(
     SetupMessage(msgWizardPreparing),
@@ -259,23 +302,18 @@ begin
   end;
 end;
 
-function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+procedure CurPageChanged(CurPageID: Integer);
 begin
-  Result := '';
-  if MemoDirInfo <> '' then
-    Result := Result + MemoDirInfo + NewLine + NewLine;
-  if IsFastUpdateMode then
-    Result := Result + ExpandConstant('{cm:FastUpdateMemo}') + NewLine + NewLine
-  else
+  if CurPageID = wpWelcome then
   begin
-    if MemoTypeInfo <> '' then
-      Result := Result + MemoTypeInfo + NewLine + NewLine;
-    if MemoComponentsInfo <> '' then
-      Result := Result + MemoComponentsInfo + NewLine + NewLine;
-    if MemoGroupInfo <> '' then
-      Result := Result + MemoGroupInfo + NewLine + NewLine;
-    if MemoTasksInfo <> '' then
-      Result := Result + MemoTasksInfo + NewLine + NewLine;
+    FastUpdateAutoStarted := False;
+    UpdateWelcomeNextButtonCaption;
+  end
+  else if (CurPageID = wpReady) and IsFastUpdateMode and (not WizardSilent) and (not FastUpdateAutoStarted) then
+  begin
+    // Inno Setup ignores ShouldSkipPage(wpReady); trigger Install button directly to enter wpInstalling.
+    FastUpdateAutoStarted := True;
+    PostMessage(WizardForm.NextButton.Handle, BM_CLICK, 0, 0);
   end;
 end;
 

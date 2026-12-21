@@ -48,9 +48,12 @@ class TestPhase3PackagingAndInstallerSecurity:
         assert VENDOR_COMPONENTS["LibreOffice"]["sha256"] in iss_text
         assert "IsFfmpegInstalled" in iss_text
         assert "ExtractArchiveToVendor('ffmpeg.zip', 'ffmpeg', 'ffmpeg.exe')" in iss_text
-        assert "/FASTUPDATE" in iss_text
+        assert "DisableWelcomePage=no" in iss_text
+        assert "FastUpdateCheckBox" in iss_text
+        assert "IsExistingInstallation" in iss_text
         assert "IsFastUpdateMode" in iss_text
         assert "ShouldSkipPage" in iss_text
+        assert "PostMessage(WizardForm.NextButton.Handle, BM_CLICK, 0, 0)" in iss_text
         assert "[InstallDelete]" in iss_text
         assert 'Name: "{app}\\_internal"' in iss_text
         assert "-ExecutionPolicy Bypass" not in iss_text
