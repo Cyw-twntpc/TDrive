@@ -457,11 +457,37 @@ def _resolve_app_root() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _sanitize_telethon_cryptg() -> bool:
+    """Disable incomplete cryptg namespace packages left behind by stale _internal directories."""
+    from telethon.crypto import aes as telethon_aes
+
+    cryptg_mod = getattr(telethon_aes, "cryptg", None)
+    if cryptg_mod is None:
+        return False
+    if callable(getattr(cryptg_mod, "encrypt_ige", None)) and callable(getattr(cryptg_mod, "decrypt_ige", None)):
+        return False
+    logger.warning(
+        "Detected incomplete 'cryptg' module (%r) without encrypt_ige/decrypt_ige; falling back to Telethon AES.",
+        cryptg_mod,
+    )
+    telethon_aes.cryptg = None
+    return True
+
+
 def _run_smoke_test() -> int:
-    """Verify bundled resources and QtWebEngine startup/teardown in an isolated smoke test."""
+    """Verify bundled resources, Telethon AES-IGE backend, and QtWebEngine startup/teardown."""
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+    from telethon.crypto.aes import AES
     from core_app.core.app_info import APP_VERSION
     from core_app.core.utils import get_resource_path
+
+    _sanitize_telethon_cryptg()
+    sample_plain = b"\x01" * 16
+    sample_key = b"\x02" * 32
+    sample_iv = b"\x03" * 32
+    if AES.decrypt_ige(AES.encrypt_ige(sample_plain, sample_key, sample_iv), sample_key, sample_iv) != sample_plain:
+        print("TDRIVE_SMOKE_FAIL telethon_aes_ige_roundtrip", file=sys.stderr)
+        return 3
 
     required_paths = [
         get_resource_path("VERSION"),
@@ -491,6 +517,8 @@ def _run_smoke_test() -> int:
 def main():
     if "--smoke-test" in sys.argv[1:]:
         raise SystemExit(_run_smoke_test())
+
+    _sanitize_telethon_cryptg()
 
     # Browser/shell URL protocol launches often inherit a read-only CWD such as System32 or Program Files.
     os.chdir(_resolve_app_root())

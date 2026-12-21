@@ -22,6 +22,12 @@
 #ifndef VlcSha256
   #define VlcSha256 "8cd6d4818fa2a50cffe1dfacaaac2463c415ca9f94a8f03ebfa722b8c769df92"
 #endif
+#ifndef FfmpegUrl
+  #define FfmpegUrl "https://github.com/Cyw-twntpc/TDrive/releases/download/runtime-assets/ffmpeg.zip"
+#endif
+#ifndef FfmpegSha256
+  #define FfmpegSha256 "6d0a9d6c1bcd236d40959d52b1d07a1e452e27b681dde452b8eec0bca06fc671"
+#endif
 #ifndef LibreOfficeUrl
   #define LibreOfficeUrl "https://github.com/Cyw-twntpc/TDrive/releases/download/runtime-assets/LibreOffice.zip"
 #endif
@@ -63,23 +69,50 @@ Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional
 
 [CustomMessages]
 english.LaunchAtStartup=Start TDrive automatically when Windows starts
+english.FastUpdateCheckBox=Fast update mode (Keep existing settings and skip optional component downloads)
+english.FastUpdateMemo=Update mode:%n      Fast update (existing settings and installed runtimes preserved)
+english.TypeFull=Full installation (Recommended - includes media, FFmpeg, and Office engines)
+english.TypeFast=Fast update (Core only - preserves existing settings and skips extra engine downloads)
+english.TypeCompact=Core application only (Download extra engines on demand later)
+english.TypeCustom=Custom installation
+english.CompCore=TDrive Core Application
+english.CompVlc=VLC Media Engine (~51 MB - Video and audio streaming)
+english.CompFfmpeg=FFmpeg Media Engine (~69 MB - Video thumbnails, muxing, and web media ingest)
+english.CompLibreOffice=LibreOffice Document Engine (~178 MB - Word/Excel/PPT preview)
 #if FileExists(CompilerPath + "Languages\ChineseTraditional.isl")
 chinesetraditional.LaunchAtStartup=開機時自動啟動 TDrive
+chinesetraditional.FastUpdateCheckBox=快速更新模式（保留既有設定並略過額外元件下載）
+chinesetraditional.FastUpdateMemo=更新模式：%n      快速更新（保留既有設定與已安裝的擴充元件）
+chinesetraditional.TypeFull=完整安裝（建議選項 - 包含媒體、FFmpeg 與 Office 引擎）
+chinesetraditional.TypeFast=快速更新（僅更新核心程式，保留既有設定並略過元件下載）
+chinesetraditional.TypeCompact=僅安裝核心程式（日後需要時再自動下載額外元件）
+chinesetraditional.TypeCustom=自訂安裝
+chinesetraditional.CompCore=TDrive 核心應用程式
+chinesetraditional.CompVlc=VLC 媒體引擎（約 51 MB - 影片與音訊串流播放）
+chinesetraditional.CompFfmpeg=FFmpeg 媒體引擎（約 69 MB - 影片縮圖、轉檔封裝與網頁影音擷取）
+chinesetraditional.CompLibreOffice=LibreOffice 文件引擎（約 178 MB - Word/Excel/PPT 預覽）
 #endif
 
 [Types]
-Name: "full"; Description: "Full installation (Recommended - includes media and Office engines)"
-Name: "compact"; Description: "Core application only (Download extra engines on demand later)"
-Name: "custom"; Description: "Custom installation"; Flags: iscustom
+Name: "full"; Description: "{cm:TypeFull}"
+Name: "fast"; Description: "{cm:TypeFast}"
+Name: "compact"; Description: "{cm:TypeCompact}"
+Name: "custom"; Description: "{cm:TypeCustom}"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "TDrive Core Application"; Types: full compact custom; Flags: fixed
-Name: "vlc"; Description: "VLC Media Engine (~51 MB - Video and audio streaming)"; Types: full; ExtraDiskSpaceRequired: 140000000
-Name: "libreoffice"; Description: "LibreOffice Document Engine (~178 MB - Word/Excel/PPT preview)"; Types: full; ExtraDiskSpaceRequired: 550000000
+Name: "core"; Description: "{cm:CompCore}"; Types: full fast compact custom; Flags: fixed
+Name: "vlc"; Description: "{cm:CompVlc}"; Types: full; ExtraDiskSpaceRequired: 140000000
+Name: "ffmpeg"; Description: "{cm:CompFfmpeg}"; Types: full; ExtraDiskSpaceRequired: 170000000
+Name: "libreoffice"; Description: "{cm:CompLibreOffice}"; Types: full; ExtraDiskSpaceRequired: 550000000
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "{cm:LaunchAtStartup}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[InstallDelete]
+; Clear stale PyInstaller runtime artifacts (e.g. removed .pyd packages like cryptg) before copying new _internal files.
+; User data, databases, sessions, and vendor engines live in %LOCALAPPDATA%\TDrive\ and are untouched.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "..\dist\TDrive\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: core
@@ -106,7 +139,10 @@ Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall runasoriginaluser; 
 var
   DownloadPage: TDownloadWizardPage;
   VlcArchiveDownloaded: Boolean;
+  FfmpegArchiveDownloaded: Boolean;
   LibreOfficeArchiveDownloaded: Boolean;
+  ExistingInstallDetected: Boolean;
+  FastUpdateCheckBox: TNewCheckBox;
 
 function HasCommandLineSwitch(const SwitchName: String): Boolean;
 var
@@ -121,6 +157,25 @@ begin
       Exit;
     end;
   end;
+end;
+
+function IsExistingInstallation: Boolean;
+var
+  AppIdNormalized: String;
+  UninstallSubkey: String;
+begin
+  AppIdNormalized := '{#MyAppId}';
+  StringChange(AppIdNormalized, '{{', '{');
+  StringChange(AppIdNormalized, '}}', '}');
+  UninstallSubkey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + AppIdNormalized + '_is1';
+  Result := RegKeyExists(HKEY_LOCAL_MACHINE, UninstallSubkey) or
+            RegKeyExists(HKEY_CURRENT_USER, UninstallSubkey);
+end;
+
+function IsFastUpdateMode: Boolean;
+begin
+  Result := HasCommandLineSwitch('/FASTUPDATE') or
+            (Assigned(FastUpdateCheckBox) and FastUpdateCheckBox.Visible and FastUpdateCheckBox.Checked);
 end;
 
 function ShouldRelaunchAfterSilentUpdate: Boolean;
@@ -139,6 +194,14 @@ var
 begin
   BaseDir := GetVendorBaseDir + '\vlc';
   Result := FileExists(BaseDir + '\libvlc.dll') and FileExists(BaseDir + '\libvlccore.dll');
+end;
+
+function IsFfmpegInstalled: Boolean;
+var
+  BaseDir: String;
+begin
+  BaseDir := GetVendorBaseDir + '\ffmpeg';
+  Result := FileExists(BaseDir + '\ffmpeg.exe') and FileExists(BaseDir + '\ffprobe.exe');
 end;
 
 function IsLibreOfficeInstalled: Boolean;
@@ -161,7 +224,20 @@ end;
 procedure InitializeWizard;
 begin
   VlcArchiveDownloaded := False;
+  FfmpegArchiveDownloaded := False;
   LibreOfficeArchiveDownloaded := False;
+  ExistingInstallDetected := IsExistingInstallation;
+
+  FastUpdateCheckBox := TNewCheckBox.Create(WizardForm);
+  FastUpdateCheckBox.Parent := WizardForm.WelcomePage;
+  FastUpdateCheckBox.Left := WizardForm.WelcomeLabel2.Left;
+  FastUpdateCheckBox.Top := WizardForm.WelcomeLabel2.Top + WizardForm.WelcomeLabel2.Height + ScaleY(16);
+  FastUpdateCheckBox.Width := WizardForm.WelcomeLabel2.Width;
+  FastUpdateCheckBox.Height := ScaleY(24);
+  FastUpdateCheckBox.Caption := ExpandConstant('{cm:FastUpdateCheckBox}');
+  FastUpdateCheckBox.Visible := ExistingInstallDetected;
+  FastUpdateCheckBox.Checked := ExistingInstallDetected or HasCommandLineSwitch('/FASTUPDATE');
+
   DownloadPage := CreateDownloadPage(
     SetupMessage(msgWizardPreparing),
     SetupMessage(msgPreparingDesc),
@@ -170,9 +246,43 @@ begin
   DownloadPage.ShowBaseNameInsteadOfUrl := True;
 end;
 
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if IsFastUpdateMode then
+  begin
+    if (PageID = wpSelectDir) or
+       (PageID = wpSelectComponents) or
+       (PageID = wpSelectProgramGroup) or
+       (PageID = wpSelectTasks) then
+      Result := True;
+  end;
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := '';
+  if MemoDirInfo <> '' then
+    Result := Result + MemoDirInfo + NewLine + NewLine;
+  if IsFastUpdateMode then
+    Result := Result + ExpandConstant('{cm:FastUpdateMemo}') + NewLine + NewLine
+  else
+  begin
+    if MemoTypeInfo <> '' then
+      Result := Result + MemoTypeInfo + NewLine + NewLine;
+    if MemoComponentsInfo <> '' then
+      Result := Result + MemoComponentsInfo + NewLine + NewLine;
+    if MemoGroupInfo <> '' then
+      Result := Result + MemoGroupInfo + NewLine + NewLine;
+    if MemoTasksInfo <> '' then
+      Result := Result + MemoTasksInfo + NewLine + NewLine;
+  end;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   NeedVlc: Boolean;
+  NeedFfmpeg: Boolean;
   NeedLibre: Boolean;
   ErrMsg: String;
 begin
@@ -181,7 +291,14 @@ begin
     Exit;
 
   VlcArchiveDownloaded := False;
+  FfmpegArchiveDownloaded := False;
   LibreOfficeArchiveDownloaded := False;
+
+  if IsFastUpdateMode then
+  begin
+    Log('Skipping vendor component download due to fast update mode.');
+    Exit;
+  end;
 
   if HasCommandLineSwitch('/SKIPVENDORDOWNLOAD') then
   begin
@@ -190,14 +307,17 @@ begin
   end;
 
   NeedVlc := WizardIsComponentSelected('vlc') and (not IsVlcInstalled);
+  NeedFfmpeg := WizardIsComponentSelected('ffmpeg') and (not IsFfmpegInstalled);
   NeedLibre := WizardIsComponentSelected('libreoffice') and (not IsLibreOfficeInstalled);
 
-  if (not NeedVlc) and (not NeedLibre) then
+  if (not NeedVlc) and (not NeedFfmpeg) and (not NeedLibre) then
     Exit;
 
   DownloadPage.Clear;
   if NeedVlc then
     DownloadPage.Add('{#VlcUrl}', 'vlc.zip', '{#VlcSha256}');
+  if NeedFfmpeg then
+    DownloadPage.Add('{#FfmpegUrl}', 'ffmpeg.zip', '{#FfmpegSha256}');
   if NeedLibre then
     DownloadPage.Add('{#LibreOfficeUrl}', 'LibreOffice.zip', '{#LibreOfficeSha256}');
 
@@ -207,6 +327,8 @@ begin
       DownloadPage.Download;
       if NeedVlc then
         VlcArchiveDownloaded := FileExists(ExpandConstant('{tmp}\vlc.zip'));
+      if NeedFfmpeg then
+        FfmpegArchiveDownloaded := FileExists(ExpandConstant('{tmp}\ffmpeg.zip'));
       if NeedLibre then
         LibreOfficeArchiveDownloaded := FileExists(ExpandConstant('{tmp}\LibreOffice.zip'));
     except
@@ -231,6 +353,7 @@ begin
         ) = IDYES then
         begin
           VlcArchiveDownloaded := False;
+          FfmpegArchiveDownloaded := False;
           LibreOfficeArchiveDownloaded := False;
           Result := True;
         end
@@ -329,6 +452,12 @@ begin
   begin
     WizardForm.StatusLabel.Caption := 'Extracting VLC Media Engine...';
     ExtractArchiveToVendor('vlc.zip', 'vlc', 'libvlc.dll');
+  end;
+
+  if FfmpegArchiveDownloaded then
+  begin
+    WizardForm.StatusLabel.Caption := 'Extracting FFmpeg Media Engine...';
+    ExtractArchiveToVendor('ffmpeg.zip', 'ffmpeg', 'ffmpeg.exe');
   end;
 
   if LibreOfficeArchiveDownloaded then

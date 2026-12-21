@@ -61,8 +61,10 @@ class TestBuildInstallerHelpers:
             assert hashlib.sha256(b"vlc-bytes").hexdigest() in txt and "vlc.zip" in txt
 
         defines = build_installer.get_inno_vendor_defines()
-        assert len(defines) == 4
+        assert len(defines) == 6
         assert any(d.startswith("/DVlcSha256=") for d in defines)
+        assert any(d.startswith("/DFfmpegUrl=") for d in defines)
+        assert any(d.startswith("/DFfmpegSha256=") for d in defines)
         assert any(d.startswith("/DLibreOfficeSha256=") for d in defines)
 
         with patch.dict(build_installer.VENDOR_COMPONENTS, {"vlc": {"sha256": "BAD"}}, clear=True):

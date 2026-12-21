@@ -129,6 +129,7 @@ def get_inno_vendor_defines() -> list[str]:
     """Build validated /D flags so Inno Setup inherits vendor URLs and hashes from app_info."""
     mapping = (
         ("vlc", "VlcUrl", "VlcSha256"),
+        ("ffmpeg", "FfmpegUrl", "FfmpegSha256"),
         ("LibreOffice", "LibreOfficeUrl", "LibreOfficeSha256"),
     )
     defines: list[str] = []

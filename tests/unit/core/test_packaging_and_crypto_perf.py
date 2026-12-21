@@ -34,14 +34,25 @@ class TestPhase3PackagingAndInstallerSecurity:
         defines = build_installer.get_inno_vendor_defines()
         assert f"/DVlcUrl={get_vendor_download_url('vlc')}" in defines
         assert f"/DVlcSha256={VENDOR_COMPONENTS['vlc']['sha256']}" in defines
+        assert f"/DFfmpegUrl={get_vendor_download_url('ffmpeg')}" in defines
+        assert f"/DFfmpegSha256={VENDOR_COMPONENTS['ffmpeg']['sha256']}" in defines
         assert f"/DLibreOfficeUrl={get_vendor_download_url('LibreOffice')}" in defines
         assert f"/DLibreOfficeSha256={VENDOR_COMPONENTS['LibreOffice']['sha256']}" in defines
 
         iss_text = (ROOT_DIR / "installer" / "TDrive.iss").read_text(encoding="utf-8")
         assert "#ifndef VlcSha256" in iss_text
+        assert "#ifndef FfmpegSha256" in iss_text
         assert "#ifndef LibreOfficeSha256" in iss_text
         assert VENDOR_COMPONENTS["vlc"]["sha256"] in iss_text
+        assert VENDOR_COMPONENTS["ffmpeg"]["sha256"] in iss_text
         assert VENDOR_COMPONENTS["LibreOffice"]["sha256"] in iss_text
+        assert "IsFfmpegInstalled" in iss_text
+        assert "ExtractArchiveToVendor('ffmpeg.zip', 'ffmpeg', 'ffmpeg.exe')" in iss_text
+        assert "/FASTUPDATE" in iss_text
+        assert "IsFastUpdateMode" in iss_text
+        assert "ShouldSkipPage" in iss_text
+        assert "[InstallDelete]" in iss_text
+        assert 'Name: "{app}\\_internal"' in iss_text
         assert "-ExecutionPolicy Bypass" not in iss_text
         # PowerShell fallback must single-quote-escape path arguments before embedding.
         assert "StringChange(QuotedZipPath" in iss_text

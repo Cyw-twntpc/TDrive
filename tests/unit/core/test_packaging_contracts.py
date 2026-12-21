@@ -77,9 +77,31 @@ class TestVersionAndManifestContracts:
         defines = build_installer.get_inno_vendor_defines()
         for comp_id, url_key, sha_key in (
             ("vlc", "VlcUrl", "VlcSha256"),
+            ("ffmpeg", "FfmpegUrl", "FfmpegSha256"),
             ("LibreOffice", "LibreOfficeUrl", "LibreOfficeSha256"),
         ):
             sha = VENDOR_COMPONENTS[comp_id]["sha256"].lower()
             assert _SHA256_RE.fullmatch(sha)
             assert f"/D{url_key}={get_vendor_download_url(comp_id)}" in defines
             assert f"/D{sha_key}={sha}" in defines
+
+    def test_sanitize_telethon_cryptg_disables_namespace_stub_and_keeps_valid_module(self, monkeypatch):
+        from types import SimpleNamespace
+        from telethon.crypto import aes as telethon_aes
+        import main as app_main
+
+        # Incomplete PEP 420 namespace package stub must be cleared so AES falls back cleanly.
+        monkeypatch.setattr(telethon_aes, "cryptg", SimpleNamespace(__file__=None))
+        assert app_main._sanitize_telethon_cryptg() is True
+        assert telethon_aes.cryptg is None
+
+        plain = b"\x11" * 16
+        key = b"\x22" * 32
+        iv = b"\x33" * 32
+        assert telethon_aes.AES.decrypt_ige(telethon_aes.AES.encrypt_ige(plain, key, iv), key, iv) == plain
+
+        # Complete cryptg implementation must remain untouched.
+        valid_stub = SimpleNamespace(encrypt_ige=lambda d, k, i: d, decrypt_ige=lambda d, k, i: d)
+        monkeypatch.setattr(telethon_aes, "cryptg", valid_stub)
+        assert app_main._sanitize_telethon_cryptg() is False
+        assert telethon_aes.cryptg is valid_stub

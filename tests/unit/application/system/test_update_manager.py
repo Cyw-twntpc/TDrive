@@ -397,6 +397,7 @@ class TestP1FailClosedUpdateVerification:
         assert launch_res["success"] is True
         args_passed = mock_exec.call_args.args[3]
         assert "/RESTARTAPPLICATIONS" not in args_passed
+        assert "/FASTUPDATE" in args_passed
         assert "/LAUNCHAFTER" in args_passed
 
     @pytest.mark.windows_only
