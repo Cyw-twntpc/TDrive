@@ -460,7 +460,14 @@ class LocalMediaRequestInterceptor(QWebEngineUrlRequestInterceptor):
     """Restrict WebEngine requests to local static schemes and the active localhost media proxy."""
 
     _ALLOWED_LOCAL_SCHEMES = frozenset({"file", "data", "blob", "qrc", "about"})
-    _ALLOWED_MEDIA_PATH_PREFIXES = ("/thumb/", "/preview/", "/stream/", "/tg_thumb/", "/tg_preview/")
+    _ALLOWED_MEDIA_PATH_PREFIXES = (
+        "/thumb/",
+        "/preview/",
+        "/stream/",
+        "/tg_thumb/",
+        "/tg_preview/",
+        "/tg_avatar/",
+    )
 
     def __init__(self, tdrive_service: TDriveService, parent=None):
         super().__init__(parent)

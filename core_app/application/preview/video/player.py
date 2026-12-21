@@ -7,6 +7,7 @@ import os
 import secrets
 import time
 from aiohttp import web
+from telethon import errors as telethon_errors
 from typing import TYPE_CHECKING
 
 from core_app.infrastructure.database.main_db.repositories.file_repository import AUDIO_EXTENSIONS, FileRepository
@@ -56,6 +57,7 @@ class VideoStreamer:
         self.app.router.add_get('/preview/doc/{map_id}', self.handle_preview_document)
         self.app.router.add_options('/preview/doc/{map_id}', self.handle_preview_document_options)
         self.app.router.add_get('/tg_thumb/{chat_id}/{msg_id}', self.handle_tg_thumb)
+        self.app.router.add_get('/tg_avatar/{entity_id}', self.handle_tg_avatar)
         self.app.router.add_get('/tg_preview/{chat_id}/{msg_id}', self.handle_tg_preview)
         self.runner = None
         self.site = None
@@ -68,11 +70,17 @@ class VideoStreamer:
         self._DOC_CACHE_MAX_BYTES = 64 * 1024 * 1024
         self._DOC_CACHE_TTL_SEC = 60.0
         self._tg_rpc_sem = asyncio.Semaphore(4)
-        self._tg_thumb_cache: OrderedDict[tuple[int, int], tuple[float, bytes]] = OrderedDict()
+        self._tg_thumb_cache: OrderedDict[tuple[int, int, bool], tuple[float, bytes]] = OrderedDict()
         self._tg_thumb_cache_bytes = 0
         self._TG_THUMB_MAX_ENTRIES = 256
         self._TG_THUMB_MAX_BYTES = 32 * 1024 * 1024
         self._TG_THUMB_TTL_SEC = 600.0
+        self._tg_avatar_cache: OrderedDict[int, tuple[float, bytes | None]] = OrderedDict()
+        self._tg_avatar_cache_bytes = 0
+        self._TG_AVATAR_MAX_ENTRIES = 256
+        self._TG_AVATAR_MAX_BYTES = 16 * 1024 * 1024
+        self._TG_AVATAR_TTL_SEC = 900.0
+        self._TG_AVATAR_NEG_TTL_SEC = 300.0
 
     def cache_doc_bytes(self, map_id: int, full: bool, data: bytes) -> None:
         """Store PDF bytes in short-lived RAM LRU cache to serve rapid PDF.js Range requests."""
@@ -144,6 +152,8 @@ class VideoStreamer:
         self.invalidate_file_info()
         self._tg_thumb_cache.clear()
         self._tg_thumb_cache_bytes = 0
+        self._tg_avatar_cache.clear()
+        self._tg_avatar_cache_bytes = 0
         runner = self.runner
         self.runner = None
         self.site = None
@@ -173,11 +183,20 @@ class VideoStreamer:
         flag = 1 if full else 0
         return f"http://127.0.0.1:{self.port}/preview/doc/{map_id}?full={flag}&token={self.session_token}"
 
-    def get_tg_thumb_url(self, chat_id: int, msg_id: int) -> str:
+    def get_tg_thumb_url(self, chat_id: int, msg_id: int, full: bool = False) -> str:
         """Build a session-token-gated localhost URL for Telegram resource thumbnails."""
         if not self.port:
             return ""
-        return f"http://127.0.0.1:{self.port}/tg_thumb/{int(chat_id)}/{int(msg_id)}?token={self.session_token}"
+        url = f"http://127.0.0.1:{self.port}/tg_thumb/{int(chat_id)}/{int(msg_id)}?token={self.session_token}"
+        if full:
+            url += "&full=1"
+        return url
+
+    def get_tg_avatar_url(self, entity_id: int) -> str:
+        """Build a session-token-gated localhost URL for cached Telegram entity avatars."""
+        if not self.port:
+            return ""
+        return f"http://127.0.0.1:{self.port}/tg_avatar/{int(entity_id)}?token={self.session_token}"
 
     def get_tg_preview_url(self, chat_id: int, msg_id: int) -> str:
         """Build a session-token-gated localhost URL for zero-ingest Telegram Range streaming."""
@@ -484,8 +503,8 @@ class VideoStreamer:
             logger.error(f"HTTP document preview error: {e}", exc_info=True)
             return web.Response(status=500)
 
-    def _get_cached_tg_thumb(self, chat_id: int, msg_id: int) -> bytes | None:
-        key = (int(chat_id), int(msg_id))
+    def _get_cached_tg_thumb(self, chat_id: int, msg_id: int, full: bool = False) -> bytes | None:
+        key = (int(chat_id), int(msg_id), bool(full))
         entry = self._tg_thumb_cache.get(key)
         if entry is None:
             return None
@@ -497,10 +516,12 @@ class VideoStreamer:
         self._tg_thumb_cache.move_to_end(key)
         return data
 
-    def _put_cached_tg_thumb(self, chat_id: int, msg_id: int, data: bytes) -> None:
+    def _put_cached_tg_thumb(
+        self, chat_id: int, msg_id: int, data: bytes, full: bool = False
+    ) -> None:
         if not data or len(data) > self._TG_THUMB_MAX_BYTES:
             return
-        key = (int(chat_id), int(msg_id))
+        key = (int(chat_id), int(msg_id), bool(full))
         existing = self._tg_thumb_cache.pop(key, None)
         if existing is not None:
             self._tg_thumb_cache_bytes -= len(existing[1])
@@ -535,8 +556,9 @@ class VideoStreamer:
             msg_id = int(request.match_info['msg_id'])
         except (TypeError, ValueError):
             return web.Response(status=400, text="Invalid chat or message ID")
+        full = request.query.get('full') == '1'
 
-        cached = self._get_cached_tg_thumb(chat_id, msg_id)
+        cached = self._get_cached_tg_thumb(chat_id, msg_id, full=full)
         if cached is not None:
             return web.Response(
                 status=200,
@@ -554,13 +576,16 @@ class VideoStreamer:
                 msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
                 if not msg:
                     return web.Response(status=404, text="Message not found")
-                thumb_bytes = await client.download_media(msg, thumb=-1, file=bytes)
-                if not thumb_bytes and getattr(msg, "photo", None):
+                if full:
                     thumb_bytes = await client.download_media(msg, file=bytes)
+                else:
+                    thumb_bytes = await client.download_media(msg, thumb=-1, file=bytes)
+                    if not thumb_bytes and getattr(msg, "photo", None):
+                        thumb_bytes = await client.download_media(msg, file=bytes)
             if not thumb_bytes:
                 return web.Response(status=404, text="Thumbnail unavailable")
             raw = bytes(thumb_bytes)
-            self._put_cached_tg_thumb(chat_id, msg_id, raw)
+            self._put_cached_tg_thumb(chat_id, msg_id, raw, full=full)
             return web.Response(
                 status=200,
                 body=raw,
@@ -573,6 +598,98 @@ class VideoStreamer:
         except Exception as e:
             logger.error(f"Telegram thumbnail error ({chat_id}/{msg_id}): {e}", exc_info=True)
             return web.Response(status=500)
+
+    def _get_cached_tg_avatar(self, entity_id: int) -> tuple[bool, bytes | None]:
+        key = int(entity_id)
+        entry = self._tg_avatar_cache.get(key)
+        if entry is None:
+            return False, None
+        ts, data = entry
+        ttl = self._TG_AVATAR_NEG_TTL_SEC if data is None else self._TG_AVATAR_TTL_SEC
+        if (time.monotonic() - ts) > ttl:
+            self._tg_avatar_cache.pop(key, None)
+            if data is not None:
+                self._tg_avatar_cache_bytes = max(0, self._tg_avatar_cache_bytes - len(data))
+            return False, None
+        self._tg_avatar_cache.move_to_end(key)
+        return True, data
+
+    def _put_cached_tg_avatar(self, entity_id: int, data: bytes | None) -> None:
+        key = int(entity_id)
+        if data is not None:
+            data = bytes(data)
+            if not data or len(data) > self._TG_AVATAR_MAX_BYTES:
+                return
+        existing = self._tg_avatar_cache.pop(key, None)
+        if existing is not None and existing[1] is not None:
+            self._tg_avatar_cache_bytes = max(0, self._tg_avatar_cache_bytes - len(existing[1]))
+        new_size = len(data) if data is not None else 0
+        while self._tg_avatar_cache and (
+            len(self._tg_avatar_cache) >= self._TG_AVATAR_MAX_ENTRIES
+            or self._tg_avatar_cache_bytes + new_size > self._TG_AVATAR_MAX_BYTES
+        ):
+            _old_key, (_ts, old_data) = self._tg_avatar_cache.popitem(last=False)
+            if old_data is not None:
+                self._tg_avatar_cache_bytes = max(0, self._tg_avatar_cache_bytes - len(old_data))
+        self._tg_avatar_cache[key] = (time.monotonic(), data)
+        if data is not None:
+            self._tg_avatar_cache_bytes += len(data)
+
+    async def handle_tg_avatar(self, request: web.Request):
+        """Serve cached Telegram entity avatar bytes over localhost HTTP for #page-telegram."""
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
+            return web.Response(status=403, text="Forbidden")
+
+        client = self._resolve_active_tg_client()
+        if client is None:
+            return web.Response(status=503, text="Telegram client unavailable")
+
+        try:
+            entity_id = int(request.match_info['entity_id'])
+        except (TypeError, ValueError):
+            return web.Response(status=400, text="Invalid entity ID")
+
+        hit, cached = self._get_cached_tg_avatar(entity_id)
+        if hit:
+            if not cached:
+                return web.Response(status=404, text="Avatar unavailable")
+            return web.Response(
+                status=200,
+                body=cached,
+                headers={
+                    'Content-Type': self._detect_image_mime(cached),
+                    'Cache-Control': 'private, max-age=3600',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            )
+
+        try:
+            async with self._tg_rpc_sem:
+                raw = await client.download_profile_photo(entity_id, file=bytes, download_big=False)
+        except (ValueError, telethon_errors.RPCError) as exc:
+            logger.debug("Telegram avatar unavailable (%s): %s", entity_id, exc)
+            self._put_cached_tg_avatar(entity_id, None)
+            return web.Response(status=404, text="Avatar unavailable")
+        except Exception as e:
+            logger.error(f"Telegram avatar error ({entity_id}): {e}", exc_info=True)
+            return web.Response(status=500)
+
+        if not raw:
+            self._put_cached_tg_avatar(entity_id, None)
+            return web.Response(status=404, text="Avatar unavailable")
+
+        raw_bytes = bytes(raw)
+        self._put_cached_tg_avatar(entity_id, raw_bytes)
+        return web.Response(
+            status=200,
+            body=raw_bytes,
+            headers={
+                'Content-Type': self._detect_image_mime(raw_bytes),
+                'Cache-Control': 'private, max-age=3600',
+                'Access-Control-Allow-Origin': '*',
+            },
+        )
 
     @staticmethod
     def _extract_tg_media_info(msg) -> tuple[int, str]:

@@ -76,6 +76,47 @@ class TelegramBrowserService:
         return hidden
 
     @staticmethod
+    def _has_entity_photo(entity: Any) -> bool:
+        """Return True when a Telethon entity carries a non-empty profile or chat photo."""
+        if entity is None:
+            return False
+        photo = getattr(entity, "photo", None)
+        if photo is None:
+            return False
+        return type(photo).__name__ not in ("ChatPhotoEmpty", "UserProfilePhotoEmpty")
+
+    @staticmethod
+    def _extract_sender_name(entity: Any, fallback_author: Optional[str] = None) -> str:
+        """Resolve a stable display name from a Telethon entity or fallback author string."""
+        if entity is not None:
+            title = str(getattr(entity, "title", None) or "").strip()
+            if title:
+                return title
+            first = str(getattr(entity, "first_name", None) or "").strip()
+            last = str(getattr(entity, "last_name", None) or "").strip()
+            joined = " ".join(part for part in (first, last) if part)
+            if joined:
+                return joined
+            username = str(getattr(entity, "username", None) or "").strip()
+            if username:
+                return username
+        return str(fallback_author or "").strip()
+
+    @staticmethod
+    def _is_sticker_message(msg: Any) -> bool:
+        """Detect sticker messages via Telethon shortcut or DocumentAttributeSticker."""
+        if msg is None:
+            return False
+        if getattr(msg, "sticker", None) is not None:
+            return True
+        document = getattr(msg, "document", None)
+        attrs = getattr(document, "attributes", None) or ()
+        for attr in attrs:
+            if type(attr).__name__ == "DocumentAttributeSticker":
+                return True
+        return False
+
+    @staticmethod
     def _classify_dialog(dialog: Any) -> str:
         entity = getattr(dialog, "entity", None)
         if bool(getattr(entity, "is_self", False)):
@@ -142,6 +183,16 @@ class TelegramBrowserService:
             if norm_query not in username:
                 return None
 
+        preview = self._extract_dialog_preview(dialog, dtype)
+        has_photo = self._has_entity_photo(entity)
+        participants_count = getattr(entity, "participants_count", None)
+        if isinstance(participants_count, bool) or not isinstance(participants_count, int):
+            participants_count = None
+        avatar_url = (
+            self.video_streamer.get_tg_avatar_url(dialog_id)
+            if (self.video_streamer is not None and has_photo)
+            else ""
+        )
         return {
             "id": dialog_id,
             "title": title,
@@ -150,6 +201,43 @@ class TelegramBrowserService:
             "unread_count": int(getattr(dialog, "unread_count", 0) or 0),
             "username": getattr(entity, "username", None),
             "noforwards": bool(getattr(entity, "noforwards", False)),
+            "pinned": bool(getattr(dialog, "pinned", False)),
+            "participants_count": participants_count,
+            "has_photo": has_photo,
+            "avatar_url": avatar_url,
+            **preview,
+        }
+
+    def _extract_dialog_preview(self, dialog: Any, dtype: str) -> Dict[str, Any]:
+        """Extract normalized last-message preview metadata for the dialog sidebar."""
+        last_msg = getattr(dialog, "message", None)
+        raw_text = ""
+        if last_msg is not None:
+            raw_text = getattr(last_msg, "message", None) or getattr(last_msg, "text", None) or ""
+        normalized = " ".join(str(raw_text).split())[:120]
+        media_type = self._classify_message_media(last_msg) if last_msg is not None else None
+        media_subtype = (
+            self._classify_media_subtype(last_msg, media_type) if last_msg is not None else None
+        )
+        date_obj = getattr(last_msg, "date", None) if last_msg is not None else None
+        if not date_obj:
+            date_obj = getattr(dialog, "date", None)
+        ts = date_obj.timestamp() if hasattr(date_obj, "timestamp") else float(date_obj or 0.0)
+        is_out = bool(getattr(last_msg, "out", False)) if last_msg is not None else False
+        sender_name = ""
+        if dtype == "group" and last_msg is not None and not is_out:
+            fallback_author = getattr(last_msg, "sender_name", None) or getattr(last_msg, "post_author", None)
+            try:
+                sender_entity = getattr(last_msg, "sender", None)
+            except Exception:
+                sender_entity = None
+            sender_name = self._extract_sender_name(sender_entity, fallback_author)
+        return {
+            "last_message_text": normalized,
+            "last_message_media_type": media_subtype,
+            "last_message_date": float(ts or 0.0),
+            "last_message_out": is_out,
+            "last_message_sender": sender_name,
         }
 
     async def list_forum_topics(self, client, chat_id: int, limit: int = 50) -> List[Dict[str, Any]]:
@@ -180,6 +268,8 @@ class TelegramBrowserService:
     def _classify_message_media(msg: Any) -> Optional[str]:
         if getattr(msg, "media", None) is None:
             return None
+        if TelegramBrowserService._is_sticker_message(msg):
+            return None
         if getattr(msg, "video", None) is not None:
             return "video"
         if getattr(msg, "audio", None) is not None or getattr(msg, "voice", None) is not None:
@@ -197,6 +287,267 @@ class TelegramBrowserService:
         if getattr(msg, "document", None) is not None or file_obj is not None:
             return "document"
         return None
+
+    @staticmethod
+    def _classify_media_subtype(msg: Any, media_type: Optional[str]) -> Optional[str]:
+        """Resolve the detailed rendering subtype for service, sticker, voice, poll, and webpage messages."""
+        if msg is None:
+            return None
+        if getattr(msg, "action", None) is not None:
+            return "service"
+        if TelegramBrowserService._is_sticker_message(msg):
+            return "sticker"
+        document = getattr(msg, "document", None)
+        attrs = getattr(document, "attributes", None) or ()
+        for attr in attrs:
+            if type(attr).__name__ == "DocumentAttributeAnimated":
+                return "gif"
+        if getattr(msg, "gif", None) is not None:
+            return "gif"
+        if getattr(msg, "voice", None) is not None:
+            return "voice"
+        for attr in attrs:
+            if type(attr).__name__ == "DocumentAttributeAudio" and bool(getattr(attr, "voice", False)):
+                return "voice"
+        if media_type in ("photo", "video", "audio", "document"):
+            return media_type
+        media = getattr(msg, "media", None)
+        media_name = type(media).__name__
+        if (
+            getattr(msg, "poll", None) is not None
+            or getattr(media, "poll", None) is not None
+            or media_name == "MessageMediaPoll"
+        ):
+            return "poll"
+        if (
+            getattr(msg, "web_preview", None) is not None
+            or getattr(media, "webpage", None) is not None
+            or media_name == "MessageMediaWebPage"
+        ):
+            return "webpage"
+        return None
+
+    @staticmethod
+    def _has_visual_thumb(msg: Any, media_type: Optional[str], media_subtype: Optional[str]) -> bool:
+        """Return True only when the message can supply a real renderable thumbnail via /tg_thumb/."""
+        if msg is None:
+            return False
+        if media_subtype == "photo":
+            return True
+        document = getattr(msg, "document", None)
+        if media_subtype in ("video", "gif"):
+            if document is not None and hasattr(document, "thumbs"):
+                return bool(getattr(document, "thumbs", None))
+            return True
+        file_obj = getattr(msg, "file", None)
+        mime = str(getattr(file_obj, "mime_type", "") or "").lower()
+        if media_subtype == "sticker":
+            return bool(getattr(document, "thumbs", None)) or mime in (
+                "image/webp",
+                "image/png",
+                "image/jpeg",
+            )
+        if media_subtype == "document":
+            return bool(getattr(document, "thumbs", None)) or mime.startswith("image/")
+        return False
+
+    @staticmethod
+    def _extract_audio_sticker_meta(msg: Any) -> Dict[str, str]:
+        """Extract audio title/performer and sticker emoji alt text for rich rendering."""
+        if msg is None:
+            return {"audio_title": "", "audio_performer": "", "sticker_alt": ""}
+        audio = getattr(msg, "audio", None)
+        document = getattr(msg, "document", None)
+        attrs = getattr(document, "attributes", None) or ()
+        title = str(getattr(audio, "title", None) or "").strip()
+        performer = str(getattr(audio, "performer", None) or "").strip()
+        sticker_alt = str(getattr(getattr(msg, "sticker", None), "alt", None) or "").strip()
+        for attr in attrs:
+            name = type(attr).__name__
+            if name == "DocumentAttributeAudio":
+                if not title:
+                    title = str(getattr(attr, "title", None) or "").strip()
+                if not performer:
+                    performer = str(getattr(attr, "performer", None) or "").strip()
+            elif name == "DocumentAttributeSticker" and not sticker_alt:
+                sticker_alt = str(getattr(attr, "alt", None) or "").strip()
+        if not title:
+            file_obj = getattr(msg, "file", None)
+            title = str(getattr(file_obj, "title", None) or "").strip()
+        return {"audio_title": title, "audio_performer": performer, "sticker_alt": sticker_alt}
+
+    @staticmethod
+    def _extract_poll_data(msg: Any) -> Optional[Dict[str, Any]]:
+        """Extract poll question, flags, total voters, and answer percentages."""
+        media = getattr(msg, "media", None)
+        poll = getattr(media, "poll", None) if media is not None else None
+        if poll is None:
+            poll = getattr(msg, "poll", None)
+        if poll is None:
+            return None
+        raw_question = getattr(poll, "question", "")
+        if isinstance(raw_question, str):
+            question = raw_question
+        else:
+            question = str(getattr(raw_question, "text", None) or raw_question or "")
+        results = getattr(media, "results", None) if media is not None else None
+        if results is None:
+            results = getattr(msg, "results", None)
+        answers = list(getattr(poll, "answers", None) or [])
+        result_items = list(getattr(results, "results", None) or [])
+        total_voters = getattr(results, "total_voters", None)
+        if total_voters is None:
+            total_voters = sum(int(getattr(item, "voters", 0) or 0) for item in result_items)
+        total_voters = int(total_voters or 0)
+        options: List[Dict[str, Any]] = []
+        for idx, answer in enumerate(answers):
+            raw_ans = getattr(answer, "text", answer)
+            if isinstance(raw_ans, str):
+                ans_text = raw_ans
+            else:
+                ans_text = str(getattr(raw_ans, "text", None) or raw_ans or "")
+            voters = 0
+            if idx < len(result_items):
+                voters = int(getattr(result_items[idx], "voters", 0) or 0)
+            percent = int(round((voters / total_voters) * 100)) if total_voters > 0 else 0
+            options.append({"text": ans_text, "voters": voters, "percent": percent})
+        return {
+            "question": question,
+            "closed": bool(getattr(poll, "closed", False)),
+            "quiz": bool(getattr(poll, "quiz", False)),
+            "total_voters": total_voters,
+            "options": options,
+        }
+
+    @staticmethod
+    def _extract_webpage_data(msg: Any) -> Optional[Dict[str, Any]]:
+        """Extract link preview metadata, ignoring empty WebPage placeholders."""
+        media = getattr(msg, "media", None)
+        webpage = getattr(media, "webpage", None) if media is not None else None
+        if webpage is None or type(webpage).__name__ == "WebPageEmpty":
+            return None
+        url = str(getattr(webpage, "url", None) or "").strip()
+        site_name = str(getattr(webpage, "site_name", None) or "").strip()
+        title = str(getattr(webpage, "title", None) or "").strip()
+        description = str(getattr(webpage, "description", None) or "").strip()[:240]
+        if not any((url, site_name, title, description)):
+            return None
+        return {"url": url, "site_name": site_name, "title": title, "description": description}
+
+    @staticmethod
+    def _extract_service_text(msg: Any) -> str:
+        """Map Telethon service actions into concise neutral labels."""
+        action = getattr(msg, "action", None)
+        if action is None:
+            return ""
+        name = type(action).__name__
+        if name == "MessageActionChatEditTitle":
+            return f"Changed title to {getattr(action, 'title', '')}"
+        mapping = {
+            "MessageActionPinMessage": "Pinned a message",
+            "MessageActionChatAddUser": "Joined the group",
+            "MessageActionChatJoinedByLink": "Joined the group",
+            "MessageActionChatJoinedByRequest": "Joined the group",
+            "MessageActionChannelCreate": "Created the chat",
+            "MessageActionChatCreate": "Created the chat",
+            "MessageActionChatDeletePhoto": "Removed the photo",
+            "MessageActionChatEditPhoto": "Changed the photo",
+            "MessageActionChatDeleteUser": "Left the group",
+            "MessageActionHistoryClear": "Cleared history",
+        }
+        return mapping.get(name, "")
+
+    @staticmethod
+    def _extract_forwarded_from(msg: Any) -> str:
+        """Resolve forwarded-from display name from Telethon forward metadata."""
+        fwd_from = getattr(msg, "fwd_from", None)
+        if fwd_from is not None:
+            for attr in ("from_name", "saved_from_name"):
+                value = getattr(fwd_from, attr, None)
+                if value and str(value).strip():
+                    return str(value).strip()
+            from_id = getattr(fwd_from, "from_id", None)
+            if from_id is not None:
+                for attr in ("title", "username"):
+                    value = getattr(from_id, attr, None)
+                    if value and str(value).strip():
+                        return str(value).strip()
+        forward_entity = getattr(msg, "forward", None)
+        if forward_entity is not None:
+            resolved = TelegramBrowserService._extract_sender_name(forward_entity)
+            if resolved:
+                return resolved
+        return ""
+
+    async def _resolve_reply_previews(
+        self, client, chat_id: int, raw_messages: List[Any]
+    ) -> Dict[int, Dict[str, Any]]:
+        """Batch-resolve reply targets into compact preview dictionaries without failing list_messages."""
+        target_ids: List[int] = []
+        for msg in raw_messages:
+            reply_to = getattr(msg, "reply_to", None)
+            rid = getattr(reply_to, "reply_to_msg_id", None)
+            if rid is None:
+                continue
+            try:
+                rid_int = int(rid)
+            except (TypeError, ValueError):
+                continue
+            if rid_int > 0 and rid_int not in target_ids:
+                target_ids.append(rid_int)
+        if not target_ids:
+            return {}
+
+        def _preview_dict(msg: Any) -> Optional[Dict[str, Any]]:
+            if msg is None or getattr(msg, "id", None) is None:
+                return None
+            fallback = getattr(msg, "sender_name", None) or getattr(msg, "post_author", None)
+            try:
+                sender_entity = getattr(msg, "sender", None)
+            except Exception:
+                sender_entity = None
+            sender_name = self._extract_sender_name(sender_entity, fallback)
+            raw_text = getattr(msg, "message", None) or getattr(msg, "text", None) or ""
+            text = " ".join(str(raw_text).split())[:120]
+            media_type = self._classify_message_media(msg)
+            return {
+                "msg_id": int(msg.id),
+                "sender_name": sender_name,
+                "text": text,
+                "media_subtype": self._classify_media_subtype(msg, media_type),
+            }
+
+        previews: Dict[int, Dict[str, Any]] = {}
+        for msg in raw_messages:
+            if msg is None or getattr(msg, "id", None) is None:
+                continue
+            try:
+                mid = int(msg.id)
+            except (TypeError, ValueError):
+                continue
+            if mid in target_ids and mid not in previews:
+                preview = _preview_dict(msg)
+                if preview is not None:
+                    previews[mid] = preview
+
+        missing_ids = sorted(rid for rid in target_ids if rid not in previews)[:25]
+        if missing_ids and hasattr(client, "get_messages"):
+            try:
+                async with self._rpc_sem:
+                    fetched = await client.get_messages(int(chat_id), ids=missing_ids)
+                if fetched is None:
+                    fetched_list = []
+                elif isinstance(fetched, (list, tuple)):
+                    fetched_list = list(fetched)
+                else:
+                    fetched_list = [fetched]
+                for msg in fetched_list:
+                    preview = _preview_dict(msg)
+                    if preview is not None:
+                        previews[preview["msg_id"]] = preview
+            except Exception as exc:
+                logger.debug("Batched reply preview lookup failed (%s): %s", chat_id, exc)
+        return previews
 
     async def _collect_messages_from_client(
         self,
@@ -303,6 +654,12 @@ class TelegramBrowserService:
                 except Exception as exc:
                     logger.debug("Fallback get_messages for jump target (%s, %s) failed: %s", chat_id, target_msg_id, exc)
 
+        reply_map = (
+            await self._resolve_reply_previews(client, int(chat_id), raw_messages)
+            if norm_filter == "all"
+            else {}
+        )
+
         items: List[Dict[str, Any]] = []
         valid_ids: List[int] = []
         for msg in raw_messages:
@@ -313,13 +670,17 @@ class TelegramBrowserService:
             if norm_filter != "all" and media_type != norm_filter:
                 continue
 
-            file_obj = getattr(msg, "file", None)
             msg_id = int(msg.id)
+            file_obj = getattr(msg, "file", None)
+            mime_type = str(getattr(file_obj, "mime_type", "") or "")
+            media_subtype = self._classify_media_subtype(msg, media_type)
+            has_thumb = self._has_visual_thumb(msg, media_type, media_subtype)
             date_val = getattr(msg, "date", None)
             ts = date_val.timestamp() if hasattr(date_val, "timestamp") else float(date_val or 0.0)
+
             thumb_url = (
                 self.video_streamer.get_tg_thumb_url(int(chat_id), msg_id)
-                if (self.video_streamer is not None and media_type in ("video", "photo", "document"))
+                if (self.video_streamer is not None and has_thumb)
                 else ""
             )
             preview_url = (
@@ -327,6 +688,47 @@ class TelegramBrowserService:
                 if (self.video_streamer is not None and media_type in ("video", "audio"))
                 else ""
             )
+            is_image_document = media_subtype == "document" and mime_type.lower().startswith("image/")
+            full_image_url = (
+                self.video_streamer.get_tg_thumb_url(int(chat_id), msg_id, full=True)
+                if (self.video_streamer is not None and (media_subtype == "photo" or is_image_document))
+                else ""
+            )
+
+            try:
+                sender_entity = getattr(msg, "sender", None)
+            except Exception:
+                sender_entity = None
+            sender_id = getattr(msg, "sender_id", None)
+            if sender_id is None:
+                from_id = getattr(msg, "from_id", None)
+                sender_id = getattr(from_id, "user_id", None) or getattr(from_id, "channel_id", None)
+            try:
+                sender_id = int(sender_id) if sender_id is not None else None
+            except (TypeError, ValueError):
+                sender_id = None
+            fallback_author = getattr(msg, "sender_name", None) or getattr(msg, "post_author", None)
+            sender_name = self._extract_sender_name(sender_entity, fallback_author)
+            sender_avatar_url = (
+                self.video_streamer.get_tg_avatar_url(sender_id)
+                if (
+                    self.video_streamer is not None
+                    and sender_id is not None
+                    and self._has_entity_photo(sender_entity)
+                )
+                else ""
+            )
+
+            grouped_id_raw = getattr(msg, "grouped_id", None)
+            grouped_id = str(grouped_id_raw) if grouped_id_raw is not None else None
+            reply_to_raw = getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None)
+            try:
+                reply_to_msg_id = int(reply_to_raw) if reply_to_raw is not None else None
+            except (TypeError, ValueError):
+                reply_to_msg_id = None
+            reply_preview = reply_map.get(reply_to_msg_id) if reply_to_msg_id else None
+            rich_meta = self._extract_audio_sticker_meta(msg)
+
             items.append({
                 "msg_id": msg_id,
                 "chat_id": int(chat_id),
@@ -343,6 +745,22 @@ class TelegramBrowserService:
                 "noforwards": bool(getattr(msg, "noforwards", False)),
                 "thumb_url": thumb_url,
                 "preview_url": preview_url,
+                "media_subtype": media_subtype,
+                "is_outgoing": bool(getattr(msg, "out", False)),
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "sender_avatar_url": sender_avatar_url,
+                "grouped_id": grouped_id,
+                "reply_to_msg_id": reply_to_msg_id,
+                "reply_preview": reply_preview,
+                "forwarded_from": self._extract_forwarded_from(msg),
+                "full_image_url": full_image_url,
+                "audio_title": rich_meta["audio_title"],
+                "audio_performer": rich_meta["audio_performer"],
+                "sticker_alt": rich_meta["sticker_alt"],
+                "poll": self._extract_poll_data(msg),
+                "webpage": self._extract_webpage_data(msg),
+                "service_text": self._extract_service_text(msg),
             })
 
         next_offset_id = (
