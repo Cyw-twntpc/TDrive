@@ -46,7 +46,8 @@ Welcome to the developer and architecture documentation for **TDrive** — a des
 ```text
 TDrive/
 ├── main.py                              # Entry point -> AppController -> LoginWindow / MainWindow
-├── requirements.txt                     # Pinned Python dependencies
+├── pyproject.toml                       # Project metadata, pinned dependencies, and tool config
+├── uv.lock                              # Exact locked dependency tree (replaces requirements.txt)
 ├── TDrive.spec                          # PyInstaller Onedir build specification & Qt6 pruning rules
 ├── LICENSE                              # MIT License
 ├── core_app/

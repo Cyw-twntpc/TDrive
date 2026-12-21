@@ -209,13 +209,11 @@ Looking to understand TDrive's internals, security model, or build it from sourc
 | [**Security & Cryptography**](docs/SECURITY.md) | Threat model, PBKDF2 + AES-256-GCM encryption, `tdrive://s/` share cryptography, and SHA-256 supply-chain checks |
 | [**Development & Release**](docs/DEVELOPMENT.md) | Source setup, PyInstaller + Inno Setup packaging, `runtime-assets`, pytest suite, and localization guide |
 
-Quick source launch (Python 3.10+ on Windows):
+Quick source launch (Python 3.12 on Windows with [uv](https://docs.astral.sh/uv/)):
 
 ```powershell
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
+uv sync --frozen --group dev
+uv run --frozen python main.py
 ```
 
 ---

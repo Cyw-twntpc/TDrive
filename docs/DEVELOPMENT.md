@@ -14,15 +14,11 @@ This guide covers setting up a local development environment, understanding sour
 ### Environment Setup
 
 ```powershell
-# 1. Create and activate the virtual environment
-python -m venv venv
-venv\Scripts\activate
+# 1. Install exact locked runtime + dev dependencies with uv
+uv sync --frozen --group dev
 
-# 2. Install pinned dependencies
-venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# 3. Run TDrive from source
-venv\Scripts\python.exe main.py
+# 2. Run TDrive from source
+uv run --frozen python main.py
 ```
 
 > **Note:** Always run checks, tests, and build scripts using `venv\Scripts\python.exe` rather than global system Python.
