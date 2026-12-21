@@ -357,14 +357,46 @@ class DownloadStrategy(TransferStrategy):
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
         part_path = f"{save_path}.tdrive.part"
-        progress_callback(main_task_id, file_details["name"], -1, -1, "transferring", 0)
+
+        align = 4096
+        aligned_offset = 0
+        if os.path.exists(part_path):
+            existing_size = await loop.run_in_executor(None, os.path.getsize, part_path)
+            if total_size > 0 and existing_size == total_size:
+                await loop.run_in_executor(None, os.replace, part_path, save_path)
+                await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
+                if main_task_id == sub_task_id:
+                    progress_callback(main_task_id, file_details["name"], total_size, total_size, "completed", 0)
+                    self.context.watcher.add_watch(main_task_id, save_path, "local")
+                return
+            if 0 < existing_size < total_size:
+                aligned_offset = (existing_size // align) * align
+
+        def _open_staging():
+            if aligned_offset > 0:
+                fh = open(part_path, "r+b")
+                fh.truncate(aligned_offset)
+                fh.seek(aligned_offset)
+                return fh
+            return open(part_path, "wb")
+
+        downloaded = aligned_offset
+        if aligned_offset > 0:
+            progress_callback(main_task_id, file_details["name"], downloaded, total_size, "transferring", 0)
+        else:
+            progress_callback(main_task_id, file_details["name"], -1, -1, "transferring", 0)
 
         download_limiter = getattr(self.context.shared_state, "download_rate_limiter", None)
-        downloaded = 0
-        stream = client.iter_download(msg.media)
+        if aligned_offset > 0:
+            stream = client.iter_download(msg.media, offset=aligned_offset)
+        else:
+            try:
+                stream = client.iter_download(msg.media, offset=0)
+            except TypeError:
+                stream = client.iter_download(msg.media)
         f_handle = None
         try:
-            f_handle = await loop.run_in_executor(None, lambda: open(part_path, "wb"))
+            f_handle = await loop.run_in_executor(None, _open_staging)
             async for chunk in stream:
                 cancelled_ids = getattr(self.context, "_cancelled_task_ids", None)
                 if isinstance(cancelled_ids, set) and main_task_id in cancelled_ids:
@@ -381,7 +413,18 @@ class DownloadStrategy(TransferStrategy):
             if f_handle is not None:
                 await loop.run_in_executor(None, f_handle.close)
                 f_handle = None
-            if os.path.exists(part_path):
+            cancelled_ids = getattr(self.context, "_cancelled_task_ids", None)
+            is_cancelled = isinstance(cancelled_ids, set) and main_task_id in cancelled_ids
+            if not is_cancelled:
+                try:
+                    cur_status = await loop.run_in_executor(
+                        None, self.context.controller.queue_repo.get_main_task_status, main_task_id
+                    )
+                    is_cancelled = cur_status == "cancelled"
+                except Exception:
+                    is_cancelled = False
+            # Preserve .tdrive.part on pause or network disconnect so resume continues from aligned_offset.
+            if is_cancelled and os.path.exists(part_path):
                 try:
                     os.remove(part_path)
                 except OSError:

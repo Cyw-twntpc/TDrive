@@ -182,7 +182,7 @@ class PreviewService:
         return mapped_thumbs
 
     def _get_file_preview_info_sync(self, map_id: int):
-        """Read active (non-trashed) file preview coordinates and content hash synchronously from main_db."""
+        """Read active (non-trashed) file preview coordinates, content hash, and forward_key from main_db."""
         db = DatabaseConnection()
         FileRepository(db)
         FolderRepository(db)
@@ -200,7 +200,7 @@ class PreviewService:
                     FROM folders p
                     JOIN ancestors a ON a.parent_id = p.id
                 )
-                SELECT f.preview_msg_id, f.preview_hash, f.id as content_id, f.hash as file_hash, f.size
+                SELECT f.preview_msg_id, f.preview_hash, f.id as content_id, f.hash as file_hash, f.size, f.forward_key
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id = ?
@@ -219,8 +219,59 @@ class PreviewService:
             """, (map_id, map_id))
             return cur.fetchone()
 
+    async def _get_forwarded_message(self, client, forward_key: str):
+        """Resolve a forward_key in forward_db and fetch its Telegram message."""
+        from core_app.infrastructure.database.forward_db import ForwardRepository
+
+        media_rec = await asyncio.to_thread(ForwardRepository().get_media_by_key, str(forward_key))
+        if not media_rec:
+            return None
+        msgs = await client.get_messages(
+            int(media_rec["telegram_channel_id"]),
+            ids=int(media_rec["forward_msg_id"]),
+        )
+        msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+        if not msg or not getattr(msg, "media", None):
+            return None
+        return msg
+
+    async def _download_forwarded_bytes(self, client, forward_key: str, *, thumb: bool = False) -> Optional[bytes]:
+        """Download full media bytes (or thumbnail bytes when thumb=True) from a forwarded Telegram message."""
+        msg = await self._get_forwarded_message(client, forward_key)
+        if msg is None:
+            return None
+        if callable(getattr(client, "download_media", None)):
+            kwargs = {"file": bytes}
+            if thumb:
+                kwargs["thumb"] = -1
+            raw = await client.download_media(msg, **kwargs)
+            if isinstance(raw, (bytes, bytearray)) and raw:
+                return bytes(raw)
+            if thumb:
+                return None
+        if not thumb and callable(getattr(client, "iter_download", None)):
+            buf = bytearray()
+            stream = client.iter_download(msg.media)
+            try:
+                async for chunk in stream:
+                    if chunk:
+                        buf.extend(bytes(chunk))
+            finally:
+                if hasattr(stream, "aclose"):
+                    try:
+                        await stream.aclose()
+                    except Exception:
+                        pass
+                elif hasattr(stream, "close"):
+                    try:
+                        await stream.close()
+                    except Exception:
+                        pass
+            return bytes(buf) if buf else None
+        return None
+
     async def _download_preview_payload(self, client, map_id: int, info) -> Optional[bytes]:
-        """Download image preview blob or fall back to small/single-chunk original download."""
+        """Download image preview blob or fall back to forwarded media or small original download."""
         content_id = info['content_id']
         if info['preview_msg_id']:
             logger.debug(f"Downloading preview for file map {map_id} (content {content_id})...")
@@ -229,6 +280,17 @@ class PreviewService:
             return await telegram_comms.download_data_as_bytes(
                 client, target_gid, [raw_id], info['preview_hash']
             )
+
+        forward_key = info['forward_key'] if 'forward_key' in info.keys() else None
+        if forward_key:
+            logger.debug(f"Downloading forwarded preview for file map {map_id} (content {content_id})...")
+            try:
+                if (info['size'] or 0) <= 32 * 1024 * 1024:
+                    return await self._download_forwarded_bytes(client, str(forward_key))
+                return await self._download_forwarded_bytes(client, str(forward_key), thumb=True)
+            except Exception as fwd_e:
+                logger.warning(f"Forwarded preview download failed for map_id={map_id}: {fwd_e}")
+                return None
 
         logger.debug(f"No preview found for {map_id}, attempting fallback to original file...")
         try:
@@ -360,10 +422,24 @@ class PreviewService:
         return {"success": True, "preview": b64_str}
 
     async def download_full_file(self, content_id: int, file_size: int, file_hash: str) -> bytes:
-        """Download and decrypt all chunks belonging to content_id in storage-group order."""
+        """Download and decrypt all chunks belonging to content_id (or fetch forwarded media directly)."""
         client = await utils.ensure_client_connected(self.shared_state)
         if not client:
             raise ConnectionError("Client not connected")
+
+        def _get_forward_key():
+            db = DatabaseConnection()
+            with db.locked_connection() as conn:
+                row = conn.execute("SELECT forward_key FROM files WHERE id = ?", (int(content_id),)).fetchone()
+                return row[0] if row else None
+
+        forward_key = await asyncio.to_thread(_get_forward_key)
+        if forward_key:
+            fwd_bytes = await self._download_forwarded_bytes(client, str(forward_key))
+            if fwd_bytes is None:
+                raise FileNotFoundError(f"Forwarded media missing for content_id={content_id}")
+            return fwd_bytes
+
         chunks = await self.shared_state.metadata_manager.get_file_chunks(
             client, self.shared_state.api_id, content_id
         )
@@ -416,7 +492,7 @@ class PreviewService:
                         FROM folders p
                         JOIN ancestors a ON a.parent_id = p.id
                     )
-                    SELECT f.id as content_id, f.size, f.hash, m.name
+                    SELECT f.id as content_id, f.size, f.hash, m.name, f.forward_key
                     FROM file_folder_map m
                     JOIN files f ON m.file_id = f.id
                     WHERE m.id = ?
@@ -441,6 +517,7 @@ class PreviewService:
                     'size': row[1],
                     'file_hash': row[2],
                     'name': row[3],
+                    'forward_key': row[4],
                 }
         return await asyncio.to_thread(_sync_query)
 

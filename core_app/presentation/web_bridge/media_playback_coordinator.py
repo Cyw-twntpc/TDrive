@@ -104,7 +104,7 @@ class MediaPlaybackCoordinator:
         )
         self.stop_video_stream()
         svc._active_video_content_id = int(file_info["content_id"])
-        if hasattr(svc.buffer, "prewarm_stream"):
+        if not file_info.get("forward_key") and hasattr(svc.buffer, "prewarm_stream"):
             svc._video_prewarm_task = svc._schedule_background_task(
                 svc.buffer.prewarm_stream(
                     int(file_info["content_id"]),
@@ -161,7 +161,7 @@ class MediaPlaybackCoordinator:
 
         self.stop_audio_stream()
         svc._active_audio_content_id = int(file_info["content_id"])
-        if hasattr(svc.buffer, "prewarm_stream"):
+        if not file_info.get("forward_key") and hasattr(svc.buffer, "prewarm_stream"):
             svc._audio_prewarm_task = svc._schedule_background_task(
                 svc.buffer.prewarm_stream(
                     int(file_info["content_id"]),
@@ -206,8 +206,16 @@ class MediaPlaybackCoordinator:
                 return
             size = int(row["size"])
             content_id = int(row["content_id"])
+            forward_key = row.get("forward_key")
             await svc.buffer.read(
-                content_id, 0, min(65536, size), size, row["hash"], category="audio_chunk", readahead=False
+                content_id,
+                0,
+                min(65536, size),
+                size,
+                row["hash"],
+                category="audio_chunk",
+                readahead=False,
+                forward_key=forward_key,
             )
             ext = os.path.splitext(row.get("name") or "")[1].lower()
             chunk_size = int(getattr(svc.buffer, "chunk_size", 8 * 1024 * 1024) or (8 * 1024 * 1024))
@@ -215,7 +223,14 @@ class MediaPlaybackCoordinator:
                 tail_len = min(65536, size)
                 tail_offset = max(0, size - tail_len)
                 await svc.buffer.read(
-                    content_id, tail_offset, tail_len, size, row["hash"], category="audio_chunk", readahead=False
+                    content_id,
+                    tail_offset,
+                    tail_len,
+                    size,
+                    row["hash"],
+                    category="audio_chunk",
+                    readahead=False,
+                    forward_key=forward_key,
                 )
         except asyncio.CancelledError:
             raise
