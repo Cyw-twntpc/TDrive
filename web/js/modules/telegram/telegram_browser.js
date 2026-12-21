@@ -17,6 +17,10 @@ const TelegramBrowser = {
     _searchQuery: '',
     _highlightMsgId: null,
     _mediaToken: '',
+    _nextOffsetId: 0,
+    _hasMore: false,
+    _isLoadingMore: false,
+    _localDir: '',
 
     _t(key, fallback = '') {
         if (typeof window.t === 'function') {
@@ -91,6 +95,25 @@ const TelegramBrowser = {
         document.getElementById('tg-drawer-close-btn')?.addEventListener('click', () => TelegramBrowser.closeDrawer());
         document.getElementById('tg-confirm-ingest-btn')?.addEventListener('click', () => TelegramBrowser.confirmIngest());
         document.getElementById('tg-new-folder-btn')?.addEventListener('click', () => TelegramBrowser._createInlineFolder());
+        document.getElementById('tg-browse-local-btn')?.addEventListener('click', () => TelegramBrowser._browseLocalDir());
+        document.getElementById('tg-load-more-btn')?.addEventListener('click', () => TelegramBrowser.loadMoreMessages());
+
+        document.querySelectorAll('input[name="tg-ingest-mode"]').forEach((radio) => {
+            radio.addEventListener('change', () => TelegramBrowser._syncDrawerModeFields());
+        });
+
+        const msgContainer = document.getElementById('tg-message-container');
+        if (msgContainer) {
+            msgContainer.addEventListener('scroll', () => {
+                if (!TelegramBrowser._hasMore || TelegramBrowser._isLoadingMore || TelegramBrowser._activeChatId === null) {
+                    return;
+                }
+                const remaining = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight;
+                if (remaining < 160) {
+                    TelegramBrowser.loadMoreMessages();
+                }
+            });
+        }
     },
 
     setViewMode(mode) {
@@ -106,6 +129,53 @@ const TelegramBrowser = {
         });
     },
 
+    _syncDrawerModeFields() {
+        const checkedMode = document.querySelector('input[name="tg-ingest-mode"]:checked')?.value || 'forward';
+        const isLocal = checkedMode === 'local';
+        document.getElementById('tg-cloud-folder-field')?.classList.toggle('hidden', isLocal);
+        document.getElementById('tg-local-dir-field')?.classList.toggle('hidden', !isLocal);
+        const confirmBtn = document.getElementById('tg-confirm-ingest-btn');
+        if (confirmBtn) {
+            confirmBtn.textContent = isLocal
+                ? TelegramBrowser._t('telegram.btn_confirm_local_download', 'Download to Disk')
+                : TelegramBrowser._t('telegram.btn_confirm_ingest', 'Start Ingest');
+        }
+    },
+
+    async _initLocalDirIfEmpty() {
+        const input = document.getElementById('tg-local-dir-input');
+        if (!input || input.value.trim()) return;
+        if (TelegramBrowser._localDir) {
+            input.value = TelegramBrowser._localDir;
+            return;
+        }
+        try {
+            if (typeof ApiService?.getSettings === 'function') {
+                const raw = await ApiService.getSettings();
+                const settings = typeof raw === 'string' ? JSON.parse(raw) : (raw || {});
+                const saved = String(settings.lastLocalIngestPath || settings.defaultDownloadPath || '').trim();
+                if (saved) {
+                    TelegramBrowser._localDir = saved;
+                    input.value = saved;
+                }
+            }
+        } catch (_err) {}
+    },
+
+    async _browseLocalDir() {
+        if (typeof ApiService?.selectDirectory !== 'function') return;
+        const chosen = await ApiService.selectDirectory(
+            TelegramBrowser._t('telegram.dialog_select_local_dir', 'Select Download Folder')
+        );
+        if (!chosen) return;
+        TelegramBrowser._localDir = String(chosen).trim();
+        const input = document.getElementById('tg-local-dir-input');
+        if (input) input.value = TelegramBrowser._localDir;
+        if (typeof ApiService?.saveSetting === 'function') {
+            ApiService.saveSetting('lastLocalIngestPath', TelegramBrowser._localDir);
+        }
+    },
+
     openDrawer() {
         if (TelegramBrowser._selectedMap.size === 0) return;
         const drawer = document.getElementById('tg-ingest-drawer');
@@ -116,11 +186,14 @@ const TelegramBrowser = {
             || selected.some((item) => Boolean(item.noforwards));
         const forwardRadio = document.querySelector('input[name="tg-ingest-mode"][value="forward"]');
         const encRadio = document.querySelector('input[name="tg-ingest-mode"][value="encrypted"]');
+        const localRadio = document.querySelector('input[name="tg-ingest-mode"][value="local"]');
         const notice = document.getElementById('tg-noforwards-notice');
         if (forwardRadio) forwardRadio.disabled = hasRestricted;
-        if (hasRestricted && encRadio) encRadio.checked = true;
+        if (hasRestricted && encRadio && !localRadio?.checked) encRadio.checked = true;
         if (notice) notice.classList.toggle('hidden', !hasRestricted);
 
+        TelegramBrowser._syncDrawerModeFields();
+        TelegramBrowser._initLocalDirIfEmpty();
         TelegramBrowser._refreshFolderOptions();
     },
 
@@ -200,9 +273,13 @@ const TelegramBrowser = {
     },
 
     async selectDialog(dialog) {
+        if (String(TelegramBrowser._activeChatId) !== String(dialog.id) || TelegramBrowser._activeTopicId !== null) {
+            TelegramBrowser.clearSelection();
+        }
         TelegramBrowser._activeChatId = dialog.id;
         TelegramBrowser._activeTopicId = null;
         TelegramBrowser._activeDialogMeta = dialog;
+        TelegramBrowser._highlightMsgId = null;
         if (dialog.is_forum && !Array.isArray(dialog._topics) && typeof ApiService?.listTgForumTopics === 'function') {
             const topRes = await ApiService.listTgForumTopics(String(dialog.id));
             if (topRes && topRes.success) {
@@ -213,19 +290,70 @@ const TelegramBrowser = {
         await TelegramBrowser.loadMessages(dialog.id, null);
     },
 
-    async loadMessages(chatId, topicId = null) {
+    _updateLoadMoreUI() {
+        const wrap = document.getElementById('tg-load-more-wrap');
+        const btn = document.getElementById('tg-load-more-btn');
+        if (wrap) wrap.classList.toggle('hidden', !TelegramBrowser._hasMore);
+        if (btn) btn.disabled = Boolean(TelegramBrowser._isLoadingMore);
+    },
+
+    async loadMoreMessages() {
+        if (!TelegramBrowser._hasMore || TelegramBrowser._isLoadingMore || TelegramBrowser._activeChatId === null) {
+            return;
+        }
+        await TelegramBrowser.loadMessages(TelegramBrowser._activeChatId, TelegramBrowser._activeTopicId, { append: true });
+    },
+
+    async loadMessages(chatId, topicId = null, options = {}) {
         if (typeof ApiService?.listTgMessages !== 'function') return;
+        const append = Boolean(options && options.append);
+        const aroundMsgId = options && options.aroundMsgId ? Number(options.aroundMsgId) : null;
+        const normTopicId = topicId === undefined ? null : topicId;
+        const contextChanged = String(TelegramBrowser._activeChatId) !== String(chatId)
+            || TelegramBrowser._activeTopicId !== normTopicId;
+        if (!append && contextChanged) {
+            TelegramBrowser.clearSelection();
+        }
+        if (append && TelegramBrowser._isLoadingMore) return;
+
         TelegramBrowser._activeChatId = chatId;
-        TelegramBrowser._activeTopicId = topicId;
-        const res = await ApiService.listTgMessages(String(chatId), {
-            topic_id: topicId,
-            limit: 40,
-            media_filter: TelegramBrowser._mediaFilter,
-            search_query: TelegramBrowser._searchQuery,
-        });
-        if (!res || !res.success) return;
-        TelegramBrowser._messages = Array.isArray(res.messages) ? res.messages : [];
-        TelegramBrowser._renderMessages();
+        TelegramBrowser._activeTopicId = normTopicId;
+        if (append) {
+            TelegramBrowser._isLoadingMore = true;
+            TelegramBrowser._updateLoadMoreUI();
+        }
+        try {
+            const queryOpts = {
+                topic_id: normTopicId,
+                limit: 40,
+                offset_id: append ? Number(TelegramBrowser._nextOffsetId || 0) : 0,
+                media_filter: TelegramBrowser._mediaFilter,
+                search_query: TelegramBrowser._searchQuery,
+            };
+            if (aroundMsgId && aroundMsgId > 0) {
+                queryOpts.around_msg_id = aroundMsgId;
+            }
+            const res = await ApiService.listTgMessages(String(chatId), queryOpts);
+            if (!res || !res.success) return;
+            const incoming = Array.isArray(res.messages) ? res.messages : [];
+            if (append) {
+                const seen = new Set(TelegramBrowser._messages.map((m) => Number(m.msg_id)));
+                for (const msg of incoming) {
+                    if (!seen.has(Number(msg.msg_id))) {
+                        TelegramBrowser._messages.push(msg);
+                        seen.add(Number(msg.msg_id));
+                    }
+                }
+            } else {
+                TelegramBrowser._messages = incoming;
+            }
+            TelegramBrowser._nextOffsetId = Number(res.next_offset_id || 0);
+            TelegramBrowser._hasMore = Boolean(res.has_more && TelegramBrowser._nextOffsetId > 0);
+            TelegramBrowser._renderMessages();
+        } finally {
+            TelegramBrowser._isLoadingMore = false;
+            TelegramBrowser._updateLoadMoreUI();
+        }
     },
 
     _renderMessages() {
@@ -326,8 +454,17 @@ const TelegramBrowser = {
 
     async jumpToMessage(chatId, msgId = 0, topicId = null) {
         TelegramBrowser.init();
+        const matchDlg = TelegramBrowser._dialogs.find((d) => String(d.id) === String(chatId));
+        if (matchDlg) {
+            TelegramBrowser._activeDialogMeta = matchDlg;
+        } else if (String(TelegramBrowser._activeChatId) !== String(chatId)) {
+            TelegramBrowser._activeDialogMeta = null;
+        }
         TelegramBrowser._highlightMsgId = msgId || null;
-        await TelegramBrowser.loadMessages(chatId, topicId);
+        await TelegramBrowser.loadMessages(chatId, topicId, {
+            append: false,
+            aroundMsgId: msgId || null,
+        });
     },
 
     async _refreshFolderOptions() {
@@ -369,8 +506,10 @@ const TelegramBrowser = {
     async confirmIngest() {
         const items = Array.from(TelegramBrowser._selectedMap.values());
         if (items.length === 0 || typeof ApiService?.enqueueTelegramIngest !== 'function') return;
-        const folderId = Number(document.getElementById('tg-target-folder-select')?.value) || null;
         const checkedMode = document.querySelector('input[name="tg-ingest-mode"]:checked')?.value || 'forward';
+        const isLocal = checkedMode === 'local';
+        const folderId = isLocal ? null : (Number(document.getElementById('tg-target-folder-select')?.value) || null);
+        const localDir = isLocal ? (document.getElementById('tg-local-dir-input')?.value?.trim() || TelegramBrowser._localDir || null) : null;
         const res = await ApiService.enqueueTelegramIngest({
             items: items.map((m) => ({
                 chat_id: m.chat_id,
@@ -380,9 +519,16 @@ const TelegramBrowser = {
             })),
             target_folder_id: folderId,
             mode: checkedMode,
+            local_dir: localDir,
         });
         if (res && res.success) {
-            ToastManager?.success?.(TelegramBrowser._t('telegram.msg_ingest_started', 'Ingest queued.'));
+            if (isLocal) {
+                ToastManager?.success?.(
+                    TelegramBrowser._t('telegram.msg_local_download_started', 'Download queued. Track live progress in Transfers -> Downloads.')
+                );
+            } else {
+                ToastManager?.success?.(TelegramBrowser._t('telegram.msg_ingest_started', 'Ingest queued.'));
+            }
             TelegramBrowser.clearSelection();
         } else {
             UIManager?.handleBackendError?.(res);

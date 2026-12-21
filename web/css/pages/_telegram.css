@@ -408,13 +408,21 @@
     gap: 8px;
 }
 
-.tg-folder-row select {
+.tg-folder-row select,
+.tg-folder-row input[type="text"] {
     flex: 1;
+    min-width: 0;
     padding: 6px 8px;
     border-radius: 6px;
     border: 1px solid var(--border-subtle);
     background: var(--surface-subtle);
     color: var(--text-primary);
+}
+
+.tg-load-more-wrap {
+    display: flex;
+    justify-content: center;
+    padding: 16px 0 64px;
 }
 
 .tg-mode-option {

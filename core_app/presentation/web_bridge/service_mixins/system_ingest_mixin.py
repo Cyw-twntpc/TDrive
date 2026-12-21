@@ -170,6 +170,7 @@ class SystemIngestServiceMixin:
         limit: int = 40,
         media_filter: str = "all",
         search_query: str = "",
+        around_msg_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Fetch paginated Telegram messages/media for Timeline or Media Grid modes."""
         client = await _facade().utils.ensure_client_connected(self._shared_state)
@@ -183,6 +184,7 @@ class SystemIngestServiceMixin:
             limit=int(limit),
             media_filter=str(media_filter or "all"),
             search_query=str(search_query or ""),
+            around_msg_id=around_msg_id,
         )
         return {"success": True, **res}
 
@@ -238,10 +240,11 @@ class SystemIngestServiceMixin:
         items: List[Dict[str, Any]],
         target_folder_id: Optional[int] = None,
         mode: str = "forward",
+        local_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Queue a Strategy 4 Telegram forward or encrypted re-upload ingest batch."""
+        """Queue a Strategy 4 Telegram forward, encrypted re-upload, or direct local download batch."""
         return await self.ingest_service.enqueue_telegram_ingest(
-            items=items, target_folder_id=target_folder_id, mode=mode
+            items=items, target_folder_id=target_folder_id, mode=mode, local_dir=local_dir
         )
 
     async def cancel_ingest_task(self, task_id: str) -> Dict[str, Any]:

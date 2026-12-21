@@ -8,6 +8,13 @@ from urllib.parse import parse_qs, urlparse
 
 from telethon import errors as telethon_errors, utils as telethon_utils
 from telethon.tl.functions.messages import GetForumTopicsRequest
+from telethon.tl.types import (
+    InputMessagesFilterDocument,
+    InputMessagesFilterMusic,
+    InputMessagesFilterPhotos,
+    InputMessagesFilterVideo,
+    InputMessagesFilterVoice,
+)
 
 from core_app.infrastructure.database.forward_db import ForwardDatabaseConnection, ForwardRepository
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
@@ -191,6 +198,38 @@ class TelegramBrowserService:
             return "document"
         return None
 
+    async def _collect_messages_from_client(
+        self,
+        client,
+        chat_id: int,
+        base_kwargs: Dict[str, Any],
+        msg_filter: Any = None,
+    ) -> tuple[List[Any], bool]:
+        """Run Telethon iter_messages with an optional server-side filter, falling back cleanly for minimal mocks."""
+        kwargs = dict(base_kwargs)
+        used_server_filter = False
+        if msg_filter is not None:
+            kwargs["filter"] = msg_filter
+            used_server_filter = True
+
+        collected: List[Any] = []
+        async with self._rpc_sem:
+            try:
+                iter_res = client.iter_messages(int(chat_id), **kwargs)
+            except TypeError:
+                if not used_server_filter:
+                    raise
+                used_server_filter = False
+                kwargs.pop("filter", None)
+                iter_res = client.iter_messages(int(chat_id), **kwargs)
+
+            if hasattr(iter_res, "__aiter__"):
+                async for msg in iter_res:
+                    collected.append(msg)
+            elif isinstance(iter_res, (list, tuple)):
+                collected.extend(iter_res)
+        return collected, used_server_filter
+
     async def list_messages(
         self,
         client,
@@ -200,31 +239,76 @@ class TelegramBrowserService:
         search_query: str = "",
         offset_id: int = 0,
         limit: int = 40,
+        around_msg_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Fetch paginated messages for Chat Timeline or Pure Media Grid views."""
+        """Fetch paginated messages with server-side media filters and historical jump support."""
         norm_filter = str(media_filter or "all").lower()
+        req_limit = max(1, int(limit or 40))
+        target_msg_id = int(around_msg_id) if around_msg_id and int(around_msg_id) > 0 else 0
+        # Telethon offset_id is exclusive in descending order, so target + 1 starts at target_msg_id.
+        effective_offset = (target_msg_id + 1) if target_msg_id > 0 else int(offset_id or 0)
         kwargs: Dict[str, Any] = {
-            "limit": int(limit),
-            "offset_id": int(offset_id or 0),
+            "limit": req_limit,
+            "offset_id": effective_offset,
         }
         if topic_id is not None:
             kwargs["reply_to"] = int(topic_id)
         if search_query:
             kwargs["search"] = str(search_query).strip()
 
+        single_filter_map = {
+            "video": InputMessagesFilterVideo,
+            "photo": InputMessagesFilterPhotos,
+            "document": InputMessagesFilterDocument,
+        }
+
         raw_messages: List[Any] = []
-        async with self._rpc_sem:
-            iter_res = client.iter_messages(int(chat_id), **kwargs)
-            if hasattr(iter_res, "__aiter__"):
-                async for msg in iter_res:
-                    raw_messages.append(msg)
-            elif isinstance(iter_res, (list, tuple)):
-                raw_messages.extend(iter_res)
+        has_more = False
+        if norm_filter == "audio":
+            music_msgs, used_music_filter = await self._collect_messages_from_client(
+                client, chat_id, kwargs, msg_filter=InputMessagesFilterMusic()
+            )
+            if used_music_filter:
+                voice_msgs, _used_voice_filter = await self._collect_messages_from_client(
+                    client, chat_id, kwargs, msg_filter=InputMessagesFilterVoice()
+                )
+                merged: Dict[int, Any] = {}
+                for m in (*music_msgs, *voice_msgs):
+                    mid = getattr(m, "id", None)
+                    if mid is not None:
+                        merged[int(mid)] = m
+                raw_messages = sorted(merged.values(), key=lambda m: int(m.id), reverse=True)[:req_limit]
+                has_more = len(music_msgs) >= req_limit or len(voice_msgs) >= req_limit
+            else:
+                raw_messages = music_msgs
+                has_more = len(music_msgs) >= req_limit
+        elif norm_filter in single_filter_map:
+            filter_cls = single_filter_map[norm_filter]
+            raw_messages, _used_filter = await self._collect_messages_from_client(
+                client, chat_id, kwargs, msg_filter=filter_cls()
+            )
+            has_more = len(raw_messages) >= req_limit
+        else:
+            raw_messages, _ = await self._collect_messages_from_client(client, chat_id, kwargs, msg_filter=None)
+            has_more = len(raw_messages) >= req_limit
+
+        if target_msg_id > 0 and not any(getattr(m, "id", None) == target_msg_id for m in raw_messages):
+            if hasattr(client, "get_messages"):
+                try:
+                    async with self._rpc_sem:
+                        fetched = await client.get_messages(int(chat_id), ids=target_msg_id)
+                    target_msg = fetched[0] if isinstance(fetched, (list, tuple)) and fetched else fetched
+                    if target_msg is not None and getattr(target_msg, "id", None) is not None:
+                        raw_messages = [target_msg, *raw_messages]
+                except Exception as exc:
+                    logger.debug("Fallback get_messages for jump target (%s, %s) failed: %s", chat_id, target_msg_id, exc)
 
         items: List[Dict[str, Any]] = []
+        valid_ids: List[int] = []
         for msg in raw_messages:
             if msg is None or getattr(msg, "id", None) is None:
                 continue
+            valid_ids.append(int(msg.id))
             media_type = self._classify_message_media(msg)
             if norm_filter != "all" and media_type != norm_filter:
                 continue
@@ -261,12 +345,15 @@ class TelegramBrowserService:
                 "preview_url": preview_url,
             })
 
-        next_offset_id = int(raw_messages[-1].id) if raw_messages and getattr(raw_messages[-1], "id", None) else 0
-        has_more = len(raw_messages) >= int(limit)
+        next_offset_id = (
+            int(raw_messages[-1].id)
+            if raw_messages and getattr(raw_messages[-1], "id", None) is not None
+            else (min(valid_ids) if valid_ids else 0)
+        )
         return {
             "messages": items,
             "next_offset_id": next_offset_id,
-            "has_more": has_more,
+            "has_more": bool(has_more and next_offset_id > 0),
         }
 
     @staticmethod

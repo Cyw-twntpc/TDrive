@@ -488,6 +488,9 @@
                         <div id="tg-message-container" class="tg-message-container view-timeline">
                             <div id="tg-empty-prompt" class="tg-empty-prompt" data-i18n="telegram.select_chat_prompt"></div>
                             <div id="tg-message-list" class="tg-message-list"></div>
+                            <div id="tg-load-more-wrap" class="tg-load-more-wrap hidden">
+                                <button id="tg-load-more-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_load_more"></button>
+                            </div>
                         </div>
                         <div id="tg-selection-dock" class="tg-selection-dock hidden">
                             <span id="tg-selected-count" class="tg-selected-count">0</span>
@@ -501,11 +504,18 @@
                             <button id="tg-drawer-close-btn" type="button" class="icon-ghost-btn"><i class="fas fa-times"></i></button>
                         </div>
                         <div class="tg-drawer-body">
-                            <div class="tg-drawer-field">
+                            <div class="tg-drawer-field" id="tg-cloud-folder-field">
                                 <label for="tg-target-folder-select" data-i18n="telegram.target_folder"></label>
                                 <div class="tg-folder-row">
                                     <select id="tg-target-folder-select"></select>
                                     <button id="tg-new-folder-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_new_folder"></button>
+                                </div>
+                            </div>
+                            <div class="tg-drawer-field hidden" id="tg-local-dir-field">
+                                <label for="tg-local-dir-input" data-i18n="telegram.local_folder"></label>
+                                <div class="tg-folder-row">
+                                    <input type="text" id="tg-local-dir-input" readonly>
+                                    <button id="tg-browse-local-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_browse_local"></button>
                                 </div>
                             </div>
                             <div class="tg-drawer-field">
@@ -521,6 +531,13 @@
                                     <div>
                                         <div class="tg-mode-title" data-i18n="telegram.mode_encrypted"></div>
                                         <div class="tg-mode-desc" data-i18n="telegram.mode_encrypted_desc"></div>
+                                    </div>
+                                </label>
+                                <label class="tg-mode-option">
+                                    <input type="radio" name="tg-ingest-mode" value="local">
+                                    <div>
+                                        <div class="tg-mode-title" data-i18n="telegram.mode_local"></div>
+                                        <div class="tg-mode-desc" data-i18n="telegram.mode_local_desc"></div>
                                     </div>
                                 </label>
                             </div>

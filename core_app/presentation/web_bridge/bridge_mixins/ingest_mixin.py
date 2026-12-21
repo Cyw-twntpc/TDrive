@@ -80,6 +80,7 @@ class IngestBridgeMixin:
                 limit=int(opts.get("limit") or 40),
                 media_filter=str(opts.get("media_filter") or "all"),
                 search_query=str(opts.get("search_query") or ""),
+                around_msg_id=opts.get("around_msg_id"),
             )
 
         self._run_background_task(_op(), self.queryResultReady, request_id)
@@ -126,6 +127,7 @@ class IngestBridgeMixin:
                 items=payload.get("items") or [],
                 target_folder_id=payload.get("target_folder_id"),
                 mode=str(payload.get("mode") or "forward"),
+                local_dir=payload.get("local_dir"),
             )
 
         self._run_background_task(_op(), self.queryResultReady, request_id)
