@@ -11,6 +11,7 @@ dependencies = [
     "aiohttp==3.13.3",
     # Telegram & Security
     "Telethon==1.42.0",
+    "cryptg==0.5.2",
     "cryptography==46.0.3",
     "keyring==25.7.0",
     "py-machineid==1.0.0",

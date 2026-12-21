@@ -75,6 +75,7 @@ hiddenimports = sorted(set(
         'qasync',
         'aiohttp',
         'telethon',
+        'cryptg',
         'cryptography',
         'keyring',
         'keyring.backends.Windows',
