@@ -1708,3 +1708,226 @@ def test_tg_browser_dialog_pagination_and_chat_cache(tg_ui_env):
     assert out["lruSize"] == 20
     assert out["hasOldest"] is False
     assert out["hasNewest"] is True
+
+
+def test_tg_browser_skeletons_and_welcome_empty_states(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramBrowser._activeChatId = null;
+            TelegramBrowser._activeDialogMeta = null;
+            TelegramBrowser._messages = [];
+            TelegramBrowser._mediaFilter = 'all';
+            TelegramBrowser._searchQuery = '';
+            TelegramBrowser._highlightMsgId = null;
+            TelegramBrowser._viewMode = 'timeline';
+            const container = document.getElementById('tg-message-container');
+            container.classList.remove('view-grid');
+            container.classList.add('view-timeline');
+            TelegramBrowser._renderMessages();
+
+            const emptyEl = document.getElementById('tg-empty-prompt');
+            const welcomeCard = emptyEl.querySelector('.tg-welcome-card');
+            const welcomeState = {
+                visible: !emptyEl.classList.contains('hidden'),
+                hasWelcomeCard: Boolean(welcomeCard),
+                hasWelcomeClass: emptyEl.classList.contains('tg-empty-welcome'),
+                titleText: welcomeCard?.querySelector('.tg-welcome-title')?.textContent || '',
+            };
+
+            TelegramBrowser._setDialogLoading('Loading chats...', true);
+            const dialogSkeletonCount = document.querySelectorAll('#tg-dialog-list .tg-dialog-skeleton').length;
+            TelegramBrowser._setDialogLoading(null);
+            const dialogSkeletonAfterClear = document.querySelectorAll(
+                '#tg-dialog-list .tg-dialog-skeleton, #tg-dialog-list .tg-dialog-loading'
+            ).length;
+
+            TelegramBrowser._setMessageLoading(true);
+            const messageSkeletonCount = document.querySelectorAll('#tg-message-list .tg-msg-skeleton-row').length;
+            const emptyHiddenWhileLoading = emptyEl.classList.contains('hidden');
+            TelegramBrowser._setMessageLoading(false);
+            const messageSkeletonAfterClear = document.querySelectorAll(
+                '#tg-message-list .tg-msg-skeleton-row, #tg-message-list .tg-msg-loading'
+            ).length;
+            const emptyRestoredAfterLoading = !emptyEl.classList.contains('hidden');
+
+            TelegramBrowser._activeChatId = -4050;
+            TelegramBrowser._messages = [];
+            TelegramBrowser._renderMessages();
+            const emptyState = {
+                visible: !emptyEl.classList.contains('hidden'),
+                hasEmptyChatState: Boolean(emptyEl.querySelector('.tg-empty-chat-state')),
+                hasWelcomeCard: Boolean(emptyEl.querySelector('.tg-welcome-card')),
+                hasWelcomeClass: emptyEl.classList.contains('tg-empty-welcome'),
+                messageText: emptyEl.querySelector('.tg-empty-chat-state span')?.textContent || '',
+            };
+
+            TelegramBrowser._activeChatId = null;
+            TelegramBrowser._messages = [];
+            TelegramBrowser._renderMessages();
+            return {
+                welcomeState,
+                dialogSkeletonCount,
+                dialogSkeletonAfterClear,
+                messageSkeletonCount,
+                emptyHiddenWhileLoading,
+                messageSkeletonAfterClear,
+                emptyRestoredAfterLoading,
+                emptyState,
+            };
+        })()"""
+    )
+    assert out["welcomeState"]["visible"] is True
+    assert out["welcomeState"]["hasWelcomeCard"] is True
+    assert out["welcomeState"]["hasWelcomeClass"] is True
+    assert out["welcomeState"]["titleText"] != ""
+    assert out["dialogSkeletonCount"] == 6
+    assert out["dialogSkeletonAfterClear"] == 0
+    assert out["messageSkeletonCount"] == 5
+    assert out["emptyHiddenWhileLoading"] is True
+    assert out["messageSkeletonAfterClear"] == 0
+    assert out["emptyRestoredAfterLoading"] is True
+    assert out["emptyState"]["visible"] is True
+    assert out["emptyState"]["hasEmptyChatState"] is True
+    assert out["emptyState"]["hasWelcomeCard"] is False
+    assert out["emptyState"]["hasWelcomeClass"] is False
+    assert out["emptyState"]["messageText"] != ""
+
+
+def test_tg_browser_hover_quick_actions_and_album_select_all(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramBrowser._activeChatId = -4060;
+            TelegramBrowser._activeDialogMeta = { id: -4060, title: 'Quick Chat', type: 'channel' };
+            TelegramBrowser._mediaFilter = 'all';
+            TelegramBrowser._searchQuery = '';
+            TelegramBrowser._highlightMsgId = null;
+            TelegramBrowser._viewMode = 'timeline';
+            const container = document.getElementById('tg-message-container');
+            container.classList.remove('view-grid');
+            container.classList.add('view-timeline');
+            const pixel = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+            TelegramBrowser._messages = [
+                {
+                    msg_id: 903, chat_id: -4060, date: 1700000300,
+                    media_type: 'video', media_subtype: 'video',
+                    file_name: 'demo.mp4', mime_type: 'video/mp4',
+                    width: 1920, height: 1080, thumb_url: pixel,
+                    duration_sec: 12, file_size: 2048,
+                },
+                {
+                    msg_id: 902, chat_id: -4060, date: 1700000200,
+                    text: 'Check this link', media_type: 'webpage', media_subtype: 'webpage',
+                    webpage: { url: 'https://example.com', title: 'Example', description: 'Preview text' },
+                },
+                {
+                    msg_id: 901, chat_id: -4060, date: 1700000100,
+                    text: 'Photo caption', media_type: 'photo', media_subtype: 'photo',
+                    file_name: 'pic.jpg', width: 1280, height: 720,
+                    full_image_url: 'http://127.0.0.1:1/full.jpg', thumb_url: pixel,
+                },
+                {
+                    msg_id: 882, chat_id: -4060, date: 1700000060,
+                    media_type: 'photo', media_subtype: 'photo',
+                    grouped_id: 'album-460', file_name: 'b.jpg', thumb_url: '',
+                },
+                {
+                    msg_id: 881, chat_id: -4060, date: 1700000050,
+                    media_type: 'photo', media_subtype: 'photo',
+                    grouped_id: 'album-460', file_name: 'a.jpg', thumb_url: '',
+                },
+            ];
+            TelegramBrowser._renderMessages();
+
+            const quickActions = (msgId) => Array.from(
+                document.querySelectorAll(
+                    `#tg-message-list [data-msg-id="${msgId}"] .tg-bubble-quick-actions .tg-quick-action-btn`
+                )
+            );
+            const photoBtns = quickActions(901);
+            const photoActions = photoBtns.map((b) => b.dataset.quickAction);
+            const sendBtn = photoBtns.find((b) => b.dataset.quickAction === 'send');
+            if (sendBtn) sendBtn.click();
+            const selectedAfterSend = Array.from(TelegramBrowser._selectedMap.keys());
+            const drawerOpen = !document.getElementById('tg-ingest-drawer').classList.contains('collapsed');
+
+            const webpageActions = quickActions(902).map((b) => b.dataset.quickAction);
+            const photoBadge = document.querySelector('#tg-message-list [data-msg-id="901"] .tg-media-info-badge');
+            const photoBadgeText = photoBadge ? photoBadge.textContent : '';
+            const videoBadge = document.querySelector('#tg-message-list [data-msg-id="903"] .tg-media-info-badge');
+            const videoBadgeText = videoBadge ? videoBadge.textContent : '';
+
+            TelegramBrowser.clearSelection();
+            const albumBtn = document.querySelector('#tg-message-list .tg-album-select-all-btn');
+            const albumInitialActive = albumBtn ? albumBtn.classList.contains('is-active') : null;
+            if (albumBtn) albumBtn.click();
+            const afterAlbumSelect = {
+                count: TelegramBrowser._selectedMap.size,
+                active: albumBtn ? albumBtn.classList.contains('is-active') : false,
+                selectedTiles: document.querySelectorAll('#tg-message-list .tg-album-tile.selected').length,
+            };
+            const firstAlbumMsg = TelegramBrowser._messages.find((m) => m.msg_id === 881);
+            if (firstAlbumMsg) TelegramBrowser.toggleSelectMessage(firstAlbumMsg, false);
+            const afterAlbumPartial = {
+                count: TelegramBrowser._selectedMap.size,
+                active: albumBtn ? albumBtn.classList.contains('is-active') : false,
+                selectedTiles: document.querySelectorAll('#tg-message-list .tg-album-tile.selected').length,
+                label: albumBtn ? albumBtn.textContent : '',
+            };
+            if (albumBtn) albumBtn.click();
+            const afterAlbumReselect = {
+                count: TelegramBrowser._selectedMap.size,
+                active: albumBtn ? albumBtn.classList.contains('is-active') : false,
+                selectedTiles: document.querySelectorAll('#tg-message-list .tg-album-tile.selected').length,
+            };
+            if (albumBtn) albumBtn.click();
+            const afterAlbumDeselect = {
+                count: TelegramBrowser._selectedMap.size,
+                active: albumBtn ? albumBtn.classList.contains('is-active') : false,
+                selectedTiles: document.querySelectorAll('#tg-message-list .tg-album-tile.selected').length,
+            };
+
+            const result = {
+                photoActions,
+                selectedAfterSend,
+                drawerOpen,
+                webpageActions,
+                photoBadgeText,
+                videoBadgeText,
+                albumExists: Boolean(albumBtn),
+                albumInitialActive,
+                afterAlbumSelect,
+                afterAlbumPartial,
+                afterAlbumReselect,
+                afterAlbumDeselect,
+            };
+            TelegramBrowser.clearSelection();
+            TelegramBrowser._activeChatId = null;
+            TelegramBrowser._activeDialogMeta = null;
+            TelegramBrowser._messages = [];
+            TelegramBrowser._renderMessages();
+            return result;
+        })()"""
+    )
+    assert sorted(out["photoActions"]) == ["copy", "preview", "send"]
+    assert out["selectedAfterSend"] == ["-4060:901"]
+    assert out["drawerOpen"] is True
+    assert out["webpageActions"] == ["copy"]
+    assert "JPG" in out["photoBadgeText"]
+    assert "720p" in out["photoBadgeText"]
+    assert "1080p" in out["videoBadgeText"]
+    assert "MP4" in out["videoBadgeText"]
+    assert out["albumExists"] is True
+    assert out["albumInitialActive"] is False
+    assert out["afterAlbumSelect"] == {"count": 2, "active": True, "selectedTiles": 2}
+    assert out["afterAlbumPartial"]["count"] == 1
+    assert out["afterAlbumPartial"]["active"] is False
+    assert out["afterAlbumPartial"]["selectedTiles"] == 1
+    assert "1/2" in out["afterAlbumPartial"]["label"]
+    assert out["afterAlbumReselect"] == {"count": 2, "active": True, "selectedTiles": 2}
+    assert out["afterAlbumDeselect"] == {"count": 0, "active": False, "selectedTiles": 0}
