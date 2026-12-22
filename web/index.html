@@ -511,7 +511,18 @@
                             <div id="tg-load-more-wrap" class="tg-load-more-wrap hidden">
                                 <button id="tg-load-more-btn" type="button" class="btn btn-secondary tg-load-more-pill" data-i18n="telegram.btn_load_older"></button>
                             </div>
-                            <div id="tg-empty-prompt" class="tg-empty-prompt" data-i18n="telegram.select_chat_prompt"></div>
+                            <div id="tg-empty-prompt" class="tg-empty-prompt tg-empty-welcome">
+                                <div class="tg-welcome-card">
+                                    <div class="tg-welcome-icon"><i class="fab fa-telegram-plane"></i></div>
+                                    <h3 class="tg-welcome-title" data-i18n="telegram.welcome_title"></h3>
+                                    <p class="tg-welcome-subtitle" data-i18n="telegram.welcome_subtitle"></p>
+                                    <div class="tg-welcome-tips">
+                                        <div class="tg-welcome-tip"><i class="fas fa-check-circle"></i><span data-i18n="telegram.welcome_tip_select"></span></div>
+                                        <div class="tg-welcome-tip"><i class="fas fa-mouse-pointer"></i><span data-i18n="telegram.welcome_tip_context"></span></div>
+                                        <div class="tg-welcome-tip"><i class="fas fa-shield-alt"></i><span data-i18n="telegram.welcome_tip_readonly"></span></div>
+                                    </div>
+                                </div>
+                            </div>
                             <div id="tg-message-list" class="tg-message-list"></div>
                         </div>
                         <button id="tg-scroll-bottom-btn" type="button" class="tg-scroll-bottom-btn hidden" data-i18n-tooltip="telegram.btn_scroll_bottom">

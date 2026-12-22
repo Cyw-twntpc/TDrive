@@ -4,7 +4,9 @@
     --tg-chat-bg: #EAF0F6;
     --tg-bubble-in: var(--surface-canvas);
     --tg-bubble-out: #E6F4FE;
-    --tg-bubble-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+    --tg-bubble-border: rgba(15, 23, 42, 0.06);
+    --tg-bubble-out-border: rgba(37, 99, 235, 0.14);
+    --tg-bubble-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 4px 12px rgba(15, 23, 42, 0.04);
     --tg-wallpaper-opacity: 0.045;
     --tg-date-pill-bg: rgba(15, 23, 42, 0.32);
     --tg-date-pill-fg: #FFFFFF;
@@ -22,7 +24,9 @@
     --tg-chat-bg: #141922;
     --tg-bubble-in: #1F2633;
     --tg-bubble-out: #243852;
-    --tg-bubble-shadow: 0 1px 2px rgba(0, 0, 0, 0.34);
+    --tg-bubble-border: rgba(255, 255, 255, 0.06);
+    --tg-bubble-out-border: rgba(96, 165, 250, 0.18);
+    --tg-bubble-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
     --tg-wallpaper-opacity: 0.055;
     --tg-date-pill-bg: rgba(15, 23, 42, 0.62);
     --tg-date-pill-fg: var(--text-primary);
@@ -152,6 +156,50 @@
     padding: 4px 6px 14px;
 }
 
+/* Slim themed scrollbars for dialog and message panes */
+.tg-dialog-list,
+.tg-message-container {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.28) transparent;
+}
+
+.tg-dialog-list::-webkit-scrollbar,
+.tg-message-container::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+.tg-dialog-list::-webkit-scrollbar-track,
+.tg-message-container::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.tg-dialog-list::-webkit-scrollbar-thumb,
+.tg-message-container::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.28);
+    border-radius: 999px;
+}
+
+.tg-dialog-list::-webkit-scrollbar-thumb:hover,
+.tg-message-container::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.52);
+}
+
+:root[data-theme="dark"] .tg-dialog-list,
+:root[data-theme="dark"] .tg-message-container {
+    scrollbar-color: rgba(148, 163, 184, 0.22) transparent;
+}
+
+:root[data-theme="dark"] .tg-dialog-list::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .tg-message-container::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.22);
+}
+
+:root[data-theme="dark"] .tg-dialog-list::-webkit-scrollbar-thumb:hover,
+:root[data-theme="dark"] .tg-message-container::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.44);
+}
+
 .tg-dialog-empty {
     padding: 28px 12px;
     text-align: center;
@@ -190,6 +238,102 @@
 @keyframes tg-loading-spin {
     to {
         transform: rotate(360deg);
+    }
+}
+
+/* Skeleton shimmer loading states */
+@keyframes tg-shimmer {
+    0% {
+        background-position: 200% 0;
+    }
+    100% {
+        background-position: -200% 0;
+    }
+}
+
+.tg-dialog-skeleton,
+.tg-msg-skeleton-row {
+    pointer-events: none;
+}
+
+.tg-dialog-skeleton {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    margin-bottom: 2px;
+}
+
+.tg-dialog-skeleton-avatar,
+.tg-dialog-skeleton-line,
+.tg-msg-skeleton-bubble {
+    background: linear-gradient(
+        90deg,
+        var(--surface-subtle) 25%,
+        var(--surface-hover) 50%,
+        var(--surface-subtle) 75%
+    );
+    background-size: 200% 100%;
+    animation: tg-shimmer 1.4s ease-in-out infinite;
+}
+
+.tg-dialog-skeleton-avatar {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.tg-dialog-skeleton-lines {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.tg-dialog-skeleton-line {
+    width: 72%;
+    height: 12px;
+    border-radius: 999px;
+}
+
+.tg-dialog-skeleton-line.is-short {
+    width: 46%;
+    height: 10px;
+}
+
+.tg-msg-skeleton-row {
+    display: flex;
+    width: 100%;
+    padding: 3px 12px;
+}
+
+.tg-msg-skeleton-row.is-incoming {
+    justify-content: flex-start;
+}
+
+.tg-msg-skeleton-row.is-outgoing {
+    justify-content: flex-end;
+}
+
+.tg-msg-skeleton-bubble {
+    width: min(260px, 54%);
+    height: 46px;
+    border-radius: 14px 14px 14px 4px;
+}
+
+.tg-msg-skeleton-row.is-outgoing .tg-msg-skeleton-bubble {
+    width: min(210px, 44%);
+    height: 38px;
+    border-radius: 14px 14px 4px 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tg-dialog-skeleton-avatar,
+    .tg-dialog-skeleton-line,
+    .tg-msg-skeleton-bubble {
+        animation: none;
     }
 }
 
@@ -607,14 +751,111 @@
 
 .tg-empty-prompt {
     order: 0;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
     text-align: center;
     color: var(--text-tertiary);
-    padding: 48px 16px;
+    padding: 28px 16px;
     font-size: 13px;
 }
 
 .tg-empty-prompt.hidden {
     display: none !important;
+}
+
+/* Initial Telegram welcome card */
+.tg-welcome-card {
+    width: 100%;
+    max-width: 380px;
+    padding: 28px 24px;
+    border-radius: 18px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-canvas);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.tg-welcome-icon {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 24px;
+    flex-shrink: 0;
+}
+
+.tg-welcome-title {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-top: 2px;
+}
+
+.tg-welcome-subtitle {
+    max-width: 320px;
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+}
+
+.tg-welcome-tips {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    margin-top: 8px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.tg-welcome-tip {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    text-align: left;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}
+
+.tg-welcome-tip i {
+    color: var(--accent);
+    font-size: 12px;
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+.tg-welcome-tip span {
+    min-width: 0;
+}
+
+.tg-empty-chat-state {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    max-width: 320px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-tertiary);
+}
+
+.tg-empty-chat-state i {
+    font-size: 26px;
+    color: var(--text-muted);
 }
 
 .tg-message-list {
@@ -690,6 +931,7 @@
 .tg-bubble {
     position: relative;
     border-radius: 14px;
+    border: 1px solid var(--tg-bubble-border);
     padding: 7px 10px 6px;
     background: var(--tg-bubble-in);
     box-shadow: var(--tg-bubble-shadow);
@@ -704,13 +946,73 @@
 
 .tg-msg-row.is-outgoing .tg-bubble {
     background: var(--tg-bubble-out);
+    border-color: var(--tg-bubble-out-border);
     border-bottom-right-radius: 4px;
 }
 
 .tg-bubble.tg-bubble-sticker {
     background: transparent !important;
+    border: none;
     box-shadow: none;
     padding: 2px;
+}
+
+/* Message hover quick-actions toolbar */
+.tg-bubble-quick-actions {
+    position: absolute;
+    top: -14px;
+    right: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px;
+    border-radius: 999px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-elevated);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(2px);
+    transition: opacity 0.14s ease, transform 0.14s ease;
+    z-index: 6;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+}
+
+.tg-msg-row.is-outgoing .tg-bubble-quick-actions {
+    left: 8px;
+    right: auto;
+}
+
+.tg-quick-action-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.tg-quick-action-btn:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.tg-msg-row:not(.just-deselected):hover .tg-bubble-quick-actions {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+}
+
+.tg-message-list.is-selecting .tg-bubble-quick-actions {
+    display: none !important;
 }
 
 .tg-bubble-sender {
@@ -954,6 +1256,53 @@
 
 .tg-media-size {
     right: 6px;
+}
+
+.tg-media-badge.tg-media-info-badge,
+.tg-media-info-badge {
+    top: 6px;
+    left: 6px;
+    bottom: auto;
+    font-size: 10px;
+    letter-spacing: 0.02em;
+}
+
+/* Whole-album selection toolbar */
+.tg-album-toolbar {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 5px;
+}
+
+.tg-album-select-all-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.tg-album-select-all-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+}
+
+.tg-album-select-all-btn.is-active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #FFFFFF;
+}
+
+.tg-album-select-all-btn i {
+    font-size: 10px;
 }
 
 .tg-album-grid {
@@ -1900,6 +2249,31 @@
 
     .tg-album-grid {
         max-width: 100%;
+    }
+
+    .tg-welcome-card {
+        max-width: calc(100% - 24px);
+        padding: 22px 18px;
+    }
+
+    .tg-bubble-quick-actions {
+        top: -12px;
+        max-width: calc(100% - 16px);
+    }
+
+    .tg-msg-row.is-incoming .tg-bubble-quick-actions {
+        left: 8px;
+        right: auto;
+    }
+
+    .tg-msg-row.is-outgoing .tg-bubble-quick-actions {
+        left: auto;
+        right: 8px;
+    }
+
+    .tg-quick-action-btn {
+        width: 22px;
+        height: 22px;
     }
 
     .tg-message-container.view-timeline #tg-message-list {

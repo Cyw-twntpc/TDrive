@@ -969,7 +969,18 @@
         "lightbox_zoom": "Toggle zoom",
         "audio_play": "Play",
         "audio_pause": "Pause",
-        "video_play_hint": "Click to play in video player"
+        "video_play_hint": "Click to play in video player",
+        "welcome_title": "Telegram Resource Browser",
+        "welcome_subtitle": "Choose a chat on the left or paste a t.me/ link to browse, preview, and ingest media.",
+        "welcome_tip_select": "Hover gutter, long-press, or Ctrl/Shift+click to multi-select",
+        "welcome_tip_context": "Right-click any message for copy, preview, and ingest actions",
+        "welcome_tip_readonly": "Read-only browsing — never sends or modifies chat messages",
+        "quick_copy": "Copy text",
+        "quick_preview": "Preview",
+        "quick_send": "Quick save / download",
+        "album_select_all": "Select album ({count})",
+        "album_deselect_all": "Deselect album ({count})",
+        "album_selected_partial": "{selected}/{total} selected"
     },
     "files": {
         "tg_forward_badge": "TG Direct Forward",

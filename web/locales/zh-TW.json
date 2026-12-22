@@ -969,7 +969,18 @@
         "lightbox_zoom": "縮放檢視",
         "audio_play": "播放",
         "audio_pause": "暫停",
-        "video_play_hint": "點擊使用內建播放器播放"
+        "video_play_hint": "點擊使用內建播放器播放",
+        "welcome_title": "Telegram 資源瀏覽器",
+        "welcome_subtitle": "選擇左側對話或貼上 t.me/ 連結，立即瀏覽、預覽與批次匯入媒體至雲端或本地。",
+        "welcome_tip_select": "懸停左側圓圈、長按或 Ctrl/Shift 點擊多選",
+        "welcome_tip_context": "右鍵訊息開啟複製、預覽與快速存入選單",
+        "welcome_tip_readonly": "唯讀安全瀏覽 — 不發送訊息、不修改原對話",
+        "quick_copy": "複製文字",
+        "quick_preview": "快速預覽",
+        "quick_send": "快速存入／下載",
+        "album_select_all": "全選相簿 ({count})",
+        "album_deselect_all": "取消全選相簿 ({count})",
+        "album_selected_partial": "已選 {selected}/{total}"
     },
     "files": {
         "tg_forward_badge": "TG 直接轉發",

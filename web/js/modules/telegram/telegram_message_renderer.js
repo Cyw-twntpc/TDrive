@@ -40,11 +40,56 @@ const TelegramMessageRenderer = {
         return `${parseFloat(value.toFixed(1))} ${units[idx]}`;
     },
 
+    /** Format a compact resolution label from media dimensions. */
+    _formatResolutionTag(width, height) {
+        const w = Number(width);
+        const h = Number(height);
+        if (!(w > 0) || !(h > 0)) return '';
+        const minDim = Math.min(w, h);
+        if (minDim >= 2160) return '4K';
+        if (minDim >= 1440) return '2K';
+        if (minDim >= 1080) return '1080p';
+        if (minDim >= 720) return '720p';
+        return `${w}×${h}`;
+    },
+
+    /** Extract a short uppercase file extension from a filename or MIME type. */
+    _extractExtTag(fileName, mimeType) {
+        const name = String(fileName || '').trim();
+        const dot = name.lastIndexOf('.');
+        if (dot > 0 && dot < name.length - 1) {
+            const ext = name.slice(dot + 1).toUpperCase();
+            if (/^[A-Z0-9]{1,4}$/.test(ext)) return ext;
+        }
+        const mime = String(mimeType || '').toLowerCase().split(';')[0].trim();
+        const mimeMap = {
+            'video/mp4': 'MP4',
+            'video/x-matroska': 'MKV',
+            'image/jpeg': 'JPG',
+            'image/png': 'PNG',
+            'image/webp': 'WEBP',
+            'application/pdf': 'PDF',
+        };
+        if (mimeMap[mime]) return mimeMap[mime];
+        const slash = mime.indexOf('/');
+        if (slash >= 0) {
+            const suffix = mime.slice(slash + 1).replace(/^x-/, '').toUpperCase();
+            if (/^[A-Z0-9]{1,4}$/.test(suffix)) return suffix;
+        }
+        return '';
+    },
+
+    /** Build a compact pill that summarizes resolution and file extension. */
+    _makeMediaInfoBadge(text) {
+        const value = String(text || '').trim();
+        if (!value) return null;
+        return this._el('span', 'tg-media-badge tg-media-info-badge', value);
+    },
+
     /** Return True when the user currently has a non-empty text selection. */
     _hasTextSelection() {
         return Boolean(typeof window !== 'undefined' && window.getSelection && window.getSelection().toString().length > 0);
     },
-
     /** Return True while the active multi-select mode has at least one selected item. */
     _isSelecting(ctx) {
         return Boolean(ctx && typeof ctx.isSelecting === 'function' && ctx.isSelecting());
@@ -540,6 +585,10 @@ const TelegramMessageRenderer = {
             box.classList.add('tg-thumb-fallback');
             box.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'bubble'));
         }
+        const resTag = this._formatResolutionTag(msg.width, msg.height);
+        const extTag = this._extractExtTag(msg.file_name, msg.mime_type);
+        const infoBadge = this._makeMediaInfoBadge([extTag, resTag].filter(Boolean).join(' · '));
+        if (infoBadge && !box.classList.contains('tg-thumb-fallback')) box.appendChild(infoBadge);
         box.addEventListener('click', (e) => {
             if (this._consumeLongPress(box.closest('.tg-msg-card') || box, e)) return;
             if (this._isSelecting(ctx)) return;
@@ -579,6 +628,10 @@ const TelegramMessageRenderer = {
         }
         const sizeText = this._formatBytes(msg.file_size);
         if (sizeText) box.appendChild(this._el('span', 'tg-media-badge tg-media-size', sizeText));
+        const resTag = this._formatResolutionTag(msg.width, msg.height);
+        const extTag = this._extractExtTag(msg.file_name, msg.mime_type);
+        const infoBadge = this._makeMediaInfoBadge([resTag, extTag].filter(Boolean).join(' · '));
+        if (infoBadge && !box.classList.contains('tg-thumb-fallback')) box.appendChild(infoBadge);
         box.addEventListener('click', (e) => {
             if (this._consumeLongPress(box.closest('.tg-msg-card') || box, e)) return;
             if (this._isSelecting(ctx)) return;
@@ -770,6 +823,64 @@ const TelegramMessageRenderer = {
         return null;
     },
 
+    /** Build the non-intrusive hover quick-actions toolbar for a message bubble. */
+    _buildQuickActionsBar(msg, ctx) {
+        if (!msg) return null;
+        const bar = this._el('div', 'tg-bubble-quick-actions');
+        const addButton = (action, iconClass, tooltipKey, fallback, handler) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'tg-quick-action-btn';
+            btn.dataset.quickAction = action;
+            const label = this._t(ctx, tooltipKey, fallback);
+            btn.setAttribute('data-tooltip', label);
+            btn.setAttribute('aria-label', label);
+            btn.removeAttribute('title');
+            btn.appendChild(this._el('i', iconClass));
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (typeof handler === 'function') handler();
+            });
+            bar.appendChild(btn);
+        };
+        if (msg.text) {
+            addButton('copy', 'fas fa-copy', 'telegram.quick_copy', 'Copy text', () => {
+                if (ctx && typeof ctx.onCopyText === 'function') ctx.onCopyText(msg.text);
+            });
+        }
+        const subtype = String(msg.media_subtype || '').toLowerCase();
+        const mediaType = String(msg.media_type || '').toLowerCase();
+        const isWebpage = subtype === 'webpage' || Boolean(msg.webpage);
+        let previewAction = null;
+        if (!isWebpage) {
+            if ((subtype === 'photo' || mediaType === 'photo') && (msg.full_image_url || msg.thumb_url)) {
+                previewAction = () => {
+                    if (ctx && typeof ctx.onOpenPhoto === 'function') ctx.onOpenPhoto(msg);
+                };
+            } else if (subtype === 'video' || subtype === 'gif' || mediaType === 'video') {
+                previewAction = () => {
+                    if (ctx && typeof ctx.onPlayVideo === 'function') ctx.onPlayVideo(msg);
+                };
+            } else if (subtype === 'audio' || subtype === 'voice' || mediaType === 'audio') {
+                previewAction = () => {
+                    const host = bar.closest ? bar.closest('.tg-msg-card') : null;
+                    const card = host && host.querySelector ? (host.querySelector('.tg-audio-card') || host) : host;
+                    TelegramMediaViewer.toggleAudio(card, msg);
+                };
+            }
+        }
+        if (previewAction) {
+            addButton('preview', 'fas fa-eye', 'telegram.quick_preview', 'Preview', previewAction);
+        }
+        if (msg.media_type && !isWebpage && ctx && typeof ctx.onQuickIngest === 'function') {
+            addButton('send', 'fas fa-cloud-arrow-up', 'telegram.quick_send', 'Quick save / download', () => {
+                ctx.onQuickIngest(msg);
+            });
+        }
+        return bar.children.length > 0 ? bar : null;
+    },
+
     /** Build one timeline bubble card (text and/or rich media plus select badge). */
     _buildMessageBubble(msg, ctx, opts) {
         const bubble = this._el('div', 'tg-bubble tg-msg-card');
@@ -803,6 +914,8 @@ const TelegramMessageRenderer = {
             if (webpageCard) bubble.appendChild(webpageCard);
         }
         bubble.appendChild(this._buildFooter(msg));
+        const quickActions = this._buildQuickActionsBar(msg, ctx);
+        if (quickActions) bubble.appendChild(quickActions);
         if (msg.media_type) {
             bubble.appendChild(this._makeSelectBadge(msg, ctx, opts.selected));
         }
@@ -949,6 +1062,58 @@ const TelegramMessageRenderer = {
         return tile;
     },
 
+    /** Build the whole-album select/deselect toolbar for an album row. */
+    _buildAlbumToolbar(items, ctx, groupedId) {
+        const selectable = items.filter((it) => it && Boolean(it.media_type));
+        if (selectable.length === 0) return null;
+        const total = selectable.length;
+        const selectedMap = ctx && ctx.selectedMap;
+        const isSelected = (item) => Boolean(
+            selectedMap && typeof selectedMap.has === 'function'
+            && selectedMap.has(`${item.chat_id}:${item.msg_id}`)
+        );
+        let selectedCount = 0;
+        for (const item of selectable) {
+            if (isSelected(item)) selectedCount += 1;
+        }
+        const toolbar = this._el('div', 'tg-album-toolbar');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tg-album-select-all-btn';
+        btn.dataset.groupedId = String(groupedId ?? '');
+        btn.appendChild(this._el('i', 'fas fa-check-double'));
+        const label = this._el('span', 'tg-album-select-label', '');
+        let labelKey = 'telegram.album_select_all';
+        let fallback = 'Select album ({count})';
+        if (selectedCount === total) {
+            labelKey = 'telegram.album_deselect_all';
+            fallback = 'Deselect album ({count})';
+        } else if (selectedCount > 0) {
+            labelKey = 'telegram.album_selected_partial';
+            fallback = '{selected}/{total} selected';
+        }
+        const text = this._t(ctx, labelKey, fallback)
+            .split('{count}').join(String(total))
+            .split('{selected}').join(String(selectedCount))
+            .replace('{total}', String(total));
+        label.textContent = text;
+        btn.classList.toggle('is-active', total > 0 && selectedCount === total);
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            let currentSelected = 0;
+            for (const item of selectable) {
+                if (isSelected(item)) currentSelected += 1;
+            }
+            if (ctx && typeof ctx.onToggleAlbumSelect === 'function') {
+                ctx.onToggleAlbumSelect(selectable, currentSelected < total);
+            }
+        });
+        btn.appendChild(label);
+        toolbar.appendChild(btn);
+        return toolbar;
+    },
+
     /** Build one album row sharing a caption and footer timestamp across tiles. */
     _buildAlbumRow(entries, idx, ctx, flags, state) {
         const entry = entries[idx];
@@ -978,6 +1143,8 @@ const TelegramMessageRenderer = {
         }
         const reply = this._buildReplyQuote(lead, ctx);
         if (reply) bubble.appendChild(reply);
+        const albumToolbar = this._buildAlbumToolbar(items, ctx, entry.grouped_id);
+        if (albumToolbar) bubble.appendChild(albumToolbar);
         const grid = this._el('div', 'tg-album-grid');
         grid.dataset.count = String(items.length);
         for (const item of items) {
@@ -1060,6 +1227,12 @@ const TelegramMessageRenderer = {
         if (subtype === 'photo' && !msg.thumb_url) {
             thumb.appendChild(this._el('div', 'tg-media-badge tg-media-duration', this._t(ctx, 'telegram.media_photo', 'Photo')));
         }
+        if (subtype === 'video' || subtype === 'gif' || subtype === 'photo' || subtype === 'document') {
+            const resTag = this._formatResolutionTag(msg.width, msg.height);
+            const extTag = this._extractExtTag(msg.file_name, msg.mime_type);
+            const infoBadge = this._makeMediaInfoBadge([resTag, extTag].filter(Boolean).join(' · '));
+            if (infoBadge) thumb.appendChild(infoBadge);
+        }
         return thumb;
     },
 
@@ -1125,7 +1298,8 @@ const TelegramMessageRenderer = {
         meta.appendChild(this._el('span', '', subtype ? this._mediaLabel(ctx, subtype) : 'Text'));
         const sizeText = this._formatBytes(msg.file_size);
         const dateText = this.formatDialogTime(msg.date, ctx.t);
-        meta.appendChild(this._el('span', '', sizeText || dateText));
+        const extTag = this._extractExtTag(msg.file_name, msg.mime_type);
+        meta.appendChild(this._el('span', '', [extTag, sizeText || dateText].filter(Boolean).join(' · ')));
         body.appendChild(meta);
         card.appendChild(body);
         this._bindLongPress(card, msg, ctx);

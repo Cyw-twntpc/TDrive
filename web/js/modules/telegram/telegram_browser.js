@@ -355,6 +355,7 @@ const TelegramBrowser = {
         });
         TelegramBrowser._updateSelectionDock();
         TelegramBrowser._updateSelectAllButton();
+        TelegramBrowser._syncAlbumButtons();
         TelegramBrowser.closeDrawer();
     },
 
@@ -409,6 +410,58 @@ const TelegramBrowser = {
         }
         TelegramBrowser._updateSelectionDock();
         TelegramBrowser._updateSelectAllButton();
+        TelegramBrowser._syncAlbumButtons();
+    },
+
+    /** Synchronize every album select-all button with the current selection state. */
+    _syncAlbumButtons() {
+        const listEl = document.getElementById('tg-message-list');
+        if (!listEl) return;
+        listEl.querySelectorAll('.tg-album-select-all-btn').forEach((btn) => {
+            const bubble = btn.closest ? btn.closest('.tg-bubble') : null;
+            const tiles = bubble
+                ? Array.from(bubble.querySelectorAll('.tg-album-tile[data-chat-id][data-msg-id]'))
+                : [];
+            const total = tiles.length;
+            let selectedCount = 0;
+            for (const tile of tiles) {
+                const key = `${tile.dataset.chatId}:${tile.dataset.msgId}`;
+                if (TelegramBrowser._selectedMap.has(key)) selectedCount += 1;
+            }
+            const allSelected = total > 0 && selectedCount === total;
+            btn.classList.toggle('is-active', allSelected);
+            let labelKey = 'telegram.album_select_all';
+            let fallback = 'Select album ({count})';
+            if (allSelected) {
+                labelKey = 'telegram.album_deselect_all';
+                fallback = 'Deselect album ({count})';
+            } else if (selectedCount > 0) {
+                labelKey = 'telegram.album_selected_partial';
+                fallback = '{selected}/{total} selected';
+            }
+            const text = TelegramBrowser._t(labelKey, fallback)
+                .split('{count}').join(String(total))
+                .split('{selected}').join(String(selectedCount))
+                .replace('{total}', String(total));
+            const label = btn.querySelector('.tg-album-select-label');
+            if (label) label.textContent = text;
+            else btn.textContent = text;
+        });
+    },
+
+    /** Select or deselect every media item that belongs to one album. */
+    toggleSelectAlbum(items, shouldSelect) {
+        const list = Array.isArray(items) ? items : [];
+        let lastKey = null;
+        for (const item of list) {
+            if (!item || !item.media_type) continue;
+            const key = `${item.chat_id}:${item.msg_id}`;
+            if (shouldSelect) TelegramBrowser._selectedMap.set(key, item);
+            else TelegramBrowser._selectedMap.delete(key);
+            lastKey = key;
+        }
+        if (lastKey) TelegramBrowser._lastSelectedKey = lastKey;
+        TelegramBrowser._syncSelectionDom();
     },
 
     toggleSelectMessage(msg, explicitChecked = null) {
@@ -491,12 +544,25 @@ const TelegramBrowser = {
         }
     },
 
-    /** Show or clear the compact loading footer inside #tg-dialog-list. */
-    _setDialogLoading(text) {
+    /** Show or clear loading skeletons for dialogs (initial) or a compact footer (append). */
+    _setDialogLoading(text, isInitial = false) {
         const listEl = document.getElementById('tg-dialog-list');
         if (!listEl) return;
-        listEl.querySelectorAll('.tg-dialog-loading').forEach((el) => el.remove());
-        if (text) listEl.appendChild(TelegramBrowser._el('div', 'tg-dialog-loading', text));
+        listEl.querySelectorAll('.tg-dialog-skeleton, .tg-dialog-loading').forEach((el) => el.remove());
+        if (!text) return;
+        if (!isInitial) {
+            listEl.appendChild(TelegramBrowser._el('div', 'tg-dialog-loading', text));
+            return;
+        }
+        for (let i = 0; i < 6; i += 1) {
+            const row = TelegramBrowser._el('div', 'tg-dialog-skeleton');
+            row.appendChild(TelegramBrowser._el('div', 'tg-dialog-skeleton-avatar'));
+            const lines = TelegramBrowser._el('div', 'tg-dialog-skeleton-lines');
+            lines.appendChild(TelegramBrowser._el('div', 'tg-dialog-skeleton-line'));
+            lines.appendChild(TelegramBrowser._el('div', 'tg-dialog-skeleton-line is-short'));
+            row.appendChild(lines);
+            listEl.appendChild(row);
+        }
     },
 
     async loadDialogs(searchQuery = '', options = {}) {
@@ -518,7 +584,7 @@ const TelegramBrowser = {
             ? TelegramBrowser._t('telegram.loading_more_dialogs', 'Loading more chats...')
             : TelegramBrowser._t('telegram.loading_dialogs', 'Loading chats...');
         if (append || TelegramBrowser._dialogs.length === 0) {
-            TelegramBrowser._setDialogLoading(loadingText);
+            TelegramBrowser._setDialogLoading(loadingText, !append && TelegramBrowser._dialogs.length === 0);
         }
         let res = null;
         try {
@@ -754,17 +820,33 @@ const TelegramBrowser = {
         await TelegramBrowser.loadMessages(dialog.id, null);
     },
 
-    /** Show or clear the subtle loading indicator inside the message list. */
+    /** Show or clear shimmer skeleton rows inside the message list. */
     _setMessageLoading(show, text) {
         const listEl = document.getElementById('tg-message-list');
         if (!listEl) return;
-        listEl.querySelectorAll('.tg-msg-loading').forEach((el) => el.remove());
-        if (show) {
-            listEl.appendChild(TelegramBrowser._el(
+        listEl.querySelectorAll('.tg-msg-skeleton-row, .tg-msg-loading').forEach((el) => el.remove());
+        if (!show) {
+            listEl.removeAttribute('aria-busy');
+            listEl.removeAttribute('aria-label');
+            if (TelegramBrowser._messages.length === 0) {
+                TelegramBrowser._renderEmptyState();
+            }
+            return;
+        }
+        const emptyEl = document.getElementById('tg-empty-prompt');
+        if (emptyEl) emptyEl.classList.add('hidden');
+        listEl.setAttribute('aria-busy', 'true');
+        listEl.setAttribute(
+            'aria-label',
+            text || TelegramBrowser._t('telegram.loading_messages', 'Loading messages...')
+        );
+        for (let i = 0; i < 5; i += 1) {
+            const row = TelegramBrowser._el(
                 'div',
-                'tg-msg-loading',
-                text || TelegramBrowser._t('telegram.loading_messages', 'Loading messages...')
-            ));
+                `tg-msg-skeleton-row ${i % 2 === 0 ? 'is-incoming' : 'is-outgoing'}`
+            );
+            row.appendChild(TelegramBrowser._el('div', 'tg-msg-skeleton-bubble'));
+            listEl.appendChild(row);
         }
     },
 
@@ -924,6 +1006,69 @@ const TelegramBrowser = {
         }
     },
 
+    /** Build the localized Telegram welcome card for the initial no-chat state. */
+    _buildWelcomeCard() {
+        const card = TelegramBrowser._el('div', 'tg-welcome-card');
+        const icon = TelegramBrowser._el('div', 'tg-welcome-icon');
+        icon.appendChild(TelegramBrowser._el('i', 'fab fa-telegram-plane'));
+        card.appendChild(icon);
+        const title = TelegramBrowser._el('h3', 'tg-welcome-title');
+        title.setAttribute('data-i18n', 'telegram.welcome_title');
+        title.textContent = TelegramBrowser._t('telegram.welcome_title', 'Telegram Resource Browser');
+        card.appendChild(title);
+        const subtitle = TelegramBrowser._el('p', 'tg-welcome-subtitle');
+        subtitle.setAttribute('data-i18n', 'telegram.welcome_subtitle');
+        subtitle.textContent = TelegramBrowser._t(
+            'telegram.welcome_subtitle',
+            'Choose a chat on the left or paste a t.me/ link to browse, preview, and ingest media.'
+        );
+        card.appendChild(subtitle);
+        const tips = TelegramBrowser._el('div', 'tg-welcome-tips');
+        const tipDefs = [
+            ['fas fa-check-circle', 'telegram.welcome_tip_select',
+                'Hover gutter, long-press, or Ctrl/Shift+click to multi-select'],
+            ['fas fa-mouse-pointer', 'telegram.welcome_tip_context',
+                'Right-click any message for copy, preview, and ingest actions'],
+            ['fas fa-shield-alt', 'telegram.welcome_tip_readonly',
+                'Read-only browsing — never sends or modifies chat messages'],
+        ];
+        for (const [iconClass, key, fallback] of tipDefs) {
+            const tip = TelegramBrowser._el('div', 'tg-welcome-tip');
+            tip.appendChild(TelegramBrowser._el('i', iconClass));
+            const span = TelegramBrowser._el('span');
+            span.setAttribute('data-i18n', key);
+            span.textContent = TelegramBrowser._t(key, fallback);
+            tip.appendChild(span);
+            tips.appendChild(tip);
+        }
+        card.appendChild(tips);
+        return card;
+    },
+
+    /** Render either the welcome card or compact empty-chat state into #tg-empty-prompt. */
+    _renderEmptyState(mode) {
+        const emptyEl = document.getElementById('tg-empty-prompt');
+        if (!emptyEl) return;
+        const isWelcome = mode === 'welcome'
+            || (mode !== 'empty' && TelegramBrowser._activeChatId === null);
+        emptyEl.replaceChildren();
+        emptyEl.classList.toggle('tg-empty-welcome', isWelcome);
+        if (isWelcome) {
+            emptyEl.appendChild(TelegramBrowser._buildWelcomeCard());
+        } else {
+            const state = TelegramBrowser._el('div', 'tg-empty-chat-state');
+            state.appendChild(TelegramBrowser._el('i', 'fas fa-inbox'));
+            const message = TelegramBrowser._el('span');
+            message.setAttribute('data-i18n', 'telegram.empty_messages');
+            message.textContent = TelegramBrowser._t(
+                'telegram.empty_messages', 'No matching messages or media found in this chat.'
+            );
+            state.appendChild(message);
+            emptyEl.appendChild(state);
+        }
+        emptyEl.classList.remove('hidden');
+    },
+
     _renderMessages(renderOpts = {}) {
         const listEl = document.getElementById('tg-message-list');
         const emptyEl = document.getElementById('tg-empty-prompt');
@@ -934,12 +1079,7 @@ const TelegramBrowser = {
             listEl.replaceChildren();
             TelegramBrowser._selectableOrder = [];
             TelegramBrowser._photoItems = [];
-            if (emptyEl) {
-                emptyEl.textContent = TelegramBrowser._t(
-                    'telegram.empty_messages', 'No matching messages or media found in this chat.'
-                );
-                emptyEl.classList.remove('hidden');
-            }
+            TelegramBrowser._renderEmptyState();
             listEl.classList.remove('is-selecting');
             TelegramBrowser._updateLoadMoreUI();
             TelegramBrowser._updateSelectAllButton();
@@ -964,6 +1104,14 @@ const TelegramBrowser = {
             isSelecting: () => TelegramBrowser._selectedMap.size > 0,
             onOpenLink: (url) => TelegramBrowser._openExternalOrTgLink(url),
             onContextMenu: (e, msg) => TelegramBrowser._showMessageContextMenu(e, msg),
+            onCopyText: (text) => TelegramBrowser._copyText(text),
+            onQuickIngest: (msg) => {
+                if (!msg || !msg.media_type) return;
+                const key = `${msg.chat_id}:${msg.msg_id}`;
+                if (!TelegramBrowser._selectedMap.has(key)) TelegramBrowser.toggleSelectMessage(msg, true);
+                TelegramBrowser.openDrawer();
+            },
+            onToggleAlbumSelect: (items, shouldSelect) => TelegramBrowser.toggleSelectAlbum(items, shouldSelect),
             selectableOrder: TelegramBrowser._selectableOrder,
             photoItems: TelegramBrowser._photoItems,
         };
