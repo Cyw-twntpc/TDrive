@@ -6,6 +6,7 @@ Source: core_app/presentation/web_bridge/app_service.py:189-263
 """
 
 import asyncio
+import logging
 from types import SimpleNamespace
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -691,3 +692,470 @@ def test_transfer_service_auto_pause_and_selective_auto_resume():
 
     resumed = svc.resume_network_paused_transfers()
     assert resumed == ["u_active"]
+
+
+# ─── Tests: keepalive monitor & reconnect hardening ──────────────────────────
+
+
+class _LogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.messages = []
+        self.updated = asyncio.Event()
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+        self.updated.set()
+
+
+async def _wait_for_logs(capture, predicate, timeout=2.0):
+    async def _wait():
+        while True:
+            if predicate(capture.messages):
+                return
+            capture.updated.clear()
+            if predicate(capture.messages):
+                return
+            await capture.updated.wait()
+
+    await asyncio.wait_for(_wait(), timeout=timeout)
+
+
+class _ControllablePingClient:
+    def __init__(self):
+        self.requests = []
+        self.ping_tasks = []
+        self.started_events = []
+        self.cancelled = []
+        self.gates = []
+
+    def __call__(self, request):
+        idx = len(self.requests)
+        self.requests.append(request)
+        gate = asyncio.Event()
+        started = asyncio.Event()
+        self.gates.append(gate)
+        self.started_events.append(started)
+        self.cancelled.append(False)
+
+        async def _ping():
+            self.ping_tasks.append(asyncio.current_task())
+            started.set()
+            try:
+                await gate.wait()
+                return None
+            except asyncio.CancelledError:
+                self.cancelled[idx] = True
+                raise
+
+        return _ping()
+
+    def release(self, idx):
+        self.gates[idx].set()
+
+
+async def _wait_for_ping_started(client, index, timeout=1.0):
+    async def _wait():
+        while len(client.ping_tasks) <= index:
+            await asyncio.sleep(0.002)
+        await client.started_events[index].wait()
+
+    await asyncio.wait_for(_wait(), timeout=timeout)
+
+
+def _make_monitor_service(
+    client,
+    *,
+    threshold=2,
+    monitor_interval=0.01,
+    ping_interval=0.0,
+    ping_timeout=0.05,
+):
+    service = TDriveService.__new__(TDriveService)
+    service._shared_state = SimpleNamespace(is_logged_in=True, client=client)
+    service._is_network_offline = False
+    service._network_monitor_task = None
+    service.NETWORK_MONITOR_INTERVAL_SECONDS = monitor_interval
+    service.NETWORK_PING_INTERVAL_SECONDS = ping_interval
+    service.NETWORK_PING_TIMEOUT_SECONDS = ping_timeout
+    service.NETWORK_PING_FAILURE_THRESHOLD = threshold
+    service.handle_network_disconnected = MagicMock()
+    return service
+
+
+@pytest.mark.asyncio
+async def test_network_monitor_timeout_keeps_ping_task_alive_and_single_strike_no_disconnect():
+    class FakeTelegramClient(_ControllablePingClient):
+        pass
+
+    client = FakeTelegramClient()
+    service = _make_monitor_service(client)
+    capture = _LogCapture()
+    log = logging.getLogger("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin")
+    log.addHandler(capture)
+    monitor_task = None
+    try:
+        with (
+            patch("telethon.TelegramClient", FakeTelegramClient),
+            patch("core_app.core.utils.has_network_connectivity", return_value=True),
+            patch("core_app.core.utils._client_is_connected", return_value=True),
+            patch("core_app.core.utils.is_network_disconnect_error", return_value=False),
+        ):
+            monitor_task = asyncio.create_task(service._network_monitor_loop())
+            await _wait_for_ping_started(client, 0)
+            await _wait_for_logs(
+                capture,
+                lambda msgs: any("timed out after" in m and "strike 1/2" in m for m in msgs),
+                timeout=1.0,
+            )
+
+            assert service.handle_network_disconnected.call_count == 0
+            assert len(client.requests) == 1
+            assert len(client.ping_tasks) == 1
+            ping_task = client.ping_tasks[0]
+            assert not ping_task.done()
+            assert client.cancelled[0] is False
+
+            monitor_task.cancel()
+            await asyncio.wait_for(monitor_task, timeout=1.0)
+            monitor_task = None
+
+            await asyncio.sleep(0.02)
+            assert not ping_task.done()
+            assert client.cancelled[0] is False
+    finally:
+        log.removeHandler(capture)
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+        for task in client.ping_tasks:
+            if not task.done():
+                task.cancel()
+        if client.ping_tasks:
+            await asyncio.gather(*client.ping_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_network_monitor_late_pong_resets_strikes_and_second_timeout_triggers_disconnect():
+    class FakeTelegramClient(_ControllablePingClient):
+        pass
+
+    client = FakeTelegramClient()
+    service = _make_monitor_service(client)
+    disconnect_calls = []
+
+    def _on_disconnect(*args, **kwargs):
+        disconnect_calls.append(kwargs.get("reason", args[0] if args else None))
+        service.NETWORK_PING_INTERVAL_SECONDS = 100.0
+
+    service.handle_network_disconnected = MagicMock(side_effect=_on_disconnect)
+    capture = _LogCapture()
+    log = logging.getLogger("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin")
+    log.addHandler(capture)
+    monitor_task = None
+    try:
+        with (
+            patch("telethon.TelegramClient", FakeTelegramClient),
+            patch("core_app.core.utils.has_network_connectivity", return_value=True),
+            patch("core_app.core.utils._client_is_connected", return_value=True),
+            patch("core_app.core.utils.is_network_disconnect_error", return_value=False),
+        ):
+            monitor_task = asyncio.create_task(service._network_monitor_loop())
+            await _wait_for_ping_started(client, 0)
+            await _wait_for_logs(
+                capture,
+                lambda msgs: any("timed out after" in m and "strike 1/2" in m for m in msgs),
+                timeout=1.0,
+            )
+            assert disconnect_calls == []
+
+            client.release(0)
+            await _wait_for_ping_started(client, 1, timeout=1.0)
+            await _wait_for_logs(
+                capture,
+                lambda msgs: sum("strike 1/2" in m for m in msgs) >= 2,
+                timeout=1.0,
+            )
+            assert disconnect_calls == []
+
+            await _wait_for_logs(
+                capture,
+                lambda msgs: any("strike 2/2" in m for m in msgs),
+                timeout=1.0,
+            )
+            assert disconnect_calls == ["ping_failed"]
+
+            monitor_task.cancel()
+            await asyncio.wait_for(monitor_task, timeout=1.0)
+            monitor_task = None
+    finally:
+        log.removeHandler(capture)
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+        for task in client.ping_tasks:
+            if not task.done():
+                task.cancel()
+        if client.ping_tasks:
+            await asyncio.gather(*client.ping_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_network_monitor_hard_connection_error_triggers_disconnect_immediately():
+    class RaisingTelegramClient:
+        def __init__(self, exc):
+            self.exc = exc
+            self.calls = 0
+
+        def __call__(self, request):
+            self.calls += 1
+
+            async def _ping():
+                raise self.exc
+
+            return _ping()
+
+    client = RaisingTelegramClient(ConnectionError("transport dropped"))
+    service = _make_monitor_service(
+        client,
+        threshold=2,
+        monitor_interval=0.005,
+        ping_interval=0.0,
+        ping_timeout=0.5,
+    )
+    disconnect_calls = []
+    disconnected = asyncio.Event()
+
+    def _on_disconnect(*args, **kwargs):
+        disconnect_calls.append(kwargs.get("reason", args[0] if args else None))
+        service.NETWORK_PING_INTERVAL_SECONDS = 100.0
+        disconnected.set()
+
+    service.handle_network_disconnected = MagicMock(side_effect=_on_disconnect)
+    monitor_task = None
+    try:
+        with (
+            patch("telethon.TelegramClient", RaisingTelegramClient),
+            patch("core_app.core.utils.has_network_connectivity", return_value=True),
+            patch("core_app.core.utils._client_is_connected", return_value=True),
+            patch("core_app.core.utils.is_network_disconnect_error", return_value=True),
+        ):
+            monitor_task = asyncio.create_task(service._network_monitor_loop())
+            await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+            assert disconnect_calls == ["ping_failed"]
+            assert client.calls == 1
+
+            monitor_task.cancel()
+            await asyncio.wait_for(monitor_task, timeout=1.0)
+            monitor_task = None
+    finally:
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_background_reconnect_disconnects_stale_client_before_ensure_connected():
+    service = TDriveService.__new__(TDriveService)
+    events = []
+    connected = {"stale": True}
+    stale_client = MagicMock()
+
+    async def _disconnect():
+        events.append("disconnect")
+        connected["stale"] = False
+
+    stale_client.disconnect = AsyncMock(side_effect=_disconnect)
+    fresh_client = MagicMock()
+    ss = SimpleNamespace(client=stale_client)
+    service._shared_state = ss
+    service._force_disconnect_before_reconnect = True
+    service._network_reconnect_task = None
+    service._is_network_offline = True
+    service.CLOSE_DISCONNECT_TIMEOUT_SECONDS = 1.0
+    service._on_network_restored = AsyncMock()
+
+    async def _ensure(state):
+        events.append("ensure")
+        assert state is ss
+        return fresh_client
+
+    with (
+        patch(
+            "core_app.core.utils._client_is_connected",
+            side_effect=lambda c: c is fresh_client or (c is stale_client and connected["stale"]),
+        ),
+        patch(
+            "core_app.core.utils.ensure_client_connected",
+            new=AsyncMock(side_effect=_ensure),
+        ),
+    ):
+        await service._background_reconnect_loop()
+
+    assert events == ["disconnect", "ensure"]
+    stale_client.disconnect.assert_awaited_once()
+    service._on_network_restored.assert_awaited_once()
+    assert service._force_disconnect_before_reconnect is False
+
+
+@pytest.mark.asyncio
+async def test_background_reconnect_timeout_forces_stale_client_removal():
+    service = TDriveService.__new__(TDriveService)
+    cancelled = {"flag": False}
+    stale_client = MagicMock()
+
+    async def _hang_disconnect():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled["flag"] = True
+            raise
+
+    stale_client.disconnect = AsyncMock(side_effect=_hang_disconnect)
+    fresh_client = MagicMock()
+    ss = SimpleNamespace(client=stale_client)
+    service._shared_state = ss
+    service._force_disconnect_before_reconnect = True
+    service._network_reconnect_task = None
+    service._is_network_offline = True
+    service.CLOSE_DISCONNECT_TIMEOUT_SECONDS = 0.03
+    service._on_network_restored = AsyncMock()
+    seen_client = []
+
+    async def _ensure(state):
+        seen_client.append(state.client)
+        return fresh_client
+
+    with (
+        patch("core_app.core.utils._client_is_connected", return_value=True),
+        patch(
+            "core_app.core.utils.ensure_client_connected",
+            new=AsyncMock(side_effect=_ensure),
+        ),
+    ):
+        await asyncio.wait_for(service._background_reconnect_loop(), timeout=1.0)
+
+    assert seen_client == [None]
+    assert cancelled["flag"] is True
+    stale_client.disconnect.assert_awaited_once()
+    service._on_network_restored.assert_awaited_once()
+    assert service._force_disconnect_before_reconnect is False
+
+
+@pytest.mark.asyncio
+async def test_handle_network_disconnected_ping_failed_sets_force_disconnect_flag():
+    service = TDriveService.__new__(TDriveService)
+    events = []
+    created_tasks = []
+
+    def _create_task(coro):
+        task = asyncio.create_task(coro)
+        created_tasks.append(task)
+        return task
+
+    ss = SimpleNamespace(
+        client=MagicMock(),
+        is_logged_in=True,
+        connection_emitter=events.append,
+        create_background_task=_create_task,
+    )
+    service._shared_state = ss
+    service._is_network_offline = False
+    service._network_reconnect_task = None
+    service._transfer_service = SimpleNamespace(pause_all_for_disconnect=MagicMock(return_value=[]))
+
+    try:
+        service.handle_network_disconnected(reason="ping_failed")
+        assert service._force_disconnect_before_reconnect is True
+        assert service._is_network_offline is True
+        assert events == ["lost"]
+        assert len(created_tasks) == 1
+    finally:
+        for task in created_tasks:
+            task.cancel()
+        if created_tasks:
+            await asyncio.gather(*created_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_start_background_services_waits_for_worker_bots_before_compat_repairs():
+    service = _make_service()
+    init_started = asyncio.Event()
+    release_init = asyncio.Event()
+    compat_called = asyncio.Event()
+    order = []
+    scheduled_tasks = []
+
+    class FakeBotManager:
+        async def init_saved_bots(self, state):
+            order.append("init_started")
+            init_started.set()
+            await release_init.wait()
+            order.append("init_done")
+
+        async def recover_lost_bots(self, state):
+            order.append("recover")
+
+        async def provision_missing_bots(self, state, target_count=5):
+            order.append("provision")
+            assert target_count == 5
+
+    async def _fake_compat(svc):
+        assert svc is service
+        assert service._worker_bots_ready_event.is_set() is True
+        order.append("compat")
+        compat_called.set()
+        return {"success": True, "backfilled": {}, "video_preview_backfill": {}}
+
+    def _schedule(coro):
+        task = asyncio.create_task(coro)
+        scheduled_tasks.append(task)
+        return task
+
+    service._schedule_background_task = _schedule
+
+    try:
+        with (
+            patch("core_app.infrastructure.telegram.bot_manager.BotManager", FakeBotManager),
+            patch(
+                "core_app.migrations.run_v230_post_login_compat_repairs",
+                new=AsyncMock(side_effect=_fake_compat),
+            ),
+        ):
+            await service.start_background_services()
+            await asyncio.wait_for(init_started.wait(), timeout=1.0)
+            await asyncio.sleep(0.02)
+
+            assert service._worker_bots_ready_event is not None
+            assert service._worker_bots_ready_event.is_set() is False
+            assert "compat" not in order
+
+            release_init.set()
+            await asyncio.wait_for(compat_called.wait(), timeout=1.0)
+            await asyncio.wait_for(asyncio.gather(*scheduled_tasks), timeout=2.0)
+    finally:
+        release_init.set()
+        for task in scheduled_tasks:
+            if not task.done():
+                task.cancel()
+        if scheduled_tasks:
+            await asyncio.gather(*scheduled_tasks, return_exceptions=True)
+
+    assert service._worker_bots_ready_event.is_set() is True
+    assert order.index("init_done") < order.index("compat")
+    assert "recover" in order and "provision" in order
+
+
+@pytest.mark.asyncio
+async def test_start_background_services_sets_bots_ready_event_on_bot_manager_import_failure():
+    service = _make_service()
+    scheduled = []
+    service._schedule_background_task = lambda coro: scheduled.append(coro)
+    try:
+        with patch.dict("sys.modules", {"core_app.infrastructure.telegram.bot_manager": None}):
+            await service.start_background_services()
+        assert service._worker_bots_ready_event is not None
+        assert service._worker_bots_ready_event.is_set() is True
+    finally:
+        for coro in scheduled:
+            coro.close()

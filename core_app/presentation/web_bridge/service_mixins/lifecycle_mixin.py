@@ -23,6 +23,9 @@ class LifecycleServiceMixin:
     MEMORY_CACHE_SWEEP_INTERVAL_SECONDS = 60.0
     NETWORK_MONITOR_INTERVAL_SECONDS = 3.0
     NETWORK_PING_INTERVAL_SECONDS = 15.0
+    NETWORK_PING_TIMEOUT_SECONDS = 10.0
+    NETWORK_PING_FAILURE_THRESHOLD = 2
+    COMPAT_REPAIR_BOT_WAIT_TIMEOUT_SECONDS = 15.0
     CLOSE_SYNC_TIMEOUT_SECONDS = 15.0
     CLOSE_DISCONNECT_TIMEOUT_SECONDS = 5.0
 
@@ -55,7 +58,12 @@ class LifecycleServiceMixin:
                 self._memory_cache_cleanup_task = None
 
     async def _network_monitor_loop(self) -> None:
-        """Actively monitor OS connectivity, Telethon transport state, and periodic pings."""
+        """Actively monitor OS connectivity, Telethon transport state, and periodic keepalive pings.
+
+        Never cancels a PingRequest task (Telethon's MTProtoSender._handle_pong lacks a
+        cancelled-future guard); instead tracks one in-flight ping across loop ticks with a
+        10s timeout window and two consecutive strikes before triggering a ping_failed reconnect.
+        """
         import random
         import time as _time
 
@@ -65,6 +73,47 @@ class LifecycleServiceMixin:
 
         self._network_monitor_task = asyncio.current_task()
         last_ping_ts = _time.monotonic()
+        consecutive_ping_failures = 0
+        inflight_ping_task: asyncio.Task | None = None
+        inflight_ping_client = None
+        inflight_ping_started_at = 0.0
+
+        def _consume_late_ping(task: asyncio.Task) -> None:
+            """Consume abandoned PingRequest task exceptions without cancelling the task."""
+            if task.cancelled():
+                return
+            try:
+                task.exception()
+            except Exception:
+                pass
+
+        def _format_ping_error(ping_exc: BaseException) -> str:
+            text = str(ping_exc)
+            return f"{type(ping_exc).__name__}: {text}" if text else type(ping_exc).__name__
+
+        def _handle_ping_exception(ping_exc: BaseException, *, late: bool) -> None:
+            nonlocal consecutive_ping_failures
+            is_disconnect = utils.is_network_disconnect_error(ping_exc, ss)
+            if is_disconnect:
+                logger.warning(
+                    "Telegram keepalive ping %s: %s",
+                    "failed late" if late else "failed",
+                    _format_ping_error(ping_exc),
+                )
+            if isinstance(ping_exc, (TimeoutError, asyncio.TimeoutError)):
+                consecutive_ping_failures += 1
+                if consecutive_ping_failures >= self.NETWORK_PING_FAILURE_THRESHOLD:
+                    logger.warning(
+                        "Telegram keepalive ping timed out %d consecutive time(s); reconnecting.",
+                        consecutive_ping_failures,
+                    )
+                    self.handle_network_disconnected(reason="ping_failed")
+                    consecutive_ping_failures = 0
+                return
+            if is_disconnect:
+                self.handle_network_disconnected(reason="ping_failed")
+                consecutive_ping_failures = 0
+
         try:
             while True:
                 await asyncio.sleep(self.NETWORK_MONITOR_INTERVAL_SECONDS)
@@ -78,6 +127,9 @@ class LifecycleServiceMixin:
                 os_online = utils.has_network_connectivity()
                 client_connected = utils._client_is_connected(client)
                 if not os_online or not client_connected:
+                    consecutive_ping_failures = 0
+                    inflight_ping_task = None
+                    inflight_ping_client = None
                     self.handle_network_disconnected(
                         reason="os_offline" if not os_online else "client_disconnected"
                     )
@@ -88,20 +140,87 @@ class LifecycleServiceMixin:
                     continue
 
                 now = _time.monotonic()
-                if now - last_ping_ts >= self.NETWORK_PING_INTERVAL_SECONDS:
-                    last_ping_ts = now
-                    if isinstance(client, TelegramClient):
-                        try:
-                            await asyncio.wait_for(
-                                client(functions.PingRequest(ping_id=random.getrandbits(63))),
-                                timeout=5.0,
+
+                if inflight_ping_task is not None:
+                    if inflight_ping_client is not client:
+                        # Client instance was replaced; abandon the old non-cancelled ping task.
+                        inflight_ping_task = None
+                        inflight_ping_client = None
+                        inflight_ping_started_at = 0.0
+                        consecutive_ping_failures = 0
+                    elif inflight_ping_task.done():
+                        completed_ping_task = inflight_ping_task
+                        inflight_ping_task = None
+                        inflight_ping_client = None
+                        if completed_ping_task.cancelled():
+                            last_ping_ts = now
+                        else:
+                            try:
+                                late_exc = completed_ping_task.exception()
+                            except Exception as exc:
+                                late_exc = exc
+                            if late_exc is None:
+                                # Late pong resolved cleanly; the socket is proven alive.
+                                consecutive_ping_failures = 0
+                                last_ping_ts = now
+                            else:
+                                _handle_ping_exception(late_exc, late=True)
+                    else:
+                        if now - inflight_ping_started_at >= self.NETWORK_PING_TIMEOUT_SECONDS:
+                            consecutive_ping_failures += 1
+                            inflight_ping_started_at = now
+                            logger.warning(
+                                "Telegram keepalive ping still pending after %.1fs (strike %d/%d).",
+                                self.NETWORK_PING_TIMEOUT_SECONDS,
+                                consecutive_ping_failures,
+                                self.NETWORK_PING_FAILURE_THRESHOLD,
                             )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as ping_exc:
-                            if utils.is_network_disconnect_error(ping_exc, ss):
-                                logger.warning("Telegram keepalive ping failed: %s", ping_exc)
+                            if consecutive_ping_failures >= self.NETWORK_PING_FAILURE_THRESHOLD:
                                 self.handle_network_disconnected(reason="ping_failed")
+                                consecutive_ping_failures = 0
+                                inflight_ping_task = None
+                                inflight_ping_client = None
+                        # Never send overlapping PingRequests while one is still pending.
+                        continue
+
+                now = _time.monotonic()
+                if now - last_ping_ts >= self.NETWORK_PING_INTERVAL_SECONDS and isinstance(client, TelegramClient):
+                    ping_task = asyncio.create_task(
+                        client(functions.PingRequest(ping_id=random.getrandbits(63)))
+                    )
+                    ping_task.add_done_callback(_consume_late_ping)
+                    done, _pending = await asyncio.wait(
+                        {ping_task},
+                        timeout=self.NETWORK_PING_TIMEOUT_SECONDS,
+                    )
+                    last_ping_ts = _time.monotonic()
+                    if ping_task in done:
+                        if not ping_task.cancelled():
+                            try:
+                                ping_exc = ping_task.exception()
+                            except Exception as exc:
+                                ping_exc = exc
+                            if ping_exc is None:
+                                consecutive_ping_failures = 0
+                            else:
+                                _handle_ping_exception(ping_exc, late=False)
+                    else:
+                        # Keep the non-cancelled task in flight; a late pong may still succeed.
+                        inflight_ping_task = ping_task
+                        inflight_ping_client = client
+                        inflight_ping_started_at = _time.monotonic()
+                        consecutive_ping_failures += 1
+                        logger.warning(
+                            "Telegram keepalive ping timed out after %.1fs (strike %d/%d).",
+                            self.NETWORK_PING_TIMEOUT_SECONDS,
+                            consecutive_ping_failures,
+                            self.NETWORK_PING_FAILURE_THRESHOLD,
+                        )
+                        if consecutive_ping_failures >= self.NETWORK_PING_FAILURE_THRESHOLD:
+                            self.handle_network_disconnected(reason="ping_failed")
+                            consecutive_ping_failures = 0
+                            inflight_ping_task = None
+                            inflight_ping_client = None
         except asyncio.CancelledError:
             return
         finally:
@@ -179,6 +298,23 @@ class LifecycleServiceMixin:
             ss = getattr(self, "_shared_state", None)
             if ss is None:
                 return
+            force_disconnect = bool(getattr(self, "_force_disconnect_before_reconnect", False))
+            self._force_disconnect_before_reconnect = False
+            if force_disconnect and ss.client is not None and utils._client_is_connected(ss.client):
+                stale_client = ss.client
+                try:
+                    await asyncio.wait_for(
+                        stale_client.disconnect(),
+                        timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as disc_exc:
+                    logger.warning(
+                        "Failed disconnecting stale Telegram client before reconnect: %s", disc_exc
+                    )
+                if utils._client_is_connected(ss.client):
+                    ss.client = None
             client = await utils.ensure_client_connected(ss)
             if client is not None and utils._client_is_connected(client):
                 await self._on_network_restored()
@@ -217,6 +353,7 @@ class LifecycleServiceMixin:
             except Exception as exc:
                 logger.warning("Failed pausing active transfers on disconnect: %s", exc)
         self._pause_active_ingest_for_disconnect()
+        self._force_disconnect_before_reconnect = (reason == "ping_failed")
 
         if ss is not None and not (isinstance(existing_reconn, asyncio.Future) and not existing_reconn.done()):
             reconn_coro = self._background_reconnect_loop()
@@ -243,6 +380,8 @@ class LifecycleServiceMixin:
     async def start_background_services(self):
         """Starts background tasks safely decoupled from synchronous initialization phases."""
         mod = _facade()
+        bots_ready_event = asyncio.Event()
+        self._worker_bots_ready_event = bots_ready_event
         if getattr(self, "video_player", None) and not self.video_player.runner:
             self._schedule_background_task(self.video_player.start())
         self._schedule_background_task(self._file_service.cleanup_expired_trash())
@@ -267,12 +406,17 @@ class LifecycleServiceMixin:
             bot_manager = BotManager()
 
             async def setup_worker_bots():
-                await bot_manager.init_saved_bots(self._shared_state)
+                try:
+                    await bot_manager.init_saved_bots(self._shared_state)
+                finally:
+                    # Release compat repairs as soon as saved worker bots are loaded.
+                    bots_ready_event.set()
                 await bot_manager.recover_lost_bots(self._shared_state)
                 await bot_manager.provision_missing_bots(self._shared_state, target_count=5)
 
             self._schedule_background_task(setup_worker_bots())
         except Exception as e:
+            bots_ready_event.set()
             logger.error(f"Failed to start bot manager: {e}", exc_info=True)
 
         if getattr(self, "vendor_manager", None) and self.vendor_manager.is_installed("vlc"):
@@ -309,6 +453,17 @@ class LifecycleServiceMixin:
         if not (isinstance(existing_compat, asyncio.Future) and not existing_compat.done()):
             async def _run_compat_repairs_bg():
                 try:
+                    if isinstance(bots_ready_event, asyncio.Event) and not bots_ready_event.is_set():
+                        try:
+                            await asyncio.wait_for(
+                                bots_ready_event.wait(),
+                                timeout=self.COMPAT_REPAIR_BOT_WAIT_TIMEOUT_SECONDS,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.debug(
+                                "Proceeding with v2.3.0 compat repairs after %.1fs without worker bots ready.",
+                                self.COMPAT_REPAIR_BOT_WAIT_TIMEOUT_SECONDS,
+                            )
                     from core_app.migrations import run_v230_post_login_compat_repairs
 
                     await run_v230_post_login_compat_repairs(self)
@@ -446,6 +601,8 @@ class LifecycleServiceMixin:
                 net_task.cancel()
             setattr(self, net_attr, None)
         self._is_network_offline = False
+        self._force_disconnect_before_reconnect = False
+        self._worker_bots_ready_event = None
 
         if tasks_to_wait:
             try:
