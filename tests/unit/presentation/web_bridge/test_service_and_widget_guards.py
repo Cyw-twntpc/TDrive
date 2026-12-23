@@ -1000,3 +1000,238 @@ class TestForwardMetadataManagerCoverage:
         assert mgr._last_snapshot_msg_id == 3
         mgr.reset_state()
         assert mgr._last_snapshot_msg_id is None
+
+
+class TestTgProxyGuardsAndCancellation:
+    @staticmethod
+    def _make_streamer():
+        from core_app.application.preview.video.player import VideoStreamer
+
+        client = MagicMock()
+        client.is_connected = MagicMock(return_value=True)
+        buf = MagicMock()
+        buf.shared_state = MagicMock(client=client)
+        streamer = VideoStreamer(buf, db_handler=MagicMock())
+        streamer.session_token = "tok_ok"
+        return streamer, client
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_thumb_negative_caches_404_responses(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        client.get_messages = AsyncMock(return_value=None)
+        req = make_mocked_request(
+            "GET", "/tg_thumb/1/77?token=tok_ok", match_info={"chat_id": "1", "msg_id": "77"}
+        )
+
+        first = await streamer.handle_tg_thumb(req)
+        second = await streamer.handle_tg_thumb(req)
+
+        assert first.status == 404
+        assert second.status == 404
+        assert client.get_messages.await_count == 1
+        assert streamer._is_tg_thumb_neg_cached(1, 77, full=False) is True
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_thumb_timeout_returns_504_without_negative_cache(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        streamer._TG_THUMB_TIMEOUT_SEC = 0.02
+        client.get_messages = AsyncMock(return_value=SimpleNamespace(id=99, photo=object()))
+
+        async def slow_download(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        client.download_media = AsyncMock(side_effect=slow_download)
+        req = make_mocked_request(
+            "GET", "/tg_thumb/1/99?token=tok_ok", match_info={"chat_id": "1", "msg_id": "99"}
+        )
+
+        assert (await streamer.handle_tg_thumb(req)).status == 504
+        assert (await streamer.handle_tg_thumb(req)).status == 504
+        assert client.download_media.await_count == 2
+        assert streamer._is_tg_thumb_neg_cached(1, 99, full=False) is False
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_thumb_closing_transport_returns_499_before_rpc(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        client.get_messages = AsyncMock()
+        transport = MagicMock()
+        transport.is_closing.return_value = True
+        req = make_mocked_request(
+            "GET",
+            "/tg_thumb/1/5?token=tok_ok",
+            match_info={"chat_id": "1", "msg_id": "5"},
+            transport=transport,
+        )
+
+        resp = await streamer.handle_tg_thumb(req)
+
+        assert resp.status == 499
+        client.get_messages.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_thumb_and_avatar_closing_returns_503(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        client.get_messages = AsyncMock()
+        client.download_profile_photo = AsyncMock()
+        streamer._closing = True
+        thumb_req = make_mocked_request(
+            "GET", "/tg_thumb/1/6?token=tok_ok", match_info={"chat_id": "1", "msg_id": "6"}
+        )
+        avatar_req = make_mocked_request(
+            "GET", "/tg_avatar/-1006?token=tok_ok", match_info={"entity_id": "-1006"}
+        )
+
+        thumb_resp = await streamer.handle_tg_thumb(thumb_req)
+        avatar_resp = await streamer.handle_tg_avatar(avatar_req)
+
+        assert thumb_resp.status == 503
+        assert avatar_resp.status == 503
+        client.get_messages.assert_not_awaited()
+        client.download_profile_photo.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_thumb_deduplicates_concurrent_misses(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        msg = SimpleNamespace(id=88, photo=object())
+        client.get_messages = AsyncMock(return_value=msg)
+
+        async def slow_download(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return b"\xff\xd8shared-thumb"
+
+        client.download_media = AsyncMock(side_effect=slow_download)
+        req = make_mocked_request(
+            "GET", "/tg_thumb/1/88?token=tok_ok", match_info={"chat_id": "1", "msg_id": "88"}
+        )
+
+        first_task = asyncio.create_task(streamer.handle_tg_thumb(req))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        second_task = asyncio.create_task(streamer.handle_tg_thumb(req))
+        await asyncio.sleep(0.02)
+        release.set()
+        first_resp, second_resp = await asyncio.gather(first_task, second_task)
+
+        assert first_resp.status == 200
+        assert second_resp.status == 200
+        assert first_resp.body == second_resp.body == b"\xff\xd8shared-thumb"
+        assert client.get_messages.await_count == 1
+        assert client.download_media.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_avatar_deduplicates_concurrent_misses(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_avatar(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return b"\x89PNG\r\n\x1a\nshared-avatar"
+
+        client.download_profile_photo = AsyncMock(side_effect=slow_avatar)
+        req = make_mocked_request(
+            "GET", "/tg_avatar/-1009?token=tok_ok", match_info={"entity_id": "-1009"}
+        )
+
+        first_task = asyncio.create_task(streamer.handle_tg_avatar(req))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        second_task = asyncio.create_task(streamer.handle_tg_avatar(req))
+        await asyncio.sleep(0.02)
+        release.set()
+        first_resp, second_resp = await asyncio.gather(first_task, second_task)
+
+        assert first_resp.status == 200
+        assert second_resp.status == 200
+        assert first_resp.body == second_resp.body == b"\x89PNG\r\n\x1a\nshared-avatar"
+        assert client.download_profile_photo.await_count == 1
+        assert streamer._get_cached_tg_avatar(-1009) == (
+            True,
+            b"\x89PNG\r\n\x1a\nshared-avatar",
+        )
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_avatar_timeout_returns_504_without_cache(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        streamer._TG_AVATAR_TIMEOUT_SEC = 0.02
+
+        async def slow_avatar(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        client.download_profile_photo = AsyncMock(side_effect=slow_avatar)
+        req = make_mocked_request(
+            "GET", "/tg_avatar/-2001?token=tok_ok", match_info={"entity_id": "-2001"}
+        )
+
+        assert (await streamer.handle_tg_avatar(req)).status == 504
+        assert (await streamer.handle_tg_avatar(req)).status == 504
+        assert client.download_profile_photo.await_count == 2
+        assert streamer._get_cached_tg_avatar(-2001) == (False, None)
+
+    @pytest.mark.asyncio
+    async def test_handle_tg_avatar_closing_transport_returns_499_before_rpc(self):
+        from aiohttp.test_utils import make_mocked_request
+
+        streamer, client = self._make_streamer()
+        client.download_profile_photo = AsyncMock()
+        transport = MagicMock()
+        transport.is_closing.return_value = True
+        req = make_mocked_request(
+            "GET",
+            "/tg_avatar/-1005?token=tok_ok",
+            match_info={"entity_id": "-1005"},
+            transport=transport,
+        )
+
+        resp = await streamer.handle_tg_avatar(req)
+
+        assert resp.status == 499
+        client.download_profile_photo.assert_not_awaited()
+
+    def test_media_playback_coordinator_stop_video_calls_cancel_streams(self):
+        from core_app.presentation.web_bridge.media_playback_coordinator import MediaPlaybackCoordinator
+
+        svc = SimpleNamespace(
+            _video_prewarm_task=None,
+            _active_video_content_id=123,
+            _active_audio_content_id=None,
+            buffer=MagicMock(),
+            video_player=MagicMock(),
+        )
+
+        MediaPlaybackCoordinator(svc).stop_video_stream()
+
+        svc.video_player.cancel_streams.assert_called_once_with(123)
+        svc.buffer.cancel_readaheads.assert_called_once_with(123)
+
+    def test_media_playback_coordinator_stop_audio_calls_cancel_streams(self):
+        from core_app.presentation.web_bridge.media_playback_coordinator import MediaPlaybackCoordinator
+
+        svc = SimpleNamespace(
+            _audio_prewarm_task=None,
+            _active_audio_content_id=456,
+            _active_video_content_id=None,
+            buffer=MagicMock(),
+            video_player=MagicMock(),
+        )
+
+        MediaPlaybackCoordinator(svc).stop_audio_stream()
+
+        svc.video_player.cancel_streams.assert_called_once_with(456)
+        svc.buffer.cancel_readaheads.assert_called_once_with(456)

@@ -5,6 +5,10 @@ Covers: token auth, Range header parsing, streaming loop, error handling.
 Source: core_app/application/preview/video/player.py:48-134
 """
 
+import asyncio
+import logging
+import time
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from aiohttp import web
@@ -416,3 +420,174 @@ async def test_mid_stream_backend_error_closes_transport_and_returns_prepared_re
     assert isinstance(resp, _FakeStreamResponse)
     req.transport.close.assert_called_once()
     resp.write_eof.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_handle_stream_write_base_connection_error_silenced_without_error_log(caplog):
+    """Client disconnects during response.write() are quiet debug events, not ERROR tracebacks."""
+    streamer, buf = _make_streamer(file_info=FILE_INFO)
+    buf.read = AsyncMock(return_value=b"x" * 1024)
+    req = _make_request(file_id=42)
+    created_responses = []
+
+    class WriteConnectionErrorResponse(_FakeStreamResponse):
+        def __init__(self, status=200, headers=None):
+            super().__init__(status=status, headers=headers)
+            created_responses.append(self)
+            self.write = AsyncMock(side_effect=ConnectionError("Connection lost"))
+
+    with (
+        caplog.at_level(logging.ERROR, logger="core_app.application.preview.video.player"),
+        patch(
+            "core_app.application.preview.video.player.web.StreamResponse",
+            WriteConnectionErrorResponse,
+        ),
+    ):
+        resp = await streamer.handle_stream(req)
+
+    assert created_responses and resp is created_responses[0]
+    assert resp.status == 200
+    resp.write_eof.assert_not_awaited()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
+async def test_handle_stream_buffer_read_base_connection_error_logged_and_transport_closed(caplog):
+    """A non-ConnectionResetError backend error from buffer.read() must still be reported."""
+    streamer, buf = _make_streamer(file_info=FILE_INFO)
+    buf.read = AsyncMock(side_effect=ConnectionError("Telegram client not connected"))
+    req = _make_request(file_id=42)
+
+    with (
+        caplog.at_level(logging.ERROR, logger="core_app.application.preview.video.player"),
+        _patch_stream_response(),
+    ):
+        resp = await streamer.handle_stream(req)
+
+    assert isinstance(resp, _FakeStreamResponse)
+    assert resp.status == 200
+    req.transport.close.assert_called_once()
+    assert any("Streaming error" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_handle_stream_error_before_prepare_returns_500(caplog):
+    """Errors raised before response.prepare() return an error response and log at ERROR."""
+    streamer, _ = _make_streamer(file_info=FILE_INFO)
+    streamer._get_file_info = AsyncMock(side_effect=ConnectionError("metadata lookup failed"))
+    req = _make_request(file_id=42)
+
+    with caplog.at_level(logging.ERROR, logger="core_app.application.preview.video.player"):
+        resp = await streamer.handle_stream(req)
+
+    assert isinstance(resp, web.Response)
+    assert resp.status == 500
+    assert any("Streaming error" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cancel_streams_targets_only_requested_content_id():
+    streamer = VideoStreamer.__new__(VideoStreamer)
+    streamer.db = MagicMock()
+    streamer.app = web.Application()
+    streamer.runner = None
+    streamer.site = None
+    streamer.port = 9999
+    streamer.session_token = "tok_cancel"
+
+    async def fake_get_file_info(map_id):
+        if map_id == 1:
+            return {"content_id": 100, "size": 1024, "hash": "h1", "name": "a.mp4"}
+        return {"content_id": 200, "size": 1024, "hash": "h2", "name": "b.mp4"}
+
+    streamer._get_file_info = fake_get_file_info
+    started = {100: asyncio.Event(), 200: asyncio.Event()}
+    read_cancelled = {100: False, 200: False}
+
+    async def slow_read(content_id, offset, length, file_size, file_hash, **kwargs):
+        started[content_id].set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            read_cancelled[content_id] = True
+            raise
+
+    buffer = MagicMock()
+    buffer.read = AsyncMock(side_effect=slow_read)
+    streamer.buffer = buffer
+
+    task_a = asyncio.create_task(streamer.handle_stream(_make_request(token="tok_cancel", file_id=1)))
+    task_b = asyncio.create_task(streamer.handle_stream(_make_request(token="tok_cancel", file_id=2)))
+    try:
+        with _patch_stream_response():
+            await asyncio.wait_for(
+                asyncio.gather(started[100].wait(), started[200].wait()), timeout=2.0
+            )
+
+            assert len(streamer._active_stream_tasks[100]) == 1
+            assert len(streamer._active_stream_tasks[200]) == 1
+
+            cancelled_count = streamer.cancel_streams(100)
+            assert cancelled_count == 1
+
+            await asyncio.wait_for(task_a, timeout=2.0)
+            assert read_cancelled[100] is True
+            assert read_cancelled[200] is False
+            assert not task_b.done()
+            assert 100 not in streamer._active_stream_tasks
+            assert 200 in streamer._active_stream_tasks
+
+            assert streamer.cancel_streams() == 1
+            await asyncio.gather(task_b, return_exceptions=True)
+            assert read_cancelled[200] is True
+    finally:
+        streamer.cancel_streams()
+        await asyncio.gather(task_a, task_b, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stop_bounded_cleanup_cancels_tasks_and_futures():
+    streamer = VideoStreamer(AsyncMock(), MagicMock())
+    streamer._STOP_CLEANUP_TIMEOUT_SEC = 0.05
+    cleanup_started = asyncio.Event()
+
+    class HangingRunner:
+        async def cleanup(self):
+            cleanup_started.set()
+            await asyncio.sleep(60)
+
+    streamer.runner = HangingRunner()
+
+    async def never():
+        await asyncio.sleep(60)
+
+    request_task = asyncio.create_task(never())
+    stream_task = asyncio.create_task(never())
+    streamer._active_request_tasks.add(request_task)
+    streamer._active_stream_tasks[7] = {stream_task}
+
+    loop = asyncio.get_running_loop()
+    thumb_future = loop.create_future()
+    avatar_future = loop.create_future()
+    streamer._tg_thumb_inflight[(1, 2, False)] = thumb_future
+    streamer._tg_avatar_inflight[3] = avatar_future
+    streamer._put_tg_thumb_neg_cache(1, 2, False)
+
+    started_at = time.monotonic()
+    await asyncio.wait_for(streamer.stop(), timeout=1.0)
+    elapsed = time.monotonic() - started_at
+
+    assert streamer._closing is True
+    assert streamer.runner is None
+    assert streamer.site is None
+    assert streamer.port is None
+    assert cleanup_started.is_set()
+    assert elapsed < 1.0
+    await asyncio.sleep(0)
+    assert request_task.done()
+    assert stream_task.done()
+    assert thumb_future.cancelled()
+    assert avatar_future.cancelled()
+    assert len(streamer._tg_thumb_neg_cache) == 0
+    assert streamer._active_stream_tasks == {}
+    await asyncio.gather(request_task, stream_task, return_exceptions=True)
