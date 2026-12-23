@@ -114,6 +114,31 @@ class MediaPreviewServiceMixin:
             logger.error("Failed preparing HTTP thumbnail URLs for folder %s: %s", folder_id, exc, exc_info=True)
             return {"success": False, "thumb_urls": {}}
 
+    async def refresh_video_thumbnail(self, map_id: int) -> Dict[str, Any]:
+        """Regenerate a video's static thumbnail via the local stream proxy and return a cache-busted URL."""
+        vp = getattr(self, "video_player", None)
+        if vp is None:
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        try:
+            if not getattr(vp, "runner", None):
+                await vp.start()
+            if not getattr(vp, "port", None):
+                return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+            stream_url = vp.get_stream_url(map_id)
+            res = await self._file_service.preview_service.refresh_video_thumbnail(map_id, stream_url)
+            if res.get("success"):
+                if hasattr(vp, "invalidate_file_info"):
+                    vp.invalidate_file_info(map_id)
+                thumb_url = vp.get_thumb_url(map_id)
+                if thumb_url:
+                    res["thumb_url"] = f"{thumb_url}&v={res['version']}"
+            return res
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Failed refreshing video thumbnail for map_id=%s: %s", map_id, exc, exc_info=True)
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
     async def preload_image(self, map_id: int) -> None:
         """Warm preview cache for an adjacent gallery image without returning base64 over QWebChannel."""
         await self._file_service.preview_service.preload_image(map_id)

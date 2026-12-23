@@ -23,6 +23,12 @@ class FilesBridgeMixin:
         coro = self._service.get_thumbnail_urls(folder_id)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
+    @Slot(int, str)
+    def refresh_video_thumbnail(self, map_id, request_id):
+        """Non-blocking manual static video thumbnail refresh for a single map ID."""
+        coro = self._service.refresh_video_thumbnail(int(map_id))
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
     @Slot(int)
     def preload_image(self, map_id):
         self._fire_and_forget(self._service.preload_image(map_id))

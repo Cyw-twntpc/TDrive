@@ -1,13 +1,19 @@
 import asyncio
 import base64
 import logging
+import os
+import random
+import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
 from core_app.application.preview.text.viewer import TextPreviewer
 from core_app.core import utils
-from core_app.infrastructure.database.main_db.database import DatabaseConnection
+from core_app.core.errors import ErrorCode
+from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
+from core_app.infrastructure.database.main_db.database import DatabaseConnection, FOLDER_TYPE_SHARED_ROOT
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
@@ -37,6 +43,7 @@ class PreviewService:
         self.previewer = ImagePreviewer()
         self._active_preview_downloads: Dict[int, asyncio.Future] = {}
         self._active_doc_downloads: Dict[tuple, asyncio.Future] = {}
+        self._active_video_preview_downloads: Dict[int, asyncio.Future] = {}
         self.text_previewer = TextPreviewer(self.preview_cache, self.download_full_file)
 
     async def get_thumbnails(self, folder_id: int, return_file_id_keys: bool = False) -> Dict[str, Any]:
@@ -405,6 +412,222 @@ class PreviewService:
         except Exception as e:
             logger.error(f"Error fetching preview bytes: {e}", exc_info=True)
             return None
+
+    async def get_video_preview_bytes(self, map_id: int) -> Optional[bytes]:
+        """Resolve Animated WebP video preview bytes from Tier-2 disk cache or Telegram without full-file fallback."""
+        try:
+            info = await asyncio.to_thread(self._get_file_preview_info_sync, map_id)
+            if not info or not info['preview_msg_id'] or not info['preview_hash']:
+                return None
+
+            content_id = int(info['content_id'])
+            file_hash = info['file_hash']
+            if self.preview_cache:
+                cached = await asyncio.to_thread(
+                    self.preview_cache.get, content_id, file_hash, ('video_preview',)
+                )
+                if cached and cached.get('data'):
+                    return cached['data']
+
+            while content_id in self._active_video_preview_downloads:
+                existing_fut = self._active_video_preview_downloads[content_id]
+                try:
+                    return await existing_fut
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.debug(f"In-flight video preview download wait failed for content_id={content_id}: {e}")
+                    if getattr(existing_fut, 'done', lambda: True)():
+                        break
+
+            download_future = asyncio.get_running_loop().create_future()
+            download_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            self._active_video_preview_downloads[content_id] = download_future
+
+            try:
+                client = await utils.ensure_client_connected(self.shared_state)
+                if not client:
+                    if not download_future.done():
+                        download_future.set_result(None)
+                    return None
+
+                g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
+                target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                data = await telegram_comms.download_data_as_bytes(
+                    client, target_gid, [raw_id], info['preview_hash']
+                )
+                if data:
+                    if self.preview_cache:
+                        await asyncio.to_thread(
+                            self.preview_cache.put,
+                            content_id,
+                            data,
+                            'video_preview',
+                            file_hash,
+                            len(data),
+                            None,
+                            False,
+                        )
+                    if not download_future.done():
+                        download_future.set_result(data)
+                    return bytes(data)
+
+                if not download_future.done():
+                    download_future.set_result(None)
+                return None
+            except asyncio.CancelledError:
+                if not download_future.done():
+                    download_future.set_exception(
+                        RuntimeError(f"In-flight video preview download cancelled for content_id={content_id}")
+                    )
+                raise
+            except Exception as exc:
+                if not download_future.done():
+                    download_future.set_exception(exc)
+                raise
+            finally:
+                if self._active_video_preview_downloads.get(content_id) is download_future:
+                    self._active_video_preview_downloads.pop(content_id, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Error fetching video preview bytes: {e}", exc_info=True)
+            return None
+
+    def _get_refresh_video_info_sync(self, map_id: int) -> Optional[Dict[str, Any]]:
+        """Read active (non-trashed) video coordinates plus Shared Zone membership for refresh."""
+        db = DatabaseConnection()
+        with db.locked_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                WITH RECURSIVE ancestors(id, parent_id, name, folder_type) AS (
+                    SELECT fd.id, fd.parent_id, fd.name, fd.folder_type
+                    FROM file_folder_map m
+                    JOIN folders fd ON m.folder_id = fd.id
+                    WHERE m.id = ?
+                    UNION ALL
+                    SELECT p.id, p.parent_id, p.name, p.folder_type
+                    FROM folders p
+                    JOIN ancestors a ON a.parent_id = p.id
+                )
+                SELECT f.id as content_id, m.folder_id, m.name, f.size,
+                       f.thumb_src_folder_id, COALESCE(f.has_thumb, 0) as has_thumb,
+                       EXISTS (
+                           SELECT 1 FROM ancestors a
+                           WHERE a.folder_type = ?
+                       ) as in_shared_zone
+                FROM file_folder_map m
+                JOIN files f ON m.file_id = f.id
+                WHERE m.id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trash_metadata tm
+                      WHERE tm.item_id = m.id AND tm.item_type = 'file'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ancestors a
+                      WHERE a.name = 'Recycle Bin'
+                         OR EXISTS (
+                             SELECT 1 FROM trash_metadata tm
+                             WHERE tm.item_id = a.id AND tm.item_type = 'folder'
+                         )
+                  )
+                """,
+                (map_id, FOLDER_TYPE_SHARED_ROOT, map_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {
+                'content_id': row['content_id'],
+                'folder_id': row['folder_id'],
+                'name': row['name'],
+                'size': row['size'],
+                'thumb_src_folder_id': row['thumb_src_folder_id'],
+                'has_thumb': row['has_thumb'],
+                'in_shared_zone': bool(row['in_shared_zone']),
+            }
+
+    async def refresh_video_thumbnail(self, map_id: int, stream_url: str) -> Dict[str, Any]:
+        """Regenerate a video's static cover at a random 15%-85% timestamp and sync local/cloud thumbs."""
+        try:
+            info = await asyncio.to_thread(self._get_refresh_video_info_sync, int(map_id))
+            if not info:
+                return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
+
+            ext = os.path.splitext(str(info.get('name') or ''))[1].lower()
+            size = int(info.get('size') or 0)
+            if ext not in VIDEO_THUMBNAIL_EXTENSIONS or size <= 0:
+                return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+            if info.get('in_shared_zone'):
+                return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+
+            ratio = random.uniform(0.15, 0.85)
+            thumb_bytes = await asyncio.to_thread(VideoThumbnailGenerator.generate_at_ratio, stream_url, ratio)
+            if not thumb_bytes:
+                return {"success": False, "error_code": ErrorCode.TASK_FAILED}
+
+            content_id = int(info['content_id'])
+            folder_id = int(info['folder_id'])
+            await asyncio.to_thread(self.thumb_manager.save_thumbnails, {content_id: thumb_bytes})
+
+            if int(info.get('has_thumb') or 0) == 0:
+                def _mark_has_thumb():
+                    db = DatabaseConnection()
+                    with db.batch_write():
+                        with db.transaction() as conn:
+                            cur = conn.cursor()
+                            if hasattr(db, "_execute_write"):
+                                db._execute_write(
+                                    cur,
+                                    "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
+                                    (content_id,),
+                                    score=1,
+                                )
+                            else:
+                                cur.execute(
+                                    "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
+                                    (content_id,),
+                                )
+
+                await asyncio.to_thread(_mark_has_thumb)
+
+            client = await utils.ensure_client_connected(self.shared_state)
+            if not client:
+                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+
+            target_folder_id = int(info.get('thumb_src_folder_id') or folder_id)
+            try:
+                await self.shared_state.metadata_manager.update_folder_thumbnails(
+                    client,
+                    self.shared_state.group_id,
+                    target_folder_id,
+                    {content_id: thumb_bytes},
+                    self.thumb_manager,
+                    updated_file_ids=[content_id],
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Cloud thumbnail sync failed after local refresh for map_id=%s content_id=%s: %s",
+                    map_id,
+                    content_id,
+                    exc,
+                )
+                return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+
+            return {
+                "success": True,
+                "map_id": int(map_id),
+                "content_id": content_id,
+                "version": int(time.time() * 1000),
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("refresh_video_thumbnail failed for map_id=%s: %s", map_id, exc, exc_info=True)
+            return {"success": False, "error_code": ErrorCode.TASK_FAILED}
 
     async def preload_image(self, map_id: int) -> None:
         """Warm Tier-1/Tier-2 preview caches for an upcoming gallery image."""

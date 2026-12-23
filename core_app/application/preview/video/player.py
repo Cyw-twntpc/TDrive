@@ -54,6 +54,7 @@ class VideoStreamer:
         self.app.router.add_get('/stream/{file_id}', self.handle_stream)
         self.app.router.add_get('/thumb/{file_id}', self.handle_thumb)
         self.app.router.add_get('/preview/img/{map_id}', self.handle_preview_image)
+        self.app.router.add_get('/preview/video/{map_id}', self.handle_preview_video)
         self.app.router.add_get('/preview/doc/{map_id}', self.handle_preview_document)
         self.app.router.add_options('/preview/doc/{map_id}', self.handle_preview_document_options)
         self.app.router.add_get('/tg_thumb/{chat_id}/{msg_id}', self.handle_tg_thumb)
@@ -176,6 +177,12 @@ class VideoStreamer:
         if not self.port:
             return ""
         return f"http://127.0.0.1:{self.port}/preview/img/{map_id}?token={self.session_token}"
+
+    def get_video_preview_url(self, map_id: int) -> str:
+        """Build a session-token-gated URL serving the Animated WebP preview strip."""
+        if not self.port:
+            return ""
+        return f"http://127.0.0.1:{self.port}/preview/video/{map_id}?token={self.session_token}"
 
     def get_doc_preview_url(self, map_id: int, full: bool = False) -> str:
         if not self.port:
@@ -436,6 +443,38 @@ class VideoStreamer:
             )
         except Exception as e:
             logger.error(f"HTTP image preview error: {e}", exc_info=True)
+            return web.Response(status=500)
+
+    async def handle_preview_video(self, request: web.Request):
+        """Serve Animated WebP video preview bytes for map_id directly to WebEngine grid cards."""
+        token = request.query.get('token') or ''
+        if not hmac.compare_digest(token, self.session_token):
+            return web.Response(status=403, text="Forbidden")
+        fs = getattr(self, '_file_service', None)
+        preview_svc = getattr(fs, 'preview_service', None) if fs else None
+        if not preview_svc:
+            return web.Response(status=503, text="Preview service unavailable")
+        try:
+            try:
+                map_id = int(request.match_info['map_id'])
+            except (TypeError, ValueError):
+                return web.Response(status=404, text="Preview not found")
+            video_bytes = await preview_svc.get_video_preview_bytes(map_id)
+            if not video_bytes:
+                return web.Response(status=404, text="Preview not found")
+            return web.Response(
+                status=200,
+                body=video_bytes,
+                headers={
+                    'Content-Type': self._detect_image_mime(video_bytes),
+                    'Cache-Control': 'private, max-age=86400',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"HTTP video preview error: {e}", exc_info=True)
             return web.Response(status=500)
 
     async def handle_preview_document_options(self, request: web.Request):

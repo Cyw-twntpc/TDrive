@@ -322,6 +322,15 @@ const FileListHandler = {
             });
         }
 
+        if (single && itemType === 'file' && !parentShared && FileListView.isVideoFile(itemData.name)) {
+            menu.push({
+                id: 'refresh-video-thumb',
+                label: window.t('menu.refresh_video_thumb'),
+                icon: 'fas fa-camera-rotate',
+                onClick: () => ActionController.handleRefreshVideoThumbnail(itemData),
+            });
+        }
+
         menu.push({ id: 'download', label: window.t('menu.download'), icon: 'fas fa-download', onClick: () => ActionController.handleDownload() });
         if (!parentShared) {
             menu.push({
@@ -411,6 +420,21 @@ const FileListHandler = {
 
         applyToSlot(itemEl.querySelector('.grid-thumb-img'), itemEl.querySelector('.grid-thumb-icon'));
         applyToSlot(itemEl.querySelector('.list-thumb-img'), itemEl.querySelector('.list-thumb-icon'));
+    },
+
+    /** Update the cached thumbnail URL and any rendered DOM card for a refreshed video. */
+    updateItemThumbnail(mapId, newThumbUrl) {
+        if (mapId === undefined || mapId === null || !newThumbUrl) return;
+        if (typeof AppState !== 'undefined' && AppState) {
+            if (!AppState.currentThumbnails || typeof AppState.currentThumbnails !== 'object') {
+                AppState.currentThumbnails = {};
+            }
+            AppState.currentThumbnails[mapId] = newThumbUrl;
+        }
+        const itemEl = document.querySelector(`.file-item[data-type="file"][data-id="${mapId}"]`);
+        if (itemEl) {
+            FileListHandler._applyThumbnailToElement(itemEl, newThumbUrl);
+        }
     },
 
     async loadThumbnails(folderId, force = false) {

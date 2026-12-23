@@ -7,6 +7,7 @@ const ActionController = {
     _uiManager: null,
     _isLoggingOut: false,
     _isOpeningVideo: false,
+    _refreshingThumbIds: new Set(),
 
     init(dependencies) {
         ActionController._appState = dependencies.appState;
@@ -640,6 +641,54 @@ const ActionController = {
         } finally {
             ActionController._isOpeningVideo = false;
             ActionController._uiManager.stopProgress();
+        }
+    },
+
+    /** Refresh a video's static cover thumbnail from the context menu or details modal. */
+    async handleRefreshVideoThumbnail(item, options = {}) {
+        if (!item || item.id === undefined || item.id === null) return null;
+        const itemId = item.id;
+        if (ActionController._refreshingThumbIds.has(itemId)) return null;
+        ActionController._refreshingThumbIds.add(itemId);
+        const onStart = options && typeof options.onStart === 'function' ? options.onStart : null;
+        const onDone = options && typeof options.onDone === 'function' ? options.onDone : null;
+        try {
+            if (onStart) onStart();
+            ActionController._notify('info', window.t('files.refreshing_video_thumb'));
+            const res = await ActionController._apiService.refreshVideoThumbnail(itemId);
+            if (res && res.success && res.thumb_url) {
+                if (typeof FileListHandler !== 'undefined' && typeof FileListHandler.updateItemThumbnail === 'function') {
+                    FileListHandler.updateItemThumbnail(itemId, res.thumb_url);
+                }
+                const heroVisual = document.getElementById('details-hero-visual');
+                const heroImg = document.getElementById('details-hero-thumb-img');
+                const heroMatches = heroVisual
+                    ? String(heroVisual.dataset?.mapId ?? '') === String(itemId)
+                    : false;
+                if (heroMatches) {
+                    if (heroImg) {
+                        heroImg.src = res.thumb_url;
+                        heroImg.classList.remove('hidden');
+                    } else if (typeof UIManager !== 'undefined' && typeof UIManager.escapeHtml === 'function') {
+                        heroVisual.innerHTML = `<img id="details-hero-thumb-img" src="${UIManager.escapeHtml(res.thumb_url)}" class="details-hero-thumb">`;
+                    }
+                }
+                ActionController._notify('success', window.t('files.refresh_video_thumb_success'));
+                return res;
+            }
+            if (ActionController._uiManager && typeof ActionController._uiManager.handleBackendError === 'function') {
+                ActionController._uiManager.handleBackendError(res || { error_code: 'TASK_FAILED' });
+            }
+            return res || null;
+        } catch (error) {
+            console.error("Refresh video thumbnail failed:", error);
+            if (ActionController._uiManager && typeof ActionController._uiManager.handleBackendError === 'function') {
+                ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+            }
+            return null;
+        } finally {
+            ActionController._refreshingThumbIds.delete(itemId);
+            if (onDone) onDone();
         }
     },
 };

@@ -334,7 +334,15 @@ const ApiService = {
         return `http://127.0.0.1:${info.port}/preview/img/${mapId}?token=${encodeURIComponent(info.token)}`;
     },
 
+    getVideoPreviewUrl(mapId) {
+        const info = ApiService._mediaServerInfo;
+        if (!info || !info.port || !info.token) return null;
+        return `http://127.0.0.1:${info.port}/preview/video/${mapId}?token=${encodeURIComponent(info.token)}`;
+    },
+
     getThumbnailUrls: (folderId) => ApiService._callBridgeSignal('get_thumbnail_urls', 'queryResultReady', folderId),
+    refreshVideoThumbnail: (mapId) =>
+        ApiService._callBridgeSignalWithTimeout('refresh_video_thumbnail', 'queryResultReady', 45000, Number(mapId)),
     preloadImage: (mapId) => ApiService._fireAndForget('preload_image', Number(mapId)),
     getThumbnails: (folderId) => ApiService._callBridgeSignal('get_thumbnails', 'queryResultReady', folderId),
     getPreview: (fileId) => ApiService._callBridgeSignal('get_preview', 'queryResultReady', fileId),

@@ -207,6 +207,13 @@ const ActionView = {
             const tileClass = typeof UIManager.getFileTileClass === 'function'
                 ? UIManager.getFileTileClass(item.name, item.type === 'folder')
                 : (item.type === 'folder' ? 'tile-folder' : 'tile-default');
+            const isVideoRefreshable = item.type === 'file'
+                && typeof FileListView !== 'undefined'
+                && typeof FileListView.isVideoFile === 'function'
+                && FileListView.isVideoFile(item.name)
+                && !(typeof UIManager !== 'undefined'
+                    && typeof UIManager.isInsideSharedZone === 'function'
+                    && UIManager.isInsideSharedZone(item.parent_id ?? appState.currentFolderId, appState.folderMap));
             let visualHtml = item.type === 'folder'
                 ? UIManager.getFolderIconTileHtml(item, 'grid').replace('icon-tile', 'icon-tile details-hero-tile')
                 : `<div class="icon-tile ${tileClass} details-hero-tile"><i class="${iconClass}"></i></div>`;
@@ -215,13 +222,23 @@ const ActionView = {
                 const thumbSrc = (/^(https?:|data:image\/)/i.test(rawThumb))
                     ? rawThumb
                     : `data:image/jpeg;base64,${rawThumb}`;
-                visualHtml = `<img src="${UIManager.escapeHtml(thumbSrc)}" class="details-hero-thumb">`;
+                const thumbIdAttr = isVideoRefreshable ? ' id="details-hero-thumb-img"' : '';
+                visualHtml = `<img${thumbIdAttr} src="${UIManager.escapeHtml(thumbSrc)}" class="details-hero-thumb">`;
             }
+            if (isVideoRefreshable) {
+                visualHtml = `<div id="details-hero-visual" data-map-id="${UIManager.escapeHtml(String(item.id))}">${visualHtml}</div>`;
+            }
+            const refreshThumbBtnHtml = isVideoRefreshable
+                ? `<button type="button" id="details-refresh-thumb-btn" class="btn btn-secondary details-refresh-thumb-btn">
+                    <i class="fas fa-sync-alt"></i> <span>${UIManager.escapeHtml(window.t('menu.refresh_video_thumb'))}</span>
+                </button>`
+                : '';
 
             contentHTML = `
                 <div class="details-hero">
                     ${visualHtml}
                     <h3 class="details-hero-title">${UIManager.escapeHtml(displayName)}</h3>
+                    ${refreshThumbBtnHtml}
                 </div>
                 <table class="details-table">
                     <tr><td>${UIManager.escapeHtml(window.t('dialog.detail_name'))}</td><td>${UIManager.escapeHtml(displayName)}</td></tr>
@@ -269,6 +286,27 @@ const ActionView = {
             if (titleEl) {
                 titleEl.removeAttribute('data-i18n');
                 titleEl.textContent = window.t('dialog.details_title');
+            }
+
+            const refreshThumbBtn = document.getElementById('details-refresh-thumb-btn');
+            if (refreshThumbBtn && isVideoRefreshable) {
+                refreshThumbBtn.addEventListener('click', async () => {
+                    if (typeof ActionController === 'undefined' || typeof ActionController.handleRefreshVideoThumbnail !== 'function') return;
+                    if (refreshThumbBtn.disabled) return;
+                    const iconEl = typeof refreshThumbBtn.querySelector === 'function'
+                        ? refreshThumbBtn.querySelector('i')
+                        : null;
+                    refreshThumbBtn.disabled = true;
+                    if (iconEl && iconEl.classList) iconEl.classList.add('fa-spin');
+                    try {
+                        await ActionController.handleRefreshVideoThumbnail(item);
+                    } finally {
+                        if (refreshThumbBtn.isConnected !== false) {
+                            refreshThumbBtn.disabled = false;
+                            if (iconEl && iconEl.classList) iconEl.classList.remove('fa-spin');
+                        }
+                    }
+                });
             }
 
             const jumpTgBtn = document.getElementById('details-jump-tg-btn');

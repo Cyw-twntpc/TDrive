@@ -216,7 +216,8 @@
         "share": "Share",
         "details": "Details",
         "move_to_trash": "Move to Trash",
-        "restore": "Restore"
+        "restore": "Restore",
+        "refresh_video_thumb": "Refresh Video Thumbnail"
     },
     "trash": {
         "tip": "(Items moved here will be permanently deleted after 30 days)",
@@ -526,6 +527,13 @@
         "video_back": "Back",
         "video_volume": "Volume: {value}%",
         "video_error": "Video playback failed. Please try again.",
+        "video_speed": "Playback Speed",
+        "video_fullscreen": "Fullscreen",
+        "video_exit_fullscreen": "Exit Fullscreen",
+        "video_play": "Play",
+        "video_pause": "Pause",
+        "video_mute": "Mute",
+        "video_unmute": "Unmute",
         "select_files_title": "Select Files",
         "select_folder_title": "Select Folder",
         "tray_open": "Open TDrive",
@@ -987,7 +995,9 @@
         "tg_forward_notice_title": "Stored via TG Direct Forward",
         "tg_forward_notice_desc": "This file is stored directly by reference in your private Telegram forward channel (unencrypted).",
         "btn_jump_original_tg": "Jump to Original Message",
-        "tg_source_not_found": "Original Telegram source message was not found."
+        "tg_source_not_found": "Original Telegram source message was not found.",
+        "refreshing_video_thumb": "Refreshing video thumbnail...",
+        "refresh_video_thumb_success": "Video thumbnail updated"
     },
     "browser": {
         "new_tab": "New Tab",
