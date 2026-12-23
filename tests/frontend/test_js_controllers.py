@@ -1047,19 +1047,16 @@ class TestUIModalsPrompt:
 class TestNavigateTo:
     def _setup_navigate(self, js_env):
         js_env.eval("""
-            // Mock all DOM-dependent handlers
-            window._origFileTreeHandler = window.FileTreeHandler;
-            window._origFileTreeView2 = window.FileTreeView;
-            window._origFileListView2 = window.FileListView;
-            window._origUIModals2 = window.UIModals;
-
-            window.FileTreeHandler = {
-                compareAndSwitch: function() {},
-                render: function() {}
-            };
-            window.FileTreeView = { updateSelection: function() {} };
-            window.FileListView = { updateBreadcrumb: function() {} };
-            window.UIModals = { showAlert: function() { return Promise.resolve(); } };
+            // Save real controller methods: top-level `const` controllers are not window properties.
+            window._origNavFileTreeCompare = FileTreeHandler.compareAndSwitch;
+            window._origNavFileTreeRender = FileTreeHandler.render;
+            window._origNavFileTreeUpdateSelection = FileTreeView.updateSelection;
+            window._origNavFileListBreadcrumb = FileListView.updateBreadcrumb;
+            window._origNavModalAlert = UIModals.showAlert;
+            window._origNavStopProgress = UIManager.stopProgress;
+            window._origNavStartProgress = UIManager.startProgress;
+            window._origNavLoadThumbs = FileListHandler.loadThumbnails;
+            window._origNavSortAndRender = FileListHandler.sortAndRender;
 
             // Build folder tree: Root(1) -> A(2) -> B(3)
             window._navFolderMap = new Map([
@@ -1085,16 +1082,30 @@ class TestNavigateTo:
 
     def _teardown_navigate(self, js_env):
         js_env.eval("""
-            window.FileTreeHandler = window._origFileTreeHandler;
-            window.FileTreeView = window._origFileTreeView2;
-            window.FileListView = window._origFileListView2;
-            window.UIModals = window._origUIModals2;
+            FileTreeHandler.compareAndSwitch = window._origNavFileTreeCompare;
+            FileTreeHandler.render = window._origNavFileTreeRender;
+            FileTreeView.updateSelection = window._origNavFileTreeUpdateSelection;
+            FileListView.updateBreadcrumb = window._origNavFileListBreadcrumb;
+            UIModals.showAlert = window._origNavModalAlert;
+            UIManager.stopProgress = window._origNavStopProgress;
+            UIManager.startProgress = window._origNavStartProgress;
+            FileListHandler.loadThumbnails = window._origNavLoadThumbs;
+            FileListHandler.sortAndRender = window._origNavSortAndRender;
             ApiService.getFolderContents = window._origGetFolderContents;
+            AppState.viewMode = 'list';
         """)
 
-    def test_navigateTo_builds_correct_path(self, js_env):
-        """navigateTo should build targetPathIds from folderMap (excluding target itself)."""
+    @pytest.fixture
+    def navigate_env(self, js_env):
         self._setup_navigate(js_env)
+        try:
+            yield js_env
+        finally:
+            self._teardown_navigate(js_env)
+
+    def test_navigateTo_builds_correct_path(self, navigate_env):
+        """navigateTo should build targetPathIds from folderMap (excluding target itself)."""
+        js_env = navigate_env
         # Capture compareAndSwitch arguments
         js_env.eval("""
             window._compareArgs = null;
@@ -1107,11 +1118,10 @@ class TestNavigateTo:
         args = json.loads(args_raw) if args_raw else []
         # Path to folder 3: Root(1) -> A(2). Target folder (3) is NOT included.
         assert args == [1, 2]
-        self._teardown_navigate(js_env)
 
-    def test_navigateTo_root_folder(self, js_env):
+    def test_navigateTo_root_folder(self, navigate_env):
         """Navigating to root should set targetPathIds to [1]."""
-        self._setup_navigate(js_env)
+        js_env = navigate_env
         js_env.eval("""
             window._compareArgs = null;
             FileTreeHandler.compareAndSwitch = function(ids, state) {
@@ -1122,11 +1132,10 @@ class TestNavigateTo:
         args_raw = js_env.eval("JSON.stringify(window._compareArgs)")
         args = json.loads(args_raw) if args_raw else []
         assert args == [1]
-        self._teardown_navigate(js_env)
 
-    def test_navigateTo_unknown_folder_falls_back_to_root(self, js_env):
+    def test_navigateTo_unknown_folder_falls_back_to_root(self, navigate_env):
         """Navigating to unknown folder should show alert and go to root."""
-        self._setup_navigate(js_env)
+        js_env = navigate_env
         js_env.eval("""
             window._compareArgs = null;
             window._alertShown = false;
@@ -1142,16 +1151,11 @@ class TestNavigateTo:
         args = json.loads(args_raw) if args_raw else []
         # Should fall back to root (1)
         assert 1 in args
-        self._teardown_navigate(js_env)
 
-    def test_navigateTo_failure_stops_progress_and_grid_no_duplicate_thumbnails(self, js_env):
+    def test_navigateTo_failure_stops_progress_and_grid_no_duplicate_thumbnails(self, navigate_env):
         """navigateTo must stopProgress on failure and not call loadThumbnails twice in grid view."""
-        self._setup_navigate(js_env)
+        js_env = navigate_env
         js_env.eval("""
-            window._origStopProgress = UIManager.stopProgress;
-            window._origStartProgress = UIManager.startProgress;
-            window._origLoadThumbs = FileListHandler.loadThumbnails;
-            window._origSortAndRender = FileListHandler.sortAndRender;
             window._stopCalls = 0;
             window._thumbCalls = 0;
             UIManager.stopProgress = function() { window._stopCalls += 1; };
@@ -1183,14 +1187,6 @@ class TestNavigateTo:
         """)
         js_env.eval_promise("await navigateTo(1)")
         assert js_env.eval("window._thumbCalls") == 1
-        js_env.eval("""
-            UIManager.stopProgress = window._origStopProgress;
-            UIManager.startProgress = window._origStartProgress;
-            FileListHandler.loadThumbnails = window._origLoadThumbs;
-            FileListHandler.sortAndRender = window._origSortAndRender;
-            AppState.viewMode = 'list';
-        """)
-        self._teardown_navigate(js_env)
 
     def test_i18n_changed_rerenders_trash_items(self, js_env):
         """i18nChanged event should update trash displayPath and invoke TrashHandler.sortAndRender."""
@@ -1317,6 +1313,7 @@ class TestNewFeatureControllers:
             const origUploadFiles = ApiService.uploadFiles;
             const origUploadFolder = ApiService.uploadFolder;
             const origFolderId = AppState.currentFolderId;
+            const origFolderContents = AppState.currentFolderContents;
             const origCheckExists = UIManager.showModal;
 
             let selectFilesCalled = 0;
@@ -1324,6 +1321,7 @@ class TestNewFeatureControllers:
             const uploadedFolderCalls = [];
             try {
                 AppState.currentFolderId = 42;
+                AppState.currentFolderContents = { folders: [], files: [] };
                 ApiService.selectFiles = () => { selectFilesCalled++; return Promise.resolve([]); };
                 ApiService.classifyLocalPaths = (paths) => Promise.resolve({
                     files: ['C:/drop/a.txt', 'C:/drop/b.png'],
@@ -1346,6 +1344,7 @@ class TestNewFeatureControllers:
                 ApiService.uploadFiles = origUploadFiles;
                 ApiService.uploadFolder = origUploadFolder;
                 AppState.currentFolderId = origFolderId;
+                AppState.currentFolderContents = origFolderContents;
                 TransferModel.uploads.clear();
             }
         """)
@@ -1596,6 +1595,10 @@ class TestNewFeatureControllers:
             const origPlayAudio = ApiService.playAudio;
             const origPreloadAudio = ApiService.preloadAudio;
             const origControl = ApiService.controlAudio;
+            const origStudioView = AudioPlayerHandler._studioView;
+            const origStudioSort = { ...AudioPlayerHandler._studioSort };
+            const origSearchQuery = AudioPlayerHandler._searchQuery;
+            const origBarQueueCollapsed = AudioPlayerHandler._barQueueCollapsed;
 
             const addCalls = [];
             const reorderCalls = [];
@@ -1637,6 +1640,11 @@ class TestNewFeatureControllers:
 
                 // 1. Bar queue drawer shows queued tracks, preloads upcoming track, and allows removal
                 AudioPlayerHandler.reset();
+                // Normalize studio view/sort state left by other tests sharing the module-scoped page.
+                AudioPlayerHandler._studioView = 'all';
+                AudioPlayerHandler._studioSort = { key: 'name', order: 'asc' };
+                AudioPlayerHandler._searchQuery = '';
+                AudioPlayerHandler._barQueueCollapsed = false;
                 await AudioPlayerHandler.playTrackList(tracks, 0, false);
                 const bodyModeInBar = document.body.dataset.audioMode;
                 const queueCountInitial = document.querySelectorAll('#audio-bar-queue-list .audio-bar-queue-row').length;
@@ -1726,6 +1734,10 @@ class TestNewFeatureControllers:
                 };
             } finally {
                 AudioPlayerHandler.reset();
+                AudioPlayerHandler._studioView = origStudioView;
+                AudioPlayerHandler._studioSort = origStudioSort;
+                AudioPlayerHandler._searchQuery = origSearchQuery;
+                AudioPlayerHandler._barQueueCollapsed = origBarQueueCollapsed;
                 ApiService.getAllAudioFiles = origGetAll;
                 ApiService.getPlaylists = origGetPlaylists;
                 ApiService.getPlaylistItems = origGetPlaylistItems;
