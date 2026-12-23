@@ -59,6 +59,10 @@ class StreamBuffer:
         # Lock to protect shared mutable state across coroutines
         self._state_lock = asyncio.Lock()
         self._forwarded_msg_cache: OrderedDict[str, object] = OrderedDict()
+        # Short-lived LRU cache of get_messages results prefetched during prewarm_stream.
+        self._prefetched_msgs: OrderedDict[tuple[int, int, int], tuple[float, object]] = OrderedDict()
+        self._prefetched_msgs_max = 64
+        self._prefetched_msgs_ttl = 30.0
 
     async def read_forwarded(
         self,
@@ -280,6 +284,41 @@ class StreamBuffer:
         if not target_chunks:
             return
 
+        if len(target_chunks) > 1:
+            try:
+                candidates = self._select_stream_clients()
+                if candidates:
+                    client = candidates[0]
+                    grouped_raw_ids: Dict[int, list[int]] = {}
+                    for idx in target_chunks:
+                        msg_id = chunk_map.get(idx + 1)
+                        if not msg_id:
+                            continue
+                        g_idx, raw_id = utils.decode_global_msg_id(msg_id)
+                        target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                        if target_gid is None:
+                            continue
+                        grouped_raw_ids.setdefault(int(target_gid), []).append(int(raw_id))
+                    for target_gid, raw_ids in grouped_raw_ids.items():
+                        if len(raw_ids) <= 1:
+                            continue
+                        messages = await client.get_messages(target_gid, ids=raw_ids)
+                        if messages is None:
+                            continue
+                        if not isinstance(messages, (list, tuple)):
+                            messages = [messages]
+                        now = time.monotonic()
+                        for raw_id, msg in zip(raw_ids, messages):
+                            if msg is None:
+                                continue
+                            key = (id(client), target_gid, raw_id)
+                            self._prefetched_msgs[key] = (now, msg)
+                            self._prefetched_msgs.move_to_end(key)
+                        while len(self._prefetched_msgs) > self._prefetched_msgs_max:
+                            self._prefetched_msgs.popitem(last=False)
+            except Exception as prefetch_exc:
+                logger.debug("StreamBuffer batched message prefetch skipped: %s", prefetch_exc)
+
         await asyncio.gather(
             *(self._get_chunk(file_id, idx, file_hash, chunk_map, category=category) for idx in target_chunks),
             return_exceptions=True,
@@ -319,7 +358,19 @@ class StreamBuffer:
             token = policy_var.set(policy) if policy_var is not None else None
             try:
                 if self._preview_cache is not None:
-                    encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
+                    prefetched_msg = None
+                    cache_key = (id(client), target_gid, raw_id)
+                    prefetch_entry = self._prefetched_msgs.pop(cache_key, None)
+                    if prefetch_entry is not None:
+                        cached_at, cached_msg = prefetch_entry
+                        if (time.monotonic() - cached_at) <= self._prefetched_msgs_ttl:
+                            prefetched_msg = cached_msg
+                    if prefetched_msg is not None:
+                        encrypted_data = await telegram_comms.download_encrypted_chunk(
+                            client, target_gid, raw_id, prefetched_msg=prefetched_msg
+                        )
+                    else:
+                        encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
                     if not encrypted_data:
                         last_exc = None
                         raise IOError(f"Empty encrypted chunk from {client_name}")
@@ -579,6 +630,7 @@ class StreamBuffer:
         self._cache_timestamps.clear()
         self._last_chunk_requested.clear()
         self._chunk_map_cache.clear()
+        self._prefetched_msgs.clear()
         self.current_cache_size = 0
 
     async def _readahead(

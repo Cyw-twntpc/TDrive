@@ -11,7 +11,17 @@ from core_app.core.utils import ensure_extracted
 logger = logging.getLogger(__name__)
 
 # Localhost aiohttp proxy already buffers 8 MB chunks in RAM; keep libVLC caching low for fast start and seek.
-VLC_NETWORK_CACHING_MS = 350
+VLC_NETWORK_CACHING_MS = 250
+# Low-latency, hardware-decoding-friendly libVLC options for smooth localhost proxy playback.
+VLC_VIDEO_INSTANCE_ARGS = (
+    "--no-xlib",
+    f"--network-caching={VLC_NETWORK_CACHING_MS}",
+    "--file-caching=250",
+    "--avcodec-hw=any",
+    "--no-video-title-show",
+    "--http-reconnect",
+    "--quiet",
+)
 
 _vlc_load_lock = threading.Lock()
 _vlc_module: Optional[Any] = None
@@ -48,13 +58,13 @@ def get_shared_video_instance(vlc_module: Optional[Any] = None):
     """Return a shared warm libVLC Instance for video playback, or build an isolated one for mocked modules."""
     global _shared_video_instance
     if vlc_module is not None and _vlc_module is not None and vlc_module is not _vlc_module:
-        return vlc_module.Instance("--no-xlib", f"--network-caching={VLC_NETWORK_CACHING_MS}", "--quiet")
+        return vlc_module.Instance(*VLC_VIDEO_INSTANCE_ARGS)
 
     with _video_instance_lock:
         if _shared_video_instance is not None:
             return _shared_video_instance
         mod = vlc_module if vlc_module is not None else load_vlc_module()
-        instance = mod.Instance("--no-xlib", f"--network-caching={VLC_NETWORK_CACHING_MS}", "--quiet")
+        instance = mod.Instance(*VLC_VIDEO_INSTANCE_ARGS)
         # Do not cache instances constructed from an injected test mock when _vlc_module has not been loaded.
         if _vlc_module is not None and mod is _vlc_module:
             _shared_video_instance = instance

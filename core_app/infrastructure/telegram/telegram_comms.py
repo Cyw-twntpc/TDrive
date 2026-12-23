@@ -451,21 +451,172 @@ async def download_single_chunk(client, message, progress_callback: Callable | N
     return await _retry_with_backoff(_download_chunk)
 
 
-async def download_encrypted_chunk(client, group_id: int, raw_msg_id: int) -> Optional[bytes]:
+async def _download_media_parallel(
+    client,
+    msg: Any,
+    file_size: int,
+    parallel_workers: int = 4,
+    retry_kwargs: dict | None = None,
+) -> Optional[bytes]:
+    """Download a media message using contiguous ranged slices in parallel via iter_download.
+
+    Returns the assembled bytes on success, or None so callers fall back to sequential download.
+    CancelledError always propagates immediately after cancelling sibling slice tasks.
+    FloodWaitError aborts sibling tasks and propagates when a retry policy is active.
+    """
+    workers = max(1, min(int(parallel_workers), 4))
+    if workers <= 1 or file_size < 2 * 1024 * 1024:
+        return None
+
+    part_size = 512 * 1024
+    total_parts = (file_size + part_size - 1) // part_size
+    parts_per_worker = (total_parts + workers - 1) // workers
+    ranges: list[tuple[int, int]] = []
+    for worker_idx in range(workers):
+        start_part = worker_idx * parts_per_worker
+        if start_part >= total_parts:
+            break
+        end_part = min(total_parts, start_part + parts_per_worker)
+        slice_start = start_part * part_size
+        slice_end = min(file_size, end_part * part_size)
+        slice_len = slice_end - slice_start
+        if slice_len > 0:
+            ranges.append((slice_start, slice_len))
+
+    if not ranges:
+        return None
+
+    media = getattr(msg, "media", None)
+    if media is None:
+        return None
+
+    async def _read_slice(slice_start: int, slice_len: int) -> bytes:
+        """Read one contiguous byte range from the media via iter_download."""
+        collected = bytearray()
+        stream = client.iter_download(
+            media,
+            offset=slice_start,
+            request_size=part_size,
+            limit=slice_len,
+        )
+        try:
+            async for chunk in stream:
+                if not chunk:
+                    continue
+                remaining = slice_len - len(collected)
+                if remaining <= 0:
+                    break
+                collected.extend(bytes(chunk)[:remaining])
+                if len(collected) >= slice_len:
+                    break
+        finally:
+            close_fn = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_result = close_fn()
+                    if asyncio.iscoroutine(close_result):
+                        await close_result
+                except Exception:
+                    pass
+        if len(collected) != slice_len:
+            raise IOError(f"Parallel slice short read: expected {slice_len}, got {len(collected)}")
+        return bytes(collected)
+
+    tasks = [asyncio.create_task(_read_slice(start, length)) for start, length in ranges]
+    try:
+        slices = await asyncio.gather(*tasks)
+    except asyncio.CancelledError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    except FloodWaitError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if retry_kwargs:
+            raise
+        logger.debug("Parallel download hit FloodWait without active policy; falling back to sequential download.")
+        return None
+    except Exception as exc:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        logger.debug("Parallel media download failed (%s); falling back to sequential download.", exc)
+        return None
+
+    assembled = bytearray(file_size)
+    offset = 0
+    for slice_bytes, (_, expected_len) in zip(slices, ranges):
+        if not slice_bytes or len(slice_bytes) != expected_len:
+            logger.debug("Parallel media download returned an unexpected slice length; falling back to sequential download.")
+            return None
+        end_offset = offset + len(slice_bytes)
+        if end_offset > file_size:
+            logger.debug("Parallel media download exceeded file_size; falling back to sequential download.")
+            return None
+        assembled[offset:end_offset] = slice_bytes
+        offset = end_offset
+    if offset != file_size:
+        logger.debug(
+            "Parallel media download length mismatch (expected %d, got %d); falling back to sequential download.",
+            file_size,
+            offset,
+        )
+        return None
+    return bytes(assembled)
+
+
+async def download_encrypted_chunk(
+    client,
+    group_id: int,
+    raw_msg_id: int,
+    *,
+    prefetched_msg: Any = None,
+    parallel_workers: int = 4,
+) -> Optional[bytes]:
     """Download the raw AES-256-GCM ciphertext bytes of a single Telegram chunk with retry."""
     policy = _CHUNK_RETRY_POLICY.get()
     retry_kwargs = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
     try:
-        messages = await _retry_with_backoff(
-            lambda: client.get_messages(group_id, ids=[raw_msg_id]),
-            **retry_kwargs,
-        )
-        messages = [m for m in (messages or []) if m]
-        if not messages:
-            logger.warning(f"download_encrypted_chunk: no message returned for raw_msg_id={raw_msg_id}")
-            return None
+        if prefetched_msg is not None:
+            msg = prefetched_msg
+        else:
+            messages = await _retry_with_backoff(
+                lambda: client.get_messages(group_id, ids=[raw_msg_id]),
+                **retry_kwargs,
+            )
+            messages = [m for m in (messages or []) if m]
+            if not messages:
+                logger.warning(f"download_encrypted_chunk: no message returned for raw_msg_id={raw_msg_id}")
+                return None
+            msg = messages[0]
 
-        msg = messages[0]
+        file_size = (
+            getattr(getattr(msg, "file", None), "size", 0)
+            or getattr(getattr(getattr(msg, "media", None), "document", None), "size", 0)
+            or 0
+        )
+        if (
+            parallel_workers > 1
+            and isinstance(file_size, int)
+            and not isinstance(file_size, bool)
+            and file_size >= 2 * 1024 * 1024
+            and callable(getattr(client, "iter_download", None))
+        ):
+            parallel_bytes = await _download_media_parallel(
+                client,
+                msg,
+                file_size,
+                parallel_workers=parallel_workers,
+                retry_kwargs=retry_kwargs,
+            )
+            if parallel_bytes is not None:
+                return parallel_bytes
+
         encrypted_bytes = await _retry_with_backoff(
             lambda: msg.download_media(file=bytes),
             **retry_kwargs,
