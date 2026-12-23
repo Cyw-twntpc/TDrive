@@ -535,3 +535,92 @@ class TestBotManagerLifecycleAndRecovery:
         # Invite generic error + promote generic error returns False
         client.side_effect = [RuntimeError("inv fail"), RuntimeError("prom fail")]
         assert await bot_mgr._invite_and_promote_in_group(client, "ent", "b", -1001) is False
+
+
+class TestBotManagerWorkerIdTagging:
+    """Tests for parsing bot IDs from tokens and tagging worker clients."""
+
+    def test_parse_bot_id_from_token_valid_and_malformed(self):
+        """_parse_bot_id_from_token extracts positive numeric prefixes and rejects malformed tokens."""
+        assert BotManager._parse_bot_id_from_token("7837032305:ABC_secret") == 7837032305
+        assert BotManager._parse_bot_id_from_token("42:token:with:colons") == 42
+        assert BotManager._parse_bot_id_from_token("") is None
+        assert BotManager._parse_bot_id_from_token(None) is None
+        assert BotManager._parse_bot_id_from_token("not-a-number:secret") is None
+        assert BotManager._parse_bot_id_from_token("0:secret") is None
+        assert BotManager._parse_bot_id_from_token("-5:secret") is None
+        assert BotManager._parse_bot_id_from_token("12345") is None
+        assert BotManager._parse_bot_id_from_token(":without-prefix") is None
+
+    @pytest.mark.asyncio
+    async def test_start_worker_client_attaches_worker_id(self, in_memory_db):
+        """_start_worker_client tags the pooled client with tdrive_worker_id from the token."""
+        bot_mgr = BotManager(in_memory_db["main_db"])
+        state = SharedState()
+        state.api_id = 12345
+        state.api_hash = "hash123"
+        state.clients_pool = []
+
+        bot_client = AsyncMock()
+        bot_client.start = AsyncMock()
+        bot_client.is_user_authorized = AsyncMock(return_value=True)
+        bot_client.is_connected = MagicMock(return_value=True)
+
+        with patch("core_app.infrastructure.telegram.bot_manager.TelegramClient", return_value=bot_client):
+            added, expired = await bot_mgr._start_worker_client(
+                state, "worker_bot", "777001:secret-token", group_joined=1
+            )
+
+        assert (added, expired) == (True, False)
+        assert state.clients_pool == [bot_client]
+        assert bot_client.tdrive_worker_name == "worker_bot"
+        assert bot_client.tdrive_worker_id == 777001
+
+    @pytest.mark.asyncio
+    async def test_start_worker_client_malformed_token_sets_none_worker_id(self, in_memory_db):
+        """Malformed tokens leave tdrive_worker_id as None instead of raising."""
+        bot_mgr = BotManager(in_memory_db["main_db"])
+        state = SharedState()
+        state.api_id = 12345
+        state.api_hash = "hash123"
+        state.clients_pool = []
+
+        bot_client = AsyncMock()
+        bot_client.start = AsyncMock()
+        bot_client.is_user_authorized = AsyncMock(return_value=True)
+        bot_client.is_connected = MagicMock(return_value=True)
+
+        with patch("core_app.infrastructure.telegram.bot_manager.TelegramClient", return_value=bot_client):
+            added, expired = await bot_mgr._start_worker_client(
+                state, "legacy_bot", "malformed-token", group_joined=1
+            )
+
+        assert (added, expired) == (True, False)
+        assert bot_client.tdrive_worker_name == "legacy_bot"
+        assert bot_client.tdrive_worker_id is None
+
+    @pytest.mark.asyncio
+    async def test_boot_and_invite_bot_attaches_worker_id(self, in_memory_db):
+        """_boot_and_invite_bot attaches tdrive_worker_id before inviting and pooling the client."""
+        bot_mgr = BotManager(in_memory_db["main_db"])
+        bot_mgr.add_bot(888002, "888002:secret", "boot_bot")
+        state = SharedState()
+        state.api_id = 12345
+        state.api_hash = "hash123"
+        state.clients_pool = []
+        state.connection_emitter = MagicMock()
+
+        bot_client = AsyncMock()
+        bot_client.start = AsyncMock()
+        bot_client.is_connected = MagicMock(return_value=True)
+
+        with (
+            patch("core_app.infrastructure.telegram.bot_manager.TelegramClient", return_value=bot_client),
+            patch.object(bot_mgr, "_invite_and_promote_bot", AsyncMock(return_value=True)),
+        ):
+            result = await bot_mgr._boot_and_invite_bot(state, "boot_bot", "888002:secret")
+
+        assert result is True
+        assert state.clients_pool == [bot_client]
+        assert bot_client.tdrive_worker_name == "boot_bot"
+        assert bot_client.tdrive_worker_id == 888002

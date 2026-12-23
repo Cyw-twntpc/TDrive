@@ -5,7 +5,7 @@ import io
 import os
 import time
 from collections import OrderedDict
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from telethon.errors import FloodWaitError
 
 from core_app.infrastructure.telegram import telegram_comms
@@ -63,6 +63,12 @@ class StreamBuffer:
         self._prefetched_msgs: OrderedDict[tuple[int, int, int], tuple[float, object]] = OrderedDict()
         self._prefetched_msgs_max = 64
         self._prefetched_msgs_ttl = 30.0
+
+        # Bounded LRU cache mapping (target_gid, raw_msg_id) -> (sender_id, is_bot_sender)
+        # used to route chunk downloads directly to the worker bot that uploaded each chunk.
+        self._msg_sender_cache: OrderedDict[Tuple[int, int], Tuple[Optional[int], bool]] = OrderedDict()
+        self._msg_sender_cache_max = 2048
+        self._sender_probe_batch_size = 16
 
     async def read_forwarded(
         self,
@@ -284,7 +290,22 @@ class StreamBuffer:
         if not target_chunks:
             return
 
-        if len(target_chunks) > 1:
+        if self._get_worker_bot_by_id():
+            # When pooled worker bots carry tdrive_worker_id, probe sender metadata via the main
+            # account so chunk reads can be routed directly to each chunk's owning uploader bot.
+            grouped_raw_ids_for_probe: Dict[int, list[int]] = {}
+            for idx in target_chunks:
+                msg_id = chunk_map.get(idx + 1)
+                if not msg_id:
+                    continue
+                g_idx, raw_id = utils.decode_global_msg_id(msg_id)
+                target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                if target_gid is None:
+                    continue
+                grouped_raw_ids_for_probe.setdefault(int(target_gid), []).append(int(raw_id))
+            for target_gid, raw_ids in grouped_raw_ids_for_probe.items():
+                await self._prefetch_sender_metadata(target_gid, raw_ids)
+        elif len(target_chunks) > 1:
             try:
                 candidates = self._select_stream_clients()
                 if candidates:
@@ -340,13 +361,35 @@ class StreamBuffer:
         if not msg_id:
             raise KeyError(f"Chunk {chunk_idx+1} not found in map for file {file_id}")
 
-        candidates = self._select_stream_clients()
-        if not candidates:
-            raise ConnectionError("Telegram client not connected")
-
         g_idx, raw_id = utils.decode_global_msg_id(msg_id)
         target_gid = self.shared_state.get_telegram_group_id(g_idx)
         logger.debug(f"Buffer: chunk {chunk_idx+1} decoded -> group_index={g_idx}, target={target_gid}")
+
+        # Probe sender metadata in batches for uncached chunks so downloads route to the owning bot.
+        if target_gid is not None and self._get_worker_bot_by_id():
+            sender_cache = self._get_msg_sender_cache()
+            if (int(target_gid), int(raw_id)) not in sender_cache:
+                probe_raw_ids = []
+                probe_limit = int(getattr(self, "_sender_probe_batch_size", 16))
+                first_part_num = chunk_idx + 1
+                for part_num in range(first_part_num, first_part_num + probe_limit):
+                    probe_msg_id = chunk_map.get(part_num)
+                    if not probe_msg_id:
+                        continue
+                    probe_g_idx, probe_raw_id = utils.decode_global_msg_id(probe_msg_id)
+                    if probe_g_idx != g_idx:
+                        continue
+                    if (int(target_gid), int(probe_raw_id)) not in sender_cache:
+                        probe_raw_ids.append(int(probe_raw_id))
+                if probe_raw_ids:
+                    await self._prefetch_sender_metadata(int(target_gid), probe_raw_ids)
+
+        if target_gid is not None:
+            candidates = self._select_stream_clients_for_chunk(int(target_gid), int(raw_id))
+        else:
+            candidates = self._select_stream_clients()
+        if not candidates:
+            raise ConnectionError("Telegram client not connected")
 
         decrypted_data = None
         last_exc: Exception | None = None
@@ -557,6 +600,158 @@ class StreamBuffer:
             return True
         return bool(res)
 
+    def _get_msg_sender_cache(self) -> OrderedDict:
+        """Return the initialized sender metadata LRU cache (safe for __new__ stubs)."""
+        cache = getattr(self, "_msg_sender_cache", None)
+        if not isinstance(cache, OrderedDict):
+            cache = OrderedDict()
+            self._msg_sender_cache = cache
+        return cache
+
+    def _get_worker_bot_by_id(self) -> Dict[int, Any]:
+        """Map positive tdrive_worker_id values to connected pooled worker bot clients."""
+        shared_state = getattr(self, "shared_state", None)
+        raw_pool = getattr(shared_state, "clients_pool", None) if shared_state is not None else None
+        if not isinstance(raw_pool, (list, tuple)):
+            return {}
+        bot_by_id: Dict[int, Any] = {}
+        for bot in raw_pool:
+            if not bot or not self._is_client_usable(bot):
+                continue
+            worker_id = getattr(bot, "tdrive_worker_id", None)
+            if isinstance(worker_id, int) and not isinstance(worker_id, bool) and worker_id > 0:
+                bot_by_id[worker_id] = bot
+        return bot_by_id
+
+    def _cache_msg_sender(
+        self,
+        target_gid: int,
+        raw_id: int,
+        sender_id: Optional[int],
+        is_bot_sender: bool = False,
+    ) -> None:
+        """Store and bound (target_gid, raw_id) sender metadata in the LRU cache."""
+        cache = self._get_msg_sender_cache()
+        key = (int(target_gid), int(raw_id))
+        cache[key] = (sender_id, bool(is_bot_sender))
+        cache.move_to_end(key)
+        max_entries = int(getattr(self, "_msg_sender_cache_max", 2048))
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
+    @staticmethod
+    def _extract_positive_int(value: Any) -> Optional[int]:
+        """Return value only when it is a positive integer (excluding booleans)."""
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return None
+
+    async def _prefetch_sender_metadata(self, target_gid: int, raw_ids: list[int]) -> None:
+        """Batch-probe message sender metadata via main_client to enable owner-bot routing."""
+        if target_gid is None or not raw_ids or not self._get_worker_bot_by_id():
+            return
+        shared_state = getattr(self, "shared_state", None)
+        main_client = getattr(shared_state, "client", None) if shared_state is not None else None
+        if not self._is_client_usable(main_client) or not callable(getattr(main_client, "get_messages", None)):
+            return
+
+        sender_cache = self._get_msg_sender_cache()
+        batch_max = int(getattr(self, "_sender_probe_batch_size", 16))
+        uncached_ids = []
+        seen = set()
+        for raw_id in raw_ids:
+            if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+                continue
+            key = (int(target_gid), int(raw_id))
+            if key in sender_cache or int(raw_id) in seen:
+                continue
+            seen.add(int(raw_id))
+            uncached_ids.append(int(raw_id))
+            if len(uncached_ids) >= batch_max:
+                break
+        if not uncached_ids:
+            return
+
+        try:
+            messages = await main_client.get_messages(int(target_gid), ids=uncached_ids)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "StreamBuffer sender metadata probe skipped for group=%s (%d ids): %s",
+                target_gid,
+                len(uncached_ids),
+                exc,
+            )
+            return
+
+        if messages is None:
+            return
+        if not isinstance(messages, (list, tuple)):
+            messages = [messages]
+
+        prefetched = getattr(self, "_prefetched_msgs", None)
+        now = time.monotonic()
+        prefetched_max = int(getattr(self, "_prefetched_msgs_max", 64))
+        for msg in messages:
+            if msg is None:
+                continue
+            msg_id = getattr(msg, "id", None)
+            if not (isinstance(msg_id, int) and not isinstance(msg_id, bool) and msg_id > 0):
+                continue
+            sender_id = self._extract_positive_int(getattr(msg, "sender_id", None))
+            if sender_id is None:
+                sender_id = self._extract_positive_int(
+                    getattr(getattr(msg, "from_id", None), "user_id", None)
+                )
+            is_bot_sender = getattr(getattr(msg, "sender", None), "bot", None) is True
+            self._cache_msg_sender(int(target_gid), int(msg_id), sender_id, is_bot_sender=is_bot_sender)
+            if isinstance(prefetched, OrderedDict):
+                pref_key = (id(main_client), int(target_gid), int(msg_id))
+                prefetched[pref_key] = (now, msg)
+                prefetched.move_to_end(pref_key)
+                while len(prefetched) > prefetched_max:
+                    prefetched.popitem(last=False)
+
+    def _select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
+        """Select stream candidate clients for one chunk, preferring its uploader worker bot."""
+        bot_by_id = self._get_worker_bot_by_id()
+        sender_cache = self._get_msg_sender_cache()
+        key = (int(target_gid), int(raw_id))
+        entry = sender_cache.get(key)
+        if entry is None or not bot_by_id:
+            return self._select_stream_clients()
+        sender_cache.move_to_end(key)
+        sender_id, is_bot_sender = entry
+
+        shared_state = getattr(self, "shared_state", None)
+        main_client = getattr(shared_state, "client", None) if shared_state is not None else None
+        main_usable = self._is_client_usable(main_client)
+        main_user_id = self._extract_positive_int(getattr(main_client, "_self_id", None))
+
+        if sender_id is not None and sender_id in bot_by_id:
+            owner_bot = bot_by_id[sender_id]
+            cooldowns = getattr(shared_state, "bot_cooldown_until", None)
+            owner_healthy = (
+                not isinstance(cooldowns, dict)
+                or cooldowns.get(id(owner_bot), 0.0) <= time.monotonic()
+            )
+            if owner_healthy or not main_usable:
+                candidates = [owner_bot]
+                if main_usable and main_client is not owner_bot:
+                    candidates.append(main_client)
+                return candidates
+            if main_client is owner_bot:
+                return [owner_bot]
+            return [main_client, owner_bot]
+
+        if is_bot_sender or (sender_id is not None and main_user_id is not None and sender_id != main_user_id):
+            if main_usable:
+                return [main_client]
+            return self._select_stream_clients()
+
+        return self._select_stream_clients()
+
     def _select_stream_clients(self) -> list:
         """Select up to 3 healthy candidate clients for streaming, preserving main_client fallback."""
         bot_ordered = []
@@ -631,6 +826,9 @@ class StreamBuffer:
         self._last_chunk_requested.clear()
         self._chunk_map_cache.clear()
         self._prefetched_msgs.clear()
+        sender_cache = getattr(self, "_msg_sender_cache", None)
+        if sender_cache is not None:
+            sender_cache.clear()
         self.current_cache_size = 0
 
     async def _readahead(

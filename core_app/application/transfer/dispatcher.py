@@ -6,7 +6,7 @@ import threading
 import time
 import weakref
 from collections import defaultdict
-from typing import Callable, List, Set
+from typing import Any, Callable, List, Set
 from telethon.errors import FloodWaitError
 
 from core_app.core import crypto_handler as cr
@@ -86,6 +86,81 @@ class TransferDispatcher:
             ordered.sort(key=lambda c: cooldowns.get(id(c), 0.0))
 
         return ordered[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+
+    @staticmethod
+    def _resolve_msg_sender_id(msg) -> int | None:
+        """Extract a positive integer Telegram sender ID from a Message-like object."""
+        if msg is None:
+            return None
+        val = getattr(msg, "sender_id", None)
+        if not (isinstance(val, int) and not isinstance(val, bool) and val > 0):
+            val = getattr(getattr(msg, "from_id", None), "user_id", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+        return None
+
+    @staticmethod
+    def _resolve_main_user_id(main_client) -> int | None:
+        """Extract the signed-in user's positive integer Telegram ID from the main client."""
+        if main_client is None:
+            return None
+        val = getattr(main_client, "_self_id", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+        return None
+
+    @staticmethod
+    def _resolve_preferred_download_clients(
+        shared_state: 'SharedState', start_index: int, msg_obj: Any = None
+    ) -> list:
+        """Order download clients by message sender to avoid megagroup bot-to-bot MessageEmpty failures.
+
+        Bot-uploaded chunks are readable only by their owning worker bot (or the main user account);
+        chunks uploaded by an offline/deleted bot route directly to the main account; human-uploaded
+        chunks preserve standard round-robin worker routing.
+        """
+        active_bots = [
+            bot for bot in getattr(shared_state, 'clients_pool', [])
+            if bot and bot.is_connected()
+        ]
+        bot_by_id = {}
+        for bot in active_bots:
+            bid = getattr(bot, "tdrive_worker_id", None)
+            if isinstance(bid, int) and not isinstance(bid, bool) and bid > 0:
+                bot_by_id[bid] = bot
+
+        sender_id = TransferDispatcher._resolve_msg_sender_id(msg_obj)
+        if sender_id is None or not bot_by_id:
+            return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
+
+        main_client = getattr(shared_state, "client", None)
+        main_usable = bool(main_client and main_client.is_connected())
+
+        # Case 1: chunk uploaded by a currently connected worker bot.
+        if sender_id in bot_by_id:
+            owner_bot = bot_by_id[sender_id]
+            cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
+            owner_healthy = (
+                not isinstance(cooldowns, dict)
+                or cooldowns.get(id(owner_bot), 0.0) <= time.monotonic()
+            )
+            if owner_healthy or not main_usable:
+                preferred = [owner_bot]
+                if main_usable and main_client is not owner_bot:
+                    preferred.append(main_client)
+                return preferred[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+            return [main_client, owner_bot][:MAX_CHUNK_FAILOVER_ATTEMPTS]
+
+        # Case 2: chunk uploaded by an offline/deleted worker bot -> main account only.
+        sender_is_bot = getattr(getattr(msg_obj, "sender", None), "bot", None) is True
+        main_user_id = TransferDispatcher._resolve_main_user_id(main_client)
+        if sender_is_bot or (main_user_id is not None and sender_id != main_user_id):
+            if main_usable:
+                return [main_client]
+            return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
+
+        # Case 3: human-uploaded (main user or unknown non-bot) chunk -> standard worker routing.
+        return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
 
     @staticmethod
     def _make_progress_tracker(
@@ -225,7 +300,10 @@ class TransferDispatcher:
         file_hash: str | None = None,
     ) -> None:
         """Download, verify hash, and write one chunk using prefetched Message handles and bot failover."""
-        candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=part_num - 1)
+        main_msg = msg_map.get((target_group_id, raw_msg_id)) if msg_map is not None else None
+        candidates = TransferDispatcher._resolve_preferred_download_clients(
+            shared_state, start_index=part_num - 1, msg_obj=main_msg
+        )
         last_exc: Exception | None = None
         cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
         has_fallback = len(candidates) > 1
@@ -634,8 +712,12 @@ class TransferDispatcher:
                 if p_num not in completed_parts:
                     g_idx, raw_id = utils.decode_global_msg_id(chunk['message_id'])
                     target_gid = shared_state.get_telegram_group_id(g_idx)
-                    assigned_bot = active_bots[(p_num - 1) % len(active_bots)]
-                    bot_group_ids[id(assigned_bot)][target_gid].append(raw_id)
+                    main_msg = msg_map.get((target_gid, raw_id))
+                    preferred = TransferDispatcher._resolve_preferred_download_clients(
+                        shared_state, start_index=p_num - 1, msg_obj=main_msg
+                    )
+                    if preferred and preferred[0] is not shared_state.client:
+                        bot_group_ids[id(preferred[0])][target_gid].append(raw_id)
 
             async def _fetch_for_bot(bot_client, grouped_ids):
                 try:

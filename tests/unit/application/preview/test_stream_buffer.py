@@ -629,3 +629,133 @@ class TestStreamBufferPrewarmPrefetchAndChunkConsume:
             await buf.prewarm_stream(5, 350, "h", file_name="clip.mp4", category="video_chunk")
         assert fetched == [(5, 0), (5, 3)]
         client.get_messages.assert_not_awaited()
+
+
+class TestStreamBufferSenderMetadataRouting:
+    @staticmethod
+    def _make_state(main_client, bots):
+        return SimpleNamespace(
+            client=main_client,
+            clients_pool=bots,
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g_idx: 10001,
+        )
+
+    @staticmethod
+    def _make_bot(worker_id, name):
+        bot = MagicMock()
+        bot.is_connected.return_value = True
+        bot.tdrive_worker_id = worker_id
+        bot.tdrive_worker_name = name
+        return bot
+
+    @pytest.mark.asyncio
+    async def test_probe_batches_sender_metadata_and_routes_to_owner_bot(self):
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        bot1 = self._make_bot(7001, "bot1")
+        bot2 = self._make_bot(7002, "bot2")
+        state = self._make_state(main_client, [bot1, bot2])
+
+        msgs = [
+            SimpleNamespace(id=9701, sender_id=7001, sender=SimpleNamespace(bot=True)),
+            SimpleNamespace(id=9702, sender_id=99999, sender=SimpleNamespace(bot=True)),
+            SimpleNamespace(id=9703, sender_id=7002, sender=SimpleNamespace(bot=True)),
+        ]
+        main_client.get_messages = AsyncMock(return_value=msgs)
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        chunk_map = {1: _g(9701), 2: _g(9702), 3: _g(9703)}
+        download_mock = AsyncMock(return_value=b"owner-bot-chunk")
+
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            download_mock,
+        ):
+            result = await buf._download_chunk_from_candidates(
+                1, 0, "hash", chunk_map, "video_chunk"
+            )
+
+        assert result == b"owner-bot-chunk"
+        main_client.get_messages.assert_awaited_once_with(10001, ids=[9701, 9702, 9703])
+        assert buf._msg_sender_cache[(10001, 9701)] == (7001, True)
+        assert buf._msg_sender_cache[(10001, 9702)] == (99999, True)
+        assert buf._msg_sender_cache[(10001, 9703)] == (7002, True)
+        download_mock.assert_awaited_once_with(bot1, 10001, [9701], "hash")
+        assert all(
+            call.args[0] is not bot2 for call in download_mock.await_args_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_offline_bot_routes_to_main_and_reuses_prefetched_message(self):
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        bot1 = self._make_bot(7001, "bot1")
+        state = self._make_state(main_client, [bot1])
+
+        offline_msg = SimpleNamespace(
+            id=9801, sender_id=99999, sender=SimpleNamespace(bot=True)
+        )
+        main_client.get_messages = AsyncMock(return_value=[offline_msg])
+        preview_cache = MagicMock()
+        preview_cache.put_chunk = MagicMock(return_value=None)
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1, preview_cache=preview_cache)
+        chunk_map = {1: _g(9801)}
+        download_mock = AsyncMock(return_value=b"encrypted-bytes")
+        decrypt_mock = MagicMock(return_value=b"decrypted-offline-chunk")
+
+        with (
+            patch(
+                "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk",
+                download_mock,
+            ),
+            patch(
+                "core_app.application.preview.buffer.decrypt_with_migrations",
+                decrypt_mock,
+            ),
+        ):
+            result = await buf._download_chunk_from_candidates(
+                2, 0, "hash", chunk_map, "video_chunk"
+            )
+
+        assert result == b"decrypted-offline-chunk"
+        assert buf._msg_sender_cache[(10001, 9801)] == (99999, True)
+        download_mock.assert_awaited_once_with(
+            main_client, 10001, 9801, prefetched_msg=offline_msg
+        )
+        assert (id(main_client), 10001, 9801) not in buf._prefetched_msgs
+        preview_cache.put_chunk.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_clear_clears_sender_cache(self, buffer):
+        buffer._cache_msg_sender(10001, 9701, 7001)
+        assert (10001, 9701) in buffer._msg_sender_cache
+        buffer.clear()
+        assert len(buffer._msg_sender_cache) == 0
+
+    @pytest.mark.asyncio
+    async def test_sender_probe_exception_degrades_to_select_stream_clients(self):
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        main_client.get_messages = AsyncMock(side_effect=RuntimeError("probe unavailable"))
+        bot1 = self._make_bot(7001, "bot1")
+        bot2 = self._make_bot(7002, "bot2")
+        state = self._make_state(main_client, [bot1, bot2])
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        buf._select_stream_clients = MagicMock(return_value=[bot2])
+        download_mock = AsyncMock(return_value=b"fallback-chunk")
+
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            download_mock,
+        ):
+            result = await buf._download_chunk_from_candidates(
+                3, 0, "hash", {1: _g(9901)}, "video_chunk"
+            )
+
+        assert result == b"fallback-chunk"
+        buf._select_stream_clients.assert_called_once()
+        assert (10001, 9901) not in buf._msg_sender_cache
+        download_mock.assert_awaited_once_with(bot2, 10001, [9901], "hash")

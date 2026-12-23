@@ -92,6 +92,16 @@ class BotManager:
         except Exception as e:
             logger.debug(f"Failed to disconnect worker bot cleanly: {e}")
 
+    @staticmethod
+    def _parse_bot_id_from_token(token: str) -> Optional[int]:
+        """Parse the positive numeric bot ID prefix from a ``"<bot_id>:<secret>"`` token."""
+        try:
+            bot_id_part, _secret = str(token or "").split(":", 1)
+            bot_id = int(bot_id_part)
+        except (ValueError, TypeError):
+            return None
+        return bot_id if bot_id > 0 else None
+
     async def _start_worker_client(
         self,
         shared_state: SharedState,
@@ -128,6 +138,7 @@ class BotManager:
                 logger.info(f"{log_prefix} Bot {username} authorized as @{me.username}")
 
             bot_client.tdrive_worker_name = username
+            bot_client.tdrive_worker_id = self._parse_bot_id_from_token(token)
             if not hasattr(shared_state, 'clients_pool'):
                 shared_state.clients_pool = []
             shared_state.clients_pool.append(bot_client)
@@ -328,6 +339,7 @@ class BotManager:
             await asyncio.wait_for(bot_client.start(bot_token=token), timeout=30.0)
             logger.info(f"[recover] @{username} booted in {time.time() - t_boot:.1f}s, connected={bot_client.is_connected()}")
             bot_client.tdrive_worker_name = username
+            bot_client.tdrive_worker_id = self._parse_bot_id_from_token(token)
 
             t_invite = time.time()
             success = await asyncio.wait_for(self._invite_and_promote_bot(shared_state, username), timeout=30.0)

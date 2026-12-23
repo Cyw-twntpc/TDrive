@@ -2,15 +2,34 @@
 
 import asyncio
 import hashlib
+import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from core_app.application.transfer.dispatcher import TransferDispatcher
 from core_app.application.transfer.transfer_service import TransferService
+from core_app.core.utils import encode_global_msg_id
 from core_app.infrastructure.local_fs import file_processor as fp
 from core_app.presentation.web_bridge.app_service import TDriveService
+
+
+def _make_worker_bot(worker_id: int, name: str) -> MagicMock:
+    bot = MagicMock()
+    bot.is_connected.return_value = True
+    bot.tdrive_worker_id = worker_id
+    bot.tdrive_worker_name = name
+    return bot
+
+
+def _make_download_state(bots, main_client):
+    return SimpleNamespace(
+        clients_pool=bots,
+        client=main_client,
+        bot_cooldown_until={},
+        get_telegram_group_id=lambda _g_idx: 10001,
+    )
 
 
 class TestCompletedPartsBytes:
@@ -206,3 +225,145 @@ class TestTDriveServiceFacadeMethods:
         svc.ingest_service.set_progress_callback.assert_called_with(None)
         svc.ingest_service.ytdlp_manager.remove_progress_listener.assert_called_once_with(comp_cb)
         svc.vendor_manager.remove_progress_listener.assert_called_once_with(comp_cb)
+
+
+class TestPreferredDownloadClientRouting:
+    """Tests for sender-aware worker bot routing in TransferDispatcher."""
+
+    def test_bot_uploaded_chunk_routes_only_to_owner_and_main(self):
+        bot1 = _make_worker_bot(7001, "bot1")
+        bot2 = _make_worker_bot(7002, "bot2")
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        state = _make_download_state([bot1, bot2], main_client)
+        msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
+
+        preferred = TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=msg
+        )
+
+        assert preferred == [bot1, main_client]
+        assert bot2 not in preferred
+
+    def test_cooled_down_owner_swaps_main_before_owner(self):
+        bot1 = _make_worker_bot(7001, "bot1")
+        bot2 = _make_worker_bot(7002, "bot2")
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        state = _make_download_state([bot1, bot2], main_client)
+        state.bot_cooldown_until[id(bot1)] = time.monotonic() + 120.0
+        msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
+
+        preferred = TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=msg
+        )
+
+        assert preferred == [main_client, bot1]
+        assert bot2 not in preferred
+
+    def test_offline_or_deleted_bot_sender_routes_directly_to_main(self):
+        bot1 = _make_worker_bot(7001, "bot1")
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        state = _make_download_state([bot1], main_client)
+        msg = SimpleNamespace(sender_id=99999, sender=SimpleNamespace(bot=True))
+
+        preferred = TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=msg
+        )
+
+        assert preferred == [main_client]
+
+    def test_main_user_and_untagged_mock_messages_preserve_round_robin(self):
+        bot1 = _make_worker_bot(7001, "bot1")
+        bot2 = _make_worker_bot(7002, "bot2")
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        state = _make_download_state([bot1, bot2], main_client)
+
+        human_msg = SimpleNamespace(sender_id=500, sender=SimpleNamespace(bot=False))
+        untagged_msg = MagicMock()  # sender_id is a MagicMock, not a valid int
+
+        assert TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=human_msg
+        ) == [bot1, bot2, main_client]
+        assert TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=untagged_msg
+        ) == [bot1, bot2, main_client]
+
+    def test_untagged_worker_bots_fall_back_to_standard_failover(self):
+        bot1 = MagicMock()
+        bot1.is_connected.return_value = True  # no positive int tdrive_worker_id
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        state = _make_download_state([bot1], main_client)
+        msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
+
+        assert TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=msg
+        ) == [bot1, main_client]
+
+    @pytest.mark.asyncio
+    async def test_dispatch_download_prefetches_only_owner_bot_and_skips_offline_bot_chunks(
+        self, tmp_path, monkeypatch
+    ):
+        bot1 = _make_worker_bot(7001, "bot1")
+        bot2 = _make_worker_bot(7002, "bot2")
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        state = _make_download_state([bot1, bot2], main_client)
+
+        msg_owner = SimpleNamespace(
+            id=101, sender_id=7001, sender=SimpleNamespace(bot=True)
+        )
+        msg_offline_bot = SimpleNamespace(
+            id=102, sender_id=99999, sender=SimpleNamespace(bot=True)
+        )
+        chunks = [
+            {
+                "part_num": 1,
+                "message_id": encode_global_msg_id(1, 101),
+                "part_hash": "a" * 64,
+            },
+            {
+                "part_num": 2,
+                "message_id": encode_global_msg_id(1, 102),
+                "part_hash": "b" * 64,
+            },
+        ]
+        fetch_calls = []
+
+        async def fake_fetch(client, grouped_ids, batch_size=100):
+            snapshot = {gid: list(ids) for gid, ids in grouped_ids.items()}
+            fetch_calls.append((client, snapshot))
+            if client is main_client:
+                return {(10001, 101): msg_owner, (10001, 102): msg_offline_bot}
+            return {}
+
+        download_mock = AsyncMock(return_value=None)
+        monkeypatch.setattr(
+            TransferDispatcher, "_fetch_download_messages_batched", fake_fetch
+        )
+        monkeypatch.setattr(
+            TransferDispatcher, "_download_chunk_with_failover", download_mock
+        )
+
+        await TransferDispatcher.dispatch_download(
+            shared_state=state,
+            file_details={"chunks": chunks, "size": 2, "hash": "f" * 64},
+            save_path=str(tmp_path / "downloaded.bin"),
+            chunk_callback=MagicMock(),
+        )
+
+        assert fetch_calls[0] == (main_client, {10001: [101, 102]})
+        worker_fetches = fetch_calls[1:]
+        assert worker_fetches == [(bot1, {10001: [101]})]
+        assert all(client is not bot2 for client, _ in worker_fetches)
+        assert download_mock.await_count == 2
+        assert (tmp_path / "downloaded.bin").exists()

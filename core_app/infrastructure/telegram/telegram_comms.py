@@ -591,7 +591,13 @@ async def download_encrypted_chunk(
             )
             messages = [m for m in (messages or []) if m]
             if not messages:
-                logger.warning(f"download_encrypted_chunk: no message returned for raw_msg_id={raw_msg_id}")
+                client_name = getattr(client, "tdrive_worker_name", "Main_Account")
+                logger.warning(
+                    "download_encrypted_chunk: no message returned for raw_msg_id=%s (group_id=%s, client=%s)",
+                    raw_msg_id,
+                    group_id,
+                    client_name,
+                )
                 return None
             msg = messages[0]
 
