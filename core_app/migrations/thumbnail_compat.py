@@ -839,23 +839,29 @@ async def backfill_legacy_video_thumbs_and_previews(
                 upload_group_index, target_upload_group_id = utils.get_upload_target(
                     shared_state, shared_state.group_id
                 )
-                upload_info = await telegram_comms.upload_data_as_file(
-                    client, target_upload_group_id, preview_webp_bytes, preview_hash
-                )
-                if upload_info:
-                    raw_preview_msg_id = upload_info[0][1]
-                    new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
-                    new_preview_hash = preview_hash
-                    shared_state.current_group_msg_count += len(upload_info)
-                    await telegram_comms.check_and_rotate_group_if_needed(shared_state)
+                if target_upload_group_id is not None:
+                    upload_info = await telegram_comms.upload_data_as_file(
+                        client, target_upload_group_id, preview_webp_bytes, preview_hash
+                    )
+                    if upload_info:
+                        raw_preview_msg_id = upload_info[0][1]
+                        new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
+                        new_preview_hash = preview_hash
+                        shared_state.current_group_msg_count += len(upload_info)
+                        await telegram_comms.check_and_rotate_group_if_needed(shared_state)
+                    else:
+                        logger.warning("Legacy video preview upload returned no info for file_id=%s.", fid)
                 else:
-                    logger.warning("Legacy video preview upload returned no info for file_id=%s.", fid)
+                    logger.warning(
+                        "Legacy video preview upload skipped: target_upload_group_id is None for file_id=%s.",
+                        fid,
+                    )
 
-            def _update_video_row():
+            def _update_video_row(preview_msg_id, preview_hash, file_id):
                 with main_db.batch_write():
                     with main_db.transaction() as conn:
                         cur = conn.cursor()
-                        params = (new_preview_msg_id, new_preview_hash, fid)
+                        params = (preview_msg_id, preview_hash, file_id)
                         sql = "UPDATE files SET preview_msg_id = ?, preview_hash = ?, has_thumb = 1 WHERE id = ?"
                         if hasattr(main_db, "_execute_write"):
                             main_db._execute_write(cur, sql, params, score=2)
@@ -863,7 +869,9 @@ async def backfill_legacy_video_thumbs_and_previews(
                             cur.execute(sql, params)
                         return int(cur.rowcount or 0)
 
-            db_changed = await asyncio.to_thread(_update_video_row)
+            db_changed = await asyncio.to_thread(
+                _update_video_row, new_preview_msg_id, new_preview_hash, fid
+            )
             if db_changed:
                 updated_any_db = True
 
@@ -992,15 +1000,16 @@ async def backfill_dedup_video_preview_if_missing(
             upload_group_index, target_upload_group_id = utils.get_upload_target(
                 shared_state, shared_state.group_id
             )
-            upload_info = await telegram_comms.upload_data_as_file(
-                client, target_upload_group_id, preview_webp_bytes, preview_hash
-            )
-            if upload_info:
-                raw_preview_msg_id = upload_info[0][1]
-                new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
-                new_preview_hash = preview_hash
-                shared_state.current_group_msg_count += len(upload_info)
-                await telegram_comms.check_and_rotate_group_if_needed(shared_state)
+            if target_upload_group_id is not None:
+                upload_info = await telegram_comms.upload_data_as_file(
+                    client, target_upload_group_id, preview_webp_bytes, preview_hash
+                )
+                if upload_info:
+                    raw_preview_msg_id = upload_info[0][1]
+                    new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
+                    new_preview_hash = preview_hash
+                    shared_state.current_group_msg_count += len(upload_info)
+                    await telegram_comms.check_and_rotate_group_if_needed(shared_state)
 
         if thumb_bytes:
             await asyncio.to_thread(thumb_manager.save_thumbnails, {existing_file_id: thumb_bytes})
