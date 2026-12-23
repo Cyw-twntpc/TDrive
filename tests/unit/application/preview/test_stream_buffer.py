@@ -7,10 +7,14 @@ Unit tests for StreamBuffer:
 """
 
 import asyncio
+import time
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
 from core_app.application.preview.buffer import StreamBuffer
+from core_app.core import crypto_handler as cr
 from core_app.core.utils import encode_global_msg_id
 
 
@@ -481,3 +485,147 @@ class TestStreamBufferSeekAndDeduplication:
         assert pending_fut.done()
         assert isinstance(pending_fut.exception(), RuntimeError)
         assert len(buffer._active_downloads) == 0
+
+
+class TestStreamBufferPrewarmPrefetchAndChunkConsume:
+    @staticmethod
+    def _make_state(client, chunks):
+        return SimpleNamespace(
+            client=client,
+            group_id=10001,
+            api_id=12345,
+            metadata_manager=SimpleNamespace(get_file_chunks=AsyncMock(return_value=chunks)),
+            get_telegram_group_id=lambda _g_idx: 10001,
+        )
+
+    @pytest.mark.asyncio
+    async def test_prewarm_batches_get_messages_and_chunks_consume_prefetched_msgs(self):
+        client = MagicMock()
+        client.is_connected.return_value = True
+        client.tdrive_worker_name = "main"
+        msg0 = SimpleNamespace(id=9400)
+        msg3 = SimpleNamespace(id=9403)
+        client.get_messages = AsyncMock(return_value=[msg0, msg3])
+        chunks = [[i + 1, _g(9400 + i), f"h_{i}"] for i in range(4)]
+        state = self._make_state(client, chunks)
+        preview_cache = MagicMock()
+        preview_cache.get_chunk.return_value = None
+        preview_cache.put_chunk.return_value = None
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1, preview_cache=preview_cache)
+        buf.chunk_size = 100
+
+        file_hash = "b" * 64
+        key = cr.generate_key(file_hash[:32], file_hash[-32:])
+        plain0, plain3 = b"chunk-zero-data", b"chunk-three-data"
+        cipher_by_raw = {9400: cr.encrypt(plain0, key), 9403: cr.encrypt(plain3, key)}
+        download_calls = []
+
+        async def fake_download(client_arg, gid, raw_id, **kwargs):
+            download_calls.append((client_arg, gid, raw_id, kwargs))
+            return cipher_by_raw[raw_id]
+
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk",
+            side_effect=fake_download,
+        ):
+            await buf.prewarm_stream(1, 350, file_hash, file_name="clip.mp4", category="video_chunk")
+
+        client.get_messages.assert_awaited_once_with(10001, ids=[9400, 9403])
+        by_raw = {call[2]: call for call in download_calls}
+        assert by_raw[9400][3] == {"prefetched_msg": msg0}
+        assert by_raw[9403][3] == {"prefetched_msg": msg3}
+        assert buf._cache[(1, 0)] == plain0
+        assert buf._cache[(1, 3)] == plain3
+        assert len(buf._prefetched_msgs) == 0
+        preview_cache.put_chunk.assert_any_call(1, 0, cipher_by_raw[9400], "video_chunk", file_hash, len(plain0))
+        preview_cache.put_chunk.assert_any_call(1, 3, cipher_by_raw[9403], "video_chunk", file_hash, len(plain3))
+
+    @pytest.mark.asyncio
+    async def test_prefetch_expiry_skips_prefetched_msg_and_lru_cap_and_clear(self):
+        client = MagicMock()
+        client.is_connected.return_value = True
+        client.tdrive_worker_name = "main"
+        msg = SimpleNamespace(id=9500)
+        chunks = [[i + 1, _g(9400 + i), f"h_{i}"] for i in range(4)]
+        state = self._make_state(client, chunks)
+        preview_cache = MagicMock()
+        preview_cache.get_chunk.return_value = None
+        preview_cache.put_chunk.return_value = None
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1, preview_cache=preview_cache)
+        buf.chunk_size = 100
+        file_hash = "c" * 64
+        key = cr.generate_key(file_hash[:32], file_hash[-32:])
+        cipher = cr.encrypt(b"expired_prefetch_payload", key)
+
+        stale_key = (id(client), 10001, 9500)
+        buf._prefetched_msgs[stale_key] = (time.monotonic() - buf._prefetched_msgs_ttl - 1.0, msg)
+        calls = []
+
+        async def fake_download(*args, **kwargs):
+            calls.append((args, kwargs))
+            return cipher
+
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk",
+            side_effect=fake_download,
+        ):
+            data = await buf._get_chunk(2, 0, file_hash, {1: _g(9500)})
+        assert data == b"expired_prefetch_payload"
+        assert stale_key not in buf._prefetched_msgs
+        assert calls and calls[0][1] == {}
+
+        # Cap at 64 entries: pre-fill 64 stale entries then prefetch two new ones.
+        now = time.monotonic()
+        buf._prefetched_msgs.clear()
+        for i in range(64):
+            buf._prefetched_msgs[(id(client), 10001, i)] = (now, object())
+        msg0, msg3 = SimpleNamespace(id=9400), SimpleNamespace(id=9403)
+        client.get_messages = AsyncMock(return_value=[msg0, msg3])
+        with patch.object(buf, "_get_chunk", AsyncMock(return_value=b"x")):
+            await buf.prewarm_stream(3, 350, file_hash, file_name="clip.mp4", category="video_chunk")
+        assert len(buf._prefetched_msgs) == buf._prefetched_msgs_max == 64
+        assert (id(client), 10001, 9400) in buf._prefetched_msgs
+        assert (id(client), 10001, 9403) in buf._prefetched_msgs
+        assert (id(client), 10001, 0) not in buf._prefetched_msgs
+        assert (id(client), 10001, 1) not in buf._prefetched_msgs
+
+        buf.clear()
+        assert len(buf._prefetched_msgs) == 0
+
+    @pytest.mark.asyncio
+    async def test_prewarm_early_returns_and_single_chunk_skips_get_messages(self):
+        client = MagicMock()
+        client.is_connected.return_value = True
+        client.tdrive_worker_name = "main"
+        client.get_messages = AsyncMock()
+        chunks = [[i + 1, _g(9400 + i), f"h_{i}"] for i in range(4)]
+        state = self._make_state(client, chunks)
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        buf.chunk_size = 100
+
+        await buf.prewarm_stream(1, 0, "h", file_name="clip.mp4")
+        state.metadata_manager.get_file_chunks.assert_not_awaited()
+
+        state.metadata_manager.get_file_chunks = AsyncMock(return_value=[])
+        await buf.prewarm_stream(1, 350, "h", file_name="clip.mp4")
+
+        state.metadata_manager.get_file_chunks = AsyncMock(return_value=chunks)
+        fetched = []
+
+        async def fake_get_chunk(file_id, chunk_idx, *args, **kwargs):
+            fetched.append((file_id, chunk_idx))
+            return b"x"
+
+        # Non-trailer extension only fetches chunk 0 and never issues batched get_messages.
+        with patch.object(buf, "_get_chunk", side_effect=fake_get_chunk):
+            await buf.prewarm_stream(4, 350, "h", file_name="track.mp3", category="audio_chunk")
+        assert fetched == [(4, 0)]
+        client.get_messages.assert_not_awaited()
+
+        # Unknown group id in global message skips prefetch group without error.
+        state.get_telegram_group_id = lambda _g_idx: None
+        fetched.clear()
+        with patch.object(buf, "_get_chunk", side_effect=fake_get_chunk):
+            await buf.prewarm_stream(5, 350, "h", file_name="clip.mp4", category="video_chunk")
+        assert fetched == [(5, 0), (5, 3)]
+        client.get_messages.assert_not_awaited()

@@ -368,7 +368,7 @@ class TestVideoPlayerWidget:
                 assert widget.is_playing is False
                 assert widget._has_ended is True
                 assert widget.loading_overlay.isHidden() is True
-                assert widget.play_button.text() == widget.play_icon
+                assert widget.play_button.icon_kind() == widget.play_icon
                 assert widget.position_slider.value() == widget.position_slider.maximum()
 
                 # Replay from Ended calls stop() before play()
@@ -1041,7 +1041,15 @@ class TestNativeWindows:
             assert inst1 is mock_instance
             assert inst2 is mock_instance
             assert mock_vlc.Instance.call_count == 1
-            mock_vlc.Instance.assert_called_once_with("--no-xlib", "--network-caching=350", "--quiet")
+            mock_vlc.Instance.assert_called_once_with(
+                "--no-xlib",
+                "--network-caching=250",
+                "--file-caching=250",
+                "--avcodec-hw=any",
+                "--no-video-title-show",
+                "--http-reconnect",
+                "--quiet",
+            )
             assert vlc_runtime.is_shared_video_instance(inst1) is True
 
             # VideoPlayerWidget.close_player must not release the shared instance
@@ -1372,3 +1380,746 @@ class TestNativeWindows:
             svc.vendor_manager._active_tasks.pop("ffmpeg", None)
             svc.ingest_service._active_ingest_tasks.pop("ingest_1", None)
             svc._shared_state.loop = orig_loop
+
+
+class TestVideoPlayerSpeedFullscreenAndIcons:
+    @staticmethod
+    def _fake_vlc():
+        from types import SimpleNamespace
+
+        fake_vlc = SimpleNamespace(
+            State=SimpleNamespace(Opening=1, Buffering=2, Playing=3, Paused=4, Stopped=5, Ended=6, Error=7)
+        )
+        fake_player = MagicMock()
+        fake_player.get_state.return_value = fake_vlc.State.Playing
+        fake_player.get_time.return_value = 1000
+        fake_player.get_length.return_value = 60000
+        fake_player.get_position.return_value = 0.1
+        fake_instance = MagicMock()
+        fake_instance.media_player_new.return_value = fake_player
+        fake_instance.media_new.return_value = MagicMock()
+        return fake_vlc, fake_player, fake_instance
+
+    def test_set_playback_rate_validation_and_label_updates(self):
+        from core_app.presentation.native_ui.widgets.video_player_widget import (
+            PLAYBACK_SPEED_PRESETS,
+            VideoPlayerWidget,
+        )
+
+        assert PLAYBACK_SPEED_PRESETS == (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+        assert VideoPlayerWidget._format_speed_label(1.0) == "1.0x"
+        assert VideoPlayerWidget._format_speed_label(2.0) == "2.0x"
+        assert VideoPlayerWidget._format_speed_label(0.5) == "0.5x"
+        assert VideoPlayerWidget._format_speed_label(0.75) == "0.75x"
+        assert VideoPlayerWidget._format_speed_label(1.25) == "1.25x"
+
+        widget = VideoPlayerWidget.__new__(VideoPlayerWidget)
+        widget.player = MagicMock()
+        widget.speed_button = MagicMock()
+        widget._playback_rate = 1.0
+
+        widget.set_playback_rate(1.5)
+        widget.player.set_rate.assert_called_once_with(1.5)
+        widget.speed_button.setText.assert_called_once_with("1.5x")
+        assert widget._playback_rate == 1.5
+
+        # Invalid, zero, and negative rates are ignored without touching libVLC or label.
+        widget.player.set_rate.reset_mock()
+        widget.speed_button.setText.reset_mock()
+        for bad_rate in (0, -1, -0.25, "not-a-number", None):
+            widget.set_playback_rate(bad_rate)
+        widget.player.set_rate.assert_not_called()
+        widget.speed_button.setText.assert_not_called()
+        assert widget._playback_rate == 1.5
+
+        # libVLC set_rate failures are logged and swallowed while the label still updates.
+        widget.player.set_rate = MagicMock(side_effect=RuntimeError("rate unsupported"))
+        widget.set_playback_rate(0.75)
+        assert widget._playback_rate == 0.75
+        widget.speed_button.setText.assert_called_with("0.75x")
+
+        # Attribute guards allow lightweight shells without player/button widgets.
+        bare = VideoPlayerWidget.__new__(VideoPlayerWidget)
+        bare._playback_rate = 1.0
+        bare.set_playback_rate(0.5)
+        assert bare._playback_rate == 0.5
+
+    def test_speed_menu_presets_and_closed_guard(self, qapp):
+        from PySide6.QtWidgets import QMenu
+        from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
+
+        seen_menus = []
+
+        class _RecordingMenu(QMenu):
+            def exec(self, *args, **kwargs):
+                seen_menus.append(
+                    {
+                        "menu": self,
+                        "actions": list(self.actions()),
+                        "args": args,
+                        "kwargs": kwargs,
+                        "menu_open_flag": widget._track_menu_open,
+                    }
+                )
+                return None
+
+        fake_vlc, fake_player, fake_instance = self._fake_vlc()
+        VideoPlayerWidget._saved_volume = 100
+        VideoPlayerWidget._saved_muted = False
+        widget = None
+        try:
+            with (
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget._load_vlc_module",
+                    return_value=fake_vlc,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.get_shared_video_instance",
+                    return_value=fake_instance,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.is_shared_video_instance",
+                    return_value=True,
+                ),
+            ):
+                widget = VideoPlayerWidget("http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False)
+                assert widget.speed_button.text() == "1.0x"
+                assert widget.play_button.icon_kind() == widget.play_icon == "play"
+                assert widget.volume_button.icon_kind() == "volume"
+
+                with patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.QMenu",
+                    _RecordingMenu,
+                ):
+                    widget._show_speed_menu()
+
+                assert len(seen_menus) == 1
+                entry = seen_menus[0]
+                actions = entry["actions"]
+                assert [a.text() for a in actions] == ["0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x"]
+                assert all(a.isCheckable() for a in actions)
+                assert [a.isChecked() for a in actions] == [False, False, True, False, False, False]
+                assert entry["menu_open_flag"] is True
+                assert len(entry["args"]) == 1
+                assert entry["args"][0] == widget.speed_button.mapToGlobal(widget.speed_button.rect().topLeft())
+                assert widget._track_menu_open is False
+
+                # Triggering 1.5x preset applies playback rate and refreshes label.
+                actions[4].trigger()
+                assert widget._playback_rate == 1.5
+                fake_player.set_rate.assert_called_with(1.5)
+                assert widget.speed_button.text() == "1.5x"
+
+                # Open track menus keep hide_controls from fading the floating bars.
+                widget._track_menu_open = True
+                widget.is_playing = True
+                widget._fade_bar = MagicMock()
+                widget._is_cursor_over_controls = MagicMock(return_value=False)
+                widget.hide_controls()
+                widget._fade_bar.assert_not_called()
+                widget._track_menu_open = False
+                widget.hide_controls()
+                assert widget._fade_bar.call_count == 2
+
+                # Closed widgets ignore speed menu requests entirely.
+                closed_widget = VideoPlayerWidget.__new__(VideoPlayerWidget)
+                closed_widget._is_closed = True
+                with patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.QMenu",
+                    MagicMock(),
+                ) as mock_menu_cls:
+                    closed_widget._show_speed_menu()
+                mock_menu_cls.assert_not_called()
+        finally:
+            VideoPlayerWidget._saved_volume = 100
+            VideoPlayerWidget._saved_muted = False
+            if widget is not None:
+                widget.close_player()
+                widget.deleteLater()
+
+    def test_fullscreen_toggle_icons_and_keyboard_shortcuts(self, qapp):
+        from PySide6.QtCore import Qt, QEvent
+        from PySide6.QtGui import QKeyEvent
+        from core_app.core.settings_manager import get_localized_text
+        from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
+
+        fake_vlc, _fake_player, fake_instance = self._fake_vlc()
+        VideoPlayerWidget._saved_volume = 100
+        VideoPlayerWidget._saved_muted = False
+        widget = None
+        try:
+            with (
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget._load_vlc_module",
+                    return_value=fake_vlc,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.get_shared_video_instance",
+                    return_value=fake_instance,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.is_shared_video_instance",
+                    return_value=True,
+                ),
+            ):
+                widget = VideoPlayerWidget("http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False)
+                toggled = []
+                closed = []
+                widget.fullscreen_toggled.connect(toggled.append)
+                widget.closed.connect(lambda: closed.append(True))
+
+                assert widget._is_fullscreen is False
+                assert widget.fullscreen_button.icon_kind() == "fullscreen"
+                assert widget.fullscreen_button.toolTip() == get_localized_text(
+                    "native.video_fullscreen", "Fullscreen"
+                )
+
+                # First toggle enters fullscreen and emits state change.
+                widget.toggle_fullscreen()
+                assert widget._is_fullscreen is True
+                assert toggled == [True]
+                assert widget.fullscreen_button.icon_kind() == "fullscreen_exit"
+                assert widget.fullscreen_button.toolTip() == get_localized_text(
+                    "native.video_exit_fullscreen", "Exit Fullscreen"
+                )
+
+                # Host-driven state sync updates icon without emitting a duplicate signal.
+                widget.set_fullscreen_state(False)
+                assert widget._is_fullscreen is False
+                assert widget.fullscreen_button.icon_kind() == "fullscreen"
+                assert toggled == [True]
+                widget.set_fullscreen_state(True)
+                assert widget._is_fullscreen is True
+                assert toggled == [True]
+
+                # Fullscreen toggle works through F key and double-click on the surface.
+                with (
+                    patch.object(widget, "isVisible", return_value=True),
+                    patch.object(widget, "window", return_value=MagicMock(isActiveWindow=lambda: True)),
+                ):
+                    widget.set_fullscreen_state(False)
+                    ev_f = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier)
+                    assert widget.eventFilter(widget, ev_f) is True
+                    assert widget._is_fullscreen is True
+                    assert toggled == [True, True]
+
+                    ev_esc_fs = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+                    assert widget.eventFilter(widget, ev_esc_fs) is True
+                    assert widget._is_fullscreen is False
+                    assert toggled == [True, True, False]
+                    assert closed == []
+                    assert widget._is_closed is False
+
+                    # Hidden widgets ignore keyboard shortcuts.
+                    with (
+                        patch.object(widget, "isVisible", return_value=False),
+                        patch.object(widget, "window", return_value=MagicMock(isActiveWindow=lambda: True)),
+                    ):
+                        assert widget.eventFilter(widget, ev_f) is False
+                    assert widget._is_fullscreen is False
+
+                    # Inactive windows ignore keyboard shortcuts.
+                    with (
+                        patch.object(widget, "isVisible", return_value=True),
+                        patch.object(widget, "window", return_value=MagicMock(isActiveWindow=lambda: False)),
+                    ):
+                        assert widget.eventFilter(widget, ev_f) is False
+                    assert widget._is_fullscreen is False
+                    assert toggled == [True, True, False]
+
+                    # Escape outside fullscreen closes the player instead.
+                    ev_esc_close = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+                    assert widget.eventFilter(widget, ev_esc_close) is True
+                    assert closed == [True]
+                    assert widget._is_closed is True
+
+                # Closed widget ignores toggle requests.
+                toggled_at_close = list(toggled)
+                widget.toggle_fullscreen()
+                assert toggled == toggled_at_close
+        finally:
+            VideoPlayerWidget._saved_volume = 100
+            VideoPlayerWidget._saved_muted = False
+            if widget is not None:
+                widget.close_player()
+                widget.deleteLater()
+
+    def test_controls_use_translucent_tool_overlays_and_window_opacity_fades(self, qapp):
+        from PySide6.QtCore import Qt
+        from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
+
+        fake_vlc, _fake_player, fake_instance = self._fake_vlc()
+        VideoPlayerWidget._saved_volume = 100
+        VideoPlayerWidget._saved_muted = False
+        widget = None
+        try:
+            with (
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget._load_vlc_module",
+                    return_value=fake_vlc,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.get_shared_video_instance",
+                    return_value=fake_instance,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.is_shared_video_instance",
+                    return_value=True,
+                ),
+            ):
+                widget = VideoPlayerWidget(
+                    "http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False
+                )
+
+            tool_flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+            for overlay in (widget.top_bar, widget.bottom_bar, widget.time_preview_label):
+                flags = overlay.windowFlags()
+                assert (flags & tool_flags) == tool_flags
+                assert overlay.isWindow()
+                assert overlay.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+                assert overlay.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating) is True
+            assert (
+                widget.time_preview_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                is True
+            )
+
+            for child in (widget.bottom_capsule, widget.position_slider, widget.volume_slider):
+                assert child.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+
+            for attr in ("top_bar", "bottom_bar"):
+                bar = getattr(widget, attr)
+                assert bar.graphicsEffect() is None
+                effect, anim = widget._bar_animations[attr]
+                assert effect is None
+                assert bytes(anim.propertyName()) == b"windowOpacity"
+                assert anim.targetObject() is bar
+
+            # Hidden host must not spawn orphan visible Tool overlays on show_controls().
+            widget.show_controls()
+            assert widget.top_bar.isHidden() is True
+            assert widget.bottom_bar.isHidden() is True
+            assert widget._controls_visible is True
+        finally:
+            VideoPlayerWidget._saved_volume = 100
+            VideoPlayerWidget._saved_muted = False
+            if widget is not None:
+                widget.close_player()
+                widget.deleteLater()
+                from PySide6.QtCore import QCoreApplication
+
+                QCoreApplication.processEvents()
+
+    def test_overlay_geometry_sync_hide_events_and_close_cleanup(self, qapp):
+        from PySide6.QtCore import QCoreApplication, QEvent, QPoint
+        from PySide6.QtGui import QHideEvent
+        from shiboken6 import isValid
+        from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
+
+        fake_vlc, _fake_player, fake_instance = self._fake_vlc()
+        VideoPlayerWidget._saved_volume = 100
+        VideoPlayerWidget._saved_muted = False
+        widget = None
+        try:
+            with (
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget._load_vlc_module",
+                    return_value=fake_vlc,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.get_shared_video_instance",
+                    return_value=fake_instance,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.is_shared_video_instance",
+                    return_value=True,
+                ),
+            ):
+                widget = VideoPlayerWidget(
+                    "http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False
+                )
+
+            widget.resize(640, 480)
+            widget.show()
+            QCoreApplication.processEvents()
+
+            with patch.object(widget, "_is_player_window_active", return_value=True):
+                widget.sync_overlay_positions()
+            QCoreApplication.processEvents()
+
+            frame_origin = widget.video_frame.mapToGlobal(QPoint(0, 0))
+            top_geo = widget.top_bar.geometry()
+            bottom_geo = widget.bottom_bar.geometry()
+            assert top_geo.left() == frame_origin.x()
+            assert top_geo.top() == frame_origin.y()
+            assert top_geo.width() == widget.video_frame.width()
+            assert top_geo.height() >= 76
+            assert bottom_geo.left() == frame_origin.x()
+            assert bottom_geo.width() == widget.video_frame.width()
+            assert bottom_geo.height() >= 124
+            assert (
+                bottom_geo.top() + bottom_geo.height()
+                == frame_origin.y() + widget.video_frame.height()
+            )
+            assert widget.top_bar.isHidden() is False
+            assert widget.bottom_bar.isHidden() is False
+
+            overlays = (
+                widget.top_bar,
+                widget.bottom_bar,
+                widget.time_preview_label,
+                widget.loading_overlay,
+                widget.state_overlay,
+            )
+
+            widget.hide_overlays()
+            assert all(overlay.isHidden() for overlay in overlays)
+
+            # hideEvent hides every overlay even when all five were visible.
+            for overlay in overlays:
+                overlay.show()
+            QCoreApplication.processEvents()
+            widget.hideEvent(QHideEvent())
+            assert all(overlay.isHidden() for overlay in overlays)
+
+            # ApplicationDeactivate must hide control overlays too.
+            widget.top_bar.show()
+            widget.bottom_bar.show()
+            QCoreApplication.processEvents()
+            assert widget.top_bar.isHidden() is False
+            assert widget.bottom_bar.isHidden() is False
+            widget.eventFilter(widget, QEvent(QEvent.Type.ApplicationDeactivate))
+            assert all(overlay.isHidden() for overlay in overlays)
+
+            refs = list(overlays)
+            widget.close_player()
+            assert widget.top_bar is None
+            assert widget.bottom_bar is None
+            assert widget.time_preview_label is None
+            assert widget.loading_overlay is None
+            assert widget.state_overlay is None
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            QCoreApplication.processEvents()
+            assert all(not isValid(overlay) for overlay in refs)
+        finally:
+            VideoPlayerWidget._saved_volume = 100
+            VideoPlayerWidget._saved_muted = False
+            if widget is not None:
+                widget.close_player()
+                widget.deleteLater()
+                from PySide6.QtCore import QCoreApplication
+
+                QCoreApplication.processEvents()
+
+    def test_is_player_window_active_allows_shortcuts_when_bottom_bar_is_active(self, qapp):
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+        from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
+
+        fake_vlc, _fake_player, fake_instance = self._fake_vlc()
+        VideoPlayerWidget._saved_volume = 100
+        VideoPlayerWidget._saved_muted = False
+        widget = None
+        try:
+            with (
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget._load_vlc_module",
+                    return_value=fake_vlc,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.get_shared_video_instance",
+                    return_value=fake_instance,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.is_shared_video_instance",
+                    return_value=True,
+                ),
+            ):
+                widget = VideoPlayerWidget(
+                    "http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False
+                )
+
+            with patch.object(widget, "window", return_value=MagicMock(isActiveWindow=lambda: False)):
+                assert widget._is_player_window_active() is False
+
+                with (
+                    patch.object(widget.bottom_bar, "isVisible", return_value=True),
+                    patch.object(widget.bottom_bar, "isActiveWindow", return_value=True),
+                    patch.object(widget, "isVisible", return_value=True),
+                ):
+                    assert widget._is_player_window_active() is True
+
+                    ev_space = QKeyEvent(
+                        QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier
+                    )
+                    assert widget.eventFilter(widget, ev_space) is True
+                    assert widget.is_playing is True
+
+                    ev_f = QKeyEvent(
+                        QEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier
+                    )
+                    assert widget.eventFilter(widget, ev_f) is True
+                    assert widget._is_fullscreen is True
+
+                    ev_esc = QKeyEvent(
+                        QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
+                    )
+                    assert widget.eventFilter(widget, ev_esc) is True
+                    assert widget._is_fullscreen is False
+                    assert getattr(widget, "_is_closed", False) is False
+
+                    ev_esc_close = QKeyEvent(
+                        QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
+                    )
+                    assert widget.eventFilter(widget, ev_esc_close) is True
+                    assert widget._is_closed is True
+        finally:
+            VideoPlayerWidget._saved_volume = 100
+            VideoPlayerWidget._saved_muted = False
+            if widget is not None:
+                widget.close_player()
+                widget.deleteLater()
+                from PySide6.QtCore import QCoreApplication
+
+                QCoreApplication.processEvents()
+
+
+class TestMainWindowVideoFullscreen:
+    def test_set_video_fullscreen_hides_title_bar_restores_window_state_and_syncs_player(self):
+        from core_app.presentation.native_ui.windows.main_window import MainWindow
+
+        class _StubWindow(MainWindow):
+            def __init__(self, maximized):
+                self._maximized = maximized
+                self.window_calls = []
+
+            def isMaximized(self):
+                return self._maximized
+
+            def showFullScreen(self):
+                self.window_calls.append("fullscreen")
+
+            def showMaximized(self):
+                self.window_calls.append("maximized")
+
+            def showNormal(self):
+                self.window_calls.append("normal")
+
+        win = _StubWindow.__new__(_StubWindow)
+        _StubWindow.__init__(win, maximized=True)
+        win.title_bar = MagicMock()
+        player_widget = MagicMock()
+        win.player_widget = player_widget
+
+        win.set_video_fullscreen(True)
+        win.title_bar.hide.assert_called_once()
+        win.title_bar.show.assert_not_called()
+        assert win._video_fullscreen_active is True
+        assert win._pre_video_fs_maximized is True
+        assert win.window_calls == ["fullscreen"]
+        player_widget.set_fullscreen_state.assert_called_once_with(True)
+        player_widget.sync_overlay_positions.assert_called_once()
+
+        # Repeated enable requests only resynchronize the player state and geometry.
+        win.set_video_fullscreen(True)
+        assert win.window_calls == ["fullscreen"]
+        assert player_widget.set_fullscreen_state.call_count == 2
+        assert player_widget.sync_overlay_positions.call_count == 2
+        win.title_bar.hide.assert_called_once()
+
+        # Exiting restores maximized state and reveals the title bar again.
+        win.set_video_fullscreen(False)
+        win.title_bar.show.assert_called_once()
+        assert win._video_fullscreen_active is False
+        assert win.window_calls == ["fullscreen", "maximized"]
+        assert player_widget.set_fullscreen_state.call_args_list[-1].args == (False,)
+        assert player_widget.sync_overlay_positions.call_count == 3
+
+        # Non-maximized windows restore to normal geometry.
+        win2 = _StubWindow.__new__(_StubWindow)
+        _StubWindow.__init__(win2, maximized=False)
+        win2.title_bar = MagicMock()
+        win2.player_widget = None
+        win2.set_video_fullscreen(True)
+        assert win2._pre_video_fs_maximized is False
+        win2.set_video_fullscreen(False)
+        assert win2.window_calls == ["fullscreen", "normal"]
+
+    def test_close_player_exits_fullscreen_stops_stream_and_restores_web_view(self):
+        from core_app.presentation.native_ui.windows.main_window import MainWindow
+
+        class _StubWindow(MainWindow):
+            def __init__(self):
+                self.window_calls = []
+
+            def isMaximized(self):
+                return True
+
+            def showFullScreen(self):
+                self.window_calls.append("fullscreen")
+
+            def showMaximized(self):
+                self.window_calls.append("maximized")
+
+            def showNormal(self):
+                self.window_calls.append("normal")
+
+        win = _StubWindow.__new__(_StubWindow)
+        _StubWindow.__init__(win)
+        win.title_bar = MagicMock()
+        player_widget = MagicMock()
+        win.player_widget = player_widget
+        win.web_view = object()
+        win._return_widget = None
+        win._current_theme = "dark"
+        win._apply_chrome_theme = MagicMock()
+        win.stacked_widget = MagicMock()
+        win.stacked_widget.indexOf.return_value = -1
+        win.tdrive_service = MagicMock()
+
+        win.set_video_fullscreen(True)
+        player_widget.reset_mock()
+        win.close_player()
+
+        assert win._video_fullscreen_active is False
+        win.title_bar.show.assert_called_once()
+        assert win.window_calls == ["fullscreen", "maximized"]
+        win.tdrive_service.stop_video_stream.assert_called_once()
+        win.stacked_widget.setCurrentWidget.assert_called_once_with(win.web_view)
+        win.stacked_widget.removeWidget.assert_called_once_with(player_widget)
+        player_widget.deleteLater.assert_called_once()
+        assert win.player_widget is None
+        win._apply_chrome_theme.assert_called_once_with("dark")
+
+
+class TestVideoPreviewRefreshBridgeAndService:
+    def test_bridge_refresh_video_thumbnail_slot_schedules_background_task(self, web_bridge):
+        bridge = web_bridge.bridge
+        captured = {}
+
+        def fake_run_task(coro, signal, request_id):
+            captured["coro"] = coro
+            captured["signal"] = signal
+            captured["request_id"] = request_id
+
+        with (
+            patch.object(
+                bridge._service,
+                "refresh_video_thumbnail",
+                new=AsyncMock(return_value={"success": True}),
+            ) as mock_refresh,
+            patch.object(bridge, "_run_background_task", side_effect=fake_run_task) as mock_run,
+        ):
+            bridge.refresh_video_thumbnail("42", "req-refresh")
+
+        mock_refresh.assert_called_once_with(42)
+        mock_run.assert_called_once()
+        assert captured["signal"] == bridge.queryResultReady
+        assert captured["request_id"] == "req-refresh"
+        assert asyncio.run(asyncio.wait_for(captured["coro"], 1.0)) == {"success": True}
+
+    @pytest.mark.asyncio
+    async def test_refresh_video_thumbnail_missing_player_or_port_and_start_guard(self):
+        from types import SimpleNamespace
+        from core_app.presentation.web_bridge.service_mixins.media_preview_mixin import MediaPreviewServiceMixin
+
+        method = MediaPreviewServiceMixin.refresh_video_thumbnail
+        missing = SimpleNamespace(video_player=None)
+        assert await method(missing, 7) == {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+        vp = MagicMock(runner=None, port=None)
+        vp.start = AsyncMock()
+        svc = SimpleNamespace(video_player=vp, _file_service=MagicMock())
+        assert await method(svc, 7) == {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        vp.start.assert_awaited_once()
+
+        vp.start = AsyncMock(side_effect=RuntimeError("start boom"))
+        assert await method(svc, 7) == {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+    @pytest.mark.asyncio
+    async def test_refresh_video_thumbnail_starts_proxy_caches_and_invalidates(self):
+        from types import SimpleNamespace
+        from core_app.presentation.web_bridge.service_mixins.media_preview_mixin import MediaPreviewServiceMixin
+
+        method = MediaPreviewServiceMixin.refresh_video_thumbnail
+        vp = MagicMock()
+        vp.runner = None
+        vp.port = None
+        vp.get_stream_url.return_value = "http://127.0.0.1:5555/stream/7?token=t"
+        vp.get_thumb_url.return_value = "http://127.0.0.1:5555/thumb/7?token=t"
+
+        async def _start():
+            vp.runner = object()
+            vp.port = 5555
+
+        vp.start = AsyncMock(side_effect=_start)
+        preview_service = MagicMock()
+        preview_service.refresh_video_thumbnail = AsyncMock(
+            return_value={"success": True, "version": 1700000000}
+        )
+        svc = SimpleNamespace(
+            video_player=vp,
+            _file_service=SimpleNamespace(preview_service=preview_service),
+        )
+
+        res = await method(svc, 7)
+        vp.start.assert_awaited_once()
+        preview_service.refresh_video_thumbnail.assert_awaited_once_with(
+            7, "http://127.0.0.1:5555/stream/7?token=t"
+        )
+        vp.invalidate_file_info.assert_called_once_with(7)
+        assert res == {
+            "success": True,
+            "version": 1700000000,
+            "thumb_url": "http://127.0.0.1:5555/thumb/7?token=t&v=1700000000",
+        }
+
+        # Existing runner/port skips start; empty thumb URL and absent invalidate hook are guarded.
+        preview_service.refresh_video_thumbnail = AsyncMock(return_value={"success": True, "version": 11})
+        guarded_vp = SimpleNamespace(
+            runner=object(),
+            port=5555,
+            get_stream_url=lambda _map_id: "http://127.0.0.1:5555/stream/7?token=g",
+            get_thumb_url=lambda _map_id: "",
+        )
+        svc2 = SimpleNamespace(
+            video_player=guarded_vp,
+            _file_service=SimpleNamespace(preview_service=preview_service),
+        )
+        res2 = await method(svc2, 7)
+        assert res2 == {"success": True, "version": 11}
+        preview_service.refresh_video_thumbnail.assert_awaited_once_with(
+            7, "http://127.0.0.1:5555/stream/7?token=g"
+        )
+
+    @pytest.mark.asyncio
+    async def test_refresh_video_thumbnail_failure_exception_and_cancellation(self):
+        from types import SimpleNamespace
+        from core_app.presentation.web_bridge.service_mixins.media_preview_mixin import MediaPreviewServiceMixin
+
+        method = MediaPreviewServiceMixin.refresh_video_thumbnail
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 5555
+        vp.get_stream_url.return_value = "http://127.0.0.1:5555/stream/9?token=t"
+        vp.get_thumb_url.return_value = "http://127.0.0.1:5555/thumb/9?token=t"
+        preview_service = MagicMock()
+        preview_service.refresh_video_thumbnail = AsyncMock(
+            return_value={"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+        )
+        svc = SimpleNamespace(
+            video_player=vp,
+            _file_service=SimpleNamespace(preview_service=preview_service),
+        )
+
+        res = await method(svc, 9)
+        assert res == {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+        vp.invalidate_file_info.assert_not_called()
+
+        preview_service.refresh_video_thumbnail = AsyncMock(side_effect=RuntimeError("cloud boom"))
+        res_err = await method(svc, 9)
+        assert res_err == {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        vp.invalidate_file_info.assert_not_called()
+
+        preview_service.refresh_video_thumbnail = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await method(svc, 9)

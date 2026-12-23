@@ -19,6 +19,7 @@ from core_app.application.file_system.preview_service import PreviewService
 from core_app.application.preview import vlc_runtime
 from core_app.application.preview.document.viewer import DocumentPreviewer, generate_pdf_preview
 from core_app.application.preview.image.viewer import ImagePreviewer, LRUCache
+from core_app.core.errors import ErrorCode
 from core_app.core.shared_state import SharedState
 from core_app.core.utils import encode_global_msg_id
 
@@ -408,6 +409,9 @@ class TestVlcRuntime:
 
             shared = vlc_runtime.get_shared_video_instance(fake_vlc)
             assert shared is fake_inst
+            fake_vlc.Instance.assert_called_with(*vlc_runtime.VLC_VIDEO_INSTANCE_ARGS)
+            assert "--avcodec-hw=any" in vlc_runtime.VLC_VIDEO_INSTANCE_ARGS
+            assert "--network-caching=250" in vlc_runtime.VLC_VIDEO_INSTANCE_ARGS
             assert vlc_runtime.is_shared_video_instance(shared) is True
             assert vlc_runtime.get_shared_video_instance(fake_vlc) is fake_inst
 
@@ -590,3 +594,339 @@ class TestPreviewService:
         buf.invalidate_file.assert_called_once_with(cid_ok)
         svc.evict_idle_memory_caches(0.0)
         svc.clear_memory_caches()
+
+
+class TestVideoPreviewBytesAndRefresh:
+    @pytest.mark.asyncio
+    async def test_get_video_preview_bytes_missing_legacy_cache_and_download(self, in_memory_db):
+        main_db = in_memory_db["main_db"]
+        _seed_file_row(main_db, name="legacy_no_preview.mp4", size=5000, file_hash="h_legacy")
+        _, content_id, map_id = _seed_file_row(
+            main_db,
+            name="clip.mp4",
+            size=5000,
+            file_hash="h_clip",
+            preview_msg_id=encode_global_msg_id(1, 55),
+            preview_hash="ph_clip",
+        )
+
+        ss = SharedState()
+        ss.group_id = -100111
+        ss.group_id_map = {1: -100111}
+        pc = MagicMock()
+        pc.get.return_value = None
+        svc = PreviewService(ss, MagicMock(), preview_cache=pc)
+
+        # Missing map_id and legacy rows without preview metadata never download or touch cache.
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(),
+            ) as mock_ensure,
+            patch(
+                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                AsyncMock(),
+            ) as mock_dl,
+        ):
+            assert await svc.get_video_preview_bytes(999999) is None
+            legacy_mid = int(
+                main_db.locked_connection()
+                .__enter__()
+                .execute("SELECT id FROM file_folder_map WHERE name = 'legacy_no_preview.mp4'")
+                .fetchone()[0]
+            )
+            assert await svc.get_video_preview_bytes(legacy_mid) is None
+            mock_ensure.assert_not_awaited()
+            mock_dl.assert_not_awaited()
+            pc.get.assert_not_called()
+
+        # Tier-2 cache hit returns cached bytes and skips Telegram entirely.
+        pc.reset_mock()
+        pc.get.return_value = {"data": b"CACHED_WEBP"}
+        with patch(
+            "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+            AsyncMock(),
+        ) as mock_ensure:
+            assert await svc.get_video_preview_bytes(map_id) == b"CACHED_WEBP"
+            mock_ensure.assert_not_awaited()
+        pc.get.assert_called_once_with(content_id, "h_clip", ("video_preview",))
+        pc.put.assert_not_called()
+
+        # Cache miss downloads the stored preview WebP message, tracks in-flight download, caches result.
+        pc.reset_mock()
+        pc.get.return_value = None
+        fake_client = MagicMock()
+        fake_client.is_connected.return_value = True
+        snapshots = []
+
+        async def _fake_download(client, group_id, ids, file_hash):
+            snapshots.append((group_id, list(ids), file_hash, content_id in svc._active_video_preview_downloads))
+            return b"WEBP_DATA"
+
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=fake_client),
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                side_effect=_fake_download,
+            ) as mock_dl,
+        ):
+            result = await svc.get_video_preview_bytes(map_id)
+        assert result == b"WEBP_DATA"
+        assert snapshots == [(-100111, [55], "ph_clip", True)]
+        mock_dl.assert_awaited_once()
+        pc.put.assert_called_once_with(content_id, b"WEBP_DATA", "video_preview", "h_clip", 9, None, False)
+        assert content_id not in svc._active_video_preview_downloads
+
+        # Disconnected client and empty download return None without caching.
+        pc.reset_mock()
+        pc.put.reset_mock()
+        with patch(
+            "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+            AsyncMock(return_value=None),
+        ):
+            assert await svc.get_video_preview_bytes(map_id) is None
+            assert content_id not in svc._active_video_preview_downloads
+        pc.put.assert_not_called()
+
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=fake_client),
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            assert await svc.get_video_preview_bytes(map_id) is None
+        pc.put.assert_not_called()
+        assert content_id not in svc._active_video_preview_downloads
+
+    @pytest.mark.asyncio
+    async def test_refresh_video_thumbnail_validation_errors(self, in_memory_db):
+        main_db = in_memory_db["main_db"]
+        root_id, _, _ = _seed_file_row(main_db, name="root_anchor.mp4", size=100, file_hash="h_anchor")
+        _seed_file_row(main_db, name="trashed.mp4", size=100, file_hash="h_trash", trashed_file=True)
+        _seed_file_row(main_db, name="notes.txt", size=100, file_hash="h_txt")
+        _seed_file_row(main_db, name="zero.mp4", size=0, file_hash="h_zero")
+        shared_folder_id, _, _ = _seed_file_row(
+            main_db, name="shared.mp4", size=100, file_hash="h_shared", folder_name="Shared Zone", parent_id=root_id
+        )
+        _seed_file_row(
+            main_db,
+            name="shared_child.mp4",
+            size=100,
+            file_hash="h_shared_child",
+            folder_name="SharedChild",
+            parent_id=shared_folder_id,
+        )
+        with main_db.locked_connection() as conn:
+            conn.execute("UPDATE folders SET folder_type = 'shared_root' WHERE id = ?", (shared_folder_id,))
+            conn.commit()
+            mids = {
+                row["name"]: int(row["id"])
+                for row in conn.execute("SELECT m.id, m.name FROM file_folder_map m")
+            }
+
+        ss = SharedState()
+        ss.group_id = -100111
+        ss.group_id_map = {1: -100111}
+        ss.metadata_manager = MagicMock()
+        ss.metadata_manager.update_folder_thumbnails = AsyncMock()
+        tm = MagicMock()
+        svc = PreviewService(ss, tm)
+
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio"
+            ) as mock_gen,
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(),
+            ) as mock_ensure,
+        ):
+            assert await svc.refresh_video_thumbnail(999999, "http://stream") == {
+                "success": False,
+                "error_code": ErrorCode.PATH_NOT_FOUND,
+            }
+            assert await svc.refresh_video_thumbnail(mids["trashed.mp4"], "http://stream") == {
+                "success": False,
+                "error_code": ErrorCode.PATH_NOT_FOUND,
+            }
+            for invalid_name in ("notes.txt", "zero.mp4", "shared.mp4", "shared_child.mp4"):
+                res = await svc.refresh_video_thumbnail(mids[invalid_name], "http://stream")
+                assert res == {"success": False, "error_code": ErrorCode.INVALID_OPERATION}, invalid_name
+            mock_gen.assert_not_called()
+            mock_ensure.assert_not_awaited()
+            tm.save_thumbnails.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refresh_video_thumbnail_random_ratio_local_save_cloud_sync_and_cancel(self, in_memory_db):
+        main_db = in_memory_db["main_db"]
+        folder_id, content_id, map_id = _seed_file_row(
+            main_db, name="clip.mp4", size=5000, file_hash="h_clip", has_thumb=0
+        )
+        stream_url = "http://127.0.0.1:9000/stream/1?token=t"
+        ss = SharedState()
+        ss.api_id = 1
+        ss.group_id = -100111
+        ss.group_id_map = {1: -100111}
+        tm = MagicMock()
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock()
+        ss.metadata_manager = mm
+        svc = PreviewService(ss, tm)
+
+        # Capture failure -> TASK_FAILED
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.random.uniform", return_value=0.6
+            ) as mock_uniform,
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=None,
+            ) as mock_gen,
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res == {"success": False, "error_code": ErrorCode.TASK_FAILED}
+        mock_uniform.assert_called_once_with(0.15, 0.85)
+        mock_gen.assert_called_once_with(stream_url, 0.6)
+        tm.save_thumbnails.assert_not_called()
+
+        # Local thumbnail saved + has_thumb updated before client connectivity check.
+        thumb_local = b"local_jpeg_bytes"
+        with (
+            patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.42),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_local,
+            ) as mock_gen,
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res == {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+        mock_gen.assert_called_once_with(stream_url, 0.42)
+        tm.save_thumbnails.assert_called_once_with({content_id: thumb_local})
+        mm.update_folder_thumbnails.assert_not_awaited()
+        with main_db.locked_connection() as conn:
+            assert conn.execute("SELECT has_thumb FROM files WHERE id = ?", (content_id,)).fetchone()[0] == 1
+
+        # Cloud sync failure after local save -> CONNECTION_FAILED
+        tm.reset_mock()
+        mm.update_folder_thumbnails = AsyncMock(side_effect=RuntimeError("cloud down"))
+        client = MagicMock()
+        client.is_connected.return_value = True
+        thumb_cloud_fail = b"thumb_cloud_fail"
+        with (
+            patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.5),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_cloud_fail,
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res == {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+        tm.save_thumbnails.assert_called_once_with({content_id: thumb_cloud_fail})
+
+        # Success uses thumb_src_folder_id when present and returns cache-busting version.
+        src_folder_id, _, _ = _seed_file_row(
+            main_db, name="src_folder_anchor.png", size=100, file_hash="h_src", folder_name="SrcFolder", parent_id=folder_id
+        )
+        with main_db.batch_write():
+            with main_db.transaction() as conn:
+                conn.execute("UPDATE files SET thumb_src_folder_id = ? WHERE id = ?", (src_folder_id, content_id))
+        mm.update_folder_thumbnails = AsyncMock()
+        tm.reset_mock()
+        thumb_ok = b"thumb_ok"
+        with (
+            patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.37) as mock_uniform,
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_ok,
+            ) as mock_gen,
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res["success"] is True
+        assert res["map_id"] == map_id
+        assert res["content_id"] == content_id
+        assert isinstance(res["version"], int)
+        mock_uniform.assert_called_once_with(0.15, 0.85)
+        mock_gen.assert_called_once_with(stream_url, 0.37)
+        tm.save_thumbnails.assert_called_once_with({content_id: thumb_ok})
+        mm.update_folder_thumbnails.assert_awaited_once_with(
+            client,
+            -100111,
+            src_folder_id,
+            {content_id: thumb_ok},
+            tm,
+            updated_file_ids=[content_id],
+        )
+
+        # Unexpected exception -> TASK_FAILED; cancellation propagates.
+        with patch(
+            "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+            side_effect=RuntimeError("boom"),
+        ):
+            assert await svc.refresh_video_thumbnail(map_id, stream_url) == {
+                "success": False,
+                "error_code": ErrorCode.TASK_FAILED,
+            }
+        with patch(
+            "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+            side_effect=asyncio.CancelledError(),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await svc.refresh_video_thumbnail(map_id, stream_url)
+
+
+class TestVideoPreviewRoute:
+    @pytest.mark.asyncio
+    async def test_video_streamer_preview_video_route_and_url(self):
+        from aiohttp.test_utils import make_mocked_request
+        from core_app.application.preview.video.player import VideoStreamer
+
+        streamer = VideoStreamer(MagicMock(), db_handler=MagicMock())
+        streamer.session_token = "tok_ok"
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBP"
+
+        bad_req = make_mocked_request("GET", "/preview/video/1?token=wrong", match_info={"map_id": "1"})
+        assert (await streamer.handle_preview_video(bad_req)).status == 403
+
+        ok_req = make_mocked_request("GET", "/preview/video/1?token=tok_ok", match_info={"map_id": "1"})
+        assert (await streamer.handle_preview_video(ok_req)).status == 503
+
+        get_video_preview_bytes = AsyncMock(return_value=webp_bytes)
+        streamer._file_service = SimpleNamespace(
+            preview_service=SimpleNamespace(get_video_preview_bytes=get_video_preview_bytes)
+        )
+        resp = await streamer.handle_preview_video(ok_req)
+        assert resp.status == 200
+        assert resp.headers["Content-Type"] == "image/webp"
+        assert resp.headers["Cache-Control"] == "private, max-age=86400"
+        assert resp.headers["Access-Control-Allow-Origin"] == "*"
+        assert resp.body == webp_bytes
+        get_video_preview_bytes.assert_awaited_once_with(1)
+
+        get_video_preview_bytes.return_value = None
+        assert (await streamer.handle_preview_video(ok_req)).status == 404
+        bad_id_req = make_mocked_request("GET", "/preview/video/abc?token=tok_ok", match_info={"map_id": "abc"})
+        assert (await streamer.handle_preview_video(bad_id_req)).status == 404
+
+        streamer.port = None
+        assert streamer.get_video_preview_url(1) == ""
+        streamer.port = 54321
+        assert streamer.get_video_preview_url(7) == "http://127.0.0.1:54321/preview/video/7?token=tok_ok"

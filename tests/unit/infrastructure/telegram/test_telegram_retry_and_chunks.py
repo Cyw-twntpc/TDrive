@@ -5,6 +5,9 @@ Unit tests for telegram_comms download/upload functions:
 - upload_data_as_file: chunked upload, progress callback, exception propagation
 """
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
@@ -323,3 +326,325 @@ class TestTelegramCommsBackoffAndRetries:
             res = await telegram_comms.download_encrypted_chunk(client, 10001, 888)
         assert res == b"ciphertext_ok"
         assert attempts == 2
+
+
+class _FakeSliceStream:
+    """Async iterator returning a ranged slice of data with optional failure/blocking."""
+
+    def __init__(
+        self,
+        data: bytes,
+        offset: int,
+        limit: int,
+        chunk_size: int = 256 * 1024,
+        on_started=None,
+        fail_exc=None,
+        all_started_event=None,
+        wait_event=None,
+    ):
+        self._buf = memoryview(data)[offset : offset + limit]
+        self._pos = 0
+        self._chunk_size = chunk_size
+        self._on_started = on_started
+        self._fail_exc = fail_exc
+        self._all_started_event = all_started_event
+        self._wait_event = wait_event
+        self._started = False
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._started:
+            self._started = True
+            if self._on_started is not None:
+                self._on_started()
+            if self._fail_exc is not None:
+                if self._all_started_event is not None:
+                    await self._all_started_event.wait()
+                raise self._fail_exc
+            if self._wait_event is not None:
+                await self._wait_event.wait()
+        if self._pos >= len(self._buf):
+            raise StopAsyncIteration
+        end = min(len(self._buf), self._pos + self._chunk_size)
+        chunk = bytes(self._buf[self._pos : end])
+        self._pos = end
+        return chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+class _FakeMediaClient:
+    """Fake Telethon client exposing ranged iter_download streams over in-memory data."""
+
+    def __init__(
+        self,
+        data: bytes,
+        expected_slices: int = 4,
+        fail_offset=None,
+        fail_exc=None,
+        wait_all: bool = False,
+    ):
+        self.data = data
+        self.calls = []
+        self.streams = []
+        self.expected_slices = expected_slices
+        self.started_count = 0
+        self.all_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.fail_offset = fail_offset
+        self.fail_exc = fail_exc
+        self.wait_all = wait_all
+
+    def _on_started(self):
+        self.started_count += 1
+        if self.started_count >= self.expected_slices:
+            self.all_started.set()
+
+    def iter_download(self, media, offset=0, request_size=None, limit=None):
+        self.calls.append({"media": media, "offset": offset, "request_size": request_size, "limit": limit})
+        fail_exc = self.fail_exc if self.fail_offset is not None and offset == self.fail_offset else None
+        wait_event = None
+        if fail_exc is None:
+            if self.wait_all or self.fail_offset is not None:
+                wait_event = self.release
+        stream = _FakeSliceStream(
+            self.data,
+            offset,
+            limit or 0,
+            on_started=self._on_started,
+            fail_exc=fail_exc,
+            all_started_event=self.all_started,
+            wait_event=wait_event,
+        )
+        self.streams.append(stream)
+        return stream
+
+
+class TestParallelRangedDownload:
+    @pytest.mark.asyncio
+    async def test_download_media_parallel_reassembles_contiguous_slices_and_clamps_workers(self):
+        size = 4 * 1024 * 1024
+        base = bytes(range(256))
+        data = (base * ((size // len(base)) + 1))[:size]
+        client = _FakeMediaClient(data, expected_slices=4)
+        media = object()
+
+        result = await telegram_comms._download_media_parallel(
+            client, SimpleNamespace(media=media), size, parallel_workers=10
+        )
+
+        assert result == data
+        assert len(client.calls) == 4
+        part_size = 512 * 1024
+        assert [c["offset"] for c in client.calls] == [0, 1024 * 1024, 2 * 1024 * 1024, 3 * 1024 * 1024]
+        assert all(c["limit"] == 1024 * 1024 for c in client.calls)
+        assert all(c["request_size"] == part_size for c in client.calls)
+        assert all(c["media"] is media for c in client.calls)
+        assert all(stream.closed for stream in client.streams)
+
+    @pytest.mark.asyncio
+    async def test_download_media_parallel_skips_small_or_single_worker_or_missing_media(self):
+        client = _FakeMediaClient(b"x" * 1024)
+        msg = SimpleNamespace(media=object())
+
+        assert await telegram_comms._download_media_parallel(client, msg, 1024 * 1024, parallel_workers=4) is None
+        assert await telegram_comms._download_media_parallel(client, msg, 4 * 1024 * 1024, parallel_workers=1) is None
+        no_media_client = _FakeMediaClient(b"x" * (3 * 1024 * 1024))
+        assert (
+            await telegram_comms._download_media_parallel(
+                no_media_client, SimpleNamespace(media=None), 3 * 1024 * 1024, parallel_workers=4
+            )
+            is None
+        )
+        assert client.calls == []
+        assert no_media_client.calls == []
+
+    @pytest.mark.asyncio
+    async def test_download_media_parallel_short_read_and_slice_exception_fall_back_to_none(self):
+        # Data shorter than requested slices triggers IOError short-read fallback.
+        short_client = _FakeMediaClient(b"only_a_few_bytes", expected_slices=2)
+        res = await asyncio.wait_for(
+            telegram_comms._download_media_parallel(
+                short_client, SimpleNamespace(media=object()), 2 * 1024 * 1024, parallel_workers=2
+            ),
+            timeout=2.0,
+        )
+        assert res is None
+        assert all(stream.closed for stream in short_client.streams)
+
+        size = 2 * 1024 * 1024
+        client = _FakeMediaClient(
+            b"z" * size,
+            expected_slices=4,
+            fail_offset=0,
+            fail_exc=RuntimeError("slice boom"),
+        )
+        res2 = await asyncio.wait_for(
+            telegram_comms._download_media_parallel(
+                client, SimpleNamespace(media=object()), size, parallel_workers=4
+            ),
+            timeout=2.0,
+        )
+        assert res2 is None
+        assert client.started_count == 4
+        assert all(stream.closed for stream in client.streams)
+
+    @pytest.mark.asyncio
+    async def test_download_media_parallel_floodwait_policy_and_cancellation(self):
+        from telethon.errors import FloodWaitError
+
+        size = 2 * 1024 * 1024
+        media = object()
+
+        no_policy_client = _FakeMediaClient(
+            b"z" * size,
+            expected_slices=4,
+            fail_offset=0,
+            fail_exc=FloodWaitError(request=None, capture=5),
+        )
+        res = await asyncio.wait_for(
+            telegram_comms._download_media_parallel(
+                no_policy_client, SimpleNamespace(media=media), size, parallel_workers=4, retry_kwargs=None
+            ),
+            timeout=2.0,
+        )
+        assert res is None
+        assert all(stream.closed for stream in no_policy_client.streams)
+
+        policy_client = _FakeMediaClient(
+            b"z" * size,
+            expected_slices=4,
+            fail_offset=0,
+            fail_exc=FloodWaitError(request=None, capture=5),
+        )
+        with pytest.raises(FloodWaitError):
+            await asyncio.wait_for(
+                telegram_comms._download_media_parallel(
+                    policy_client,
+                    SimpleNamespace(media=media),
+                    size,
+                    parallel_workers=4,
+                    retry_kwargs={"max_retries": 1, "max_flood_wait": 0.0},
+                ),
+                timeout=2.0,
+            )
+        assert all(stream.closed for stream in policy_client.streams)
+
+        cancel_client = _FakeMediaClient(b"z" * size, expected_slices=2, wait_all=True)
+        task = asyncio.create_task(
+            telegram_comms._download_media_parallel(
+                cancel_client, SimpleNamespace(media=media), size, parallel_workers=2
+            )
+        )
+        await asyncio.wait_for(cancel_client.all_started.wait(), timeout=1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert all(stream.closed for stream in cancel_client.streams)
+        assert all(stream.closed for stream in cancel_client.streams)
+
+
+class TestDownloadEncryptedChunkOptimizations:
+    @pytest.mark.asyncio
+    async def test_prefetched_msg_skips_get_messages(self):
+        msg = SimpleNamespace(
+            file=SimpleNamespace(size=128),
+            media=SimpleNamespace(),
+            download_media=AsyncMock(return_value=b"prefetched_bytes"),
+        )
+        client = MagicMock()
+        client.get_messages = AsyncMock()
+
+        res = await telegram_comms.download_encrypted_chunk(client, 10001, 777, prefetched_msg=msg)
+
+        assert res == b"prefetched_bytes"
+        client.get_messages.assert_not_awaited()
+        msg.download_media.assert_awaited_once_with(file=bytes)
+
+    @pytest.mark.asyncio
+    async def test_parallel_path_used_for_large_int_size_and_falls_back_to_sequential(self):
+        size = 3 * 1024 * 1024
+        msg = SimpleNamespace(
+            file=SimpleNamespace(size=size),
+            media=SimpleNamespace(),
+            download_media=AsyncMock(return_value=b"sequential_bytes"),
+        )
+        client = MagicMock()
+        client.get_messages = AsyncMock(return_value=[msg])
+        client.iter_download = MagicMock()
+
+        with patch.object(
+            telegram_comms, "_download_media_parallel", new=AsyncMock(return_value=b"parallel_bytes")
+        ) as mock_parallel:
+            res = await telegram_comms.download_encrypted_chunk(client, 10001, 12)
+        assert res == b"parallel_bytes"
+        mock_parallel.assert_awaited_once_with(
+            client, msg, size, parallel_workers=4, retry_kwargs={}
+        )
+        msg.download_media.assert_not_awaited()
+
+        with patch.object(telegram_comms, "_download_media_parallel", new=AsyncMock(return_value=None)):
+            res2 = await telegram_comms.download_encrypted_chunk(client, 10001, 12)
+        assert res2 == b"sequential_bytes"
+        msg.download_media.assert_awaited_once_with(file=bytes)
+
+        # Bool size, small size, and parallel_workers=1 skip parallel slice download.
+        for bad_size, workers in ((True, 4), (size, 1), (1024, 4)):
+            msg_bad = SimpleNamespace(
+                file=SimpleNamespace(size=bad_size),
+                media=SimpleNamespace(),
+                download_media=AsyncMock(return_value=b"seq_small"),
+            )
+            client.get_messages = AsyncMock(return_value=[msg_bad])
+            with patch.object(telegram_comms, "_download_media_parallel", new=AsyncMock()) as mock_p:
+                out = await telegram_comms.download_encrypted_chunk(
+                    client, 10001, 12, parallel_workers=workers
+                )
+            assert out == b"seq_small"
+            mock_p.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_chunk_retry_policy_kwargs_floodwait_and_cancellation(self):
+        from telethon.errors import FloodWaitError
+
+        size = 3 * 1024 * 1024
+        msg = SimpleNamespace(
+            file=SimpleNamespace(size=size),
+            media=SimpleNamespace(),
+            download_media=AsyncMock(return_value=b"seq"),
+        )
+        client = MagicMock()
+        client.get_messages = AsyncMock(return_value=[msg])
+        client.iter_download = MagicMock()
+
+        token = telegram_comms._CHUNK_RETRY_POLICY.set((1, 0.0))
+        try:
+            with patch.object(
+                telegram_comms, "_download_media_parallel", new=AsyncMock(return_value=b"par")
+            ) as mock_parallel:
+                assert await telegram_comms.download_encrypted_chunk(client, 10001, 3) == b"par"
+            assert mock_parallel.await_args.kwargs["retry_kwargs"] == {"max_retries": 1, "max_flood_wait": 0.0}
+        finally:
+            telegram_comms._CHUNK_RETRY_POLICY.reset(token)
+
+        fw = FloodWaitError(request=None, capture=1)
+        with patch.object(telegram_comms, "_retry_with_backoff", new=AsyncMock(side_effect=fw)):
+            assert await telegram_comms.download_encrypted_chunk(client, 10001, 3) is None
+
+        token = telegram_comms._CHUNK_RETRY_POLICY.set((1, 0.0))
+        try:
+            with patch.object(telegram_comms, "_retry_with_backoff", new=AsyncMock(side_effect=fw)):
+                with pytest.raises(FloodWaitError):
+                    await telegram_comms.download_encrypted_chunk(client, 10001, 3)
+        finally:
+            telegram_comms._CHUNK_RETRY_POLICY.reset(token)
+
+        with patch.object(
+            telegram_comms, "_retry_with_backoff", new=AsyncMock(side_effect=asyncio.CancelledError())
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await telegram_comms.download_encrypted_chunk(client, 10001, 3)

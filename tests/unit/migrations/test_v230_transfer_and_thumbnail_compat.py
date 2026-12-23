@@ -18,6 +18,8 @@ from core_app.infrastructure.database.transfer_db.queue_repository import QueueR
 from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
 from core_app.migrations import (
     VIDEO_THUMBNAIL_EXTENSIONS,
+    backfill_dedup_video_preview_if_missing,
+    backfill_legacy_video_thumbs_and_previews,
     backfill_missing_video_thumbnails,
     migrate_transfer_db,
     recover_orphaned_task_thumbnails,
@@ -447,7 +449,8 @@ class TestThumbnailRootCauseFixes:
         ):
             res = VideoThumbnailGenerator.generate(str(tmp_path / "hevc.mkv"))
         assert res == fake_jpg
-        mock_run.assert_called_once()
+        calls = [c.args[0] for c in mock_run.call_args_list]
+        assert any("-frames:v" in cmd and "pipe:1" in cmd for cmd in calls)
 
 
 class TestUploadAndImageThumbnailAuditFixes:
@@ -741,3 +744,647 @@ class TestUploadAndImageThumbnailAuditFixes:
             ts.controller.mark_sub_task_completed_async.assert_not_awaited()
         finally:
             thumb_mgr.close()
+
+
+def _insert_folder(main_db, name: str, parent_id: int = 1, folder_type=None) -> int:
+    with main_db.batch_write():
+        with main_db.transaction() as conn:
+            cur = conn.cursor()
+            if folder_type is None:
+                cur.execute("INSERT INTO folders (name, parent_id) VALUES (?, ?)", (name, parent_id))
+            else:
+                cur.execute(
+                    "INSERT INTO folders (name, parent_id, folder_type) VALUES (?, ?, ?)",
+                    (name, parent_id, folder_type),
+                )
+            return int(cur.lastrowid)
+
+
+def _insert_file_row(
+    main_db,
+    folder_id: int,
+    name: str,
+    size: int = 4096,
+    file_hash: str | None = None,
+    has_thumb: int = 0,
+    preview_msg_id=None,
+    preview_hash=None,
+) -> tuple[int, int]:
+    with main_db.batch_write():
+        with main_db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO files (size, hash, has_thumb, preview_msg_id, preview_hash) VALUES (?, ?, ?, ?, ?)",
+                (size, file_hash or f"h_{name}", int(has_thumb), preview_msg_id, preview_hash),
+            )
+            fid = int(cur.lastrowid)
+            cur.execute(
+                "INSERT INTO file_folder_map (folder_id, file_id, name) VALUES (?, ?, ?)",
+                (folder_id, fid, name),
+            )
+            map_id = int(cur.lastrowid)
+            return fid, map_id
+
+
+def _mark_trash(main_db, item_id: int, item_type: str, name: str) -> None:
+    with main_db.batch_write():
+        with main_db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO trash_metadata (item_id, item_type, original_parent_id, original_name, trashed_date) "
+                "VALUES (?, ?, 1, ?, '2026-01-01')",
+                (item_id, item_type, name),
+            )
+
+
+def _make_legacy_video_state() -> SharedState:
+    state = SharedState()
+    state.api_id = 123
+    state.group_id = -1001
+    state.group_id_map = {1: -1001}
+    state.active_group_index = 1
+    state.current_group_msg_count = 10
+    state.client = MagicMock()
+    state.client.is_connected.return_value = True
+    return state
+
+
+class TestV240VideoPreviewBackfillCompat:
+    @pytest.mark.asyncio
+    async def test_backfill_legacy_video_thumbs_and_previews_upgrades_and_skips_excluded_rows(
+        self, in_memory_db, tmp_path
+    ):
+        from core_app.core.utils import encode_global_msg_id
+
+        main_db = in_memory_db.main_db
+        fid_legacy, map_id_legacy = _insert_file_row(main_db, 1, "legacy.mp4", size=4096)
+        fid_done, _ = _insert_file_row(
+            main_db, 1, "done.mp4", size=4096, has_thumb=1, preview_msg_id=encode_global_msg_id(1, 5)
+        )
+        fid_trashed, _ = _insert_file_row(main_db, 1, "trash.mp4", size=4096)
+        _mark_trash(main_db, fid_trashed, "file", "trash.mp4")
+
+        folder_trashed = _insert_folder(main_db, "TrashedFolder")
+        _mark_trash(main_db, folder_trashed, "folder", "TrashedFolder")
+        fid_trashed_folder, _ = _insert_file_row(main_db, folder_trashed, "inside_trash.mp4", size=4096)
+
+        shared_root = _insert_folder(main_db, "Shared Zone", 1, "shared_root")
+        fid_shared_root, _ = _insert_file_row(main_db, shared_root, "shared.mp4", size=4096)
+        shared_child = _insert_folder(main_db, "SharedChild", shared_root)
+        fid_shared_child, _ = _insert_file_row(main_db, shared_child, "shared_child.mp4", size=4096)
+
+        recycle_bin = _insert_folder(main_db, "Recycle Bin")
+        fid_recycle, _ = _insert_file_row(main_db, recycle_bin, "recycled.mp4", size=4096)
+
+        fid_text, _ = _insert_file_row(main_db, 1, "notes.txt", size=4096)
+        fid_zero, _ = _insert_file_row(main_db, 1, "zero.mp4", size=0)
+
+        thumb_bytes = _make_jpeg_bytes((11, 22, 33))
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBP\x00\x00\x00\x00\x00\x00\x00\x00"
+
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+        vp.get_stream_url.side_effect = lambda mid: f"http://127.0.0.1:12345/stream/{mid}?token=t"
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "legacy_video_thumbs.db"))
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock()
+        mm.sync_db_to_cloud = AsyncMock()
+        stream_buf = MagicMock()
+        refreshed = []
+        attempted = set()
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    return_value=(thumb_bytes, webp_bytes),
+                ) as mock_gen,
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                    new=AsyncMock(return_value=[[1, 777]]),
+                ) as mock_upload,
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+                    new=AsyncMock(),
+                ) as mock_rotate,
+                patch("core_app.core.crypto_handler.hash_bytes", return_value="phash_preview"),
+            ):
+                stats = await backfill_legacy_video_thumbs_and_previews(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    stream_buf,
+                    vp,
+                    state,
+                    refresh_callback=refreshed.extend,
+                    attempted_file_ids=attempted,
+                    busy_poll_seconds=0.0,
+                )
+
+            assert stats == {"scanned": 1, "upgraded": 1, "failed": 0}
+            expected_stream_url = f"http://127.0.0.1:12345/stream/{map_id_legacy}?token=t"
+            mock_gen.assert_called_once_with(expected_stream_url)
+            mock_upload.assert_awaited_once_with(state.client, -1001, webp_bytes, "phash_preview")
+            mock_rotate.assert_awaited_once_with(state)
+            assert state.current_group_msg_count == 11
+            assert attempted == {fid_legacy}
+
+            with main_db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT preview_msg_id, preview_hash, has_thumb FROM files WHERE id = ?", (fid_legacy,)
+                ).fetchone()
+                assert row["preview_msg_id"] == encode_global_msg_id(1, 777)
+                assert row["preview_hash"] == "phash_preview"
+                assert row["has_thumb"] == 1
+                for skipped_fid in (
+                    fid_done,
+                    fid_trashed,
+                    fid_trashed_folder,
+                    fid_shared_root,
+                    fid_shared_child,
+                    fid_recycle,
+                    fid_text,
+                    fid_zero,
+                ):
+                    skipped = conn.execute(
+                        "SELECT preview_msg_id, has_thumb FROM files WHERE id = ?", (skipped_fid,)
+                    ).fetchone()
+                    if skipped_fid == fid_done:
+                        assert skipped["preview_msg_id"] == encode_global_msg_id(1, 5)
+                    else:
+                        assert skipped["preview_msg_id"] is None
+                        assert int(skipped["has_thumb"] or 0) == 0
+
+            assert fid_legacy in thumb_mgr.get_existing_file_ids([fid_legacy])
+            mm.update_folder_thumbnails.assert_awaited_once_with(
+                state.client,
+                -1001,
+                1,
+                {fid_legacy: thumb_bytes},
+                thumb_mgr,
+                updated_file_ids=[fid_legacy],
+            )
+            mm.sync_db_to_cloud.assert_awaited_once_with(state.client, -1001, 123)
+            assert refreshed == [1]
+            vp.invalidate_file_info.assert_called_once_with(map_id_legacy)
+
+            # Idempotent second run: no candidates remain and cloud sync is not repeated.
+            stats2 = await backfill_legacy_video_thumbs_and_previews(
+                main_db,
+                thumb_mgr,
+                mm,
+                stream_buf,
+                vp,
+                state,
+                refresh_callback=refreshed.extend,
+                attempted_file_ids=attempted,
+                busy_poll_seconds=0.0,
+            )
+            assert stats2 == {"scanned": 0, "upgraded": 0, "failed": 0}
+            assert mock_gen.call_count == 1
+            assert mm.sync_db_to_cloud.await_count == 1
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_backfill_respects_attempted_and_guard_conditions(self, in_memory_db, tmp_path):
+        main_db = in_memory_db.main_db
+        fid, _ = _insert_file_row(main_db, 1, "legacy.mp4", size=4096)
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+        vp.get_stream_url.return_value = "http://127.0.0.1:12345/stream/1?token=t"
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "attempted_thumbs.db"))
+        mm = MagicMock()
+        stream_buf = MagicMock()
+        try:
+            with patch.object(VideoThumbnailGenerator, "generate_with_preview") as mock_gen:
+                attempted = {fid}
+                stats = await backfill_legacy_video_thumbs_and_previews(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    stream_buf,
+                    vp,
+                    state,
+                    attempted_file_ids=attempted,
+                    busy_poll_seconds=0.0,
+                )
+                assert stats == {"scanned": 1, "upgraded": 0, "failed": 0}
+                assert mock_gen.call_count == 0
+
+                zero = {"scanned": 0, "upgraded": 0, "failed": 0}
+                assert (
+                    await backfill_legacy_video_thumbs_and_previews(
+                        main_db, thumb_mgr, mm, stream_buf, None, state
+                    )
+                    == zero
+                )
+                assert (
+                    await backfill_legacy_video_thumbs_and_previews(
+                        None, thumb_mgr, mm, stream_buf, vp, state
+                    )
+                    == zero
+                )
+                assert (
+                    await backfill_legacy_video_thumbs_and_previews(
+                        main_db, None, mm, stream_buf, vp, state
+                    )
+                    == zero
+                )
+                assert (
+                    await backfill_legacy_video_thumbs_and_previews(
+                        main_db, thumb_mgr, mm, stream_buf, vp, None
+                    )
+                    == zero
+                )
+                state.client.is_connected.return_value = False
+                assert (
+                    await backfill_legacy_video_thumbs_and_previews(
+                        main_db, thumb_mgr, mm, stream_buf, vp, state
+                    )
+                    == zero
+                )
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_backfill_streamer_start_failure_port_missing_and_disconnect(self, in_memory_db, tmp_path):
+        main_db = in_memory_db.main_db
+        _insert_file_row(main_db, 1, "legacy.mp4", size=4096)
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "start_thumbs.db"))
+        mm = MagicMock()
+        stream_buf = MagicMock()
+        try:
+            vp_fail = MagicMock()
+            vp_fail.runner = None
+            vp_fail.start = AsyncMock(side_effect=RuntimeError("start failed"))
+            stats = await backfill_legacy_video_thumbs_and_previews(
+                main_db, thumb_mgr, mm, stream_buf, vp_fail, state, busy_poll_seconds=0.0
+            )
+            assert stats == {"scanned": 1, "upgraded": 0, "failed": 0}
+            vp_fail.start.assert_awaited_once()
+
+            vp_no_port = MagicMock()
+            vp_no_port.runner = object()
+            vp_no_port.port = None
+            stats2 = await backfill_legacy_video_thumbs_and_previews(
+                main_db, thumb_mgr, mm, stream_buf, vp_no_port, state, busy_poll_seconds=0.0
+            )
+            assert stats2 == {"scanned": 1, "upgraded": 0, "failed": 0}
+
+            # Client reports connected once at entry then disconnects before processing candidate.
+            vp_ok = MagicMock()
+            vp_ok.runner = object()
+            vp_ok.port = 12345
+            vp_ok.get_stream_url.return_value = "http://127.0.0.1:12345/stream/1?token=t"
+            state.client.is_connected.side_effect = [True, False]
+            attempted = set()
+            with patch.object(VideoThumbnailGenerator, "generate_with_preview") as mock_gen:
+                stats3 = await backfill_legacy_video_thumbs_and_previews(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    stream_buf,
+                    vp_ok,
+                    state,
+                    attempted_file_ids=attempted,
+                    busy_poll_seconds=0.0,
+                )
+            assert stats3 == {"scanned": 1, "upgraded": 0, "failed": 0}
+            assert mock_gen.call_count == 0
+            assert attempted == set()
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_backfill_counts_stream_url_and_decode_failures(self, in_memory_db, tmp_path):
+        main_db = in_memory_db.main_db
+        _insert_file_row(main_db, 1, "no_stream.mp4", size=4096)
+        _insert_file_row(main_db, 1, "undecodable.mp4", size=4096)
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "fail_thumbs.db"))
+        mm = MagicMock()
+        mm.sync_db_to_cloud = AsyncMock()
+        stream_buf = MagicMock()
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+
+        def _stream_url(mid):
+            return "http://127.0.0.1:12345/stream/1?token=t" if mid == 1 else ""
+
+        vp.get_stream_url.side_effect = _stream_url
+        attempted = set()
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator, "generate_with_preview", return_value=(None, None)
+                ) as mock_gen,
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file", new=AsyncMock()
+                ) as mock_upload,
+            ):
+                stats = await backfill_legacy_video_thumbs_and_previews(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    stream_buf,
+                    vp,
+                    state,
+                    attempted_file_ids=attempted,
+                    busy_poll_seconds=0.0,
+                )
+            assert stats == {"scanned": 2, "upgraded": 0, "failed": 2}
+            assert mock_gen.call_count == 1
+            mock_upload.assert_not_awaited()
+            mm.sync_db_to_cloud.assert_not_awaited()
+            assert len(attempted) == 2
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_legacy_backfill_invalidation_and_refresh_callback_failures_are_guarded(
+        self, in_memory_db, tmp_path
+    ):
+        main_db = in_memory_db.main_db
+        fid, map_id = _insert_file_row(main_db, 1, "legacy.mp4", size=4096)
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "guarded_thumbs.db"))
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock()
+        mm.sync_db_to_cloud = AsyncMock()
+        stream_buf = MagicMock()
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+        vp.get_stream_url.return_value = "http://127.0.0.1:12345/stream/1?token=t"
+        vp.invalidate_file_info.side_effect = RuntimeError("invalidate fail")
+        refreshed = []
+
+        def _bad_refresh(folders):
+            refreshed.append(list(folders))
+
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    return_value=(_make_jpeg_bytes(), None),
+                ),
+                patch("core_app.core.crypto_handler.hash_bytes", return_value="phash"),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file", new=AsyncMock()
+                ) as mock_upload,
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+                    new=AsyncMock(),
+                ),
+            ):
+                stats = await backfill_legacy_video_thumbs_and_previews(
+                    main_db, thumb_mgr, mm, stream_buf, vp, state, refresh_callback=_bad_refresh
+                )
+            assert stats == {"scanned": 1, "upgraded": 1, "failed": 0}
+            mock_upload.assert_not_awaited()
+            assert refreshed == [[1]]
+            vp.invalidate_file_info.assert_called_once_with(map_id)
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_backfill_dedup_video_preview_if_missing_upgrades_from_local_file(
+        self, in_memory_db, tmp_path
+    ):
+        from core_app.core.utils import encode_global_msg_id
+
+        main_db = in_memory_db.main_db
+        fid, _ = _insert_file_row(main_db, 1, "dedup_legacy.mp4", size=4096)
+        local_file = tmp_path / "dedup_legacy.mp4"
+        local_file.write_bytes(b"local-video")
+        thumb_bytes = _make_jpeg_bytes((90, 80, 70))
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBP\x00\x00\x00\x00\x00\x00\x00\x00"
+        thumb_mgr = ThumbnailManager(str(tmp_path / "dedup_video_thumbs.db"))
+        state = _make_legacy_video_state()
+        client = MagicMock()
+        client.is_connected.return_value = True
+        queue_repo = MagicMock()
+        queue_repo.add_task_thumbnail = MagicMock()
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    return_value=(thumb_bytes, webp_bytes),
+                ) as mock_gen,
+                patch("core_app.core.crypto_handler.hash_bytes", return_value="dedup_phash"),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                    new=AsyncMock(return_value=[[1, 888]]),
+                ) as mock_upload,
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+                    new=AsyncMock(),
+                ),
+            ):
+                ok = await backfill_dedup_video_preview_if_missing(
+                    main_db,
+                    thumb_mgr,
+                    MagicMock(),
+                    queue_repo,
+                    client,
+                    state,
+                    "task_dedup",
+                    1,
+                    fid,
+                    str(local_file),
+                )
+            assert ok is True
+            mock_gen.assert_called_once_with(str(local_file))
+            mock_upload.assert_awaited_once_with(client, -1001, webp_bytes, "dedup_phash")
+            with main_db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT has_thumb, preview_msg_id, preview_hash FROM files WHERE id = ?", (fid,)
+                ).fetchone()
+                assert row["has_thumb"] == 1
+                assert row["preview_msg_id"] == encode_global_msg_id(1, 888)
+                assert row["preview_hash"] == "dedup_phash"
+            assert fid in thumb_mgr.get_existing_file_ids([fid])
+            queue_repo.add_task_thumbnail.assert_called_once_with("task_dedup", 1, fid, thumb_bytes)
+
+            # Row now has both has_thumb and preview_msg_id -> later calls return False without regenerating.
+            ok2 = await backfill_dedup_video_preview_if_missing(
+                main_db,
+                thumb_mgr,
+                MagicMock(),
+                queue_repo,
+                client,
+                state,
+                "task_dedup",
+                1,
+                fid,
+                str(local_file),
+            )
+            assert ok2 is False
+            assert mock_gen.call_count == 1
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_backfill_dedup_video_preview_edge_cases_and_disconnect(self, in_memory_db, tmp_path):
+        main_db = in_memory_db.main_db
+        fid, _ = _insert_file_row(main_db, 1, "needs_preview.mp4", size=4096, has_thumb=1)
+        thumb_mgr = ThumbnailManager(str(tmp_path / "dedup_edge_thumbs.db"))
+        state = _make_legacy_video_state()
+        client = MagicMock()
+        client.is_connected.return_value = False
+        queue_repo = MagicMock()
+        thumb_bytes = _make_jpeg_bytes((1, 2, 3))
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBP\x00\x00\x00\x00\x00\x00\x00\x00"
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    return_value=(thumb_bytes, webp_bytes),
+                ) as mock_gen,
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                    new=AsyncMock(),
+                ) as mock_upload,
+            ):
+                # Disconnected client skips preview upload but still stores the local thumbnail.
+                ok = await backfill_dedup_video_preview_if_missing(
+                    main_db,
+                    thumb_mgr,
+                    MagicMock(),
+                    queue_repo,
+                    client,
+                    state,
+                    "task_edge",
+                    1,
+                    fid,
+                    str(tmp_path / "needs_preview.mp4"),
+                )
+            assert ok is True
+            mock_upload.assert_not_awaited()
+            with main_db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT has_thumb, preview_msg_id FROM files WHERE id = ?", (fid,)
+                ).fetchone()
+                assert row["has_thumb"] == 1
+                assert row["preview_msg_id"] is None
+
+            # Missing path / missing DB / thumb manager / row return False without generating.
+            assert (
+                await backfill_dedup_video_preview_if_missing(
+                    main_db, thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, fid, ""
+                )
+                is False
+            )
+            assert (
+                await backfill_dedup_video_preview_if_missing(
+                    None, thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, fid, "x.mp4"
+                )
+                is False
+            )
+            assert (
+                await backfill_dedup_video_preview_if_missing(
+                    main_db, None, MagicMock(), queue_repo, client, state, "t", 1, fid, "x.mp4"
+                )
+                is False
+            )
+            assert (
+                await backfill_dedup_video_preview_if_missing(
+                    SimpleNamespace(), thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, fid, "x.mp4"
+                )
+                is False
+            )
+            assert (
+                await backfill_dedup_video_preview_if_missing(
+                    main_db, thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, 999999, "x.mp4"
+                )
+                is False
+            )
+            assert mock_gen.call_count == 1
+
+            # Generator exceptions return False; cancellation propagates.
+            fid2, _ = _insert_file_row(main_db, 1, "exception.mp4", size=4096)
+            with patch.object(
+                VideoThumbnailGenerator, "generate_with_preview", side_effect=RuntimeError("decode boom")
+            ):
+                assert (
+                    await backfill_dedup_video_preview_if_missing(
+                        main_db, thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, fid2, "x.mp4"
+                    )
+                    is False
+                )
+            with patch.object(
+                VideoThumbnailGenerator, "generate_with_preview", side_effect=asyncio.CancelledError()
+            ):
+                with pytest.raises(asyncio.CancelledError):
+                    await backfill_dedup_video_preview_if_missing(
+                        main_db, thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, fid2, "x.mp4"
+                    )
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_run_v230_post_login_compat_repairs_includes_video_preview_backfill(self):
+        state = _make_legacy_video_state()
+        thumb_mgr = MagicMock()
+        queue_repo = object()
+        transfer_service = SimpleNamespace(controller=SimpleNamespace(queue_repo=queue_repo), _trigger_folder_refresh=None)
+        service = SimpleNamespace(
+            _closed=False,
+            _shared_state=state,
+            db_handler=MagicMock(),
+            thumb_manager=thumb_mgr,
+            metadata_manager=MagicMock(),
+            buffer=MagicMock(),
+            _transfer_service=transfer_service,
+            video_player=None,
+        )
+        media_stats = {"backfilled": 0, "failed": 0}
+        video_stats = {"scanned": 2, "upgraded": 1, "failed": 0}
+
+        with (
+            patch(
+                "core_app.migrations.thumbnail_compat.repair_cross_folder_dedup_thumb_links",
+                return_value=3,
+            ),
+            patch(
+                "core_app.migrations.thumbnail_compat.recover_orphaned_task_thumbnails",
+                new=AsyncMock(return_value={"recovered_files": 1}),
+            ) as mock_recover,
+            patch(
+                "core_app.migrations.thumbnail_compat.backfill_missing_media_thumbnails",
+                new=AsyncMock(return_value=media_stats),
+            ) as mock_media,
+            patch(
+                "core_app.migrations.thumbnail_compat.backfill_legacy_video_thumbs_and_previews",
+                new=AsyncMock(return_value=video_stats),
+            ) as mock_video,
+        ):
+            res = await run_v230_post_login_compat_repairs(service)
+            assert res == {
+                "repaired_dedup_links": 3,
+                "recovered": {"recovered_files": 1},
+                "backfilled": media_stats,
+                "video_preview_backfill": {"scanned": 0, "upgraded": 0, "failed": 0},
+            }
+            assert isinstance(service._v230_thumb_backfill_attempted, set)
+            assert isinstance(service._v240_video_preview_backfill_attempted, set)
+            assert mock_media.await_args.kwargs["attempted_file_ids"] is service._v230_thumb_backfill_attempted
+            mock_recover.assert_awaited_once()
+            mock_video.assert_not_awaited()
+
+            service.video_player = MagicMock()
+            res2 = await run_v230_post_login_compat_repairs(service)
+            assert res2["video_preview_backfill"] == video_stats
+            mock_video.assert_awaited_once()
+            call_args = mock_video.await_args
+            assert call_args.args[4] is service.video_player
+            assert call_args.kwargs["attempted_file_ids"] is service._v240_video_preview_backfill_attempted

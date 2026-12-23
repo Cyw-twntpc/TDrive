@@ -454,7 +454,7 @@ async def test_audio_player_uses_low_network_caching_and_service_prewarms(web_br
     with patch("core_app.application.preview.audio.player._load_vlc_module", return_value=mock_vlc):
         mgr = AudioPlayerManager()
         mgr.play_url(1, "http://127.0.0.1:8888/stream/1?token=t", file_name="intro.mp3")
-        mock_vlc.Instance.assert_called_once_with("--no-video", "--network-caching=350", "--quiet")
+        mock_vlc.Instance.assert_called_once_with("--no-video", "--network-caching=250", "--quiet")
         mgr.cleanup()
 
     prewarmed = []
