@@ -597,6 +597,8 @@ class MainWindow(QMainWindow):
         from core_app.presentation.native_ui.workspace.transition_veil import WorkspaceTransitionVeil
 
         self.player_widget = None
+        self._video_fullscreen_active = False
+        self._pre_video_fs_maximized = False
         self._return_widget = self.web_view
         self.browser_workspace = None
         self._nav_rail_state: dict = {"theme": self._current_theme}
@@ -1287,6 +1289,13 @@ class MainWindow(QMainWindow):
             if self.isMinimized():
                 self._cancel_workspace_transition()
                 self._handle_entered_background("minimized")
+            else:
+                if (
+                    self.isVisible()
+                    and self.player_widget is not None
+                    and hasattr(self.player_widget, "sync_overlay_positions")
+                ):
+                    self.player_widget.sync_overlay_positions()
         super().changeEvent(event)
 
     def _detach_request_interceptor(self) -> None:
@@ -1352,10 +1361,16 @@ class MainWindow(QMainWindow):
 
         if self.player_widget:
             old_player = self.player_widget
+            if getattr(self, "_video_fullscreen_active", False):
+                self.set_video_fullscreen(False)
             self.player_widget = None
             try:
                 old_player.closed.disconnect(self.close_player)
             except (RuntimeError, TypeError):
+                pass
+            try:
+                old_player.fullscreen_toggled.disconnect(self.set_video_fullscreen)
+            except (RuntimeError, TypeError, AttributeError):
                 pass
             old_player.close_player()
             self.stacked_widget.removeWidget(old_player)
@@ -1365,6 +1380,7 @@ class MainWindow(QMainWindow):
         try:
             player_widget = VideoPlayerWidget(stream_url, file_name, auto_start=False)
             player_widget.closed.connect(self.close_player)
+            player_widget.fullscreen_toggled.connect(self.set_video_fullscreen)
             self.player_widget = player_widget
             self.stacked_widget.addWidget(player_widget)
             self.stacked_widget.setCurrentWidget(player_widget)
@@ -1378,8 +1394,47 @@ class MainWindow(QMainWindow):
             self.stacked_widget.setCurrentWidget(self.web_view)
             self._apply_chrome_theme(self._current_theme)
 
+    def _sync_player_fullscreen_state(self, enabled: bool) -> None:
+        """Synchronize fullscreen state and overlay geometry on the embedded video widget."""
+        player_widget = getattr(self, "player_widget", None)
+        if player_widget is None:
+            return
+        try:
+            if hasattr(player_widget, "set_fullscreen_state"):
+                player_widget.set_fullscreen_state(bool(enabled))
+            if hasattr(player_widget, "sync_overlay_positions"):
+                player_widget.sync_overlay_positions()
+        except RuntimeError:
+            pass
+
+    def set_video_fullscreen(self, enabled: bool) -> None:
+        """Enter or exit native window fullscreen for embedded playback and hide the title bar."""
+        enabled = bool(enabled)
+        if enabled and getattr(self, "_video_fullscreen_active", False):
+            self._sync_player_fullscreen_state(True)
+            return
+        title_bar = getattr(self, "title_bar", None)
+        if title_bar is not None:
+            if enabled:
+                title_bar.hide()
+            else:
+                title_bar.show()
+        if enabled:
+            self._pre_video_fs_maximized = bool(self.isMaximized())
+            self._video_fullscreen_active = True
+            self.showFullScreen()
+        else:
+            self._video_fullscreen_active = False
+            if getattr(self, "_pre_video_fs_maximized", False):
+                self.showMaximized()
+            else:
+                self.showNormal()
+        self._sync_player_fullscreen_state(enabled)
+
     def close_player(self):
         logger.info("Closing embedded video player")
+        if getattr(self, "_video_fullscreen_active", False):
+            self.set_video_fullscreen(False)
         if hasattr(self.tdrive_service, "stop_video_stream"):
             self.tdrive_service.stop_video_stream()
         target = getattr(self, "_return_widget", None)
