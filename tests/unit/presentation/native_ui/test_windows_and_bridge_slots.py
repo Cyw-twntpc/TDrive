@@ -1570,9 +1570,7 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
 
                 assert widget._is_fullscreen is False
                 assert widget.fullscreen_button.icon_kind() == "fullscreen"
-                assert widget.fullscreen_button.toolTip() == get_localized_text(
-                    "native.video_fullscreen", "Fullscreen"
-                )
+                assert widget.fullscreen_button.toolTip() == get_localized_text("native.video_fullscreen", "Fullscreen")
 
                 # First toggle enters fullscreen and emits state change.
                 widget.toggle_fullscreen()
@@ -1667,9 +1665,7 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
                     return_value=True,
                 ),
             ):
-                widget = VideoPlayerWidget(
-                    "http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False
-                )
+                widget = VideoPlayerWidget("http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False)
 
             tool_flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
             for overlay in (widget.top_bar, widget.bottom_bar, widget.time_preview_label):
@@ -1678,10 +1674,7 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
                 assert overlay.isWindow()
                 assert overlay.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
                 assert overlay.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating) is True
-            assert (
-                widget.time_preview_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                is True
-            )
+            assert widget.time_preview_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is True
 
             for child in (widget.bottom_capsule, widget.position_slider, widget.volume_slider):
                 assert child.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
@@ -1734,9 +1727,7 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
                     return_value=True,
                 ),
             ):
-                widget = VideoPlayerWidget(
-                    "http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False
-                )
+                widget = VideoPlayerWidget("http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False)
 
             widget.resize(640, 480)
             widget.show()
@@ -1756,10 +1747,7 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
             assert bottom_geo.left() == frame_origin.x()
             assert bottom_geo.width() == widget.video_frame.width()
             assert bottom_geo.height() >= 124
-            assert (
-                bottom_geo.top() + bottom_geo.height()
-                == frame_origin.y() + widget.video_frame.height()
-            )
+            assert bottom_geo.top() + bottom_geo.height() == frame_origin.y() + widget.video_frame.height()
             assert widget.top_bar.isHidden() is False
             assert widget.bottom_bar.isHidden() is False
 
@@ -1834,9 +1822,7 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
                     return_value=True,
                 ),
             ):
-                widget = VideoPlayerWidget(
-                    "http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False
-                )
+                widget = VideoPlayerWidget("http://127.0.0.1:9999/stream/1?token=t", "demo.mp4", auto_start=False)
 
             with patch.object(widget, "window", return_value=MagicMock(isActiveWindow=lambda: False)):
                 assert widget._is_player_window_active() is False
@@ -1848,28 +1834,20 @@ class TestVideoPlayerSpeedFullscreenAndIcons:
                 ):
                     assert widget._is_player_window_active() is True
 
-                    ev_space = QKeyEvent(
-                        QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier
-                    )
+                    ev_space = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
                     assert widget.eventFilter(widget, ev_space) is True
                     assert widget.is_playing is True
 
-                    ev_f = QKeyEvent(
-                        QEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier
-                    )
+                    ev_f = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier)
                     assert widget.eventFilter(widget, ev_f) is True
                     assert widget._is_fullscreen is True
 
-                    ev_esc = QKeyEvent(
-                        QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
-                    )
+                    ev_esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
                     assert widget.eventFilter(widget, ev_esc) is True
                     assert widget._is_fullscreen is False
                     assert getattr(widget, "_is_closed", False) is False
 
-                    ev_esc_close = QKeyEvent(
-                        QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
-                    )
+                    ev_esc_close = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
                     assert widget.eventFilter(widget, ev_esc_close) is True
                     assert widget._is_closed is True
         finally:
@@ -2053,9 +2031,7 @@ class TestVideoPreviewRefreshBridgeAndService:
 
         vp.start = AsyncMock(side_effect=_start)
         preview_service = MagicMock()
-        preview_service.refresh_video_thumbnail = AsyncMock(
-            return_value={"success": True, "version": 1700000000}
-        )
+        preview_service.refresh_video_thumbnail = AsyncMock(return_value={"success": True, "version": 1700000000})
         svc = SimpleNamespace(
             video_player=vp,
             _file_service=SimpleNamespace(preview_service=preview_service),
@@ -2063,9 +2039,7 @@ class TestVideoPreviewRefreshBridgeAndService:
 
         res = await method(svc, 7)
         vp.start.assert_awaited_once()
-        preview_service.refresh_video_thumbnail.assert_awaited_once_with(
-            7, "http://127.0.0.1:5555/stream/7?token=t"
-        )
+        preview_service.refresh_video_thumbnail.assert_awaited_once_with(7, "http://127.0.0.1:5555/stream/7?token=t")
         vp.invalidate_file_info.assert_called_once_with(7)
         assert res == {
             "success": True,
@@ -2087,9 +2061,7 @@ class TestVideoPreviewRefreshBridgeAndService:
         )
         res2 = await method(svc2, 7)
         assert res2 == {"success": True, "version": 11}
-        preview_service.refresh_video_thumbnail.assert_awaited_once_with(
-            7, "http://127.0.0.1:5555/stream/7?token=g"
-        )
+        preview_service.refresh_video_thumbnail.assert_awaited_once_with(7, "http://127.0.0.1:5555/stream/7?token=g")
 
     @pytest.mark.asyncio
     async def test_refresh_video_thumbnail_failure_exception_and_cancellation(self):

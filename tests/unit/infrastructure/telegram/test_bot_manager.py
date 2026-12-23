@@ -591,9 +591,7 @@ class TestBotManagerWorkerIdTagging:
         bot_client.is_connected = MagicMock(return_value=True)
 
         with patch("core_app.infrastructure.telegram.bot_manager.TelegramClient", return_value=bot_client):
-            added, expired = await bot_mgr._start_worker_client(
-                state, "legacy_bot", "malformed-token", group_joined=1
-            )
+            added, expired = await bot_mgr._start_worker_client(state, "legacy_bot", "malformed-token", group_joined=1)
 
         assert (added, expired) == (True, False)
         assert bot_client.tdrive_worker_name == "legacy_bot"

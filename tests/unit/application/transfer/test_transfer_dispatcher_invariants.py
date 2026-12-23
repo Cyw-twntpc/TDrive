@@ -239,9 +239,7 @@ class TestPreferredDownloadClientRouting:
         state = _make_download_state([bot1, bot2], main_client)
         msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
 
-        preferred = TransferDispatcher._resolve_preferred_download_clients(
-            state, start_index=0, msg_obj=msg
-        )
+        preferred = TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=msg)
 
         assert preferred == [bot1, main_client]
         assert bot2 not in preferred
@@ -256,9 +254,7 @@ class TestPreferredDownloadClientRouting:
         state.bot_cooldown_until[id(bot1)] = time.monotonic() + 120.0
         msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
 
-        preferred = TransferDispatcher._resolve_preferred_download_clients(
-            state, start_index=0, msg_obj=msg
-        )
+        preferred = TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=msg)
 
         assert preferred == [main_client, bot1]
         assert bot2 not in preferred
@@ -271,9 +267,7 @@ class TestPreferredDownloadClientRouting:
         state = _make_download_state([bot1], main_client)
         msg = SimpleNamespace(sender_id=99999, sender=SimpleNamespace(bot=True))
 
-        preferred = TransferDispatcher._resolve_preferred_download_clients(
-            state, start_index=0, msg_obj=msg
-        )
+        preferred = TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=msg)
 
         assert preferred == [main_client]
 
@@ -288,12 +282,16 @@ class TestPreferredDownloadClientRouting:
         human_msg = SimpleNamespace(sender_id=500, sender=SimpleNamespace(bot=False))
         untagged_msg = MagicMock()  # sender_id is a MagicMock, not a valid int
 
-        assert TransferDispatcher._resolve_preferred_download_clients(
-            state, start_index=0, msg_obj=human_msg
-        ) == [bot1, bot2, main_client]
-        assert TransferDispatcher._resolve_preferred_download_clients(
-            state, start_index=0, msg_obj=untagged_msg
-        ) == [bot1, bot2, main_client]
+        assert TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=human_msg) == [
+            bot1,
+            bot2,
+            main_client,
+        ]
+        assert TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=untagged_msg) == [
+            bot1,
+            bot2,
+            main_client,
+        ]
 
     def test_untagged_worker_bots_fall_back_to_standard_failover(self):
         bot1 = MagicMock()
@@ -304,9 +302,10 @@ class TestPreferredDownloadClientRouting:
         state = _make_download_state([bot1], main_client)
         msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
 
-        assert TransferDispatcher._resolve_preferred_download_clients(
-            state, start_index=0, msg_obj=msg
-        ) == [bot1, main_client]
+        assert TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=msg) == [
+            bot1,
+            main_client,
+        ]
 
     @pytest.mark.asyncio
     async def test_dispatch_download_prefetches_only_owner_bot_and_skips_offline_bot_chunks(
@@ -319,12 +318,8 @@ class TestPreferredDownloadClientRouting:
         main_client._self_id = 500
         state = _make_download_state([bot1, bot2], main_client)
 
-        msg_owner = SimpleNamespace(
-            id=101, sender_id=7001, sender=SimpleNamespace(bot=True)
-        )
-        msg_offline_bot = SimpleNamespace(
-            id=102, sender_id=99999, sender=SimpleNamespace(bot=True)
-        )
+        msg_owner = SimpleNamespace(id=101, sender_id=7001, sender=SimpleNamespace(bot=True))
+        msg_offline_bot = SimpleNamespace(id=102, sender_id=99999, sender=SimpleNamespace(bot=True))
         chunks = [
             {
                 "part_num": 1,
@@ -347,12 +342,8 @@ class TestPreferredDownloadClientRouting:
             return {}
 
         download_mock = AsyncMock(return_value=None)
-        monkeypatch.setattr(
-            TransferDispatcher, "_fetch_download_messages_batched", fake_fetch
-        )
-        monkeypatch.setattr(
-            TransferDispatcher, "_download_chunk_with_failover", download_mock
-        )
+        monkeypatch.setattr(TransferDispatcher, "_fetch_download_messages_batched", fake_fetch)
+        monkeypatch.setattr(TransferDispatcher, "_download_chunk_with_failover", download_mock)
 
         await TransferDispatcher.dispatch_download(
             shared_state=state,

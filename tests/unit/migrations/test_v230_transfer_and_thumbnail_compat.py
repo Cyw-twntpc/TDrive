@@ -977,34 +977,20 @@ class TestV240VideoPreviewBackfillCompat:
 
                 zero = {"scanned": 0, "upgraded": 0, "failed": 0}
                 assert (
-                    await backfill_legacy_video_thumbs_and_previews(
-                        main_db, thumb_mgr, mm, stream_buf, None, state
-                    )
+                    await backfill_legacy_video_thumbs_and_previews(main_db, thumb_mgr, mm, stream_buf, None, state)
                     == zero
                 )
                 assert (
-                    await backfill_legacy_video_thumbs_and_previews(
-                        None, thumb_mgr, mm, stream_buf, vp, state
-                    )
-                    == zero
+                    await backfill_legacy_video_thumbs_and_previews(None, thumb_mgr, mm, stream_buf, vp, state) == zero
                 )
+                assert await backfill_legacy_video_thumbs_and_previews(main_db, None, mm, stream_buf, vp, state) == zero
                 assert (
-                    await backfill_legacy_video_thumbs_and_previews(
-                        main_db, None, mm, stream_buf, vp, state
-                    )
-                    == zero
-                )
-                assert (
-                    await backfill_legacy_video_thumbs_and_previews(
-                        main_db, thumb_mgr, mm, stream_buf, vp, None
-                    )
+                    await backfill_legacy_video_thumbs_and_previews(main_db, thumb_mgr, mm, stream_buf, vp, None)
                     == zero
                 )
                 state.client.is_connected.return_value = False
                 assert (
-                    await backfill_legacy_video_thumbs_and_previews(
-                        main_db, thumb_mgr, mm, stream_buf, vp, state
-                    )
+                    await backfill_legacy_video_thumbs_and_previews(main_db, thumb_mgr, mm, stream_buf, vp, state)
                     == zero
                 )
         finally:
@@ -1081,9 +1067,7 @@ class TestV240VideoPreviewBackfillCompat:
         attempted = set()
         try:
             with (
-                patch.object(
-                    VideoThumbnailGenerator, "generate_with_preview", return_value=(None, None)
-                ) as mock_gen,
+                patch.object(VideoThumbnailGenerator, "generate_with_preview", return_value=(None, None)) as mock_gen,
                 patch(
                     "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file", new=AsyncMock()
                 ) as mock_upload,
@@ -1107,9 +1091,7 @@ class TestV240VideoPreviewBackfillCompat:
             thumb_mgr.close()
 
     @pytest.mark.asyncio
-    async def test_legacy_backfill_invalidation_and_refresh_callback_failures_are_guarded(
-        self, in_memory_db, tmp_path
-    ):
+    async def test_legacy_backfill_invalidation_and_refresh_callback_failures_are_guarded(self, in_memory_db, tmp_path):
         main_db = in_memory_db.main_db
         fid, map_id = _insert_file_row(main_db, 1, "legacy.mp4", size=4096)
         state = _make_legacy_video_state()
@@ -1155,9 +1137,7 @@ class TestV240VideoPreviewBackfillCompat:
             thumb_mgr.close()
 
     @pytest.mark.asyncio
-    async def test_backfill_dedup_video_preview_if_missing_upgrades_from_local_file(
-        self, in_memory_db, tmp_path
-    ):
+    async def test_backfill_dedup_video_preview_if_missing_upgrades_from_local_file(self, in_memory_db, tmp_path):
         from core_app.core.utils import encode_global_msg_id
 
         main_db = in_memory_db.main_db
@@ -1271,9 +1251,7 @@ class TestV240VideoPreviewBackfillCompat:
             assert ok is True
             mock_upload.assert_not_awaited()
             with main_db.locked_connection() as conn:
-                row = conn.execute(
-                    "SELECT has_thumb, preview_msg_id FROM files WHERE id = ?", (fid,)
-                ).fetchone()
+                row = conn.execute("SELECT has_thumb, preview_msg_id FROM files WHERE id = ?", (fid,)).fetchone()
                 assert row["has_thumb"] == 1
                 assert row["preview_msg_id"] is None
 
@@ -1321,9 +1299,7 @@ class TestV240VideoPreviewBackfillCompat:
                     )
                     is False
                 )
-            with patch.object(
-                VideoThumbnailGenerator, "generate_with_preview", side_effect=asyncio.CancelledError()
-            ):
+            with patch.object(VideoThumbnailGenerator, "generate_with_preview", side_effect=asyncio.CancelledError()):
                 with pytest.raises(asyncio.CancelledError):
                     await backfill_dedup_video_preview_if_missing(
                         main_db, thumb_mgr, MagicMock(), queue_repo, client, state, "t", 1, fid2, "x.mp4"
@@ -1336,7 +1312,9 @@ class TestV240VideoPreviewBackfillCompat:
         state = _make_legacy_video_state()
         thumb_mgr = MagicMock()
         queue_repo = object()
-        transfer_service = SimpleNamespace(controller=SimpleNamespace(queue_repo=queue_repo), _trigger_folder_refresh=None)
+        transfer_service = SimpleNamespace(
+            controller=SimpleNamespace(queue_repo=queue_repo), _trigger_folder_refresh=None
+        )
         service = SimpleNamespace(
             _closed=False,
             _shared_state=state,
@@ -1510,16 +1488,12 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             thumb_mgr.close()
 
     @pytest.mark.asyncio
-    async def test_large_shared_nonfaststart_video_uses_http_range_stream_fallback(
-        self, in_memory_db, tmp_path
-    ):
+    async def test_large_shared_nonfaststart_video_uses_http_range_stream_fallback(self, in_memory_db, tmp_path):
         from core_app.migrations.thumbnail_compat import backfill_missing_video_thumbnails
 
         main_db = in_memory_db.main_db
         shared_root = _insert_folder(main_db, "Shared Zone", 1, "shared_root")
-        fid_range, map_id_range = _insert_file_row(
-            main_db, shared_root, "large_nonfaststart.mp4", size=4096
-        )
+        fid_range, map_id_range = _insert_file_row(main_db, shared_root, "large_nonfaststart.mp4", size=4096)
         state = _make_legacy_video_state()
         thumb_mgr = ThumbnailManager(str(tmp_path / "range_fallback_thumbs.db"))
         mm = MagicMock()
@@ -1540,9 +1514,7 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
                     "core_app.migrations.thumbnail_compat._extract_media_thumbnail_from_bytes",
                     new=AsyncMock(return_value=None),
                 ) as mock_extract,
-                patch.object(
-                    VideoThumbnailGenerator, "generate", return_value=range_thumb
-                ) as mock_range_generate,
+                patch.object(VideoThumbnailGenerator, "generate", return_value=range_thumb) as mock_range_generate,
             ):
                 stats = await backfill_missing_video_thumbnails(
                     main_db,
@@ -1571,9 +1543,7 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             stream_buf.read.assert_awaited_once()
             assert fid_range in thumb_mgr.get_existing_file_ids([fid_range])
             with main_db.locked_connection() as conn:
-                row = conn.execute(
-                    "SELECT has_thumb FROM files WHERE id = ?", (fid_range,)
-                ).fetchone()
+                row = conn.execute("SELECT has_thumb FROM files WHERE id = ?", (fid_range,)).fetchone()
                 assert int(row["has_thumb"] or 0) == 1
         finally:
             thumb_mgr.close()

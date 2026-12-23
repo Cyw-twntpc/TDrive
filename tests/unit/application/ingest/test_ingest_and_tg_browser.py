@@ -298,9 +298,7 @@ class TestTelegramBrowserService:
         assert item["last_message_out"] is False
         assert item["last_message_sender"] == "Alice Lee"
 
-        entity_empty = SimpleNamespace(
-            title="NoPhoto", photo=UserProfilePhotoEmpty(), participants_count="bad"
-        )
+        entity_empty = SimpleNamespace(title="NoPhoto", photo=UserProfilePhotoEmpty(), participants_count="bad")
         dialog2 = SimpleNamespace(
             id=-10021,
             name="NoPhoto",
@@ -332,9 +330,7 @@ class TestTelegramBrowserService:
         streamer.get_tg_thumb_url.side_effect = lambda cid, mid, full=False: (
             f"http://127.0.0.1:9/tg_thumb/{cid}/{mid}" + ("?full=1" if full else "")
         )
-        streamer.get_tg_preview_url.side_effect = (
-            lambda cid, mid: f"http://127.0.0.1:9/tg_preview/{cid}/{mid}"
-        )
+        streamer.get_tg_preview_url.side_effect = lambda cid, mid: f"http://127.0.0.1:9/tg_preview/{cid}/{mid}"
         streamer.get_tg_avatar_url.side_effect = lambda eid: f"http://127.0.0.1:9/tg_avatar/{eid}"
         svc = TelegramBrowserService(
             SharedState(),
@@ -366,9 +362,7 @@ class TestTelegramBrowserService:
                 date=now,
                 media=object(),
                 sticker=SimpleNamespace(alt="😀"),
-                document=SimpleNamespace(
-                    attributes=[DocumentAttributeSticker(alt="😀")], thumbs=[]
-                ),
+                document=SimpleNamespace(attributes=[DocumentAttributeSticker(alt="😀")], thumbs=[]),
                 file=SimpleNamespace(name="s.webp", size=5, mime_type="image/webp"),
             ),
             SimpleNamespace(
@@ -401,9 +395,7 @@ class TestTelegramBrowserService:
                     )
                 ),
             ),
-            SimpleNamespace(
-                id=496, message="", date=now, media=None, action=MessageActionPinMessage()
-            ),
+            SimpleNamespace(id=496, message="", date=now, media=None, action=MessageActionPinMessage()),
             SimpleNamespace(
                 id=495,
                 message="reply text",
@@ -427,11 +419,7 @@ class TestTelegramBrowserService:
         client = MagicMock()
         client.iter_messages = MagicMock(return_value=_aiter(msgs))
         client.get_messages = AsyncMock(
-            return_value=[
-                SimpleNamespace(
-                    id=480, message="Original text", sender=SimpleNamespace(title="Bob")
-                )
-            ]
+            return_value=[SimpleNamespace(id=480, message="Original text", sender=SimpleNamespace(title="Bob"))]
         )
         res = await svc.list_messages(client, -10020, limit=40)
         by_id = {m["msg_id"]: m for m in res["messages"]}
@@ -476,12 +464,37 @@ class TestTelegramBrowserService:
         }
         client.get_messages.assert_awaited_once_with(-10020, ids=[480])
         required_keys = {
-            "msg_id", "chat_id", "text", "date", "has_media", "media_type", "file_name",
-            "file_size", "mime_type", "duration_sec", "width", "height", "noforwards",
-            "thumb_url", "preview_url", "media_subtype", "is_outgoing", "sender_id",
-            "sender_name", "sender_avatar_url", "grouped_id", "reply_to_msg_id",
-            "reply_preview", "forwarded_from", "full_image_url", "audio_title",
-            "audio_performer", "sticker_alt", "poll", "webpage", "service_text",
+            "msg_id",
+            "chat_id",
+            "text",
+            "date",
+            "has_media",
+            "media_type",
+            "file_name",
+            "file_size",
+            "mime_type",
+            "duration_sec",
+            "width",
+            "height",
+            "noforwards",
+            "thumb_url",
+            "preview_url",
+            "media_subtype",
+            "is_outgoing",
+            "sender_id",
+            "sender_name",
+            "sender_avatar_url",
+            "grouped_id",
+            "reply_to_msg_id",
+            "reply_preview",
+            "forwarded_from",
+            "full_image_url",
+            "audio_title",
+            "audio_performer",
+            "sticker_alt",
+            "poll",
+            "webpage",
+            "service_text",
         }
         assert required_keys.issubset(reply_msg.keys())
 
@@ -569,14 +582,8 @@ class TestTelegramBrowserService:
                 message=None,
             )
 
-        page1 = [
-            _make_dialog(i, base + datetime.timedelta(seconds=(24 - i)))
-            for i in range(25)
-        ]
-        page2 = [
-            _make_dialog(100 + i, base - datetime.timedelta(seconds=60 * (i + 1)))
-            for i in range(10)
-        ]
+        page1 = [_make_dialog(i, base + datetime.timedelta(seconds=(24 - i))) for i in range(25)]
+        page2 = [_make_dialog(100 + i, base - datetime.timedelta(seconds=60 * (i + 1))) for i in range(10)]
 
         def _iter_dialogs(**kwargs):
             if kwargs.get("offset_date") is not None:
@@ -617,8 +624,15 @@ class TestTelegramBrowserService:
         now = datetime.datetime(2026, 1, 1, 12, 0, 0)
         raw_msgs = [
             SimpleNamespace(
-                id=900 + i, message=f"m{i}", date=now, media=object(),
-                video=None, audio=None, voice=None, photo=object(), document=None,
+                id=900 + i,
+                message=f"m{i}",
+                date=now,
+                media=object(),
+                video=None,
+                audio=None,
+                voice=None,
+                photo=object(),
+                document=None,
                 file=SimpleNamespace(name=f"p{i}.jpg", size=10, mime_type="image/jpeg"),
             )
             for i in range(3)

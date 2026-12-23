@@ -520,9 +520,7 @@ async def test_cancel_streams_targets_only_requested_content_id():
     task_b = asyncio.create_task(streamer.handle_stream(_make_request(token="tok_cancel", file_id=2)))
     try:
         with _patch_stream_response():
-            await asyncio.wait_for(
-                asyncio.gather(started[100].wait(), started[200].wait()), timeout=2.0
-            )
+            await asyncio.wait_for(asyncio.gather(started[100].wait(), started[200].wait()), timeout=2.0)
 
             assert len(streamer._active_stream_tasks[100]) == 1
             assert len(streamer._active_stream_tasks[200]) == 1

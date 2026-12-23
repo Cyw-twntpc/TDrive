@@ -728,9 +728,7 @@ def test_tg_browser_smart_multiselect_ctrl_and_shift_range(tg_ui_env):
     assert out["afterAlbumToggle"]["isSelecting"] is True
     assert "3" in out["afterAlbumToggle"]["countText"]
     assert out["keysAfterTextCtrl"] == ["-1003:401", "-1003:403", "-1003:404"]
-    assert out["afterClear"] == {
-        "size": 0, "isSelecting": False, "selectedCards": 0, "checked": 0
-    }
+    assert out["afterClear"] == {"size": 0, "isSelecting": False, "selectedCards": 0, "checked": 0}
     assert out["afterSelectAll"]["keys"] == ["-1003:401", "-1003:402", "-1003:403", "-1003:404"]
     assert out["afterSelectAll"]["isSelecting"] is True
     assert "4" in out["afterSelectAll"]["countText"]

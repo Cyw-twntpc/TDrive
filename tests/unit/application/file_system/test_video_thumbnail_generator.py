@@ -5,7 +5,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import pytest
 from PIL import Image
 
 from core_app.application.file_system.thumbnail import video_generator as vg
@@ -169,9 +168,7 @@ class TestGenerateAtRatio:
             patch.dict("sys.modules", {"cv2": None}),
             patch.object(vg, "_generate_with_ffmpeg", return_value=b"http_thumb") as mock_ffmpeg,
         ):
-            assert (
-                VideoThumbnailGenerator.generate_at_ratio("http://127.0.0.1:9000/stream/2", 9.0) == b"http_thumb"
-            )
+            assert VideoThumbnailGenerator.generate_at_ratio("http://127.0.0.1:9000/stream/2", 9.0) == b"http_thumb"
         mock_ffmpeg.assert_called_once_with("http://127.0.0.1:9000/stream/2", ratio=0.95)
 
 

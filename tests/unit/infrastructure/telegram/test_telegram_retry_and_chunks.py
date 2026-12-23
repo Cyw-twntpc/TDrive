@@ -484,9 +484,7 @@ class TestParallelRangedDownload:
             fail_exc=RuntimeError("slice boom"),
         )
         res2 = await asyncio.wait_for(
-            telegram_comms._download_media_parallel(
-                client, SimpleNamespace(media=object()), size, parallel_workers=4
-            ),
+            telegram_comms._download_media_parallel(client, SimpleNamespace(media=object()), size, parallel_workers=4),
             timeout=2.0,
         )
         assert res2 is None
@@ -582,9 +580,7 @@ class TestDownloadEncryptedChunkOptimizations:
         ) as mock_parallel:
             res = await telegram_comms.download_encrypted_chunk(client, 10001, 12)
         assert res == b"parallel_bytes"
-        mock_parallel.assert_awaited_once_with(
-            client, msg, size, parallel_workers=4, retry_kwargs={}
-        )
+        mock_parallel.assert_awaited_once_with(client, msg, size, parallel_workers=4, retry_kwargs={})
         msg.download_media.assert_not_awaited()
 
         with patch.object(telegram_comms, "_download_media_parallel", new=AsyncMock(return_value=None)):
@@ -601,9 +597,7 @@ class TestDownloadEncryptedChunkOptimizations:
             )
             client.get_messages = AsyncMock(return_value=[msg_bad])
             with patch.object(telegram_comms, "_download_media_parallel", new=AsyncMock()) as mock_p:
-                out = await telegram_comms.download_encrypted_chunk(
-                    client, 10001, 12, parallel_workers=workers
-                )
+                out = await telegram_comms.download_encrypted_chunk(client, 10001, 12, parallel_workers=workers)
             assert out == b"seq_small"
             mock_p.assert_not_awaited()
 
@@ -643,8 +637,6 @@ class TestDownloadEncryptedChunkOptimizations:
         finally:
             telegram_comms._CHUNK_RETRY_POLICY.reset(token)
 
-        with patch.object(
-            telegram_comms, "_retry_with_backoff", new=AsyncMock(side_effect=asyncio.CancelledError())
-        ):
+        with patch.object(telegram_comms, "_retry_with_backoff", new=AsyncMock(side_effect=asyncio.CancelledError())):
             with pytest.raises(asyncio.CancelledError):
                 await telegram_comms.download_encrypted_chunk(client, 10001, 3)

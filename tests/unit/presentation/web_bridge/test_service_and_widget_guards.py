@@ -280,9 +280,7 @@ class TestTDriveServiceFacadeCoverage:
             retry_failed_ingests=AsyncMock(return_value={"success": True}),
             tg_browser_service=MagicMock(
                 list_dialogs=AsyncMock(return_value=[]),
-                list_dialogs_page=AsyncMock(
-                    return_value={"dialogs": [], "next_offset_date": 0.0, "has_more": False}
-                ),
+                list_dialogs_page=AsyncMock(return_value={"dialogs": [], "next_offset_date": 0.0, "has_more": False}),
                 list_forum_topics=AsyncMock(return_value=[]),
                 list_messages=AsyncMock(return_value={"messages": []}),
                 resolve_tg_link=MagicMock(return_value={"chat_id": -1001}),
@@ -848,29 +846,21 @@ class TestVideoStreamerEdgePaths:
         streamer.session_token = "tok_ok"
 
         # Bad token and malformed /tg_avatar/ entity IDs are rejected up front.
-        bad_avatar = make_mocked_request(
-            "GET", "/tg_avatar/1?token=bad", match_info={"entity_id": "1"}
-        )
+        bad_avatar = make_mocked_request("GET", "/tg_avatar/1?token=bad", match_info={"entity_id": "1"})
         assert (await streamer.handle_tg_avatar(bad_avatar)).status == 403
-        bad_entity = make_mocked_request(
-            "GET", "/tg_avatar/abc?token=tok_ok", match_info={"entity_id": "abc"}
-        )
+        bad_entity = make_mocked_request("GET", "/tg_avatar/abc?token=tok_ok", match_info={"entity_id": "abc"})
         assert (await streamer.handle_tg_avatar(bad_entity)).status == 400
 
         # Disconnected client yields 503 until connectivity is restored.
         client.is_connected.return_value = False
-        offline_req = make_mocked_request(
-            "GET", "/tg_avatar/-1001?token=tok_ok", match_info={"entity_id": "-1001"}
-        )
+        offline_req = make_mocked_request("GET", "/tg_avatar/-1001?token=tok_ok", match_info={"entity_id": "-1001"})
         assert (await streamer.handle_tg_avatar(offline_req)).status == 503
         client.is_connected.return_value = True
 
         # Cache hit serves bytes without touching Telethon RPCs.
         client.download_profile_photo = AsyncMock(return_value=b"\x89PNG\r\n\x1a\navatar")
         streamer._put_cached_tg_avatar(-1001, b"\xff\xd8\xff\xe0cached")
-        cache_req = make_mocked_request(
-            "GET", "/tg_avatar/-1001?token=tok_ok", match_info={"entity_id": "-1001"}
-        )
+        cache_req = make_mocked_request("GET", "/tg_avatar/-1001?token=tok_ok", match_info={"entity_id": "-1001"})
         cached_resp = await streamer.handle_tg_avatar(cache_req)
         assert cached_resp.status == 200
         assert cached_resp.body == b"\xff\xd8\xff\xe0cached"
@@ -878,23 +868,17 @@ class TestVideoStreamerEdgePaths:
         client.download_profile_photo.assert_not_awaited()
 
         # Fresh download is cached and returned with detected MIME type.
-        live_req = make_mocked_request(
-            "GET", "/tg_avatar/-1002?token=tok_ok", match_info={"entity_id": "-1002"}
-        )
+        live_req = make_mocked_request("GET", "/tg_avatar/-1002?token=tok_ok", match_info={"entity_id": "-1002"})
         live_resp = await streamer.handle_tg_avatar(live_req)
         assert live_resp.status == 200
         assert live_resp.body == b"\x89PNG\r\n\x1a\navatar"
         assert live_resp.content_type == "image/png"
-        client.download_profile_photo.assert_awaited_once_with(
-            -1002, file=bytes, download_big=False
-        )
+        client.download_profile_photo.assert_awaited_once_with(-1002, file=bytes, download_big=False)
         assert streamer._get_cached_tg_avatar(-1002) == (True, b"\x89PNG\r\n\x1a\navatar")
 
         # Missing avatar returns 404 and negative-caches to suppress duplicate RPCs.
         client.download_profile_photo = AsyncMock(return_value=None)
-        missing_req = make_mocked_request(
-            "GET", "/tg_avatar/-1003?token=tok_ok", match_info={"entity_id": "-1003"}
-        )
+        missing_req = make_mocked_request("GET", "/tg_avatar/-1003?token=tok_ok", match_info={"entity_id": "-1003"})
         assert (await streamer.handle_tg_avatar(missing_req)).status == 404
         assert (await streamer.handle_tg_avatar(missing_req)).status == 404
         assert client.download_profile_photo.await_count == 1
@@ -902,9 +886,7 @@ class TestVideoStreamerEdgePaths:
 
         # Avatar download exceptions (e.g. invalid peer) also return 404 and negative-cache.
         client.download_profile_photo = AsyncMock(side_effect=ValueError("invalid peer"))
-        error_req = make_mocked_request(
-            "GET", "/tg_avatar/-1004?token=tok_ok", match_info={"entity_id": "-1004"}
-        )
+        error_req = make_mocked_request("GET", "/tg_avatar/-1004?token=tok_ok", match_info={"entity_id": "-1004"})
         assert (await streamer.handle_tg_avatar(error_req)).status == 404
         assert (await streamer.handle_tg_avatar(error_req)).status == 404
         assert client.download_profile_photo.await_count == 1
@@ -1021,9 +1003,7 @@ class TestTgProxyGuardsAndCancellation:
 
         streamer, client = self._make_streamer()
         client.get_messages = AsyncMock(return_value=None)
-        req = make_mocked_request(
-            "GET", "/tg_thumb/1/77?token=tok_ok", match_info={"chat_id": "1", "msg_id": "77"}
-        )
+        req = make_mocked_request("GET", "/tg_thumb/1/77?token=tok_ok", match_info={"chat_id": "1", "msg_id": "77"})
 
         first = await streamer.handle_tg_thumb(req)
         second = await streamer.handle_tg_thumb(req)
@@ -1045,9 +1025,7 @@ class TestTgProxyGuardsAndCancellation:
             await asyncio.sleep(10)
 
         client.download_media = AsyncMock(side_effect=slow_download)
-        req = make_mocked_request(
-            "GET", "/tg_thumb/1/99?token=tok_ok", match_info={"chat_id": "1", "msg_id": "99"}
-        )
+        req = make_mocked_request("GET", "/tg_thumb/1/99?token=tok_ok", match_info={"chat_id": "1", "msg_id": "99"})
 
         assert (await streamer.handle_tg_thumb(req)).status == 504
         assert (await streamer.handle_tg_thumb(req)).status == 504
@@ -1082,12 +1060,8 @@ class TestTgProxyGuardsAndCancellation:
         client.get_messages = AsyncMock()
         client.download_profile_photo = AsyncMock()
         streamer._closing = True
-        thumb_req = make_mocked_request(
-            "GET", "/tg_thumb/1/6?token=tok_ok", match_info={"chat_id": "1", "msg_id": "6"}
-        )
-        avatar_req = make_mocked_request(
-            "GET", "/tg_avatar/-1006?token=tok_ok", match_info={"entity_id": "-1006"}
-        )
+        thumb_req = make_mocked_request("GET", "/tg_thumb/1/6?token=tok_ok", match_info={"chat_id": "1", "msg_id": "6"})
+        avatar_req = make_mocked_request("GET", "/tg_avatar/-1006?token=tok_ok", match_info={"entity_id": "-1006"})
 
         thumb_resp = await streamer.handle_tg_thumb(thumb_req)
         avatar_resp = await streamer.handle_tg_avatar(avatar_req)
@@ -1113,9 +1087,7 @@ class TestTgProxyGuardsAndCancellation:
             return b"\xff\xd8shared-thumb"
 
         client.download_media = AsyncMock(side_effect=slow_download)
-        req = make_mocked_request(
-            "GET", "/tg_thumb/1/88?token=tok_ok", match_info={"chat_id": "1", "msg_id": "88"}
-        )
+        req = make_mocked_request("GET", "/tg_thumb/1/88?token=tok_ok", match_info={"chat_id": "1", "msg_id": "88"})
 
         first_task = asyncio.create_task(streamer.handle_tg_thumb(req))
         await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1144,9 +1116,7 @@ class TestTgProxyGuardsAndCancellation:
             return b"\x89PNG\r\n\x1a\nshared-avatar"
 
         client.download_profile_photo = AsyncMock(side_effect=slow_avatar)
-        req = make_mocked_request(
-            "GET", "/tg_avatar/-1009?token=tok_ok", match_info={"entity_id": "-1009"}
-        )
+        req = make_mocked_request("GET", "/tg_avatar/-1009?token=tok_ok", match_info={"entity_id": "-1009"})
 
         first_task = asyncio.create_task(streamer.handle_tg_avatar(req))
         await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1175,9 +1145,7 @@ class TestTgProxyGuardsAndCancellation:
             await asyncio.sleep(10)
 
         client.download_profile_photo = AsyncMock(side_effect=slow_avatar)
-        req = make_mocked_request(
-            "GET", "/tg_avatar/-2001?token=tok_ok", match_info={"entity_id": "-2001"}
-        )
+        req = make_mocked_request("GET", "/tg_avatar/-2001?token=tok_ok", match_info={"entity_id": "-2001"})
 
         assert (await streamer.handle_tg_avatar(req)).status == 504
         assert (await streamer.handle_tg_avatar(req)).status == 504

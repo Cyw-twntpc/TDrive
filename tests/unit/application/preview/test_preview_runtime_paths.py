@@ -726,10 +726,7 @@ class TestVideoPreviewBytesAndRefresh:
         with main_db.locked_connection() as conn:
             conn.execute("UPDATE folders SET folder_type = 'shared_root' WHERE id = ?", (shared_folder_id,))
             conn.commit()
-            mids = {
-                row["name"]: int(row["id"])
-                for row in conn.execute("SELECT m.id, m.name FROM file_folder_map m")
-            }
+            mids = {row["name"]: int(row["id"]) for row in conn.execute("SELECT m.id, m.name FROM file_folder_map m")}
 
         ss = SharedState()
         ss.group_id = -100111
@@ -782,9 +779,7 @@ class TestVideoPreviewBytesAndRefresh:
 
         # Capture failure -> TASK_FAILED
         with (
-            patch(
-                "core_app.application.file_system.preview_service.random.uniform", return_value=0.6
-            ) as mock_uniform,
+            patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.6) as mock_uniform,
             patch(
                 "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
                 return_value=None,
@@ -840,7 +835,12 @@ class TestVideoPreviewBytesAndRefresh:
 
         # Success uses thumb_src_folder_id when present and returns cache-busting version.
         src_folder_id, _, _ = _seed_file_row(
-            main_db, name="src_folder_anchor.png", size=100, file_hash="h_src", folder_name="SrcFolder", parent_id=folder_id
+            main_db,
+            name="src_folder_anchor.png",
+            size=100,
+            file_hash="h_src",
+            folder_name="SrcFolder",
+            parent_id=folder_id,
         )
         with main_db.batch_write():
             with main_db.transaction() as conn:
