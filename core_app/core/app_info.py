@@ -130,13 +130,13 @@ def get_vendor_base_url() -> str:
     return f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{RUNTIME_ASSETS_TAG}"
 
 
+def get_vendor_release_api_url() -> str:
+    """Return the GitHub Releases API endpoint for the runtime-assets tag."""
+    return f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{RUNTIME_ASSETS_TAG}"
+
+
 def get_vendor_download_url(component_name: str) -> str:
     """Resolve the direct archive download URL for a registered vendor component."""
     spec = VENDOR_COMPONENTS.get(component_name)
     archive_name = spec["archive_name"] if spec else f"{component_name}.zip"
     return f"{get_vendor_base_url()}/{archive_name}"
-
-
-def get_vendor_checksums_url() -> str:
-    """Return the SHA256SUMS.txt URL for runtime vendor archives."""
-    return f"{get_vendor_base_url()}/SHA256SUMS.txt"

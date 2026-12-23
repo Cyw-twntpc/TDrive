@@ -15,8 +15,57 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_GITHUB_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _CONTENT_RANGE_416_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+
+
+def parse_github_asset_sha256(asset: Optional[dict]) -> str:
+    """Extract lowercase SHA-256 hex digest from GitHub Releases asset['digest'] if present."""
+    if not isinstance(asset, dict):
+        return ""
+    raw_digest = str(asset.get("digest") or "").strip()
+    match = _GITHUB_SHA256_DIGEST_RE.match(raw_digest)
+    return match.group(1).lower() if match else ""
+
+
+async def fetch_github_release_asset_digests(
+    session: aiohttp.ClientSession,
+    api_url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    timeout_seconds: float = 10.0,
+) -> Dict[str, str]:
+    """Fetch {asset_name: sha256_hex} digests from a GitHub Releases API release object."""
+    try:
+        req_timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with session.get(api_url, headers=headers, timeout=req_timeout, allow_redirects=True) as resp:
+            if api_url.lower().startswith("https://"):
+                final_url = str(getattr(resp, "url", "") or "")
+                if final_url.lower().startswith("http://"):
+                    logger.warning("Rejected insecure HTTPS->HTTP redirect for %s -> %s", api_url, final_url)
+                    return {}
+            if resp.status != 200:
+                logger.debug("GitHub release digest fetch from %s returned HTTP %s", api_url, resp.status)
+                return {}
+            data = await resp.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("Failed fetching GitHub release digests from %s: %s", api_url, exc)
+        return {}
+
+    if not isinstance(data, dict):
+        return {}
+    digests: Dict[str, str] = {}
+    for asset in data.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = os.path.basename(str(asset.get("name") or "").strip())
+        digest = parse_github_asset_sha256(asset)
+        if name and digest:
+            digests[name] = digest
+    return digests
 
 
 def parse_sha256_manifest(text: str) -> Dict[str, str]:
@@ -100,7 +149,7 @@ async def fetch_text_with_timeout(
     max_bytes: int = 256 * 1024,
     proxy: str = "",
 ) -> Optional[str]:
-    """Fetch a bounded UTF-8 text resource (such as SHA256SUMS.txt), rejecting oversized or downgraded redirects."""
+    """Fetch a bounded UTF-8 text resource (such as a checksum manifest), rejecting oversized or downgraded redirects."""
     try:
         req_timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         req_kwargs: Dict[str, Any] = {"headers": headers, "timeout": req_timeout, "allow_redirects": True}

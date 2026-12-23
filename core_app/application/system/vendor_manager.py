@@ -11,14 +11,14 @@ from core_app.application.system.resumable_download import (
     clear_partial_download,
     compute_file_sha256,
     download_with_resume,
-    fetch_text_with_timeout,
-    parse_sha256_manifest,
+    fetch_github_release_asset_digests,
 )
 from core_app.core.app_info import (
     APP_VERSION,
     VENDOR_COMPONENTS,
-    get_vendor_checksums_url,
     get_vendor_download_url,
+    get_vendor_release_api_url,
+    is_trusted_download_url,
 )
 from core_app.core.errors import ErrorCode
 from core_app.core.utils import (
@@ -49,7 +49,7 @@ class VendorComponentManager:
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._progress_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._states: Dict[str, Dict[str, Any]] = {}
-        self._remote_checksums: Optional[Dict[str, str]] = None
+        self._github_asset_digests: Optional[Dict[str, str]] = None
 
     @property
     def vendor_dir(self) -> Path:
@@ -169,28 +169,32 @@ class VendorComponentManager:
         return {name: self.get_component_status(name) for name in VENDOR_COMPONENTS}
 
     async def _resolve_expected_sha256(self, session: aiohttp.ClientSession, name: str) -> str:
-        """Resolve expected SHA-256, strictly prioritizing build-pinned app_info digest over remote manifests."""
+        """Resolve expected SHA-256 from build-pinned digest first, falling back to GitHub release asset.digest."""
         spec = VENDOR_COMPONENTS.get(name, {})
-        archive_name = spec.get("archive_name", f"{name}.zip")
         pinned = str(spec.get("sha256") or "").strip().lower()
         if pinned:
             return pinned
 
-        if self._remote_checksums is None:
-            url = get_vendor_checksums_url()
-            text = await fetch_text_with_timeout(
+        if self._github_asset_digests is None:
+            api_url = get_vendor_release_api_url()
+            if not is_trusted_download_url(api_url):
+                logger.error("Rejected untrusted vendor release API URL: %s", api_url)
+                return ""
+            digests = await fetch_github_release_asset_digests(
                 session,
-                url,
-                headers={"User-Agent": f"TDrive/{APP_VERSION}"},
+                api_url,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"TDrive/{APP_VERSION}",
+                },
                 timeout_seconds=10.0,
             )
-            if text:
-                parsed = parse_sha256_manifest(text)
-                if parsed:
-                    self._remote_checksums = parsed
+            if digests:
+                self._github_asset_digests = digests
 
-        if self._remote_checksums and archive_name in self._remote_checksums:
-            return self._remote_checksums[archive_name]
+        archive_name = spec.get("archive_name", f"{name}.zip")
+        if self._github_asset_digests and archive_name in self._github_asset_digests:
+            return self._github_asset_digests[archive_name]
         return ""
 
     def _build_session(self) -> aiohttp.ClientSession:

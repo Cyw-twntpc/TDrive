@@ -89,11 +89,6 @@ class TestUpdateManager:
                         "size": 123456,
                         "browser_download_url": "https://github.com/Cyw-twntpc/TDrive/releases/download/v1.2.0/TDrive-Setup-1.2.0.exe",
                     },
-                    {
-                        "name": "SHA256SUMS.txt",
-                        "size": 100,
-                        "browser_download_url": "https://github.com/Cyw-twntpc/TDrive/releases/download/v1.2.0/SHA256SUMS.txt",
-                    },
                 ],
             },
         ]
@@ -147,49 +142,42 @@ class TestUpdateManager:
         good_sha = hashlib.sha256(installer_bytes).hexdigest()
         bad_sha = "f" * 64
 
-        def make_handler(sums_text):
-            def handler(url, kwargs):
-                if url.endswith("SHA256SUMS.txt"):
-                    return _FakeResponse(200, text_body=sums_text)
-                return _FakeResponse(
-                    200,
-                    body=installer_bytes,
-                    headers={"Content-Length": str(len(installer_bytes))},
-                )
-
-            return handler
+        def handler(url, kwargs):
+            return _FakeResponse(
+                200,
+                body=installer_bytes,
+                headers={"Content-Length": str(len(installer_bytes))},
+            )
 
         settings = SettingsManager(settings_dir=str(tmp_path / "settings"))
         mgr = UpdateManager(
             current_version="1.1.0",
             updates_dir=tmp_path / "updates",
             settings_manager=settings,
-            session_factory=lambda: _FakeSession(make_handler(f"{bad_sha}  TDrive-Setup-1.2.0.exe\n")),
+            session_factory=lambda: _FakeSession(handler),
         )
         fail_res = await mgr.download_update(
             download_url="https://github.com/Cyw-twntpc/TDrive/releases/download/v1.2.0/TDrive-Setup-1.2.0.exe",
             asset_name="TDrive-Setup-1.2.0.exe",
-            sha256_url="https://github.com/Cyw-twntpc/TDrive/releases/download/v1.2.0/SHA256SUMS.txt",
+            expected_sha256=bad_sha,
         )
         assert fail_res["success"] is False
         assert fail_res["error_code"] == ErrorCode.UPDATE_VERIFY_FAILED
         assert not (tmp_path / "updates" / "TDrive-Setup-1.2.0.exe").exists()
 
-        mgr._session_factory = lambda: _FakeSession(make_handler(f"{good_sha}  TDrive-Setup-1.2.0.exe\n"))
         ok_res = await mgr.download_update(
             download_url="https://github.com/Cyw-twntpc/TDrive/releases/download/v1.2.0/TDrive-Setup-1.2.0.exe",
             asset_name="TDrive-Setup-1.2.0.exe",
-            sha256_url="https://github.com/Cyw-twntpc/TDrive/releases/download/v1.2.0/SHA256SUMS.txt",
+            expected_sha256=good_sha,
         )
         assert ok_res["success"] is True
         assert (tmp_path / "updates" / "TDrive-Setup-1.2.0.exe").read_bytes() == installer_bytes
 
     @pytest.mark.asyncio
-    async def test_download_update_prefers_github_native_asset_digest_without_txt(self, tmp_path):
+    async def test_download_update_uses_github_native_asset_digest(self, tmp_path):
         installer_bytes = b"MZ_NATIVE_DIGEST_SETUP"
         good_sha = hashlib.sha256(installer_bytes).hexdigest()
         bad_sha = "a" * 64
-        requested_urls = []
 
         def make_handler(digest_value):
             releases_payload = [
@@ -210,7 +198,6 @@ class TestUpdateManager:
             ]
 
             def handler(url, kwargs):
-                requested_urls.append(url)
                 if url.endswith("TDrive-Setup-2.1.0.exe"):
                     return _FakeResponse(
                         200,
@@ -230,7 +217,6 @@ class TestUpdateManager:
         )
         check_bad = await mgr.check_for_updates(force=True)
         assert check_bad["asset_sha256"] == bad_sha
-        assert check_bad["sha256_url"] == ""
         fail_res = await mgr.download_update()
         assert fail_res["success"] is False
         assert fail_res["error_code"] == ErrorCode.UPDATE_VERIFY_FAILED
@@ -241,7 +227,6 @@ class TestUpdateManager:
         ok_res = await mgr.download_update()
         assert ok_res["success"] is True
         assert (tmp_path / "updates" / "TDrive-Setup-2.1.0.exe").read_bytes() == installer_bytes
-        assert not any("SHA256SUMS" in u for u in requested_urls)
 
 
 class TestMissingComponentGuards:

@@ -47,19 +47,7 @@ class TestBuildInstallerHelpers:
             with pytest.raises(RuntimeError, match="vendor payloads"):
                 build_installer.run_pyinstaller()
 
-    def test_generate_vendor_checksums_and_inno_defines(self, tmp_path):
-        out_dir = tmp_path / "dist" / "installer"
-        with patch.object(build_installer, "ROOT_DIR", tmp_path):
-            assert build_installer.generate_vendor_checksums(out_dir) is None
-
-            vendor_dir = tmp_path / "core_app" / "vendor"
-            vendor_dir.mkdir(parents=True, exist_ok=True)
-            (vendor_dir / "vlc.zip").write_bytes(b"vlc-bytes")
-            sums = build_installer.generate_vendor_checksums(out_dir)
-            assert sums is not None and sums.is_file()
-            txt = sums.read_text(encoding="utf-8")
-            assert hashlib.sha256(b"vlc-bytes").hexdigest() in txt and "vlc.zip" in txt
-
+    def test_inno_vendor_defines(self):
         defines = build_installer.get_inno_vendor_defines()
         assert len(defines) == 6
         assert any(d.startswith("/DVlcSha256=") for d in defines)
@@ -88,24 +76,12 @@ class TestBuildInstallerHelpers:
             setup_exe.write_bytes(b"installer-binary")
             out = build_installer.run_inno_setup(Path("C:/ISCC.exe"))
             assert out == setup_exe
-            sums = (setup_exe.parent / "SHA256SUMS.txt").read_text(encoding="utf-8")
-            assert hashlib.sha256(b"installer-binary").hexdigest() in sums
 
         with (
             patch.object(build_installer, "ROOT_DIR", tmp_path),
             patch("sys.argv", ["build_installer.py", "--skip-pyinstaller", "--skip-inno"]),
         ):
             assert build_installer.main() == 0
-
-        with (
-            patch.object(build_installer, "ROOT_DIR", tmp_path),
-            patch.object(build_installer, "generate_vendor_checksums") as gen_mock,
-            patch(
-                "sys.argv", ["build_installer.py", "--skip-pyinstaller", "--skip-inno", "--generate-vendor-checksums"]
-            ),
-        ):
-            assert build_installer.main() == 0
-            gen_mock.assert_called_once()
 
         with (
             patch.object(build_installer, "ROOT_DIR", tmp_path),

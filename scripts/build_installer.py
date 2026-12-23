@@ -103,25 +103,6 @@ def run_pyinstaller() -> Path:
     return dist_dir
 
 
-def generate_vendor_checksums(out_dir: Path) -> Path | None:
-    """Generate SHA256SUMS.txt for local core_app/vendor/*.zip archives to upload to runtime-assets."""
-    vendor_dir = ROOT_DIR / "core_app" / "vendor"
-    lines = []
-    for spec in VENDOR_COMPONENTS.values():
-        archive_path = vendor_dir / spec["archive_name"]
-        if archive_path.is_file():
-            sha = compute_sha256(archive_path)
-            lines.append(f"{sha}  {archive_path.name}")
-    if not lines:
-        print("[build] No local vendor .zip archives found to checksum.")
-        return None
-    out_dir.mkdir(parents=True, exist_ok=True)
-    sums_path = out_dir / "runtime-assets-SHA256SUMS.txt"
-    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"[build] Generated vendor checksums: {sums_path}")
-    return sums_path
-
-
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -147,7 +128,7 @@ def get_inno_vendor_defines() -> list[str]:
 
 
 def run_inno_setup(iscc_path: Path) -> Path:
-    """Compile installer/TDrive.iss with ISCC.exe and write SHA256SUMS.txt for the installer."""
+    """Compile installer/TDrive.iss with ISCC.exe and report the installer SHA-256."""
     iss_file = ROOT_DIR / "installer" / "TDrive.iss"
     cmd = [
         str(iscc_path),
@@ -164,8 +145,6 @@ def run_inno_setup(iscc_path: Path) -> Path:
         raise FileNotFoundError(f"Expected Inno Setup output not found: {setup_exe}")
 
     sha = compute_sha256(setup_exe)
-    sums_path = installer_dir / "SHA256SUMS.txt"
-    sums_path.write_text(f"{sha}  {setup_exe.name}\n", encoding="utf-8")
     print(f"[build] Installer compiled: {setup_exe}")
     print(f"[build] Installer SHA-256: {sha}")
     return setup_exe
@@ -176,19 +155,10 @@ def main() -> int:
     parser.add_argument("--skip-pyinstaller", action="store_true", help="Skip PyInstaller Onedir step.")
     parser.add_argument("--skip-inno", action="store_true", help="Skip Inno Setup compilation step.")
     parser.add_argument("--iscc", default="", help="Explicit path to ISCC.exe.")
-    parser.add_argument(
-        "--generate-vendor-checksums",
-        action="store_true",
-        help="Generate runtime-assets-SHA256SUMS.txt from core_app/vendor/*.zip.",
-    )
     args = parser.parse_args()
 
     if not args.skip_pyinstaller:
         run_pyinstaller()
-
-    installer_dir = ROOT_DIR / "dist" / "installer"
-    if args.generate_vendor_checksums:
-        generate_vendor_checksums(installer_dir)
 
     if not args.skip_inno:
         iscc = find_iscc(args.iscc)

@@ -60,11 +60,8 @@ TDrive uses a two-stage Windows build pipeline managed by **`scripts/build_insta
 ### 3. Running the Build Script
 
 ```powershell
-# Full build: PyInstaller Onedir + Inno Setup installer + SHA256SUMS.txt
+# Full build: PyInstaller Onedir + Inno Setup installer
 venv\Scripts\python.exe scripts\build_installer.py
-
-# Also generate runtime-assets-SHA256SUMS.txt from local core_app/vendor/*.zip
-venv\Scripts\python.exe scripts\build_installer.py --generate-vendor-checksums
 
 # Skip PyInstaller and compile Inno Setup only (specify ISCC.exe if not in PATH)
 venv\Scripts\python.exe scripts\build_installer.py --skip-pyinstaller --iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -76,7 +73,7 @@ venv\Scripts\python.exe scripts\build_installer.py --skip-inno
 ### 4. Environment Overrides (Testing Releases & Mirrors)
 Defined in `core_app/core/app_info.py`:
 * `TDRIVE_UPDATE_API_URL`: Override the GitHub Releases API endpoint queried by `UpdateManager`.
-* `TDRIVE_VENDOR_BASE_URL`: Override the base URL used by `VendorComponentManager` to fetch `vlc.zip`, `LibreOffice.zip`, and `SHA256SUMS.txt`.
+* `TDRIVE_VENDOR_BASE_URL`: Override the base URL used by `VendorComponentManager` to fetch `vlc.zip`, `LibreOffice.zip`, and `ffmpeg.zip`.
 
 ---
 

@@ -15,8 +15,7 @@ from core_app.application.system.resumable_download import (
     clear_partial_download,
     compute_file_sha256,
     download_with_resume,
-    fetch_text_with_timeout,
-    parse_sha256_manifest,
+    parse_github_asset_sha256,
 )
 from core_app.core.app_info import (
     APP_VERSION,
@@ -32,16 +31,6 @@ from core_app.core.utils import get_app_data_dir
 logger = logging.getLogger(__name__)
 
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$")
-_GITHUB_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
-
-
-def _parse_asset_sha256_digest(asset: Optional[dict]) -> str:
-    """Extract lowercase SHA-256 hex digest from GitHub Releases asset['digest'] if present."""
-    if not isinstance(asset, dict):
-        return ""
-    raw_digest = str(asset.get("digest") or "").strip()
-    match = _GITHUB_SHA256_DIGEST_RE.match(raw_digest)
-    return match.group(1).lower() if match else ""
 
 
 def parse_semver(version_str: Optional[str]) -> Optional[Tuple[int, int, int]]:
@@ -54,29 +43,20 @@ def parse_semver(version_str: Optional[str]) -> Optional[Tuple[int, int, int]]:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
-def _select_installer_assets(assets: list) -> tuple[Optional[dict], Optional[dict]]:
-    """Pick the primary Windows setup .exe asset and any accompanying SHA-256 checksum asset."""
+def _select_installer_assets(assets: list) -> Optional[dict]:
+    """Pick the primary Windows setup .exe asset from a GitHub release asset list."""
     exe_assets = []
-    checksum_asset = None
     for asset in assets or []:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
-        lower = name.lower()
-        if lower.endswith(".exe"):
+        if name.lower().endswith(".exe"):
             exe_assets.append(asset)
-        elif lower in ("sha256sums.txt", "checksums.txt") or lower.endswith(".sha256"):
-            if checksum_asset is None or lower == "sha256sums.txt":
-                checksum_asset = asset
 
-    preferred_exe = None
     for asset in exe_assets:
         if "setup" in str(asset.get("name") or "").lower():
-            preferred_exe = asset
-            break
-    if preferred_exe is None and exe_assets:
-        preferred_exe = exe_assets[0]
-    return preferred_exe, checksum_asset
+            return asset
+    return exe_assets[0] if exe_assets else None
 
 
 class UpdateManager:
@@ -198,7 +178,6 @@ class UpdateManager:
                 "asset_size": 0,
                 "asset_sha256": "",
                 "download_url": "",
-                "sha256_url": "",
                 "is_frozen": bool(getattr(sys, "frozen", False)),
                 "downloaded_installer_path": "",
             }
@@ -210,35 +189,22 @@ class UpdateManager:
         skipped_version = str(self._get_settings().get("skippedUpdateVersion", "") or "").lstrip("vV")
         is_skipped = bool(update_available and not force and skipped_version == latest_version)
 
-        exe_asset, checksum_asset = _select_installer_assets(best_release.get("assets") or [])
+        exe_asset = _select_installer_assets(best_release.get("assets") or [])
         asset_name = str(exe_asset.get("name") or "") if exe_asset else ""
         asset_size = int(exe_asset.get("size") or 0) if exe_asset else 0
-        asset_sha256 = _parse_asset_sha256_digest(exe_asset)
+        asset_sha256 = parse_github_asset_sha256(exe_asset)
         download_url = str(exe_asset.get("browser_download_url") or "") if exe_asset else ""
-        sha256_url = str(checksum_asset.get("browser_download_url") or "") if checksum_asset else ""
 
         existing_ready_path = ""
-        verified_expected_sha = asset_sha256.lower() if asset_sha256 else ""
         if asset_name:
             candidate = self.updates_dir / os.path.basename(asset_name)
             if candidate.is_file() and (asset_size <= 0 or candidate.stat().st_size == asset_size):
-                if not verified_expected_sha and sha256_url and is_trusted_download_url(sha256_url, allow_local=allow_local_override):
-                    try:
-                        async with self._build_session() as session:
-                            checksum_text = await fetch_text_with_timeout(session, sha256_url, timeout_seconds=10.0)
-                            if checksum_text:
-                                manifest = parse_sha256_manifest(checksum_text)
-                                verified_expected_sha = (
-                                    manifest.get(os.path.basename(asset_name)) or manifest.get("*") or ""
-                                ).lower()
-                    except Exception as exc:
-                        logger.warning("Failed fetching checksum manifest for cached installer verification: %s", exc)
-                if verified_expected_sha:
+                if asset_sha256:
                     actual_sha = await asyncio.to_thread(compute_file_sha256, candidate)
-                    if actual_sha == verified_expected_sha:
+                    if actual_sha == asset_sha256.lower():
                         existing_ready_path = str(candidate)
                         self._downloaded_installer_path = candidate
-                        self._expected_installer_sha256 = verified_expected_sha
+                        self._expected_installer_sha256 = asset_sha256.lower()
                     else:
                         logger.warning("Cached installer %s failed SHA-256 check; removing stale file.", candidate)
                         try:
@@ -262,7 +228,6 @@ class UpdateManager:
             "asset_size": asset_size,
             "asset_sha256": asset_sha256,
             "download_url": download_url,
-            "sha256_url": sha256_url,
             "is_frozen": bool(getattr(sys, "frozen", False)),
             "downloaded_installer_path": existing_ready_path,
         }
@@ -281,7 +246,6 @@ class UpdateManager:
         self,
         download_url: str = "",
         asset_name: str = "",
-        sha256_url: str = "",
         expected_sha256: str = "",
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
@@ -289,7 +253,6 @@ class UpdateManager:
         cached = self._last_check_result or {}
         url = str(download_url or cached.get("download_url") or "").strip()
         raw_name = str(asset_name or cached.get("asset_name") or "").strip()
-        checksum_url = str(sha256_url or cached.get("sha256_url") or "").strip()
         direct_sha256 = str(expected_sha256 or cached.get("asset_sha256") or "").strip().lower()
         expected_size = int(cached.get("asset_size") or 0)
 
@@ -316,7 +279,6 @@ class UpdateManager:
                 self._run_download(
                     url=url,
                     safe_name=safe_name,
-                    checksum_url=checksum_url,
                     direct_sha256=direct_sha256,
                     expected_size=expected_size,
                     progress_callback=progress_callback,
@@ -334,7 +296,6 @@ class UpdateManager:
         *,
         url: str,
         safe_name: str,
-        checksum_url: str,
         direct_sha256: str,
         expected_size: int,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]],
@@ -359,23 +320,11 @@ class UpdateManager:
                 "error_code": ErrorCode.UPDATE_DOWNLOAD_FAILED,
                 "error_message": "Untrusted installer download URL rejected.",
             }
-        if checksum_url and not is_trusted_download_url(checksum_url, allow_local=allow_local_override):
-            logger.error("Rejected untrusted update checksum URL: %s", checksum_url)
-            return {
-                "success": False,
-                "error_code": ErrorCode.UPDATE_VERIFY_FAILED,
-                "error_message": "Untrusted checksum URL rejected.",
-            }
 
         try:
             async with self._build_session() as session:
-                # Prefer GitHub's native asset.digest; fall back to SHA256SUMS.txt only when unavailable.
+                # GitHub's native asset.digest is the sole SHA-256 source for installers.
                 expected_sha256 = direct_sha256
-                if not expected_sha256 and checksum_url:
-                    checksum_text = await fetch_text_with_timeout(session, checksum_url, timeout_seconds=10.0)
-                    if checksum_text:
-                        manifest = parse_sha256_manifest(checksum_text)
-                        expected_sha256 = manifest.get(safe_name) or manifest.get("*") or ""
 
                 if not expected_sha256:
                     logger.error("Aborting update download for %s: no expected SHA-256 checksum available (fail-closed).", safe_name)

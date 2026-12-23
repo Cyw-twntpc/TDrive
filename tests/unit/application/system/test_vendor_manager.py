@@ -53,6 +53,7 @@ class _FakeResponse:
         status: int,
         body: bytes = b"",
         text_body: str = "",
+        json_data=None,
         headers: dict | None = None,
         fail_after: int | None = None,
     ):
@@ -61,6 +62,7 @@ class _FakeResponse:
         self.request_info = None
         self.history = ()
         self._text_body = text_body
+        self._json_data = json_data
         self.content = _FakeStreamContent(body, chunk_size=16, fail_after=fail_after)
 
     async def __aenter__(self):
@@ -71,6 +73,9 @@ class _FakeResponse:
 
     async def text(self, encoding="utf-8", errors="replace"):
         return self._text_body
+
+    async def json(self):
+        return self._json_data
 
 
 class _FakeSession:
@@ -135,12 +140,9 @@ class TestVendorComponentManager:
     async def test_download_verify_and_extract_success(self, tmp_path, monkeypatch):
         payload = _build_vlc_zip_bytes()
         expected_sha = hashlib.sha256(payload).hexdigest()
-        sums_txt = f"{expected_sha}  vlc.zip\n"
         monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", expected_sha)
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
             return _FakeResponse(
                 200,
                 body=payload,
@@ -168,15 +170,12 @@ class TestVendorComponentManager:
             zf.writestr("libvlccore.dll", b"B" * 200)
         payload = buf.getvalue()
         expected_sha = hashlib.sha256(payload).hexdigest()
-        sums_txt = f"{expected_sha}  vlc.zip\n"
         monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", expected_sha)
         cut_at = len(payload) // 2
         range_headers_seen = []
 
         # Attempt 1: drop mid-stream on every retry
         def failing_handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
             req_headers = kwargs.get("headers") or {}
             range_headers_seen.append(req_headers.get("Range"))
             if "Range" in req_headers:
@@ -214,8 +213,6 @@ class TestVendorComponentManager:
         observed_resume_ranges = []
 
         def resume_handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
             req_headers = kwargs.get("headers") or {}
             observed_resume_ranges.append(req_headers.get("Range"))
             start = int(req_headers["Range"].split("=")[1].rstrip("-"))
@@ -240,7 +237,6 @@ class TestVendorComponentManager:
     async def test_416_already_complete_proceeds_to_verify_and_extract(self, tmp_path, monkeypatch):
         payload = _build_vlc_zip_bytes()
         expected_sha = hashlib.sha256(payload).hexdigest()
-        sums_txt = f"{expected_sha}  vlc.zip\n"
         monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", expected_sha)
 
         downloads_dir = tmp_path / ".downloads"
@@ -248,8 +244,6 @@ class TestVendorComponentManager:
         (downloads_dir / "vlc.zip.part").write_bytes(payload)
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
             return _FakeResponse(416, headers={"Content-Range": f"bytes */{len(payload)}"})
 
         mgr = VendorComponentManager(vendor_dir=tmp_path, session_factory=lambda: _FakeSession(handler))
@@ -258,14 +252,12 @@ class TestVendorComponentManager:
         assert mgr.is_installed("vlc")
 
     @pytest.mark.asyncio
-    async def test_sha256_mismatch_deletes_corrupt_archive(self, tmp_path):
+    async def test_sha256_mismatch_deletes_corrupt_archive(self, tmp_path, monkeypatch):
         payload = _build_vlc_zip_bytes()
         wrong_sha = "0" * 64
-        sums_txt = f"{wrong_sha}  vlc.zip\n"
+        monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", wrong_sha)
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
             return _FakeResponse(200, body=payload, headers={"Content-Length": str(len(payload))})
 
         mgr = VendorComponentManager(vendor_dir=tmp_path, session_factory=lambda: _FakeSession(handler))
@@ -293,8 +285,6 @@ class TestVendorComponentManager:
                 self.content = _SlowContent()
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(404)
             return _SlowResp()
 
         mgr = VendorComponentManager(vendor_dir=tmp_path, session_factory=lambda: _FakeSession(handler))
@@ -313,7 +303,6 @@ class TestVendorComponentManager:
         """P1 2.6: Concurrent joiner listener must be removed on completion and PermissionError returns actionable error."""
         payload = _build_vlc_zip_bytes()
         expected_sha = hashlib.sha256(payload).hexdigest()
-        sums_txt = f"{expected_sha}  vlc.zip\n"
         monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", expected_sha)
         entered_dl = asyncio.Event()
         release_dl = asyncio.Event()
@@ -329,8 +318,6 @@ class TestVendorComponentManager:
                 self.content = type("C", (), {"iter_chunked": lambda _s, _n: self._slow_chunks()})()
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
             return _GatedResp()
 
         mgr = VendorComponentManager(vendor_dir=tmp_path, session_factory=lambda: _FakeSession(handler))
@@ -395,17 +382,15 @@ class TestVendorComponentManager:
         assert seen_ranges[1] is None
 
     @pytest.mark.asyncio
-    async def test_pinned_sha256_cannot_be_overridden_by_remote_manifest(self, tmp_path, monkeypatch):
-        """Security: remote SHA256SUMS.txt matching a rogue zip must never override pinned VENDOR_COMPONENTS hash."""
+    async def test_pinned_sha256_is_the_only_expected_digest(self, tmp_path, monkeypatch):
+        """Security: pinned VENDOR_COMPONENTS hash is authoritative and no remote digest manifest is fetched."""
         rogue_payload = _build_vlc_zip_bytes()
-        rogue_sha = hashlib.sha256(rogue_payload).hexdigest()
         pinned_sha = "b" * 64
         monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", pinned_sha)
-        sums_txt = f"{rogue_sha}  vlc.zip\n"
+        requested_urls = []
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
-                return _FakeResponse(200, text_body=sums_txt)
+            requested_urls.append(url)
             return _FakeResponse(200, body=rogue_payload, headers={"Content-Length": str(len(rogue_payload))})
 
         mgr = VendorComponentManager(vendor_dir=tmp_path, session_factory=lambda: _FakeSession(handler))
@@ -413,15 +398,46 @@ class TestVendorComponentManager:
         assert res["success"] is False
         assert res["error_code"] == ErrorCode.COMPONENT_VERIFY_FAILED
         assert not mgr.is_installed("vlc")
+        assert len(requested_urls) == 1
+
+    @pytest.mark.asyncio
+    async def test_github_release_asset_digest_fallback_when_pinned_missing(self, tmp_path, monkeypatch):
+        """When pinned sha256 is empty, resolve expected SHA-256 from GitHub runtime-assets release asset.digest."""
+        payload = _build_vlc_zip_bytes()
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", "")
+        requested_urls = []
+
+        def handler(url, kwargs):
+            requested_urls.append(url)
+            if "api.github.com/repos/" in url and "/releases/tags/runtime-assets" in url:
+                return _FakeResponse(
+                    200,
+                    json_data={
+                        "tag_name": "runtime-assets",
+                        "assets": [
+                            {"name": "vlc.zip", "digest": f"sha256:{expected_sha}"},
+                        ],
+                    },
+                )
+            return _FakeResponse(200, body=payload, headers={"Content-Length": str(len(payload))})
+
+        mgr = VendorComponentManager(vendor_dir=tmp_path, session_factory=lambda: _FakeSession(handler))
+        res = await mgr.ensure_component("vlc")
+        assert res["success"] is True
+        assert mgr.is_installed("vlc")
+        assert any("/releases/tags/runtime-assets" in u for u in requested_urls)
 
     @pytest.mark.asyncio
     async def test_missing_sha256_fails_closed(self, tmp_path, monkeypatch):
-        """Security: if neither pinned nor remote SHA-256 exists, download/install must fail closed."""
+        """Security: if neither pinned nor GitHub release asset.digest exists, fail closed without downloading."""
         payload = _build_vlc_zip_bytes()
         monkeypatch.setitem(VENDOR_COMPONENTS["vlc"], "sha256", "")
+        requested_urls = []
 
         def handler(url, kwargs):
-            if url.endswith("SHA256SUMS.txt"):
+            requested_urls.append(url)
+            if "api.github.com/repos/" in url:
                 return _FakeResponse(404)
             return _FakeResponse(200, body=payload, headers={"Content-Length": str(len(payload))})
 
@@ -430,3 +446,4 @@ class TestVendorComponentManager:
         assert res["success"] is False
         assert res["error_code"] == ErrorCode.COMPONENT_VERIFY_FAILED
         assert not mgr.is_installed("vlc")
+        assert all(not u.endswith("vlc.zip") for u in requested_urls)

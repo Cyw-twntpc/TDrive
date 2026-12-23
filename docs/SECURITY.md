@@ -60,13 +60,13 @@ All core cryptographic routines reside in `core_app/core/crypto_handler.py` usin
 ### 1. Optional Vendor Engines (`VendorComponentManager`)
 Heavy external engines (**VLC** and **LibreOffice**) are excluded from the core installer payload (`TDrive.spec`) and downloaded either during Inno Setup installation or on demand via `VendorComponentManager` (`core_app/application/system/vendor_manager.py`):
 * **Resumable HTTP Range Downloads (`resumable_download.py`):** Stages `.zip.part` and `.zip.meta.json` under `.downloads/`.
-* **SHA-256 Verification:** Resolves expected digests from the remote `SHA256SUMS.txt` on the `runtime-assets` GitHub release, falling back to pinned digests in `core_app/core/app_info.py` (`VENDOR_COMPONENTS`). Corrupt archives are immediately discarded (`ErrorCode.COMPONENT_VERIFY_FAILED`).
+* **SHA-256 Verification:** Prioritizes build-pinned digests in `core_app/core/app_info.py` (`VENDOR_COMPONENTS`), falling back to GitHub Releases' native `asset.digest` (`sha256:...`) from the `runtime-assets` release API when unpinned. Corrupt archives are immediately discarded (`ErrorCode.COMPONENT_VERIFY_FAILED`).
 * **Zip-Slip & Atomic Extraction (`extract_zip_safely` in `core_app/core/utils.py`):** Rejects absolute paths, drive prefixes, and `..` traversal; verifies expected marker files (`libvlc.dll`, `libvlccore.dll`, `App/libreoffice/program/soffice.exe`); and performs an atomic staging directory swap with automatic backup rollback on failure.
 
 ### 2. User-Controlled Application Updates (`UpdateManager`)
 `UpdateManager` (`core_app/application/system/update_manager.py`) checks GitHub Releases strictly for version notification (never auto-downloading or auto-installing without explicit user consent):
 * Filters out drafts, prereleases, and the `runtime-assets` tag, matching strict semantic versions (`vX.Y.Z`).
-* Verifies downloaded setup `.exe` installers using GitHub's native **`asset.digest`** (`sha256:...`) first, falling back to `SHA256SUMS.txt` when unavailable (`ErrorCode.UPDATE_VERIFY_FAILED`).
+* Verifies downloaded setup `.exe` installers using GitHub's native **`asset.digest`** (`sha256:...`) (`ErrorCode.UPDATE_VERIFY_FAILED`).
 * Restricts `launch_installer()` strictly to `.exe` files residing inside `updates_dir` (`Path.resolve()` containment check).
 
 ### 3. Local HTTP Proxy & Web UI Protections
