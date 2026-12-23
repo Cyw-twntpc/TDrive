@@ -108,6 +108,15 @@ class TestIsolatedBrowserContext:
 
 
 class TestWebBrowserWorkspaceIntegration:
+    @pytest.fixture(autouse=True)
+    def _clean_browser_state(self):
+        state_file = utils.get_user_data_dir() / "browser_state.json"
+        if state_file.exists():
+            state_file.unlink()
+        yield
+        if state_file.exists():
+            state_file.unlink()
+
     def test_workspace_tabs_bookmarks_batch_panel_and_lazy_restore(self, qapp, in_memory_db):
         loop = asyncio.new_event_loop()
         try:

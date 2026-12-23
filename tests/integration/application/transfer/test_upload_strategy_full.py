@@ -5,6 +5,7 @@ from collections import defaultdict
 from unittest.mock import MagicMock, AsyncMock, patch
 
 from core_app.application.transfer.strategies.upload_strategy import UploadStrategy
+from core_app.core.errors import ErrorCode
 from core_app.core.shared_state import SharedState
 
 
@@ -150,7 +151,7 @@ class TestUploadStrategyFullFlow:
         ):
             await self.strategy.upload_files(1, [{"task_id": "t1", "local_path": str(test_file)}], progress_cb)
 
-        assert any("failed" in str(c) for c in progress_cb._calls)
+        assert any("paused" in str(c) and ErrorCode.CONNECTION_FAILED in str(c) for c in progress_cb._calls)
 
     async def test_upload_0byte_file(self):
         test_file = self.tmp_path / "empty.txt"

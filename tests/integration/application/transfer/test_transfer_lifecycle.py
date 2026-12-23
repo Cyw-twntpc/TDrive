@@ -3,6 +3,7 @@ import asyncio
 from unittest.mock import MagicMock, AsyncMock, patch
 
 from core_app.application.transfer.transfer_service import TransferService
+from core_app.core.errors import ErrorCode
 from core_app.core.shared_state import SharedState
 
 
@@ -174,7 +175,7 @@ class TestTransferServiceLifecycle:
         task.cancel()
         sub_task.cancel()
 
-    async def test_resume_transfer_client_none_marks_failed(self):
+    async def test_resume_transfer_client_none_pauses_for_disconnect(self):
         self.svc.controller.get_task_async = AsyncMock(
             return_value={
                 "task_id": "r-nc",
@@ -193,9 +194,11 @@ class TestTransferServiceLifecycle:
         ):
             await self.svc.resume_transfer("r-nc", progress_cb)
 
-        self.svc.controller.mark_failed_async.assert_awaited_once()
+        self.svc.controller.mark_failed_async.assert_not_awaited()
         self.svc.controller.mark_sub_task_completed_async.assert_not_awaited()
-        assert progress_cb.call_args[0][4] == "failed"
+        assert "r-nc" in self.svc._network_paused_task_ids
+        assert progress_cb.call_args[0][4] == "paused"
+        assert progress_cb.call_args.kwargs.get("error_code") == ErrorCode.CONNECTION_FAILED
 
     async def test_resume_transfer_subtask_exception_does_not_mark_completed(self):
         self.svc.controller.get_task_async = AsyncMock(
