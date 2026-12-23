@@ -625,6 +625,357 @@ async def backfill_missing_media_thumbnails(
     )
 
 
+def _query_legacy_video_preview_candidates(main_db: Any) -> List[Dict[str, Any]]:
+    """Query active non-shared-zone legacy videos that still lack an Animated WebP preview."""
+    from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
+
+    with main_db.locked_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            WITH RECURSIVE folder_tree(folder_id, id, parent_id, name, folder_type) AS (
+                SELECT fd.id, fd.id, fd.parent_id, fd.name, fd.folder_type
+                FROM folders fd
+                UNION ALL
+                SELECT ft.folder_id, p.id, p.parent_id, p.name, p.folder_type
+                FROM folders p
+                JOIN folder_tree ft ON ft.parent_id = p.id
+            )
+            SELECT m.id AS map_id, m.folder_id, m.file_id, m.name, f.size, f.hash,
+                   COALESCE(f.has_thumb, 0) AS has_thumb,
+                   f.thumb_src_folder_id, f.forward_key
+            FROM file_folder_map m
+            JOIN files f ON m.file_id = f.id
+            JOIN folders fd ON m.folder_id = fd.id
+            WHERE f.preview_msg_id IS NULL
+              AND f.size > 0
+              AND fd.name != 'Recycle Bin'
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.id AND tm.item_type = 'file'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM folder_tree ft
+                  WHERE ft.folder_id = m.folder_id
+                    AND (ft.folder_type = ? OR ft.name = 'Recycle Bin')
+              )
+            ORDER BY m.file_id ASC, m.folder_id ASC
+            """,
+            (FOLDER_TYPE_SHARED_ROOT,),
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+    candidates: List[Dict[str, Any]] = []
+    for row in rows:
+        ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
+        if ext in VIDEO_THUMBNAIL_EXTENSIONS:
+            row["ext"] = ext
+            candidates.append(row)
+    return candidates
+
+
+async def backfill_legacy_video_thumbs_and_previews(
+    main_db: Any,
+    thumb_manager: Any,
+    metadata_manager: Any,
+    stream_buffer: Any,
+    video_player: Any,
+    shared_state: Any,
+    transfer_service: Any = None,
+    refresh_callback: Optional[Callable[[List[int]], Any]] = None,
+    *,
+    attempted_file_ids: Optional[Set[int]] = None,
+    busy_poll_seconds: float = 2.0,
+) -> Dict[str, int]:
+    """Idempotently upgrade legacy v2 videos with a 25% cover thumbnail and 8-frame Animated WebP.
+
+    Legacy rows are identified by ``files.preview_msg_id IS NULL``. Already-upgraded, trashed,
+    and Shared Zone videos are skipped. Cancellation propagates without partial DB commits.
+    """
+    zero_stats = {"scanned": 0, "upgraded": 0, "failed": 0}
+    if video_player is None or main_db is None or thumb_manager is None or shared_state is None:
+        return zero_stats
+    client = getattr(shared_state, "client", None)
+    if not _is_client_connected(client):
+        return zero_stats
+
+    rows = await asyncio.to_thread(_query_legacy_video_preview_candidates, main_db)
+    if not rows:
+        return zero_stats
+
+    candidates: Dict[int, Dict[str, Any]] = {}
+    folders_by_fid: Dict[int, List[int]] = defaultdict(list)
+    for row in rows:
+        fid = int(row["file_id"])
+        folder_id = int(row["folder_id"])
+        if folder_id not in folders_by_fid[fid]:
+            folders_by_fid[fid].append(folder_id)
+        if fid not in candidates:
+            candidates[fid] = row
+
+    scanned = len(candidates)
+    attempted = attempted_file_ids if attempted_file_ids is not None else set()
+
+    try:
+        if not getattr(video_player, "runner", None):
+            await video_player.start()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Legacy video preview backfill could not start video streamer: %s", exc)
+        return {"scanned": scanned, "upgraded": 0, "failed": 0}
+
+    if not getattr(video_player, "port", None):
+        logger.debug("Legacy video preview backfill skipped: video streamer port unavailable.")
+        return {"scanned": scanned, "upgraded": 0, "failed": 0}
+
+    upgraded = 0
+    failed = 0
+    updated_any_db = False
+    group_id = getattr(shared_state, "group_id", None)
+    api_id = getattr(shared_state, "api_id", None)
+
+    from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
+    from core_app.core import crypto_handler, utils
+    from core_app.infrastructure.telegram import telegram_comms
+
+    for fid, info in candidates.items():
+        if fid in attempted:
+            continue
+        if not _is_client_connected(getattr(shared_state, "client", None)):
+            break
+        if getattr(transfer_service, "_is_closing", False) or getattr(shared_state, "_is_closing", False):
+            break
+        await _wait_while_transfers_busy(transfer_service, poll_seconds=busy_poll_seconds)
+
+        attempted.add(fid)
+        try:
+            map_id = int(info["map_id"])
+            stream_url = video_player.get_stream_url(map_id)
+            if not stream_url:
+                failed += 1
+                continue
+
+            thumb_bytes, preview_webp_bytes = await asyncio.to_thread(
+                VideoThumbnailGenerator.generate_with_preview, stream_url
+            )
+            if not thumb_bytes and not preview_webp_bytes:
+                failed += 1
+                logger.warning(
+                    "Legacy video preview backfill could not decode file_id=%s (%s).",
+                    fid,
+                    info.get("name"),
+                )
+                continue
+
+            new_preview_msg_id = None
+            new_preview_hash = None
+            if preview_webp_bytes:
+                preview_hash = await asyncio.to_thread(crypto_handler.hash_bytes, preview_webp_bytes)
+                upload_group_index, target_upload_group_id = utils.get_upload_target(
+                    shared_state, shared_state.group_id
+                )
+                upload_info = await telegram_comms.upload_data_as_file(
+                    client, target_upload_group_id, preview_webp_bytes, preview_hash
+                )
+                if upload_info:
+                    raw_preview_msg_id = upload_info[0][1]
+                    new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
+                    new_preview_hash = preview_hash
+                    shared_state.current_group_msg_count += len(upload_info)
+                    await telegram_comms.check_and_rotate_group_if_needed(shared_state)
+                else:
+                    logger.warning("Legacy video preview upload returned no info for file_id=%s.", fid)
+
+            def _update_video_row():
+                with main_db.batch_write():
+                    with main_db.transaction() as conn:
+                        cur = conn.cursor()
+                        params = (new_preview_msg_id, new_preview_hash, fid)
+                        sql = "UPDATE files SET preview_msg_id = ?, preview_hash = ?, has_thumb = 1 WHERE id = ?"
+                        if hasattr(main_db, "_execute_write"):
+                            main_db._execute_write(cur, sql, params, score=2)
+                        else:
+                            cur.execute(sql, params)
+                        return int(cur.rowcount or 0)
+
+            db_changed = await asyncio.to_thread(_update_video_row)
+            if db_changed:
+                updated_any_db = True
+
+            if thumb_bytes:
+                await asyncio.to_thread(thumb_manager.save_thumbnails, {fid: thumb_bytes})
+
+            target_folders = sorted(folders_by_fid[fid])
+            if (
+                thumb_bytes
+                and metadata_manager is not None
+                and _is_client_connected(client)
+                and group_id is not None
+            ):
+                for folder_id in target_folders:
+                    await metadata_manager.update_folder_thumbnails(
+                        client,
+                        group_id,
+                        folder_id,
+                        {fid: thumb_bytes},
+                        thumb_manager,
+                        updated_file_ids=[fid],
+                    )
+
+            try:
+                if hasattr(video_player, "invalidate_file_info"):
+                    video_player.invalidate_file_info(map_id)
+            except Exception as exc:
+                logger.debug("VideoStreamer invalidate_file_info failed after backfill: %s", exc)
+
+            if callable(refresh_callback) and target_folders:
+                try:
+                    refresh_callback(target_folders)
+                except Exception as exc:
+                    logger.debug("Folder refresh callback failed after legacy video preview backfill: %s", exc)
+
+            if thumb_bytes or new_preview_msg_id is not None:
+                upgraded += 1
+            else:
+                failed += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failed += 1
+            logger.warning(
+                "Legacy video preview backfill failed for file_id=%s (%s): %s",
+                fid,
+                info.get("name"),
+                exc,
+            )
+
+    if updated_any_db and metadata_manager is not None and _is_client_connected(client) and group_id is not None:
+        sync_fn = getattr(metadata_manager, "sync_db_to_cloud", None)
+        if callable(sync_fn) and api_id is not None:
+            try:
+                await sync_fn(client, group_id, api_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Deferred cloud DB sync after legacy video preview backfill skipped: %s", exc)
+
+    logger.info(
+        "Legacy video preview backfill finished: scanned=%d, upgraded=%d, failed=%d",
+        scanned,
+        upgraded,
+        failed,
+    )
+    return {"scanned": scanned, "upgraded": upgraded, "failed": failed}
+
+
+async def backfill_dedup_video_preview_if_missing(
+    main_db: Any,
+    thumb_manager: Any,
+    metadata_manager: Any,
+    queue_repo: Any,
+    client: Any,
+    shared_state: Any,
+    main_task_id: str,
+    parent_id: int,
+    existing_file_id: int,
+    file_path: str,
+) -> bool:
+    """Upgrade a deduplicated legacy video row from its local file without remote download."""
+    if not file_path or main_db is None or thumb_manager is None:
+        return False
+
+    def _load_row_state() -> Optional[Dict[str, Any]]:
+        if not hasattr(main_db, "locked_connection"):
+            return None
+        with main_db.locked_connection() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(has_thumb, 0) AS has_thumb, preview_msg_id, preview_hash FROM files WHERE id = ?",
+                (existing_file_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "has_thumb": int(row[0] or 0),
+                "preview_msg_id": row[1],
+                "preview_hash": row[2],
+            }
+
+    try:
+        state = await asyncio.to_thread(_load_row_state)
+        if state is None:
+            return False
+        needs_thumb = state["has_thumb"] == 0
+        needs_preview = state["preview_msg_id"] is None
+        if not needs_thumb and not needs_preview:
+            return False
+
+        from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
+
+        thumb_bytes, preview_webp_bytes = await asyncio.to_thread(
+            VideoThumbnailGenerator.generate_with_preview, file_path
+        )
+        if not thumb_bytes and not preview_webp_bytes:
+            return False
+
+        new_preview_msg_id = state["preview_msg_id"]
+        new_preview_hash = state["preview_hash"]
+        if needs_preview and preview_webp_bytes and _is_client_connected(client) and shared_state is not None:
+            from core_app.core import crypto_handler, utils
+            from core_app.infrastructure.telegram import telegram_comms
+
+            preview_hash = await asyncio.to_thread(crypto_handler.hash_bytes, preview_webp_bytes)
+            upload_group_index, target_upload_group_id = utils.get_upload_target(
+                shared_state, shared_state.group_id
+            )
+            upload_info = await telegram_comms.upload_data_as_file(
+                client, target_upload_group_id, preview_webp_bytes, preview_hash
+            )
+            if upload_info:
+                raw_preview_msg_id = upload_info[0][1]
+                new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
+                new_preview_hash = preview_hash
+                shared_state.current_group_msg_count += len(upload_info)
+                await telegram_comms.check_and_rotate_group_if_needed(shared_state)
+
+        if thumb_bytes:
+            await asyncio.to_thread(thumb_manager.save_thumbnails, {existing_file_id: thumb_bytes})
+            if queue_repo is not None and callable(getattr(queue_repo, "add_task_thumbnail", None)):
+                await asyncio.to_thread(
+                    queue_repo.add_task_thumbnail,
+                    main_task_id,
+                    parent_id,
+                    existing_file_id,
+                    thumb_bytes,
+                )
+
+        def _update_row():
+            with main_db.batch_write():
+                with main_db.transaction() as conn:
+                    cur = conn.cursor()
+                    sql = (
+                        "UPDATE files SET has_thumb = 1, "
+                        "preview_msg_id = COALESCE(?, preview_msg_id), "
+                        "preview_hash = COALESCE(?, preview_hash) WHERE id = ?"
+                    )
+                    params = (new_preview_msg_id, new_preview_hash, existing_file_id)
+                    if hasattr(main_db, "_execute_write"):
+                        main_db._execute_write(cur, sql, params, score=2)
+                    else:
+                        cur.execute(sql, params)
+
+        await asyncio.to_thread(_update_row)
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("Dedup video preview backfill skipped for %s: %s", existing_file_id, exc)
+        return False
+
+
 async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
     """Run idempotent v2.3.0 post-login compatibility repairs (dedup links, orphaned thumbs, active backfill)."""
     if service is None or getattr(service, "_closed", False) or getattr(service, "_is_closing", False):
@@ -683,8 +1034,32 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
         attempted_file_ids=attempted,
     )
 
+    video_player = getattr(service, "video_player", None)
+    video_preview_attempted = getattr(service, "_v240_video_preview_backfill_attempted", None)
+    if not isinstance(video_preview_attempted, set):
+        video_preview_attempted = set()
+        try:
+            service._v240_video_preview_backfill_attempted = video_preview_attempted
+        except Exception:
+            pass
+    if video_player is None:
+        video_preview_stats = {"scanned": 0, "upgraded": 0, "failed": 0}
+    else:
+        video_preview_stats = await backfill_legacy_video_thumbs_and_previews(
+            main_db,
+            thumb_manager,
+            metadata_manager,
+            stream_buffer,
+            video_player,
+            shared_state,
+            transfer_service=transfer_service,
+            refresh_callback=refresh_cb,
+            attempted_file_ids=video_preview_attempted,
+        )
+
     return {
         "repaired_dedup_links": repaired_dedup_links,
         "recovered": recovery_stats,
         "backfilled": backfill_stats,
+        "video_preview_backfill": video_preview_stats,
     }

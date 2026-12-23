@@ -39,6 +39,34 @@ class UploadDedupMixin:
             return
         loop = asyncio.get_running_loop()
 
+        if ext in VIDEO_THUMBNAIL_EXTENSIONS:
+            from core_app.migrations import backfill_dedup_video_preview_if_missing
+
+            db = getattr(self.context, "db", None)
+            thumb_mgr = getattr(self.context, "thumb_manager", None)
+            metadata_manager = getattr(self.context, "metadata_manager", None)
+            queue_repo = getattr(getattr(self.context, "controller", None), "queue_repo", None)
+            shared_state = getattr(self.context, "shared_state", None)
+            client = getattr(shared_state, "client", None) if shared_state is not None else None
+            try:
+                await backfill_dedup_video_preview_if_missing(
+                    db,
+                    thumb_mgr,
+                    metadata_manager,
+                    queue_repo,
+                    client,
+                    shared_state,
+                    main_task_id,
+                    parent_id,
+                    existing_file_id,
+                    file_path,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Opportunistic dedup video preview backfill skipped for %s: %s", existing_file_id, exc)
+            return
+
         def _needs_thumb() -> bool:
             db = getattr(self.context, "db", None)
             if db is None or not hasattr(db, "locked_connection"):

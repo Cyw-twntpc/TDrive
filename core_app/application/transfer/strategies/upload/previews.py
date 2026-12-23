@@ -62,8 +62,10 @@ class UploadPreviewsMixin:
             )
             return thumb_bytes, preview_bytes, None
         if ext in VIDEO_THUMBNAIL_EXTENSIONS:
-            thumb_bytes = await loop.run_in_executor(None, VideoThumbnailGenerator.generate, file_path)
-            return thumb_bytes, None, None
+            thumb_bytes, preview_webp_bytes = await loop.run_in_executor(
+                None, VideoThumbnailGenerator.generate_with_preview, file_path
+            )
+            return thumb_bytes, preview_webp_bytes, None
         if ext == '.pdf':
             doc_preview_task = asyncio.create_task(self._generate_pdf_preview_async(file_path, ext))
             return None, None, doc_preview_task

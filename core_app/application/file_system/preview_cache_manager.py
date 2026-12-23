@@ -36,6 +36,7 @@ _CONTENT_TYPE_TO_CATEGORY = {
     "document_preview": "document",
     "document_full": "document",
     "image_preview": "image",
+    "video_preview": "image",
     "text": "text",
 }
 

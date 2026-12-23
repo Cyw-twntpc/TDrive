@@ -37,6 +37,8 @@ from core_app.migrations.schema_migrations import (
 from core_app.migrations.thumbnail_compat import (
     IMAGE_THUMBNAIL_EXTENSIONS,
     VIDEO_THUMBNAIL_EXTENSIONS,
+    backfill_dedup_video_preview_if_missing,
+    backfill_legacy_video_thumbs_and_previews,
     backfill_missing_media_thumbnails,
     backfill_missing_video_thumbnails,
     recover_orphaned_task_thumbnails,
@@ -62,6 +64,8 @@ __all__ = [
     "IMAGE_THUMBNAIL_EXTENSIONS",
     "VIDEO_THUMBNAIL_EXTENSIONS",
     "SchemaMigration",
+    "backfill_dedup_video_preview_if_missing",
+    "backfill_legacy_video_thumbs_and_previews",
     "backfill_missing_media_thumbnails",
     "backfill_missing_video_thumbnails",
     "clear_legacy_key_caches",
