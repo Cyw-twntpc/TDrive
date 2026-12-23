@@ -596,10 +596,15 @@ class TestTelegramBrowserService:
         assert len(res1["dialogs"]) == 25
         assert res1["has_more"] is True
         assert res1["next_offset_date"] == pytest.approx(base.timestamp())
+        assert res1["from_cache"] is False
         assert client.iter_dialogs.call_count == 1
 
         cached = await svc.list_dialogs_page(client, limit=25)
-        assert cached == res1
+        assert {k: cached[k] for k in ("dialogs", "next_offset_date", "has_more")} == {
+            k: res1[k] for k in ("dialogs", "next_offset_date", "has_more")
+        }
+        assert cached["from_cache"] is True
+        assert cached["cache_stale"] is False
         assert client.iter_dialogs.call_count == 1
 
         forced = await svc.list_dialogs_page(client, limit=25, force_refresh=True)
@@ -641,10 +646,15 @@ class TestTelegramBrowserService:
         msg_client.iter_messages = MagicMock(side_effect=lambda *a, **kw: _aiter(raw_msgs))
         msg_res = await svc.list_messages(msg_client, -10050, limit=40)
         assert [m["msg_id"] for m in msg_res["messages"]] == [900, 901, 902]
+        assert msg_res["from_cache"] is False
         assert msg_client.iter_messages.call_count == 1
 
         msg_cached = await svc.list_messages(msg_client, -10050, limit=40)
-        assert msg_cached == msg_res
+        assert {k: msg_cached[k] for k in ("messages", "next_offset_id", "has_more")} == {
+            k: msg_res[k] for k in ("messages", "next_offset_id", "has_more")
+        }
+        assert msg_cached["from_cache"] is True
+        assert msg_cached["cache_stale"] is False
         assert msg_client.iter_messages.call_count == 1
 
         msg_forced = await svc.list_messages(msg_client, -10050, limit=40, force_refresh=True)

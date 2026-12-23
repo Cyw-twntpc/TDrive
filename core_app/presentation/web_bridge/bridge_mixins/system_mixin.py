@@ -256,6 +256,12 @@ class SystemBridgeMixin:
         coro = asyncio.to_thread(self._service.get_system_diagnostics)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
+    @Slot(str, int, str)
+    def get_session_logs_async(self, level: str, limit: int, request_id: str) -> None:
+        """Read and filter active session logs asynchronously without blocking UI."""
+        coro = asyncio.to_thread(self._service.get_session_logs, level, limit)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
     @Slot(str)
     def force_cloud_sync_async(self, request_id: str):
         """Flush database metadata snapshots to Telegram immediately."""

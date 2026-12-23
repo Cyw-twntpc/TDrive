@@ -5,6 +5,12 @@ const HelpCenter = {
     _initialized: false,
     _activeTab: 'guides',
     _lastDiagnostics: null,
+    _logLevel: 'ALL',
+    _logSearchQuery: '',
+    _lastLogsPayload: null,
+    _logsLoading: false,
+    _logsReqSeq: 0,
+    _filteredLogEntries: [],
 
     _t(key, fallback = '') {
         if (typeof window.t === 'function') {
@@ -57,6 +63,14 @@ const HelpCenter = {
         document.getElementById('help-clear-cache-btn')?.addEventListener('click', () => HelpCenter.handleClearCache());
         document.getElementById('help-open-logs-btn')?.addEventListener('click', () => HelpCenter.handleOpenLogs());
         document.getElementById('help-copy-diag-btn')?.addEventListener('click', () => HelpCenter.handleCopyDiagnostics());
+        document.getElementById('help-logs-level-pills')?.addEventListener('click', (e) => {
+            const pill = e.target.closest('[data-log-level]');
+            if (!pill) return;
+            HelpCenter.setLogLevel(pill.dataset.logLevel);
+        });
+        document.getElementById('help-logs-refresh-btn')?.addEventListener('click', () => HelpCenter.refreshLogs());
+        document.getElementById('help-logs-copy-btn')?.addEventListener('click', () => HelpCenter.handleCopyLogs());
+        document.getElementById('help-logs-open-folder-btn')?.addEventListener('click', () => HelpCenter.handleOpenLogs());
 
         // Refresh diagnostics cleanly whenever Help Center is opened via #help-btn
         document.getElementById('help-btn')?.addEventListener('click', () => {
@@ -70,6 +84,9 @@ const HelpCenter = {
         document.addEventListener('i18nChanged', () => {
             if (HelpCenter._lastDiagnostics) {
                 HelpCenter.renderDiagnostics(HelpCenter._lastDiagnostics);
+            }
+            if (HelpCenter._lastLogsPayload) {
+                HelpCenter.renderLogs();
             }
         });
     },
@@ -85,6 +102,8 @@ const HelpCenter = {
         HelpCenter.filterContent('');
         if (HelpCenter._activeTab === 'diagnostics') {
             HelpCenter.refreshDiagnostics();
+        } else if (HelpCenter._activeTab === 'logs') {
+            HelpCenter.refreshLogs();
         }
     },
 
@@ -111,7 +130,7 @@ const HelpCenter = {
     },
 
     switchTab(tabId) {
-        const valid = ['guides', 'shortcuts', 'faq', 'diagnostics'].includes(tabId) ? tabId : 'guides';
+        const valid = ['guides', 'shortcuts', 'faq', 'diagnostics', 'logs'].includes(tabId) ? tabId : 'guides';
         HelpCenter._activeTab = valid;
 
         const searchInput = document.getElementById('help-search-input');
@@ -119,6 +138,7 @@ const HelpCenter = {
             searchInput.value = '';
             document.getElementById('help-search-clear-btn')?.classList.add('hidden');
         }
+        HelpCenter._logSearchQuery = '';
         document.getElementById('help-search-empty')?.classList.add('hidden');
         document.querySelectorAll('#help-popover [data-help-searchable], #help-popover .help-shortcut-group').forEach(el => {
             el.classList.remove('hidden');
@@ -133,6 +153,8 @@ const HelpCenter = {
 
         if (valid === 'diagnostics') {
             HelpCenter.refreshDiagnostics();
+        } else if (valid === 'logs') {
+            HelpCenter.refreshLogs();
         }
     },
 
@@ -140,6 +162,16 @@ const HelpCenter = {
         const query = String(rawQuery || '').trim().toLowerCase();
         document.getElementById('help-search-clear-btn')?.classList.toggle('hidden', !query);
         const emptyEl = document.getElementById('help-search-empty');
+
+        if (HelpCenter._activeTab === 'logs') {
+            HelpCenter._logSearchQuery = query;
+            emptyEl?.classList.add('hidden');
+            document.querySelectorAll('#help-modal-body [data-help-panel]').forEach(panel => {
+                panel.classList.toggle('hidden', panel.dataset.helpPanel !== 'logs');
+            });
+            HelpCenter.renderLogs();
+            return;
+        }
 
         if (!query) {
             emptyEl?.classList.add('hidden');
@@ -178,6 +210,7 @@ const HelpCenter = {
         });
 
         document.querySelector('#help-modal-body [data-help-panel="diagnostics"]')?.classList.add('hidden');
+        document.querySelector('#help-modal-body [data-help-panel="logs"]')?.classList.add('hidden');
         emptyEl?.classList.toggle('hidden', totalMatches > 0);
     },
 
@@ -262,10 +295,15 @@ const HelpCenter = {
         const botsVal = HelpCenter._t('help.diag_bots_val', '{conn} / {total} connected')
             .replace('{conn}', String(botConn))
             .replace('{total}', String(botTotal));
-        const totalCache = Number(data.preview_cache_bytes || 0) + Number(data.thumb_cache_bytes || 0);
-        const cacheSub = HelpCenter._t('help.diag_cache_sub', 'Previews {preview} · Thumbs {thumb}')
+        const tgCacheBytes = Number(data.tg_history_cache_bytes || 0);
+        const totalCache = Number(data.preview_cache_bytes || 0) + Number(data.thumb_cache_bytes || 0) + tgCacheBytes;
+        const baseCacheSub = HelpCenter._t('help.diag_cache_sub', 'Previews {preview} · Thumbs {thumb}')
             .replace('{preview}', fmtBytes(data.preview_cache_bytes))
             .replace('{thumb}', fmtBytes(data.thumb_cache_bytes));
+        const tgCacheLabel = HelpCenter._t('help.diag_tg_cache', 'Telegram Cache');
+        const cacheSub = tgCacheBytes > 0
+            ? `${baseCacheSub} · ${tgCacheLabel} ${fmtBytes(tgCacheBytes)}`
+            : baseCacheSub;
 
         const comps = data.components || {};
         const renderCompLine = (compId, label) => {
@@ -562,6 +600,210 @@ const HelpCenter = {
         const ok = await ApiService.copyToClipboard(reportLines.join('\n'));
         if (ok) {
             ToastManager?.success?.(HelpCenter._t('help.diag_copied_toast', 'Diagnostics report copied'));
+        }
+    },
+
+    setLogLevel(level) {
+        const valid = ['ALL', 'DEBUG', 'INFO', 'WARNING', 'ERROR'];
+        const next = valid.includes(String(level || '').toUpperCase())
+            ? String(level).toUpperCase()
+            : 'ALL';
+        HelpCenter._logLevel = next;
+        document.querySelectorAll('#help-logs-level-pills [data-log-level]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.logLevel === next);
+        });
+        HelpCenter.refreshLogs();
+    },
+
+    async refreshLogs() {
+        const seq = ++HelpCenter._logsReqSeq;
+        HelpCenter._logsLoading = true;
+        const refreshBtn = document.getElementById('help-logs-refresh-btn');
+        const metaEl = document.getElementById('help-logs-meta');
+        if (refreshBtn) refreshBtn.disabled = true;
+        if (metaEl && !HelpCenter._lastLogsPayload) {
+            metaEl.textContent = HelpCenter._t('help.logs_loading', 'Loading session logs…');
+        }
+        try {
+            if (typeof ApiService === 'undefined' || typeof ApiService.getSessionLogs !== 'function') {
+                return;
+            }
+            const res = await ApiService.getSessionLogs(HelpCenter._logLevel, 500);
+            if (seq !== HelpCenter._logsReqSeq) return;
+            if (res && res.success) {
+                HelpCenter._lastLogsPayload = res;
+                const counts = res.level_counts || {};
+                document.querySelectorAll('#help-logs-level-pills [data-log-level]').forEach((btn) => {
+                    const lvl = btn.dataset.logLevel;
+                    btn.classList.toggle('active', lvl === HelpCenter._logLevel);
+                    const countEl = btn.querySelector('.help-log-level-count');
+                    if (countEl) {
+                        countEl.textContent = String(counts[lvl] ?? 0);
+                    }
+                });
+                HelpCenter.renderLogs();
+            } else {
+                HelpCenter._filteredLogEntries = [];
+                if (metaEl) {
+                    metaEl.textContent = HelpCenter._t('help.logs_load_error', 'Failed to load session logs.');
+                }
+            }
+        } catch (err) {
+            if (seq !== HelpCenter._logsReqSeq) return;
+            console.error('Failed to fetch session logs:', err);
+            HelpCenter._filteredLogEntries = [];
+            if (metaEl) {
+                metaEl.textContent = HelpCenter._t('help.logs_load_error', 'Failed to load session logs.');
+            }
+        } finally {
+            if (seq === HelpCenter._logsReqSeq) {
+                HelpCenter._logsLoading = false;
+                if (refreshBtn) refreshBtn.disabled = false;
+            }
+        }
+    },
+
+    renderLogs() {
+        const listEl = document.getElementById('help-logs-list');
+        const emptyEl = document.getElementById('help-logs-empty');
+        const metaEl = document.getElementById('help-logs-meta');
+        if (!listEl) return;
+
+        const payload = HelpCenter._lastLogsPayload || {
+            file_name: '',
+            total_lines: 0,
+            matched_count: 0,
+            truncated: false,
+            entries: [],
+        };
+        const rawEntries = Array.isArray(payload.entries) ? payload.entries : [];
+        const q = String(HelpCenter._logSearchQuery || '').trim().toLowerCase();
+        const filtered = q
+            ? rawEntries.filter((entry) => {
+                const hay = [
+                    entry.timestamp || '',
+                    entry.level || '',
+                    entry.name || '',
+                    entry.message || '',
+                    entry.exception || '',
+                ].join(' ').toLowerCase();
+                return hay.includes(q);
+            })
+            : rawEntries.slice();
+
+        HelpCenter._filteredLogEntries = filtered;
+        listEl.textContent = '';
+
+        const frag = document.createDocumentFragment();
+        filtered.forEach((entry) => {
+            const row = document.createElement('div');
+            row.className = 'help-log-row';
+
+            const header = document.createElement('div');
+            header.className = 'help-log-row-head';
+
+            const lvl = String(entry.level || 'INFO').toUpperCase();
+            const badge = document.createElement('span');
+            badge.className = `help-log-badge level-${lvl.toLowerCase()}`;
+            badge.textContent = lvl;
+            header.appendChild(badge);
+
+            if (entry.timestamp) {
+                const ts = document.createElement('span');
+                ts.className = 'help-log-ts tabular';
+                ts.textContent = String(entry.timestamp);
+                header.appendChild(ts);
+            }
+
+            if (entry.name) {
+                const loggerEl = document.createElement('span');
+                loggerEl.className = 'help-log-logger';
+                loggerEl.textContent = String(entry.name);
+                header.appendChild(loggerEl);
+            }
+
+            row.appendChild(header);
+
+            const msgEl = document.createElement('div');
+            msgEl.className = 'help-log-msg';
+            msgEl.textContent = String(entry.message || '');
+            row.appendChild(msgEl);
+
+            if (entry.exception) {
+                const excEl = document.createElement('pre');
+                excEl.className = 'help-log-exc';
+                excEl.textContent = String(entry.exception);
+                row.appendChild(excEl);
+            }
+
+            frag.appendChild(row);
+        });
+        listEl.appendChild(frag);
+
+        const isEmpty = filtered.length === 0;
+        emptyEl?.classList.toggle('hidden', !isEmpty);
+        listEl.classList.toggle('hidden', isEmpty);
+
+        if (metaEl) {
+            const fileName = payload.file_name || '—';
+            const total = Number(payload.total_lines || 0);
+            const matched = Number(payload.matched_count || filtered.length);
+            if (payload.truncated) {
+                metaEl.textContent = HelpCenter._t(
+                    'help.logs_meta_truncated',
+                    '{file} · Latest {shown} (matched {matched} of {total})'
+                )
+                    .replace('{file}', fileName)
+                    .replace('{shown}', String(filtered.length))
+                    .replace('{matched}', String(matched))
+                    .replace('{total}', String(total));
+            } else {
+                metaEl.textContent = HelpCenter._t(
+                    'help.logs_meta',
+                    '{file} · Showing {shown} of {total}'
+                )
+                    .replace('{file}', fileName)
+                    .replace('{shown}', String(filtered.length))
+                    .replace('{total}', String(total));
+            }
+        }
+    },
+
+    _formatLogsForCopy(entries) {
+        const list = Array.isArray(entries) ? entries : [];
+        return list.map((entry) => {
+            const ts = String(entry.timestamp || '').trim();
+            const lvl = String(entry.level || 'INFO').toUpperCase();
+            const name = String(entry.name || '').trim();
+            const msg = String(entry.message || '');
+            const line = `[${ts}] [${lvl}] [${name}] ${msg}`;
+            return entry.exception ? `${line}\n${entry.exception}` : line;
+        }).join('\n');
+    },
+
+    async handleCopyLogs() {
+        const entries = HelpCenter._filteredLogEntries || [];
+        if (entries.length === 0) {
+            ToastManager?.warning?.(HelpCenter._t('help.logs_copy_empty', 'No log entries to copy'));
+            return;
+        }
+        const text = HelpCenter._formatLogsForCopy(entries);
+        let ok = false;
+        if (typeof ApiService !== 'undefined' && typeof ApiService.copyToClipboard === 'function') {
+            ok = await ApiService.copyToClipboard(text);
+        }
+        if (!ok && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+                await navigator.clipboard.writeText(text);
+                ok = true;
+            } catch (err) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            const msg = HelpCenter._t('help.logs_copied', 'Copied {count} log entries')
+                .replace('{count}', String(entries.length));
+            ToastManager?.success?.(msg);
         }
     },
 };

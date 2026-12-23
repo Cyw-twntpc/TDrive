@@ -350,6 +350,50 @@ test('Grid hover preview falls back to getMediaServerInfo and stops when media i
     assert.equal(second.previewImg.classList.contains('hidden'), true);
 });
 
+test('Grid hover preview activates immediately for cached images (complete && naturalWidth > 0)', () => {
+    const timers = [];
+    let nextTimerId = 1;
+    const ApiService = {
+        getVideoPreviewUrl(id) {
+            return `http://127.0.0.1:4321/preview/video/${id}?token=tok`;
+        },
+    };
+    const ctx = createBrowserContext({
+        ApiService,
+        setTimeout: (fn, ms) => {
+            const entry = { id: nextTimerId++, fn, ms, cleared: false, ran: false };
+            timers.push(entry);
+            return entry.id;
+        },
+        clearTimeout: (id) => {
+            const entry = timers.find((t) => t.id === id);
+            if (entry) entry.cleared = true;
+        },
+    });
+    loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
+    const fileListView = vm.runInContext('FileListView', ctx);
+
+    const itemEl = ctx._makeElement('div');
+    const previewImg = ctx._makeElement('img');
+    previewImg.classList.add('hidden');
+    previewImg.complete = true;
+    previewImg.naturalWidth = 320;
+    previewImg.removeAttribute = (name) => {
+        if (name === 'src') delete previewImg.src;
+    };
+    itemEl.querySelector = (selector) =>
+        selector === '.grid-video-preview-img' ? previewImg : null;
+
+    fileListView._startGridVideoPreview(itemEl, { id: 55, name: 'clip-55.mp4' });
+    for (const entry of timers.filter((t) => !t.cleared && !t.ran)) {
+        entry.ran = true;
+        entry.fn();
+    }
+    assert.equal(previewImg.src, 'http://127.0.0.1:4321/preview/video/55?token=tok');
+    assert.equal(previewImg.classList.contains('hidden'), false);
+    assert.equal(previewImg.classList.contains('is-playing'), true);
+});
+
 test('Context menu shows refresh-video-thumb only for single non-shared video files', () => {
     const UIManager = {
         escapeHtml: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),

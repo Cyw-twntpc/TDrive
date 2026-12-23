@@ -49,13 +49,28 @@ class UploadPreviewsMixin:
     ):
         """Prepare thumbnail bytes, inline preview bytes, or background PDF preview task by extension."""
         loop = asyncio.get_running_loop()
+        ext = os.path.splitext(file_path)[1].lower()
         if external_thumb_bytes:
             encoded_thumb = await loop.run_in_executor(None, self._encode_external_thumbnail, external_thumb_bytes)
             if encoded_thumb:
+                if not external_only and ext in VIDEO_THUMBNAIL_EXTENSIONS and file_path and os.path.isfile(file_path):
+                    preview_webp: Optional[bytes] = None
+                    fallback_thumb: Optional[bytes] = None
+                    try:
+                        fallback_thumb, preview_webp = await loop.run_in_executor(
+                            None, VideoThumbnailGenerator.generate_with_preview, file_path
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed generating Animated WebP preview alongside external thumbnail for %s: %s",
+                            file_path,
+                            exc,
+                        )
+                        preview_webp = None
+                    return encoded_thumb or fallback_thumb, preview_webp, None
                 return encoded_thumb, None, None
         if external_only:
             return None, None, None
-        ext = os.path.splitext(file_path)[1].lower()
         if ext in IMAGE_THUMBNAIL_EXTENSIONS:
             thumb_bytes, preview_bytes = await loop.run_in_executor(
                 None, lambda p: ImagePreviewer.generate_preview_and_thumbnail(p)[::-1], file_path

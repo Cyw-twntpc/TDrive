@@ -503,6 +503,13 @@ const ApiService = {
         return '';
     },
     getSystemDiagnostics: () => ApiService._callBridgeSignal('get_system_diagnostics_async', 'queryResultReady'),
+    getSessionLogs: (level = 'ALL', limit = 500) =>
+        ApiService._callBridgeSignal(
+            'get_session_logs_async',
+            'queryResultReady',
+            String(level || 'ALL'),
+            Number(limit || 500)
+        ),
     forceCloudSync: () => ApiService._callBridgeSignal('force_cloud_sync_async', 'queryResultReady'),
     clearPreviewCache: () => ApiService._callBridgeSignal('clear_preview_cache_async', 'queryResultReady'),
     openLogsFolder: () => ApiService._callBridge('open_logs_folder'),
@@ -627,8 +634,22 @@ const ApiService = {
         ApiService._callBridgeSignal('list_tg_dialogs_async', 'queryResultReady', String(searchQuery || '')),
     listTgDialogsPage: (options = {}) =>
         ApiService._callBridgeSignal('list_tg_dialogs_page_async', 'queryResultReady', JSON.stringify(options || {})),
-    listTgForumTopics: (chatId) =>
-        ApiService._callBridgeSignal('list_tg_forum_topics_async', 'queryResultReady', String(chatId || '')),
+    listTgForumTopics: (chatId, options = {}) => {
+        if (
+            options &&
+            options.force_refresh &&
+            window.tdrive_bridge &&
+            typeof window.tdrive_bridge.list_tg_forum_topics_with_options_async === 'function'
+        ) {
+            return ApiService._callBridgeSignal(
+                'list_tg_forum_topics_with_options_async',
+                'queryResultReady',
+                String(chatId || ''),
+                JSON.stringify({ force_refresh: true })
+            );
+        }
+        return ApiService._callBridgeSignal('list_tg_forum_topics_async', 'queryResultReady', String(chatId || ''));
+    },
     listTgMessages: (chatId, options = {}) =>
         ApiService._callBridgeSignal(
             'list_tg_messages_async',

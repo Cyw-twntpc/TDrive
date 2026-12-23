@@ -281,6 +281,12 @@ def isolated_user_data_paths():
     mp.setattr(SessionManager, "get_session_path", staticmethod(patched_get_session_path))
 
     # 7. logger_config.LOG_DIR
+    from core_app.core import logger_config
+
+    temp_log_dir = os.path.join(temp_dir.name, "logs")
+    os.makedirs(temp_log_dir, exist_ok=True)
+    mp.setattr(logger_config, "LOG_DIR", temp_log_dir)
+    mp.setattr(logger_config, "_ACTIVE_DEBUG_LOG_PATH", None)
     # 7b. Isolate UpdateManager default updates directory
     from core_app.application.system.update_manager import UpdateManager
 

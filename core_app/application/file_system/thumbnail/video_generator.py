@@ -279,6 +279,49 @@ def _generate_with_ffmpeg(
     return None
 
 
+def _generate_preview_strip_ffmpeg(
+    file_path: str,
+    exe: Optional[str] = None,
+    existing_thumb: Optional[bytes] = None,
+) -> tuple[Optional[bytes], Optional[bytes]]:
+    """Extract a 25% cover thumbnail (when missing) and an Animated WebP strip via managed FFmpeg."""
+    ffmpeg_exe = exe if exe is not None else _resolve_managed_ffmpeg_exe()
+    thumb_bytes = existing_thumb
+    if thumb_bytes is None:
+        thumb_bytes = _generate_with_ffmpeg(file_path, ffmpeg_path=ffmpeg_exe, ratio=DEFAULT_THUMB_RATIO)
+    if not thumb_bytes or not ffmpeg_exe or not os.path.isfile(ffmpeg_exe):
+        return thumb_bytes, None
+
+    preview_webp = None
+    try:
+        duration = _probe_duration_ffmpeg(file_path, ffmpeg_exe)
+        if duration and duration > 0:
+            frames: list = []
+            seen_digests = set()
+            timeout = 20 if _is_http_source(file_path) else 15
+            for ratio in PREVIEW_STRIP_RATIOS:
+                seek_sec = f"{duration * ratio:.2f}"
+                jpeg_bytes = _capture_ffmpeg_frame(
+                    file_path, ffmpeg_exe, seek_sec, max_dim=PREVIEW_STRIP_MAX_WIDTH, timeout=timeout
+                )
+                if not jpeg_bytes:
+                    continue
+                pil_img = _jpeg_bytes_to_pil_frame(jpeg_bytes, PREVIEW_STRIP_MAX_WIDTH)
+                if pil_img is None:
+                    continue
+                digest = pil_img.tobytes()
+                if digest in seen_digests:
+                    continue
+                seen_digests.add(digest)
+                frames.append(pil_img)
+            if len(frames) >= 2:
+                preview_webp = _encode_animated_webp(frames, PREVIEW_STRIP_MAX_WIDTH, PREVIEW_STRIP_FRAME_MS)
+    except Exception as exc:
+        logger.warning("FFmpeg Animated WebP preview generation failed for %s: %s", file_path, exc)
+        preview_webp = None
+    return thumb_bytes, preview_webp
+
+
 class VideoThumbnailGenerator:
     """
     Extracts a single frame from a video file and generates a 400px JPG thumbnail.
@@ -401,12 +444,18 @@ class VideoThumbnailGenerator:
     def generate_with_preview(file_path: str) -> tuple[Optional[bytes], Optional[bytes]]:
         """Generate both a 25% static JPEG thumbnail and an 8-frame Animated WebP preview strip.
 
-        Accepts a local file path or a localhost HTTP stream URL. Uses a single OpenCV capture
-        pass when possible and falls back to managed FFmpeg duration probing when OpenCV cannot
-        decode the source.
+        Accepts a local file path or a localhost HTTP stream URL. Uses managed FFmpeg directly for
+        HTTP sources (avoiding OpenCV WMFSDK linear-download stalls) and falls back to FFmpeg when
+        OpenCV cannot decode at least two preview frames.
         """
+        if _is_http_source(file_path):
+            exe = _resolve_managed_ffmpeg_exe()
+            if exe and os.path.isfile(exe):
+                return _generate_preview_strip_ffmpeg(file_path, exe=exe)
+
         thumb_bytes: Optional[bytes] = None
         preview_frames: list = []
+        decoded_preview_count = 0
 
         try:
             import cv2
@@ -442,6 +491,7 @@ class VideoThumbnailGenerator:
                                 pil_img = _downscale_rgb_frame_to_pil(p_rgb, PREVIEW_STRIP_MAX_WIDTH)
                                 if pil_img is None:
                                     continue
+                                decoded_preview_count += 1
                                 digest = pil_img.tobytes()
                                 if digest in seen_digests:
                                     continue
@@ -461,45 +511,13 @@ class VideoThumbnailGenerator:
             logger.warning("OpenCV preview generation failed for %s: %s", file_path, exc)
 
         if thumb_bytes:
-            preview_webp = (
-                _encode_animated_webp(preview_frames, PREVIEW_STRIP_MAX_WIDTH, PREVIEW_STRIP_FRAME_MS)
-                if len(preview_frames) >= 2
-                else None
-            )
-            return thumb_bytes, preview_webp
+            if len(preview_frames) >= 2:
+                preview_webp = _encode_animated_webp(
+                    preview_frames, PREVIEW_STRIP_MAX_WIDTH, PREVIEW_STRIP_FRAME_MS
+                )
+                return thumb_bytes, preview_webp
+            if decoded_preview_count >= 2:
+                return thumb_bytes, None
+            return _generate_preview_strip_ffmpeg(file_path, existing_thumb=thumb_bytes)
 
-        # Managed FFmpeg fallback: 25% cover thumbnail plus ratio-seeked Animated WebP strip.
-        exe = _resolve_managed_ffmpeg_exe()
-        thumb_bytes = _generate_with_ffmpeg(file_path, ffmpeg_path=exe, ratio=DEFAULT_THUMB_RATIO)
-        if not thumb_bytes or not exe or not os.path.isfile(exe):
-            return thumb_bytes, None
-
-        preview_webp = None
-        try:
-            duration = _probe_duration_ffmpeg(file_path, exe)
-            if duration and duration > 0:
-                frames: list = []
-                seen_digests = set()
-                timeout = 20 if _is_http_source(file_path) else 15
-                for ratio in PREVIEW_STRIP_RATIOS:
-                    seek_sec = f"{duration * ratio:.2f}"
-                    jpeg_bytes = _capture_ffmpeg_frame(
-                        file_path, exe, seek_sec, max_dim=PREVIEW_STRIP_MAX_WIDTH, timeout=timeout
-                    )
-                    if not jpeg_bytes:
-                        continue
-                    pil_img = _jpeg_bytes_to_pil_frame(jpeg_bytes, PREVIEW_STRIP_MAX_WIDTH)
-                    if pil_img is None:
-                        continue
-                    digest = pil_img.tobytes()
-                    if digest in seen_digests:
-                        continue
-                    seen_digests.add(digest)
-                    frames.append(pil_img)
-                if len(frames) >= 2:
-                    preview_webp = _encode_animated_webp(frames, PREVIEW_STRIP_MAX_WIDTH, PREVIEW_STRIP_FRAME_MS)
-        except Exception as exc:
-            logger.warning("FFmpeg Animated WebP preview generation failed for %s: %s", file_path, exc)
-            preview_webp = None
-
-        return thumb_bytes, preview_webp
+        return _generate_preview_strip_ffmpeg(file_path)

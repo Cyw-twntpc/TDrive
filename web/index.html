@@ -643,6 +643,9 @@
                 <button class="help-tab-btn" type="button" role="tab" data-help-tab="diagnostics">
                     <i class="fas fa-stethoscope"></i> <span data-i18n="help.tab_diagnostics"></span>
                 </button>
+                <button class="help-tab-btn" type="button" role="tab" data-help-tab="logs">
+                    <i class="fas fa-terminal"></i> <span data-i18n="help.tab_logs">日誌</span>
+                </button>
             </div>
         </div>
 
@@ -887,6 +890,51 @@
                     </button>
                 </div>
             </div>
+
+            <!-- Tab 5: Active Session Log Viewer -->
+            <section id="help-panel-logs" class="help-tab-panel help-panel hidden" data-help-panel="logs">
+                <div class="help-logs-toolbar">
+                    <div id="help-logs-level-pills" class="help-log-level-pills" role="group" aria-label="Log levels">
+                        <button type="button" class="help-log-level-pill active" data-log-level="ALL">
+                            <span data-i18n="help.logs_level_all">全部</span>
+                            <span class="help-log-level-count tabular">0</span>
+                        </button>
+                        <button type="button" class="help-log-level-pill" data-log-level="DEBUG">
+                            <span data-i18n="help.logs_level_debug">DEBUG</span>
+                            <span class="help-log-level-count tabular">0</span>
+                        </button>
+                        <button type="button" class="help-log-level-pill" data-log-level="INFO">
+                            <span data-i18n="help.logs_level_info">INFO</span>
+                            <span class="help-log-level-count tabular">0</span>
+                        </button>
+                        <button type="button" class="help-log-level-pill" data-log-level="WARNING">
+                            <span data-i18n="help.logs_level_warning">WARNING</span>
+                            <span class="help-log-level-count tabular">0</span>
+                        </button>
+                        <button type="button" class="help-log-level-pill" data-log-level="ERROR">
+                            <span data-i18n="help.logs_level_error">ERROR</span>
+                            <span class="help-log-level-count tabular">0</span>
+                        </button>
+                    </div>
+                    <div class="help-logs-actions">
+                        <button id="help-logs-refresh-btn" class="btn btn-secondary btn-sm" type="button">
+                            <i class="fas fa-rotate-right"></i> <span data-i18n="help.logs_refresh">重新整理</span>
+                        </button>
+                        <button id="help-logs-copy-btn" class="btn btn-secondary btn-sm" type="button">
+                            <i class="fas fa-copy"></i> <span data-i18n="help.logs_copy">一鍵複製</span>
+                        </button>
+                        <button id="help-logs-open-folder-btn" class="btn btn-secondary btn-sm" type="button">
+                            <i class="fas fa-folder-open"></i> <span data-i18n="help.logs_open_folder">開啟資料夾</span>
+                        </button>
+                    </div>
+                </div>
+                <div id="help-logs-meta" class="help-logs-meta tabular"></div>
+                <div id="help-logs-list" class="help-logs-list" role="log" aria-live="polite"></div>
+                <div id="help-logs-empty" class="help-logs-empty hidden">
+                    <i class="fas fa-terminal"></i>
+                    <p data-i18n="help.logs_empty">目前過濾條件下沒有日誌紀錄。</p>
+                </div>
+            </section>
 
             <div id="help-search-empty" class="help-search-empty hidden">
                 <i class="fas fa-magnifying-glass"></i>

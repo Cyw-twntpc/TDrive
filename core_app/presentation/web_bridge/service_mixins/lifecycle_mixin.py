@@ -758,6 +758,12 @@ class LifecycleServiceMixin:
                     logger.error(f"Failed to sync DB on exit: {e}")
 
             mod.TransferDatabaseConnection.close_all()
+            tg_browser = getattr(getattr(self, "ingest_service", None), "tg_browser_service", None)
+            if tg_browser is not None and callable(getattr(tg_browser, "close", None)):
+                try:
+                    tg_browser.close()
+                except Exception as exc:
+                    logger.warning(f"Failed closing Telegram browser history cache on exit: {exc}")
             for handler_attr in ("db_handler", "share_db_handler", "forward_db_handler"):
                 handler = getattr(self, handler_attr, None)
                 close_fn = getattr(handler, "close", None) if handler is not None else None
@@ -871,6 +877,19 @@ class LifecycleServiceMixin:
 
             if getattr(self, "_preview_cache", None) and hasattr(self._preview_cache, "close"):
                 self._preview_cache.close()
+
+            tg_browser = getattr(getattr(self, "ingest_service", None), "tg_browser_service", None)
+            if tg_browser is not None:
+                if callable(getattr(tg_browser, "invalidate_cache", None)):
+                    try:
+                        tg_browser.invalidate_cache()
+                    except Exception as exc:
+                        logger.warning("Failed invalidating Telegram history cache during logout: %s", exc)
+                if callable(getattr(tg_browser, "close", None)):
+                    try:
+                        tg_browser.close()
+                    except Exception as exc:
+                        logger.warning("Failed closing Telegram history cache during logout: %s", exc)
 
             if hasattr(self, 'thumb_manager') and hasattr(self.thumb_manager, 'close'):
                 self.thumb_manager.close()

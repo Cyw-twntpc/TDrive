@@ -795,7 +795,25 @@
         "diag_cache_cleared_toast": "已清理 {count} 筆預覽快取（釋放 {size}）",
         "diag_logs_failed": "無法開啟日誌資料夾",
         "diag_copied_toast": "已複製安全診斷報告至剪貼簿",
-        "diag_components_label": "執行期擴充元件"
+        "diag_components_label": "執行期擴充元件",
+        "diag_tg_cache": "Telegram 快取",
+        "tab_logs": "日誌",
+        "logs_title": "本次工作階段日誌",
+        "logs_level_all": "全部",
+        "logs_level_debug": "DEBUG",
+        "logs_level_info": "INFO",
+        "logs_level_warning": "WARNING",
+        "logs_level_error": "ERROR",
+        "logs_refresh": "重新整理",
+        "logs_copy": "一鍵複製",
+        "logs_open_folder": "開啟資料夾",
+        "logs_empty": "目前過濾條件下沒有日誌紀錄。",
+        "logs_loading": "正在載入工作階段日誌…",
+        "logs_load_error": "無法讀取本次工作階段日誌。",
+        "logs_copied": "已複製 {count} 筆日誌紀錄",
+        "logs_copy_empty": "目前沒有可複製的日誌紀錄",
+        "logs_meta": "{file} · 顯示 {shown} / 共 {total} 筆",
+        "logs_meta_truncated": "{file} · 顯示最新 {shown} 筆（符合 {matched} / 共 {total} 筆）"
     },
     "components": {
         "modal_title": "下載擴充元件",
@@ -988,7 +1006,9 @@
         "quick_send": "快速存入／下載",
         "album_select_all": "全選相簿 ({count})",
         "album_deselect_all": "取消全選相簿 ({count})",
-        "album_selected_partial": "已選 {selected}/{total}"
+        "album_selected_partial": "已選 {selected}/{total}",
+        "badge_image_file": "圖檔（檔案傳輸・不可預覽）",
+        "badge_photo_preview": "圖片預覽"
     },
     "files": {
         "tg_forward_badge": "TG 直接轉發",

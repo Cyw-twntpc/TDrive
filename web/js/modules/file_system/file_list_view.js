@@ -171,6 +171,9 @@ const FileListView = {
                 }
             };
             previewImg.src = previewUrl;
+            if (previewImg.complete && previewImg.naturalWidth > 0 && typeof previewImg.onload === 'function') {
+                previewImg.onload();
+            }
         };
 
         FileListView._hoverPreviewTimer = setTimeout(() => {

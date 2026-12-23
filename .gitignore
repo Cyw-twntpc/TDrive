@@ -9,6 +9,7 @@ AGENTS.md
 core_app/vendor/
 .ignore
 .agents/
+.opencode/
 .hypothesis/
 .pytest_cache/
 .mypy_cache/

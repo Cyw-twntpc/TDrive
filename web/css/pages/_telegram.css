@@ -12,6 +12,23 @@
     --tg-date-pill-fg: #FFFFFF;
     --tg-unread-bg: var(--accent);
     --tg-reply-bar: var(--accent);
+    --tg-elev-1: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.04);
+    --tg-elev-2: 0 4px 12px rgba(15, 23, 42, 0.08), 0 10px 24px rgba(15, 23, 42, 0.06);
+    --tg-elev-3: 0 12px 32px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.08);
+    --tg-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+    --tg-photo-accent: #7c3aed;
+    --tg-photo-border: rgba(124, 58, 237, 0.28);
+    --tg-photo-surface: rgba(124, 58, 237, 0.05);
+    --tg-image-file-accent: #d97706;
+    --tg-image-file-border: rgba(217, 119, 6, 0.34);
+    --tg-image-file-surface: rgba(245, 158, 11, 0.08);
+    --tg-image-file-tile-bg: rgba(245, 158, 11, 0.16);
+    --tg-image-file-tile-fg: #b45309;
+    --tg-file-unified-accent: #475569;
+    --tg-file-unified-border: rgba(71, 85, 105, 0.24);
+    --tg-file-unified-surface: rgba(100, 116, 139, 0.06);
+    --tg-file-unified-tile-bg: rgba(71, 85, 105, 0.13);
+    --tg-file-unified-tile-fg: #334155;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -30,6 +47,23 @@
     --tg-wallpaper-opacity: 0.055;
     --tg-date-pill-bg: rgba(15, 23, 42, 0.62);
     --tg-date-pill-fg: var(--text-primary);
+    --tg-elev-1: 0 2px 6px rgba(0, 0, 0, 0.32), 0 6px 16px rgba(0, 0, 0, 0.24);
+    --tg-elev-2: 0 6px 16px rgba(0, 0, 0, 0.42), 0 12px 28px rgba(0, 0, 0, 0.28);
+    --tg-elev-3: 0 16px 40px rgba(0, 0, 0, 0.56), 0 6px 16px rgba(0, 0, 0, 0.34);
+    --tg-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --tg-photo-accent: #a78bfa;
+    --tg-photo-border: rgba(167, 139, 250, 0.36);
+    --tg-photo-surface: rgba(139, 92, 246, 0.12);
+    --tg-image-file-accent: #fbbf24;
+    --tg-image-file-border: rgba(251, 191, 36, 0.38);
+    --tg-image-file-surface: rgba(245, 158, 11, 0.12);
+    --tg-image-file-tile-bg: rgba(251, 191, 36, 0.2);
+    --tg-image-file-tile-fg: #fcd34d;
+    --tg-file-unified-accent: #94a3b8;
+    --tg-file-unified-border: rgba(148, 163, 184, 0.26);
+    --tg-file-unified-surface: rgba(148, 163, 184, 0.1);
+    --tg-file-unified-tile-bg: rgba(148, 163, 184, 0.18);
+    --tg-file-unified-tile-fg: #cbd5e1;
 }
 
 /* Workspace shell */
@@ -2283,5 +2317,252 @@
     .tg-ingest-drawer {
         min-width: 300px;
         width: 320px;
+    }
+}
+
+/* ===== Telegram Image vs Unified File Distinction & UX Elevation Polish ===== */
+#page-telegram .tg-sidebar {
+    box-shadow: var(--tg-elev-1);
+}
+
+#page-telegram .tg-chat-header,
+#page-telegram .tg-filter-bar {
+    box-shadow: var(--tg-elev-1), var(--tg-inner-highlight);
+}
+
+#page-telegram .tg-bubble {
+    box-shadow: var(--tg-elev-1), var(--tg-inner-highlight);
+    transition: box-shadow 0.18s var(--ease-out, ease), border-color 0.18s var(--ease-out, ease);
+}
+
+#page-telegram .tg-bubble:hover {
+    box-shadow: var(--tg-elev-2), var(--tg-inner-highlight);
+}
+
+#page-telegram .tg-dialog-item {
+    transition: background-color 0.16s ease, transform 0.16s var(--ease-out, ease), box-shadow 0.16s ease;
+}
+
+#page-telegram .tg-dialog-item:hover {
+    transform: translateX(2px);
+}
+
+#page-telegram .tg-dialog-item.active {
+    box-shadow: var(--tg-elev-1), var(--tg-inner-highlight);
+}
+
+#page-telegram .tg-dialog-tab,
+#page-telegram .tg-view-btn,
+#page-telegram .tg-filter-pill {
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+#page-telegram .tg-dialog-tab:active,
+#page-telegram .tg-view-btn:active,
+#page-telegram .tg-filter-pill:active {
+    transform: scale(0.97);
+}
+
+#page-telegram .tg-grid-card {
+    box-shadow: var(--tg-elev-1), var(--tg-inner-highlight);
+    transition: transform 0.18s var(--ease-out, ease), box-shadow 0.18s var(--ease-out, ease), border-color 0.18s ease;
+}
+
+#page-telegram .tg-grid-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--tg-elev-2), var(--tg-inner-highlight);
+}
+
+#page-telegram .tg-selection-dock,
+#page-telegram .tg-ingest-drawer,
+#page-telegram .tg-scroll-bottom-btn {
+    box-shadow: var(--tg-elev-3), var(--tg-inner-highlight);
+}
+
+#page-telegram .tg-photo-lightbox {
+    box-shadow: var(--tg-elev-3);
+}
+
+/* Kind 1: Directly previewable inline photos (Violet/Indigo accent) */
+#page-telegram .tg-bubble.tg-kind-photo,
+#page-telegram .tg-grid-card.tg-kind-photo,
+#page-telegram .tg-album-tile.tg-kind-photo {
+    border-color: var(--tg-photo-border);
+}
+
+#page-telegram .tg-bubble.tg-kind-photo:not(.is-outgoing),
+#page-telegram .tg-grid-card.tg-kind-photo {
+    background-image: linear-gradient(180deg, var(--tg-photo-surface), transparent 56px);
+}
+
+#page-telegram .tg-media-photo.tg-kind-photo {
+    border: 1px solid var(--tg-photo-border);
+}
+
+/* Kind 2: File-transferred non-previewable image documents (Warm Amber accent) */
+#page-telegram .tg-bubble.tg-kind-image-file,
+#page-telegram .tg-grid-card.tg-kind-image-file,
+#page-telegram .tg-album-tile.tg-kind-image-file {
+    border-color: var(--tg-image-file-border);
+    border-left: 3px solid var(--tg-image-file-accent);
+}
+
+#page-telegram .tg-doc-card.tg-kind-image-file {
+    background: var(--tg-image-file-surface);
+    border: 1px solid var(--tg-image-file-border);
+    border-radius: 10px;
+    padding: 8px 10px;
+}
+
+#page-telegram .tg-msg-thumb.tg-kind-image-file {
+    background: var(--tg-image-file-surface);
+    border-bottom: 1px solid var(--tg-image-file-border);
+}
+
+#page-telegram .tg-file-icon-tile.tg-tile-image-file,
+#page-telegram .tg-kind-image-file .tg-file-icon-tile {
+    background: var(--tg-image-file-tile-bg) !important;
+    color: var(--tg-image-file-tile-fg) !important;
+    border: 1px solid var(--tg-image-file-border);
+}
+
+/* Kind 3: Unified neutral slate-blue style for all non-image document files */
+#page-telegram .tg-bubble.tg-kind-file,
+#page-telegram .tg-grid-card.tg-kind-file,
+#page-telegram .tg-album-tile.tg-kind-file {
+    border-color: var(--tg-file-unified-border);
+}
+
+#page-telegram .tg-doc-card.tg-kind-file {
+    background: var(--tg-file-unified-surface);
+    border: 1px solid var(--tg-file-unified-border);
+    border-radius: 10px;
+    padding: 8px 10px;
+}
+
+#page-telegram .tg-kind-file .tg-file-icon-tile,
+#page-telegram .tg-kind-file .tg-file-icon-tile[class*="tile-"] {
+    background: var(--tg-file-unified-tile-bg) !important;
+    color: var(--tg-file-unified-tile-fg) !important;
+    border: 1px solid var(--tg-file-unified-border);
+}
+
+/* Kind pills */
+#page-telegram .tg-doc-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+#page-telegram .tg-file-kind-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.015em;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+#page-telegram .tg-file-kind-pill.tg-pill-photo {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 4;
+    background: rgba(124, 58, 237, 0.86);
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+    pointer-events: none;
+}
+
+#page-telegram .tg-file-kind-pill.tg-pill-image-file {
+    background: var(--tg-image-file-tile-bg);
+    color: var(--tg-image-file-tile-fg);
+    border: 1px solid var(--tg-image-file-border);
+}
+
+#page-telegram .tg-msg-thumb.tg-kind-image-file .tg-file-kind-pill.tg-pill-image-file {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 4;
+    background: var(--tg-image-file-accent);
+    color: #1f1300;
+    border-color: transparent;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
+}
+
+/* GPU-composited entrance & panel animations */
+@keyframes tgItemEnter {
+    from {
+        opacity: 0;
+        transform: translateY(8px) scale(0.992);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+@keyframes tgSurfaceFadeUp {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+@keyframes tgOverlayFadeIn {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+#page-telegram #tg-message-list.tg-animate-enter .tg-msg-row,
+#page-telegram #tg-message-list.tg-animate-enter .tg-grid-card {
+    animation: tgItemEnter 0.22s var(--ease-out, ease-out) both;
+    animation-delay: calc(var(--tg-enter-idx, 0) * 18ms);
+}
+
+#page-telegram .tg-selection-dock:not(.hidden),
+#page-telegram .tg-scroll-bottom-btn:not(.hidden) {
+    animation: tgSurfaceFadeUp 0.18s var(--ease-out, ease-out);
+}
+
+#page-telegram .tg-ingest-drawer:not(.hidden):not(.collapsed) {
+    animation: tgSurfaceFadeUp 0.2s var(--ease-out, ease-out);
+}
+
+#page-telegram .tg-photo-lightbox:not(.hidden) {
+    animation: tgOverlayFadeIn 0.16s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #page-telegram #tg-message-list.tg-animate-enter .tg-msg-row,
+    #page-telegram #tg-message-list.tg-animate-enter .tg-grid-card,
+    #page-telegram .tg-selection-dock:not(.hidden),
+    #page-telegram .tg-scroll-bottom-btn:not(.hidden),
+    #page-telegram .tg-ingest-drawer:not(.hidden):not(.collapsed),
+    #page-telegram .tg-photo-lightbox:not(.hidden) {
+        animation: none !important;
+    }
+
+    #page-telegram .tg-dialog-item,
+    #page-telegram .tg-dialog-tab,
+    #page-telegram .tg-view-btn,
+    #page-telegram .tg-filter-pill,
+    #page-telegram .tg-grid-card,
+    #page-telegram .tg-bubble {
+        transition: none !important;
+        transform: none !important;
     }
 }

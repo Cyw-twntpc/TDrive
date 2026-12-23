@@ -202,8 +202,24 @@
     pointer-events: none;
 }
 
+@keyframes gridVideoPreviewFadeIn {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
 .grid-video-preview-img.is-playing {
     opacity: 1;
+    animation: gridVideoPreviewFadeIn 0.18s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .grid-video-preview-img.is-playing {
+        animation: none;
+    }
 }
 
 .list-item.grid-item:hover .grid-video-preview-img {

@@ -355,7 +355,7 @@ class FileRepository(BaseRepository):
         SELECT 
             'folder' as type, f.id, f.parent_id, f.name, f.total_size as size, f.modif_date,
             COALESCE(f.folder_type, 'normal') as folder_type, f.icon_data as icon_data,
-            NULL as forward_key
+            NULL as forward_key, NULL as preview_msg_id
         FROM matched s
         JOIN folders f ON s.item_id = f.id
         WHERE s.item_type = 'folder' AND COALESCE(f.folder_type, 'normal') != 'shared_root' {ancestry_filter_folder}
@@ -365,7 +365,7 @@ class FileRepository(BaseRepository):
         SELECT 
             'file' as type, m.id, m.folder_id as parent_id, m.name, fl.size, m.modif_date,
             NULL as folder_type, NULL as icon_data,
-            fl.forward_key as forward_key
+            fl.forward_key as forward_key, fl.preview_msg_id as preview_msg_id
         FROM matched s
         JOIN file_folder_map m ON s.item_id = m.id
         JOIN files fl ON m.file_id = fl.id
@@ -394,6 +394,7 @@ class FileRepository(BaseRepository):
                         "raw_size": row['size'], "size": self._format_size(row['size']),
                         "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
                         "forward_key": row['forward_key'],
+                        "preview_msg_id": row['preview_msg_id'],
                     })
                 
                 count += 1

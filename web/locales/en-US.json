@@ -795,7 +795,25 @@
         "diag_cache_cleared_toast": "Cleared {count} cached entries ({size} freed)",
         "diag_logs_failed": "Failed to open logs folder",
         "diag_copied_toast": "Sanitized diagnostics report copied",
-        "diag_components_label": "Runtime Components"
+        "diag_components_label": "Runtime Components",
+        "diag_tg_cache": "Telegram Cache",
+        "tab_logs": "Logs",
+        "logs_title": "Current Session Logs",
+        "logs_level_all": "All",
+        "logs_level_debug": "DEBUG",
+        "logs_level_info": "INFO",
+        "logs_level_warning": "WARNING",
+        "logs_level_error": "ERROR",
+        "logs_refresh": "Refresh",
+        "logs_copy": "Copy Filtered",
+        "logs_open_folder": "Open Folder",
+        "logs_empty": "No log entries match the current filter.",
+        "logs_loading": "Loading session logs…",
+        "logs_load_error": "Failed to load session logs.",
+        "logs_copied": "Copied {count} log entries",
+        "logs_copy_empty": "No log entries to copy",
+        "logs_meta": "{file} · Showing {shown} of {total}",
+        "logs_meta_truncated": "{file} · Latest {shown} (matched {matched} of {total})"
     },
     "components": {
         "modal_title": "Download Runtime Component",
@@ -988,7 +1006,9 @@
         "quick_send": "Quick save / download",
         "album_select_all": "Select album ({count})",
         "album_deselect_all": "Deselect album ({count})",
-        "album_selected_partial": "{selected}/{total} selected"
+        "album_selected_partial": "{selected}/{total} selected",
+        "badge_image_file": "Image File (No Preview)",
+        "badge_photo_preview": "Photo"
     },
     "files": {
         "tg_forward_badge": "TG Direct Forward",

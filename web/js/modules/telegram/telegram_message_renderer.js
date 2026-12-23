@@ -5,6 +5,42 @@
  * inline audio/voice cards, document cards, and smart multi-select badges.
  */
 const TelegramMessageRenderer = {
+    _IMAGE_FILE_EXTENSIONS: new Set([
+        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff',
+        'heic', 'heif', 'avif', 'svg', 'ico', 'jfif',
+    ]),
+
+    /** Return True when a document message carries an image file sent uncompressed as a file. */
+    isImageFileDocument(msg) {
+        if (!msg) return false;
+        const subtype = String(msg.media_subtype || '').toLowerCase();
+        const mediaType = String(msg.media_type || '').toLowerCase();
+        if (subtype === 'sticker') return false;
+        const isDoc = subtype === 'document' || (!subtype && mediaType === 'document');
+        if (!isDoc) return false;
+        const mime = String(msg.mime_type || '').toLowerCase();
+        if (mime.startsWith('image/')) return true;
+        const name = String(msg.file_name || '');
+        const dotIdx = name.lastIndexOf('.');
+        if (dotIdx >= 0 && dotIdx < name.length - 1) {
+            const ext = name.slice(dotIdx + 1).toLowerCase();
+            if (this._IMAGE_FILE_EXTENSIONS.has(ext)) return true;
+        }
+        return false;
+    },
+
+    /** Classify visual media into inline photo, non-previewable image file, or unified document. */
+    classifyVisualMediaKind(msg) {
+        if (!msg) return null;
+        const subtype = String(msg.media_subtype || '').toLowerCase();
+        const mediaType = String(msg.media_type || '').toLowerCase();
+        if (subtype === 'sticker') return null;
+        if (subtype === 'photo' || (!subtype && mediaType === 'photo')) return 'photo';
+        if (this.isImageFileDocument(msg)) return 'image-file';
+        if (subtype === 'document' || (!subtype && mediaType === 'document')) return 'file';
+        return null;
+    },
+
     /** Create an element with optional class and text content. */
     _el(tag, className, text) {
         const el = document.createElement(tag);
@@ -573,7 +609,7 @@ const TelegramMessageRenderer = {
 
     /** Build a photo media block with filename fallback and strict preview gating. */
     _buildPhotoMedia(msg, ctx) {
-        const box = this._el('div', 'tg-media-photo');
+        const box = this._el('div', 'tg-media-photo tg-kind-photo');
         if (msg.thumb_url) {
             const img = document.createElement('img');
             img.loading = 'lazy';
@@ -584,6 +620,14 @@ const TelegramMessageRenderer = {
         } else {
             box.classList.add('tg-thumb-fallback');
             box.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'bubble'));
+        }
+        const photoPill = this._el(
+            'span',
+            'tg-file-kind-pill tg-pill-photo',
+            this._t(ctx, 'telegram.badge_photo_preview', 'Photo')
+        );
+        if (!box.classList.contains('tg-thumb-fallback')) {
+            box.appendChild(photoPill);
         }
         const resTag = this._formatResolutionTag(msg.width, msg.height);
         const extTag = this._extractExtTag(msg.file_name, msg.mime_type);
@@ -735,10 +779,15 @@ const TelegramMessageRenderer = {
         return card;
     },
 
-    /** Build a Telegram Desktop-style document card with thumbnail swap fallback. */
+    /** Build a Telegram Desktop-style document card with image-file vs unified file styling. */
     _buildDocumentMedia(msg, ctx) {
-        const card = this._el('div', 'tg-doc-card');
-        if (msg.thumb_url) {
+        const visualKind = this.classifyVisualMediaKind(msg) || 'file';
+        const isImageFile = visualKind === 'image-file';
+        const card = this._el('div', `tg-doc-card tg-kind-${visualKind}`);
+        if (isImageFile) {
+            // File-transferred images never render inline preview thumbnails in chat bubbles.
+            card.appendChild(TelegramMediaViewer.createFileIconElement(msg, 'tg-tile-image-file'));
+        } else if (msg.thumb_url) {
             const thumb = this._el('div', 'tg-doc-thumb');
             const img = document.createElement('img');
             img.loading = 'lazy';
@@ -756,7 +805,20 @@ const TelegramMessageRenderer = {
         meta.appendChild(this._el('div', 'tg-doc-name', name));
         const sizeText = this._formatBytes(msg.file_size);
         const sub = sizeText || String(msg.mime_type || '');
-        if (sub) meta.appendChild(this._el('div', 'tg-doc-sub', sub));
+        if (sub || isImageFile) {
+            const subRow = this._el('div', 'tg-doc-sub');
+            if (isImageFile) {
+                subRow.appendChild(this._el(
+                    'span',
+                    'tg-file-kind-pill tg-pill-image-file',
+                    this._t(ctx, 'telegram.badge_image_file', 'Image File')
+                ));
+            }
+            if (sub) {
+                subRow.appendChild(this._el('span', 'tg-doc-sub-text', sub));
+            }
+            meta.appendChild(subRow);
+        }
         card.appendChild(meta);
         return card;
     },
@@ -890,6 +952,8 @@ const TelegramMessageRenderer = {
         if (opts.highlighted) bubble.classList.add('is-highlighted');
         const subtype = String(msg.media_subtype || '').toLowerCase();
         if (subtype === 'sticker') bubble.classList.add('tg-bubble-sticker');
+        const visualKind = this.classifyVisualMediaKind(msg);
+        if (visualKind) bubble.classList.add(`tg-kind-${visualKind}`);
         if (opts.showSender && msg.sender_name) {
             const sender = this._el('div', 'tg-bubble-sender', msg.sender_name);
             sender.style.color = TelegramMediaViewer.getAvatarColor(msg.sender_id ?? msg.sender_name);
@@ -987,9 +1051,11 @@ const TelegramMessageRenderer = {
     /** Build one album media tile with thumbnail fallback, play badge, and unified selection. */
     _buildAlbumTile(item, ctx) {
         const subtype = String(item.media_subtype || '').toLowerCase();
+        const visualKind = this.classifyVisualMediaKind(item);
         const key = `${item.chat_id}:${item.msg_id}`;
         const selected = Boolean(ctx.selectedMap && typeof ctx.selectedMap.has === 'function' && ctx.selectedMap.has(key));
         const tile = this._el('div', 'tg-album-tile tg-msg-card');
+        if (visualKind) tile.classList.add(`tg-kind-${visualKind}`);
         tile.dataset.chatId = String(item.chat_id ?? '');
         tile.dataset.msgId = String(item.msg_id ?? '');
         if (item.media_type) tile.classList.add('is-selectable');
@@ -1180,6 +1246,16 @@ const TelegramMessageRenderer = {
             isGroupLike: dtype === 'group' || dtype === 'supergroup' || dtype === 'channel',
         };
         const state = { prevSenderKey: null };
+        const animateEnter = Boolean(c.animateEnter);
+        listEl.classList.toggle('tg-animate-enter', animateEnter);
+        let enterIdx = 0;
+        const applyEnterIdx = (el) => {
+            if (!animateEnter || !el || enterIdx >= 14) return;
+            if (el.style && typeof el.style.setProperty === 'function') {
+                el.style.setProperty('--tg-enter-idx', String(enterIdx));
+            }
+            enterIdx += 1;
+        };
         for (let i = 0; i < entries.length; i += 1) {
             const entry = entries[i];
             if (entry.kind === 'date') {
@@ -1191,10 +1267,16 @@ const TelegramMessageRenderer = {
                 state.prevSenderKey = null;
             } else if (entry.kind === 'album') {
                 const row = this._buildAlbumRow(entries, i, c, flags, state);
-                if (row) listEl.appendChild(row);
+                if (row) {
+                    applyEnterIdx(row);
+                    listEl.appendChild(row);
+                }
             } else if (entry.kind === 'message') {
                 const row = this._buildMessageRow(entries, i, c, flags, state);
-                if (row) listEl.appendChild(row);
+                if (row) {
+                    applyEnterIdx(row);
+                    listEl.appendChild(row);
+                }
             }
         }
     },
@@ -1202,7 +1284,16 @@ const TelegramMessageRenderer = {
     /** Build the Grid card thumbnail area with typed fallback and media badges. */
     _buildGridThumb(msg, ctx, subtype) {
         const thumb = this._el('div', 'tg-msg-thumb');
-        if (msg.thumb_url) {
+        const visualKind = this.classifyVisualMediaKind(msg);
+        if (visualKind === 'image-file') {
+            thumb.classList.add('tg-thumb-fallback', 'tg-kind-image-file');
+            thumb.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'grid'));
+            thumb.appendChild(this._el(
+                'span',
+                'tg-file-kind-pill tg-pill-image-file',
+                this._t(ctx, 'telegram.badge_image_file', 'Image File')
+            ));
+        } else if (msg.thumb_url) {
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
@@ -1280,6 +1371,8 @@ const TelegramMessageRenderer = {
         const key = `${msg.chat_id}:${msg.msg_id}`;
         const selected = Boolean(ctx.selectedMap && typeof ctx.selectedMap.has === 'function' && ctx.selectedMap.has(key));
         const card = this._el('div', 'tg-msg-card tg-grid-card');
+        const visualKind = this.classifyVisualMediaKind(msg);
+        if (visualKind) card.classList.add(`tg-kind-${visualKind}`);
         card.dataset.chatId = String(msg.chat_id ?? '');
         card.dataset.msgId = String(msg.msg_id ?? '');
         if (msg.media_type) card.classList.add('is-selectable');
@@ -1326,9 +1419,15 @@ const TelegramMessageRenderer = {
         const source = Array.isArray(descMessages) ? descMessages : [];
         const mediaItems = source.filter((m) => m && Boolean(m.media_type));
         const items = mediaItems.length ? mediaItems : source.filter(Boolean);
-        for (const msg of items) {
-            listEl.appendChild(this._buildGridCard(msg, c));
-        }
+        const animateEnter = Boolean(c.animateEnter);
+        listEl.classList.toggle('tg-animate-enter', animateEnter);
+        items.forEach((msg, idx) => {
+            const card = this._buildGridCard(msg, c);
+            if (animateEnter && idx < 14 && card.style && typeof card.style.setProperty === 'function') {
+                card.style.setProperty('--tg-enter-idx', String(idx));
+            }
+            listEl.appendChild(card);
+        });
     },
 };
 

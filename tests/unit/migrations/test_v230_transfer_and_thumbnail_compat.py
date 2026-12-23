@@ -1547,3 +1547,93 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
                 assert int(row["has_thumb"] or 0) == 1
         finally:
             thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_post_login_compat_repairs_runs_video_preview_pass_before_media_pass(self):
+        state = _make_legacy_video_state()
+        service = SimpleNamespace(
+            _closed=False,
+            _shared_state=state,
+            db_handler=MagicMock(),
+            thumb_manager=MagicMock(),
+            metadata_manager=MagicMock(),
+            buffer=MagicMock(),
+            _transfer_service=SimpleNamespace(
+                controller=SimpleNamespace(queue_repo=None), _trigger_folder_refresh=None
+            ),
+            video_player=MagicMock(),
+        )
+        call_order = []
+
+        async def _fake_video(*_args, **_kwargs):
+            call_order.append("video_preview_pass")
+            return {"scanned": 1, "upgraded": 1, "failed": 0}
+
+        async def _fake_media(*_args, **_kwargs):
+            call_order.append("media_thumb_pass")
+            return {"backfilled": 0, "failed": 0}
+
+        with (
+            patch("core_app.migrations.thumbnail_compat.repair_cross_folder_dedup_thumb_links", return_value=0),
+            patch(
+                "core_app.migrations.thumbnail_compat.backfill_legacy_video_thumbs_and_previews",
+                side_effect=_fake_video,
+            ),
+            patch("core_app.migrations.thumbnail_compat.backfill_missing_media_thumbnails", side_effect=_fake_media),
+        ):
+            await run_v230_post_login_compat_repairs(service)
+
+        assert call_order == ["video_preview_pass", "media_thumb_pass"]
+
+    @pytest.mark.asyncio
+    async def test_upload_previews_generates_animated_webp_with_external_thumb_for_video(self, tmp_path):
+        from core_app.application.transfer.strategies.upload.previews import UploadPreviewsMixin
+
+        video_file = tmp_path / "ext_cover.mp4"
+        video_file.write_bytes(b"video-bytes")
+        ext_thumb = _make_jpeg_bytes((10, 20, 30))
+        fake_webp = b"RIFF\x10\x00\x00\x00WEBP\x00\x00\x00\x00\x00\x00\x00\x00"
+        mixin = UploadPreviewsMixin()
+
+        with patch.object(
+            VideoThumbnailGenerator,
+            "generate_with_preview",
+            return_value=(b"fallback_jpg", fake_webp),
+        ) as mock_gen:
+            thumb_out, preview_out, doc_task = await mixin._generate_upload_previews(
+                str(video_file), external_thumb_bytes=ext_thumb, external_only=False
+            )
+            assert thumb_out is not None and thumb_out.startswith(b"\xff\xd8")
+            assert preview_out == fake_webp
+            assert doc_task is None
+            mock_gen.assert_called_once_with(str(video_file))
+
+            # external_only=True skips Animated WebP generation.
+            mock_gen.reset_mock()
+            thumb_only, preview_only, _ = await mixin._generate_upload_previews(
+                str(video_file), external_thumb_bytes=ext_thumb, external_only=True
+            )
+            assert thumb_only is not None
+            assert preview_only is None
+            mock_gen.assert_not_called()
+
+    def test_search_db_items_includes_preview_msg_id(self, in_memory_db):
+        from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+
+        repo = FileRepository(in_memory_db.main_db)
+        fid, _mid = repo.add_file(
+            1,
+            "clip_search_preview.mp4",
+            1700000000.0,
+            file_hash="a" * 64,
+            size=4096.0,
+            preview_msg_id=(1 << 32) | 777,
+            preview_hash="phash",
+            has_thumb=True,
+        )
+        assert fid > 0
+        batches = []
+        repo.search_db_items("clip_search_preview", 1, lambda b: batches.append(b))
+        files = [f for b in batches for f in b.get("files", [])]
+        assert len(files) == 1
+        assert files[0]["preview_msg_id"] == (1 << 32) | 777

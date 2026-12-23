@@ -4,9 +4,35 @@ import datetime
 import glob
 import json
 import threading
+from typing import Optional
 
 LOG_DIR = './file/log'
 MAX_LOG_FILES = 5
+_ACTIVE_DEBUG_LOG_PATH: Optional[str] = None
+
+
+def get_active_log_path() -> Optional[str]:
+    """Return the active session's full DEBUG JSONL log path, or the newest non-info log."""
+    if _ACTIVE_DEBUG_LOG_PATH and os.path.isfile(_ACTIVE_DEBUG_LOG_PATH):
+        return _ACTIVE_DEBUG_LOG_PATH
+
+    if not LOG_DIR or not os.path.isdir(LOG_DIR):
+        return None
+
+    candidates = []
+    for path in glob.glob(os.path.join(LOG_DIR, "tdrive_*.json.log")):
+        if path.endswith("_info.json.log"):
+            continue
+        try:
+            if os.path.isfile(path):
+                candidates.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 class JSONFormatter(logging.Formatter):
@@ -67,7 +93,9 @@ def setup_logging():
     )
 
     # Handler 1: Debug full log (captures all DEBUG+)
+    global _ACTIVE_DEBUG_LOG_PATH
     debug_filename = os.path.join(LOG_DIR, f'tdrive_{timestamp}.json.log')
+    _ACTIVE_DEBUG_LOG_PATH = debug_filename
     file_handler = logging.FileHandler(debug_filename, encoding='utf-8')
     file_handler.setFormatter(json_formatter)
     root_logger.addHandler(file_handler)

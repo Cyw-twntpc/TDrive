@@ -300,3 +300,57 @@ class TestGenerateWithPreview:
         ):
             assert VideoThumbnailGenerator.generate_with_preview(source) == (b"thumb_only", None)
         assert mock_ffmpeg.call_args.kwargs["ratio"] == 0.25
+
+    def test_http_url_prefers_managed_ffmpeg_without_opencv(self, tmp_path):
+        exe = tmp_path / "ffmpeg.exe"
+        exe.write_bytes(b"")
+        source = "http://127.0.0.1:9876/stream/42?token=tok"
+        jpeg_frames = [_jpeg_bytes(color=(i * 30, 120, 255 - i * 30)) for i in range(4)]
+
+        fake_cv2 = MagicMock()
+        with (
+            patch.dict("sys.modules", {"cv2": fake_cv2}),
+            patch.object(vg, "_resolve_managed_ffmpeg_exe", return_value=str(exe)),
+            patch.object(vg, "_generate_with_ffmpeg", return_value=b"http_thumb"),
+            patch.object(vg, "_probe_duration_ffmpeg", return_value=10.0),
+            patch.object(vg, "_capture_ffmpeg_frame", side_effect=jpeg_frames + [None] * 4),
+        ):
+            thumb, webp = VideoThumbnailGenerator.generate_with_preview(source)
+
+        assert thumb == b"http_thumb"
+        assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        fake_cv2.VideoCapture.assert_not_called()
+
+    def test_opencv_partial_decode_falls_back_to_ffmpeg_preserving_thumb(self, qapp, tmp_path):
+        import numpy as np
+
+        exe = tmp_path / "ffmpeg.exe"
+        exe.write_bytes(b"")
+        source = str(tmp_path / "partial.mp4")
+        cover_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        fake_cap = MagicMock()
+        fake_cap.isOpened.return_value = True
+        fake_cap.get.return_value = 100
+        # Primary frame succeeds, all preview seeks fail (< 2 decoded preview frames).
+        fake_cap.read.side_effect = [(True, cover_frame)] + [(False, None)] * 8
+
+        fake_cv2 = MagicMock()
+        fake_cv2.VideoCapture.return_value = fake_cap
+        fake_cv2.CAP_PROP_FRAME_COUNT = 7
+        fake_cv2.CAP_PROP_POS_FRAMES = 1
+        fake_cv2.COLOR_BGR2RGB = 4
+        fake_cv2.cvtColor.side_effect = lambda arr, _code: arr
+
+        jpeg_frames = [_jpeg_bytes(color=(i * 40, 60, 200 - i * 20)) for i in range(4)]
+        with (
+            patch.dict("sys.modules", {"cv2": fake_cv2}),
+            patch.object(vg, "_resolve_managed_ffmpeg_exe", return_value=str(exe)),
+            patch.object(vg, "_generate_with_ffmpeg") as mock_gen_thumb,
+            patch.object(vg, "_probe_duration_ffmpeg", return_value=12.0),
+            patch.object(vg, "_capture_ffmpeg_frame", side_effect=jpeg_frames + [None] * 4),
+        ):
+            thumb, webp = VideoThumbnailGenerator.generate_with_preview(source)
+
+        assert thumb and thumb.startswith(b"\xff\xd8")
+        assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        mock_gen_thumb.assert_not_called()

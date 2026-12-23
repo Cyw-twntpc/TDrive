@@ -96,6 +96,24 @@ class IngestBridgeMixin:
         self._run_background_task(_op(), self.queryResultReady, request_id)
 
     @Slot(str, str, str)
+    def list_tg_forum_topics_with_options_async(self, chat_id: str, options_json: str, request_id: str) -> None:
+        async def _op():
+            try:
+                numeric_chat_id = int(chat_id)
+            except (TypeError, ValueError):
+                return {"success": False, "error_code": ErrorCode.INVALID_OPERATION, "topics": []}
+            try:
+                opts = json.loads(options_json) if options_json else {}
+                if not isinstance(opts, dict):
+                    raise ValueError("options must be a JSON object")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return {"success": False, "error_code": ErrorCode.INVALID_OPERATION, "topics": []}
+            force_refresh = bool(opts.get("force_refresh", False))
+            return await self._service.list_tg_forum_topics(numeric_chat_id, force_refresh=force_refresh)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str, str)
     def list_tg_messages_async(self, chat_id: str, options_json: str, request_id: str) -> None:
         async def _op():
             try:

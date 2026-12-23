@@ -1929,3 +1929,170 @@ def test_tg_browser_hover_quick_actions_and_album_select_all(tg_ui_env):
     assert "1/2" in out["afterAlbumPartial"]["label"]
     assert out["afterAlbumReselect"] == {"count": 2, "active": True, "selectedTiles": 2}
     assert out["afterAlbumDeselect"] == {"count": 0, "active": False, "selectedTiles": 0}
+
+
+def test_tg_browser_image_vs_unified_file_distinction_and_enter_anim(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    out = env.eval_json(
+        f"""(() => {{
+            TelegramBrowser.init();
+            TelegramBrowser.clearSelection();
+            TelegramBrowser._activeChatId = -5010;
+            TelegramBrowser._activeDialogMeta = {{ id: -5010, title: 'Kinds', type: 'channel' }};
+            TelegramBrowser._mediaFilter = 'all';
+            TelegramBrowser._searchQuery = '';
+            TelegramBrowser._highlightMsgId = null;
+            TelegramBrowser._messages = [
+                {{ msg_id: 951, chat_id: -5010, date: 1700000100, media_type: 'photo', media_subtype: 'photo', file_name: 'inline.jpg', mime_type: 'image/jpeg', thumb_url: {json.dumps(data_uri)}, full_image_url: {json.dumps(data_uri)} }},
+                {{ msg_id: 952, chat_id: -5010, date: 1700000200, media_type: 'document', media_subtype: 'document', file_name: 'raw.png', mime_type: 'image/png', thumb_url: '', full_image_url: '' }},
+                {{ msg_id: 953, chat_id: -5010, date: 1700000300, media_type: 'document', media_subtype: 'document', file_name: 'report.pdf', mime_type: 'application/pdf', thumb_url: '', full_image_url: '' }},
+                {{ msg_id: 954, chat_id: -5010, date: 1700000400, media_type: 'document', media_subtype: 'document', file_name: 'archive.zip', mime_type: 'application/zip', thumb_url: '', full_image_url: '' }},
+                {{ msg_id: 955, chat_id: -5010, date: 1700000500, media_type: 'document', media_subtype: 'document', file_name: 'notes.docx', mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', thumb_url: '', full_image_url: '' }},
+            ];
+            TelegramBrowser._viewMode = 'timeline';
+            TelegramBrowser._renderMessages({{ animateEnter: true }});
+            const listEl = document.getElementById('tg-message-list');
+            const timelineHasEnter = listEl.classList.contains('tg-animate-enter');
+            const firstRow = listEl.querySelector('.tg-msg-row');
+            const firstIdx = firstRow ? firstRow.style.getPropertyValue('--tg-enter-idx') : '';
+
+            const photoBubble = listEl.querySelector('.tg-bubble[data-msg-id="951"]');
+            const imgFileBubble = listEl.querySelector('.tg-bubble[data-msg-id="952"]');
+            const pdfBubble = listEl.querySelector('.tg-bubble[data-msg-id="953"]');
+            const zipBubble = listEl.querySelector('.tg-bubble[data-msg-id="954"]');
+            const docxBubble = listEl.querySelector('.tg-bubble[data-msg-id="955"]');
+
+            const imgFileHasInlineImg = Boolean(imgFileBubble && imgFileBubble.querySelector('.tg-doc-card img'));
+            const imgFileHasPill = Boolean(imgFileBubble && imgFileBubble.querySelector('.tg-pill-image-file'));
+            const imgFilePreviewAction = TelegramBrowser._buildContextPreviewAction(TelegramBrowser._messages[1]);
+
+            // Silent refresh / append render omits tg-animate-enter.
+            TelegramBrowser._renderMessages({{ animateEnter: false }});
+            const afterSilentHasEnter = listEl.classList.contains('tg-animate-enter');
+
+            // Grid view renders image-file as non-previewable fallback with pill and applies tg-animate-enter on view switch.
+            TelegramBrowser.setViewMode('grid');
+            const gridHasEnter = listEl.classList.contains('tg-animate-enter');
+            const gridImgFileCard = listEl.querySelector('.tg-grid-card[data-msg-id="952"]');
+            const gridImgFileThumb = gridImgFileCard ? gridImgFileCard.querySelector('.tg-msg-thumb.tg-kind-image-file') : null;
+            const gridImgFileHasImg = Boolean(gridImgFileCard && gridImgFileCard.querySelector('.tg-msg-thumb img'));
+            const gridImgFileHasPill = Boolean(gridImgFileThumb && gridImgFileThumb.querySelector('.tg-pill-image-file'));
+            const gridPdfCard = listEl.querySelector('.tg-grid-card[data-msg-id="953"]');
+
+            return {{
+                timelineHasEnter,
+                firstIdx,
+                afterSilentHasEnter,
+                gridHasEnter,
+                gridImgFileKind: Boolean(gridImgFileCard && gridImgFileCard.classList.contains('tg-kind-image-file')),
+                gridImgFileThumbKind: Boolean(gridImgFileThumb),
+                gridImgFileHasImg,
+                gridImgFileHasPill,
+                gridPdfUnified: Boolean(gridPdfCard && gridPdfCard.classList.contains('tg-kind-file')),
+                photoKind: photoBubble?.classList.contains('tg-kind-photo'),
+                imgFileKind: imgFileBubble?.classList.contains('tg-kind-image-file'),
+                imgFileHasInlineImg,
+                imgFileHasPill,
+                imgFilePreviewActionIsNull: imgFilePreviewAction === null,
+                pdfUnified: pdfBubble?.classList.contains('tg-kind-file'),
+                zipUnified: zipBubble?.classList.contains('tg-kind-file'),
+                docxUnified: docxBubble?.classList.contains('tg-kind-file'),
+            }};
+        }})()"""
+    )
+    assert out["timelineHasEnter"] is True
+    assert out["firstIdx"] == "0"
+    assert out["afterSilentHasEnter"] is False
+    assert out["gridHasEnter"] is True
+    assert out["gridImgFileKind"] is True
+    assert out["gridImgFileThumbKind"] is True
+    assert out["gridImgFileHasImg"] is False
+    assert out["gridImgFileHasPill"] is True
+    assert out["gridPdfUnified"] is True
+    assert out["photoKind"] is True
+    assert out["imgFileKind"] is True
+    assert out["imgFileHasInlineImg"] is False
+    assert out["imgFileHasPill"] is True
+    assert out["imgFilePreviewActionIsNull"] is True
+    assert out["pdfUnified"] is True
+    assert out["zipUnified"] is True
+    assert out["docxUnified"] is True
+
+
+def test_tg_browser_swr_cached_render_and_silent_refresh(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    res = env.eval_json(
+        """(() => {
+            window.__tgSwrDone = false;
+            window.__tgSwrOut = null;
+            const origList = ApiService.listTgMessages;
+            let calls = 0;
+            (async () => {
+                try {
+                    TelegramBrowser.init();
+                    TelegramBrowser._chatCache.clear();
+                    TelegramBrowser._swrRefreshedKeys.clear();
+                    TelegramBrowser._activeChatId = -5020;
+                    TelegramBrowser._activeTopicId = null;
+                    TelegramBrowser._mediaFilter = 'all';
+                    TelegramBrowser._searchQuery = '';
+                    TelegramBrowser._highlightMsgId = null;
+                    TelegramBrowser._viewMode = 'timeline';
+                    ApiService.listTgMessages = async (_cid, opts) => {
+                        calls += 1;
+                        if (!(opts && opts.force_refresh)) {
+                            return {
+                                success: true,
+                                from_cache: true,
+                                cache_stale: true,
+                                next_offset_id: 0,
+                                has_more: false,
+                                messages: [{ msg_id: 1, chat_id: -5020, date: 1700000001, text: 'cached msg' }],
+                            };
+                        }
+                        await new Promise((r) => setTimeout(r, 20));
+                        return {
+                            success: true,
+                            from_cache: false,
+                            cache_stale: false,
+                            next_offset_id: 0,
+                            has_more: false,
+                            messages: [
+                                { msg_id: 2, chat_id: -5020, date: 1700000002, text: 'fresh msg' },
+                                { msg_id: 1, chat_id: -5020, date: 1700000001, text: 'cached msg' },
+                            ],
+                        };
+                    };
+                    await TelegramBrowser.loadMessages(-5020, null);
+                    const countInitial = TelegramBrowser._messages.length;
+                    await new Promise((r) => setTimeout(r, 60));
+                    const countAfterSwr = TelegramBrowser._messages.length;
+                    const listEl = document.getElementById('tg-message-list');
+                    window.__tgSwrOut = {
+                        calls,
+                        countInitial,
+                        countAfterSwr,
+                        hasEnterAfterSwr: listEl.classList.contains('tg-animate-enter'),
+                    };
+                } finally {
+                    ApiService.listTgMessages = origList;
+                    window.__tgSwrDone = true;
+                }
+            })();
+            return true;
+        })()"""
+    )
+    assert res is True
+    for _ in range(40):
+        if env.eval_json("window.__tgSwrDone"):
+            break
+        QApplication.processEvents()
+        ev = QEventLoop()
+        QTimer.singleShot(25, ev.quit)
+        ev.exec()
+    out = env.eval_json("window.__tgSwrOut")
+    assert out["calls"] == 2
+    assert out["countInitial"] == 1
+    assert out["countAfterSwr"] == 2
+    assert out["hasEnterAfterSwr"] is False

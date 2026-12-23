@@ -448,6 +448,8 @@ async def test_finding5_and_6_stream_206_etag_reset_size_and_thumbnail_upload(in
     app = web.Application()
     app.router.add_head("/chg.mp4", _handle_head)
     app.router.add_get("/chg.mp4", _handle_get, allow_head=False)
+    app.router.add_head("/chg.jpg", _handle_head)
+    app.router.add_get("/chg.jpg", _handle_get, allow_head=False)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -494,6 +496,11 @@ async def test_finding5_and_6_stream_206_etag_reset_size_and_thumbnail_upload(in
             mid[0] += 1
             return SimpleNamespace(id=mid[0])
 
+        # Video stream must NOT store a static JPEG in preview_msg_id; it saves the cover thumbnail locally instead.
+        thumb_mgr = MagicMock()
+        upload_strategy.context.thumb_manager = thumb_mgr
+        state.metadata_manager.update_folder_thumbnails = AsyncMock()
+        upload_strategy._upload_preview_payload = AsyncMock(return_value=((1 << 32) | 901, "phash_img"))
         with (
             patch.object(fp, "CHUNK_SIZE", 64),
             patch("core_app.infrastructure.telegram.telegram_comms.upload_single_chunk", side_effect=_upload),
@@ -516,10 +523,34 @@ async def test_finding5_and_6_stream_206_etag_reset_size_and_thumbnail_upload(in
                 ).fetchone()
             )
         assert row["size"] == float(len(payload))
-        assert row["preview_msg_id"] == (1 << 32) | 901
+        assert row["preview_msg_id"] is None
         assert row["has_thumb"] == 1
+        upload_strategy._upload_preview_payload.assert_not_awaited()
+        thumb_mgr.save_thumbnails.assert_called_once()
 
-        # If thumbnail upload fails, has_thumb must remain 0 and preview_msg_id None.
+        # Non-video (image) stream preserves uploading external_thumb_bytes into preview_msg_id.
+        with (
+            patch.object(fp, "CHUNK_SIZE", 64),
+            patch("core_app.infrastructure.telegram.telegram_comms.upload_single_chunk", side_effect=_upload),
+        ):
+            res_img = await pipe.run_stream_ingest(
+                "task_img_thumb_ok",
+                f"http://127.0.0.1:{port}/chg.jpg",
+                root_id,
+                "chg.jpg",
+                external_thumb_bytes=_make_jpeg_bytes(),
+            )
+        assert res_img["success"] is True
+        with in_memory_db.main_db.locked_connection() as conn:
+            row_img = dict(
+                conn.execute(
+                    "SELECT preview_msg_id, has_thumb FROM files WHERE id = ?", (res_img["file_id"],)
+                ).fetchone()
+            )
+        assert row_img["preview_msg_id"] == (1 << 32) | 901
+        assert row_img["has_thumb"] == 1
+
+        # If image thumbnail upload fails, has_thumb must remain 0 and preview_msg_id None.
         upload_strategy._upload_preview_payload = AsyncMock(side_effect=RuntimeError("thumb upload boom"))
         with (
             patch.object(fp, "CHUNK_SIZE", 64),
@@ -527,9 +558,9 @@ async def test_finding5_and_6_stream_206_etag_reset_size_and_thumbnail_upload(in
         ):
             res2 = await pipe.run_stream_ingest(
                 "task_thumb_fail",
-                f"http://127.0.0.1:{port}/chg.mp4",
+                f"http://127.0.0.1:{port}/chg.jpg",
                 root_id,
-                "chg2.mp4",
+                "chg2.jpg",
                 external_thumb_bytes=_make_jpeg_bytes(),
             )
         assert res2["success"] is True

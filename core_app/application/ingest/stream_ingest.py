@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
@@ -18,6 +19,7 @@ from core_app.core.errors import ErrorCode
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 from core_app.infrastructure.local_fs import file_processor as fp
+from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +384,8 @@ class StreamIngestPipeline:
             preview_hash = None
             has_thumb = False
             local_thumb_bytes = None
+            ext = os.path.splitext(file_name)[1].lower()
+            is_video_stream = ext in VIDEO_THUMBNAIL_EXTENSIONS
             if external_thumb_bytes and self.upload_strategy is not None:
                 thumb_bytes, _, _ = await self.upload_strategy._generate_upload_previews(
                     file_name,
@@ -390,18 +394,21 @@ class StreamIngestPipeline:
                 )
                 if thumb_bytes:
                     local_thumb_bytes = thumb_bytes
-                    preview_hash = crypto_handler.hash_bytes(thumb_bytes)
-                    try:
-                        preview_msg_id, preview_hash = await self.upload_strategy._upload_preview_payload(
-                            client, task_id, thumb_bytes, lambda *_args: None, "stream-ingest thumbnail"
-                        )
-                    except Exception as exc:
-                        logger.warning("Stream ingest thumbnail upload failed for %s: %s", task_id, exc)
-                        preview_msg_id = None
-                    # Only flag a thumbnail when its message actually exists remotely.
-                    has_thumb = preview_msg_id is not None
-                    if not has_thumb:
-                        preview_hash = None
+                    if not is_video_stream:
+                        # Only non-video streams store static cover images in preview_msg_id.
+                        # Videos keep preview_msg_id=None so background backfill upgrades them to Animated WebP.
+                        preview_hash = crypto_handler.hash_bytes(thumb_bytes)
+                        try:
+                            preview_msg_id, preview_hash = await self.upload_strategy._upload_preview_payload(
+                                client, task_id, thumb_bytes, lambda *_args: None, "stream-ingest thumbnail"
+                            )
+                        except Exception as exc:
+                            logger.warning("Stream ingest thumbnail upload failed for %s: %s", task_id, exc)
+                            preview_msg_id = None
+                        # Only flag a thumbnail when its message actually exists remotely.
+                        has_thumb = preview_msg_id is not None
+                        if not has_thumb:
+                            preview_hash = None
 
             def _commit_main_db() -> tuple[int, int]:
                 safe_name = file_name
@@ -433,7 +440,7 @@ class StreamIngestPipeline:
                 )
 
             file_id, map_id = await asyncio.to_thread(_commit_main_db)
-            if local_thumb_bytes and has_thumb:
+            if local_thumb_bytes and (has_thumb or is_video_stream):
                 thumb_mgr = getattr(getattr(self.upload_strategy, "context", None), "thumb_manager", None)
                 if thumb_mgr is not None:
                     try:
@@ -449,6 +456,13 @@ class StreamIngestPipeline:
                                 thumb_mgr,
                                 updated_file_ids=[file_id],
                             )
+                        if is_video_stream and not has_thumb:
+                            def _mark_video_has_thumb() -> None:
+                                with self.main_db.transaction() as conn:
+                                    conn.execute("UPDATE files SET has_thumb = 1 WHERE id = ?", (file_id,))
+
+                            await asyncio.to_thread(_mark_video_has_thumb)
+                            has_thumb = True
                     except Exception as thumb_exc:
                         logger.warning("Stream ingest local/folder thumbnail sync failed for %s: %s", task_id, thumb_exc)
             await self.metadata_manager.process_file_transfer(

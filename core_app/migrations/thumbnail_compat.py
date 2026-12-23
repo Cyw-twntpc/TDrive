@@ -1094,19 +1094,6 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
         )
 
     video_player = getattr(service, "video_player", None)
-    backfill_stats = await backfill_missing_media_thumbnails(
-        main_db,
-        thumb_manager,
-        metadata_manager,
-        stream_buffer,
-        shared_state,
-        transfer_service=transfer_service,
-        refresh_callback=refresh_cb,
-        attempted_file_ids=attempted,
-        video_player=video_player,
-        defer_legacy_videos_to_preview_backfill=(video_player is not None),
-    )
-
     video_preview_attempted = getattr(service, "_v240_video_preview_backfill_attempted", None)
     if not isinstance(video_preview_attempted, set):
         video_preview_attempted = set()
@@ -1114,6 +1101,9 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
             service._v240_video_preview_backfill_attempted = video_preview_attempted
         except Exception:
             pass
+
+    # Run Pass 2 (legacy video Animated WebP preview backfill) before Pass 1 so unrecoverable
+    # legacy images in Pass 1 cannot starve video hover preview generation.
     if video_player is None:
         video_preview_stats = {"scanned": 0, "upgraded": 0, "failed": 0}
     else:
@@ -1128,6 +1118,27 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
             refresh_callback=refresh_cb,
             attempted_file_ids=video_preview_attempted,
         )
+
+    if getattr(service, "_closed", False):
+        return {
+            "repaired_dedup_links": repaired_dedup_links,
+            "recovered": recovery_stats,
+            "backfilled": {"scanned": 0, "backfilled": 0, "failed": 0},
+            "video_preview_backfill": video_preview_stats,
+        }
+
+    backfill_stats = await backfill_missing_media_thumbnails(
+        main_db,
+        thumb_manager,
+        metadata_manager,
+        stream_buffer,
+        shared_state,
+        transfer_service=transfer_service,
+        refresh_callback=refresh_cb,
+        attempted_file_ids=attempted,
+        video_player=video_player,
+        defer_legacy_videos_to_preview_backfill=(video_player is not None),
+    )
 
     return {
         "repaired_dedup_links": repaired_dedup_links,

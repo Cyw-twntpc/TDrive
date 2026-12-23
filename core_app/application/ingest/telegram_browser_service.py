@@ -20,6 +20,7 @@ from telethon.tl.types import (
     InputMessagesFilterVoice,
 )
 
+from core_app.application.ingest.telegram_history_cache import TelegramHistoryCache
 from core_app.infrastructure.database.forward_db import ForwardDatabaseConnection, ForwardRepository
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
@@ -35,6 +36,8 @@ class TelegramBrowserService:
 
     _DIALOG_CACHE_MAX = 16
     _DIALOG_CACHE_TTL_SEC = 60.0
+    _TOPIC_CACHE_MAX = 64
+    _TOPIC_CACHE_TTL_SEC = 120.0
     _MSG_CACHE_MAX = 32
     _MSG_CACHE_TTL_SEC = 60.0
 
@@ -44,6 +47,7 @@ class TelegramBrowserService:
         main_db: Optional[DatabaseConnection] = None,
         forward_db: Optional[ForwardDatabaseConnection] = None,
         video_streamer=None,
+        history_cache: Optional[TelegramHistoryCache] = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db if main_db is not None else DatabaseConnection()
@@ -51,11 +55,112 @@ class TelegramBrowserService:
         self.forward_repo = ForwardRepository(self.forward_db)
         self.file_repo = FileRepository(self.main_db)
         self.video_streamer = video_streamer
+        self.history_cache = history_cache if history_cache is not None else TelegramHistoryCache()
         self._rpc_sem = asyncio.Semaphore(4)
         self._dialog_page_cache: OrderedDict[tuple[str, str, int, int], tuple[float, Dict[str, Any]]] = OrderedDict()
+        self._topic_cache: OrderedDict[tuple[int, int], tuple[float, List[Dict[str, Any]]]] = OrderedDict()
         self._message_page_cache: OrderedDict[
             tuple[int, Optional[int], str, str, int, int], tuple[float, Dict[str, Any]]
         ] = OrderedDict()
+
+    def _current_api_id(self) -> Any:
+        return getattr(self.shared_state, "api_id", None)
+
+    @staticmethod
+    def _strip_dialogs_for_cache(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Strip ephemeral VideoStreamer avatar URLs before persisting dialog pages."""
+        dialogs = []
+        for item in payload.get("dialogs") or []:
+            cloned = dict(item)
+            cloned.pop("avatar_url", None)
+            dialogs.append(cloned)
+        return {
+            "dialogs": dialogs,
+            "next_offset_date": float(payload.get("next_offset_date") or 0.0),
+            "has_more": bool(payload.get("has_more", False)),
+        }
+
+    def _rehydrate_dialogs_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Recompute live VideoStreamer avatar URLs on dialog cache reads."""
+        dialogs = []
+        for item in payload.get("dialogs") or []:
+            cloned = dict(item)
+            did = cloned.get("id")
+            cloned["avatar_url"] = (
+                self.video_streamer.get_tg_avatar_url(int(did))
+                if (self.video_streamer is not None and did is not None and cloned.get("has_photo"))
+                else ""
+            )
+            dialogs.append(cloned)
+        return {
+            "dialogs": dialogs,
+            "next_offset_date": float(payload.get("next_offset_date") or 0.0),
+            "has_more": bool(payload.get("has_more", False)),
+        }
+
+    @staticmethod
+    def _strip_messages_for_cache(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace ephemeral VideoStreamer URLs with persistent boolean capability flags."""
+        messages = []
+        for item in payload.get("messages") or []:
+            cloned = copy.deepcopy(item)
+            cloned["_has_thumb"] = bool(cloned.get("thumb_url"))
+            cloned["_has_preview"] = bool(cloned.get("preview_url"))
+            cloned["_has_full_image"] = bool(cloned.get("full_image_url"))
+            cloned["_has_sender_avatar"] = bool(cloned.get("sender_avatar_url"))
+            cloned["thumb_url"] = ""
+            cloned["preview_url"] = ""
+            cloned["full_image_url"] = ""
+            cloned["sender_avatar_url"] = ""
+            messages.append(cloned)
+        return {
+            "messages": messages,
+            "next_offset_id": int(payload.get("next_offset_id") or 0),
+            "has_more": bool(payload.get("has_more", False)),
+        }
+
+    def _rehydrate_messages_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Recompute live VideoStreamer media/avatar URLs on message cache reads."""
+        messages = []
+        for item in payload.get("messages") or []:
+            cloned = copy.deepcopy(item)
+            has_thumb = cloned.pop("_has_thumb", bool(cloned.get("thumb_url")))
+            has_preview = cloned.pop("_has_preview", bool(cloned.get("preview_url")))
+            has_full = cloned.pop("_has_full_image", bool(cloned.get("full_image_url")))
+            has_avatar = cloned.pop("_has_sender_avatar", bool(cloned.get("sender_avatar_url")))
+            chat_id = cloned.get("chat_id")
+            msg_id = cloned.get("msg_id")
+            sender_id = cloned.get("sender_id")
+            if self.video_streamer is not None and chat_id is not None and msg_id is not None:
+                c_id, m_id = int(chat_id), int(msg_id)
+                cloned["thumb_url"] = self.video_streamer.get_tg_thumb_url(c_id, m_id) if has_thumb else ""
+                cloned["preview_url"] = self.video_streamer.get_tg_preview_url(c_id, m_id) if has_preview else ""
+                cloned["full_image_url"] = (
+                    self.video_streamer.get_tg_thumb_url(c_id, m_id, full=True) if has_full else ""
+                )
+            else:
+                cloned["thumb_url"] = ""
+                cloned["preview_url"] = ""
+                cloned["full_image_url"] = ""
+            cloned["sender_avatar_url"] = (
+                self.video_streamer.get_tg_avatar_url(int(sender_id))
+                if (self.video_streamer is not None and sender_id is not None and has_avatar)
+                else ""
+            )
+            messages.append(cloned)
+        return {
+            "messages": messages,
+            "next_offset_id": int(payload.get("next_offset_id") or 0),
+            "has_more": bool(payload.get("has_more", False)),
+        }
+
+    def close(self) -> None:
+        """Close the persistent Telegram history cache database cleanly."""
+        if getattr(self, "history_cache", None) is not None:
+            try:
+                self.history_cache.close()
+            except Exception as exc:
+                logger.warning("Failed closing Telegram history cache: %s", exc)
 
     @staticmethod
     def _cache_get(
@@ -83,14 +188,24 @@ class TelegramBrowserService:
             cache.popitem(last=False)
 
     def invalidate_cache(self, chat_id: Optional[int] = None) -> None:
-        """Invalidate dialog pages and either all message pages or one chat's pages."""
+        """Invalidate in-memory and persistent dialog, topic, and message caches."""
         self._dialog_page_cache.clear()
         if chat_id is None:
+            self._topic_cache.clear()
             self._message_page_cache.clear()
+            if getattr(self, "history_cache", None) is not None:
+                self.history_cache.invalidate()
             return
         target_chat_id = int(chat_id)
+        for key in [k for k in self._topic_cache if k[0] == target_chat_id]:
+            self._topic_cache.pop(key, None)
         for key in [k for k in self._message_page_cache if k[0] == target_chat_id]:
             self._message_page_cache.pop(key, None)
+        if getattr(self, "history_cache", None) is not None:
+            prefix = f"{target_chat_id}|"
+            self.history_cache.invalidate(scope="dialogs")
+            self.history_cache.invalidate(scope="topics", key_prefix=prefix)
+            self.history_cache.invalidate(scope="messages", key_prefix=prefix)
 
     def get_hidden_channel_ids(self) -> Set[int]:
         """Collect TDrive internal storage, share relay, and forward vault channel IDs to hide from browsing."""
@@ -233,6 +348,37 @@ class TelegramBrowserService:
             candidates = [ts for ts in (cls._dialog_timestamp(dialog) for dialog in raw_dialogs) if ts > 0]
         return min(candidates) if candidates else 0.0
 
+    @staticmethod
+    def _dialog_persistent_key(norm_query: str, req_limit: int, offset_ts: float) -> str:
+        return f"{norm_query}|{req_limit}|{float(offset_ts or 0.0):.6f}"
+
+    def get_cached_dialogs_page(
+        self,
+        filter_type: str = "all",
+        search_query: str = "",
+        limit: int = 25,
+        offset_date: float = 0.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached dialog page from memory or encrypted SQLite without requiring a client."""
+        req_limit = max(1, min(100, int(limit or 25)))
+        offset_ts = float(offset_date or 0.0)
+        norm_filter = str(filter_type or "all").lower()
+        norm_query = str(search_query or "").strip().lower()
+        cache_key = (norm_filter, norm_query, int(offset_ts), req_limit)
+        mem = self._cache_get(self._dialog_page_cache, cache_key, self._DIALOG_CACHE_TTL_SEC)
+        if mem is not None:
+            return {**self._rehydrate_dialogs_payload(mem), "from_cache": True, "cache_stale": False}
+        if norm_filter != "all" or getattr(self, "history_cache", None) is None:
+            return None
+        db_key = self._dialog_persistent_key(norm_query, req_limit, offset_ts)
+        hit = self.history_cache.get(self._current_api_id(), "dialogs", db_key)
+        if hit is None:
+            return None
+        payload, age_sec = hit
+        rehydrated = self._rehydrate_dialogs_payload(payload)
+        self._cache_put(self._dialog_page_cache, cache_key, self._strip_dialogs_for_cache(rehydrated), self._DIALOG_CACHE_MAX)
+        return {**rehydrated, "from_cache": True, "cache_stale": bool(age_sec > self._DIALOG_CACHE_TTL_SEC)}
+
     async def list_dialogs_page(
         self,
         client,
@@ -242,16 +388,21 @@ class TelegramBrowserService:
         offset_date: float = 0.0,
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
-        """List one dialog page with offset-date pagination and bounded TTL caching."""
+        """List one dialog page with offset-date pagination and SWR memory/SQLite caching."""
         req_limit = max(1, min(100, int(limit or 25)))
         offset_ts = float(offset_date or 0.0)
         norm_filter = str(filter_type or "all").lower()
         norm_query = str(search_query or "").strip().lower()
         cache_key = (norm_filter, norm_query, int(offset_ts), req_limit)
         if not force_refresh:
-            cached = self._cache_get(self._dialog_page_cache, cache_key, self._DIALOG_CACHE_TTL_SEC)
+            cached = self.get_cached_dialogs_page(
+                filter_type=norm_filter,
+                search_query=norm_query,
+                limit=req_limit,
+                offset_date=offset_ts,
+            )
             if cached is not None:
-                return copy.deepcopy(cached)
+                return cached
         hidden_ids = await asyncio.to_thread(self.get_hidden_channel_ids)
         raw_dialogs: List[Any] = []
         async with self._rpc_sem:
@@ -285,8 +436,12 @@ class TelegramBrowserService:
             "next_offset_date": next_offset_date,
             "has_more": bool(next_offset_date > 0.0),
         }
-        self._cache_put(self._dialog_page_cache, cache_key, result, self._DIALOG_CACHE_MAX)
-        return result
+        stripped = self._strip_dialogs_for_cache(result)
+        self._cache_put(self._dialog_page_cache, cache_key, stripped, self._DIALOG_CACHE_MAX)
+        if norm_filter == "all" and getattr(self, "history_cache", None) is not None:
+            db_key = self._dialog_persistent_key(norm_query, req_limit, offset_ts)
+            await asyncio.to_thread(self.history_cache.put, self._current_api_id(), "dialogs", db_key, stripped)
+        return {**result, "from_cache": False, "cache_stale": False}
 
     def _dialog_to_dict(
         self, dialog: Any, hidden_ids: Set[int], norm_filter: str, norm_query: str
@@ -372,20 +527,51 @@ class TelegramBrowserService:
             "last_message_sender": sender_name,
         }
 
-    async def list_forum_topics(self, client, chat_id: int, limit: int = 50) -> List[Dict[str, Any]]:
-        """Fetch Forum Topics for a supergroup forum chat."""
+    def get_cached_forum_topics(self, chat_id: int, limit: int = 50) -> Optional[Dict[str, Any]]:
+        """Return cached forum topics from memory or encrypted SQLite without requiring a client."""
+        c_id, req_limit = int(chat_id), int(limit)
+        mem_key = (c_id, req_limit)
+        entry = self._topic_cache.get(mem_key)
+        if entry is not None:
+            stored_at, topics = entry
+            if time.monotonic() - stored_at <= self._TOPIC_CACHE_TTL_SEC:
+                self._topic_cache.move_to_end(mem_key)
+                return {"topics": copy.deepcopy(topics), "from_cache": True, "cache_stale": False}
+            self._topic_cache.pop(mem_key, None)
+        if getattr(self, "history_cache", None) is None:
+            return None
+        hit = self.history_cache.get(self._current_api_id(), "topics", f"{c_id}|{req_limit}")
+        if hit is None:
+            return None
+        payload, age_sec = hit
+        topics = copy.deepcopy(payload.get("topics") or [])
+        self._topic_cache[mem_key] = (time.monotonic(), copy.deepcopy(topics))
+        self._topic_cache.move_to_end(mem_key)
+        while len(self._topic_cache) > self._TOPIC_CACHE_MAX:
+            self._topic_cache.popitem(last=False)
+        return {"topics": topics, "from_cache": True, "cache_stale": bool(age_sec > self._TOPIC_CACHE_TTL_SEC)}
+
+    async def list_forum_topics_cached(
+        self, client, chat_id: int, limit: int = 50, force_refresh: bool = False
+    ) -> Dict[str, Any]:
+        """Fetch Forum Topics with SWR memory and encrypted SQLite caching."""
+        c_id, req_limit = int(chat_id), int(limit)
+        if not force_refresh:
+            cached = self.get_cached_forum_topics(c_id, limit=req_limit)
+            if cached is not None:
+                return cached
         async with self._rpc_sem:
             res = await client(
                 GetForumTopicsRequest(
-                    peer=int(chat_id),
+                    peer=c_id,
                     offset_date=None,
                     offset_id=0,
                     offset_topic=0,
-                    limit=int(limit),
+                    limit=req_limit,
                 )
             )
         topics = getattr(res, "topics", []) or []
-        return [
+        parsed = [
             {
                 "id": int(getattr(t, "id", 0)),
                 "title": str(getattr(t, "title", "") or f"Topic {getattr(t, 'id', '')}"),
@@ -395,6 +581,29 @@ class TelegramBrowserService:
             for t in topics
             if getattr(t, "id", None) is not None
         ]
+        mem_key = (c_id, req_limit)
+        self._topic_cache[mem_key] = (time.monotonic(), copy.deepcopy(parsed))
+        self._topic_cache.move_to_end(mem_key)
+        while len(self._topic_cache) > self._TOPIC_CACHE_MAX:
+            self._topic_cache.popitem(last=False)
+        if getattr(self, "history_cache", None) is not None:
+            await asyncio.to_thread(
+                self.history_cache.put,
+                self._current_api_id(),
+                "topics",
+                f"{c_id}|{req_limit}",
+                {"topics": parsed},
+            )
+        return {"topics": parsed, "from_cache": False, "cache_stale": False}
+
+    async def list_forum_topics(
+        self, client, chat_id: int, limit: int = 50, force_refresh: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Fetch Forum Topics for a supergroup forum chat (list return contract preserved)."""
+        res = await self.list_forum_topics_cached(
+            client, chat_id, limit=limit, force_refresh=force_refresh
+        )
+        return list(res.get("topics") or [])
 
     @staticmethod
     def _is_webpage_message(msg: Any) -> bool:
@@ -431,9 +640,11 @@ class TelegramBrowserService:
             return "video"
         if mime.startswith("audio/"):
             return "audio"
+        if getattr(msg, "document", None) is not None:
+            return "document"
         if mime.startswith("image/"):
             return "photo"
-        if getattr(msg, "document", None) is not None or file_obj is not None:
+        if file_obj is not None:
             return "document"
         return None
 
@@ -499,7 +710,7 @@ class TelegramBrowserService:
                 "image/jpeg",
             )
         if media_subtype == "document":
-            return bool(getattr(document, "thumbs", None)) or mime.startswith("image/")
+            return bool(getattr(document, "thumbs", None))
         return False
 
     @staticmethod
@@ -732,6 +943,52 @@ class TelegramBrowserService:
                 collected.extend(iter_res)
         return collected, used_server_filter
 
+    @staticmethod
+    def _message_persistent_key(
+        chat_id: int,
+        topic_id: Optional[int],
+        norm_filter: str,
+        norm_query: str,
+        offset_id: int,
+        req_limit: int,
+    ) -> str:
+        norm_topic = int(topic_id) if topic_id is not None else None
+        return f"{int(chat_id)}|{norm_topic}|{norm_filter}|{norm_query}|{int(offset_id or 0)}|{req_limit}"
+
+    def get_cached_messages(
+        self,
+        chat_id: int,
+        topic_id: Optional[int] = None,
+        media_filter: str = "all",
+        search_query: str = "",
+        offset_id: int = 0,
+        limit: int = 40,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached message page from memory or encrypted SQLite without requiring a client."""
+        norm_filter = str(media_filter or "all").lower()
+        norm_query = str(search_query or "").strip()
+        req_limit = max(1, int(limit or 40))
+        norm_topic = int(topic_id) if topic_id is not None else None
+        cache_key = (int(chat_id), norm_topic, norm_filter, norm_query, int(offset_id or 0), req_limit)
+        mem = self._cache_get(self._message_page_cache, cache_key, self._MSG_CACHE_TTL_SEC)
+        if mem is not None:
+            return {**self._rehydrate_messages_payload(mem), "from_cache": True, "cache_stale": False}
+        if getattr(self, "history_cache", None) is None:
+            return None
+        db_key = self._message_persistent_key(chat_id, norm_topic, norm_filter, norm_query, offset_id, req_limit)
+        hit = self.history_cache.get(self._current_api_id(), "messages", db_key)
+        if hit is None:
+            return None
+        payload, age_sec = hit
+        rehydrated = self._rehydrate_messages_payload(payload)
+        self._cache_put(
+            self._message_page_cache,
+            cache_key,
+            self._strip_messages_for_cache(rehydrated),
+            self._MSG_CACHE_MAX,
+        )
+        return {**rehydrated, "from_cache": True, "cache_stale": bool(age_sec > self._MSG_CACHE_TTL_SEC)}
+
     async def list_messages(
         self,
         client,
@@ -744,24 +1001,26 @@ class TelegramBrowserService:
         around_msg_id: Optional[int] = None,
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Fetch paginated messages with server-side media filters and historical jump support."""
+        """Fetch paginated messages with server-side media filters, SWR caching, and jump support."""
         norm_filter = str(media_filter or "all").lower()
+        norm_query = str(search_query or "").strip()
         req_limit = max(1, int(limit or 40))
+        norm_topic = int(topic_id) if topic_id is not None else None
         target_msg_id = int(around_msg_id) if around_msg_id and int(around_msg_id) > 0 else 0
         cache_key = None
         if target_msg_id == 0:
-            cache_key = (
-                int(chat_id),
-                int(topic_id) if topic_id is not None else None,
-                norm_filter,
-                str(search_query or "").strip(),
-                int(offset_id or 0),
-                req_limit,
-            )
+            cache_key = (int(chat_id), norm_topic, norm_filter, norm_query, int(offset_id or 0), req_limit)
             if not force_refresh:
-                cached = self._cache_get(self._message_page_cache, cache_key, self._MSG_CACHE_TTL_SEC)
+                cached = self.get_cached_messages(
+                    chat_id=chat_id,
+                    topic_id=norm_topic,
+                    media_filter=norm_filter,
+                    search_query=norm_query,
+                    offset_id=offset_id,
+                    limit=req_limit,
+                )
                 if cached is not None:
-                    return copy.deepcopy(cached)
+                    return cached
         # Telethon offset_id is exclusive in descending order, so target + 1 starts at target_msg_id.
         effective_offset = (target_msg_id + 1) if target_msg_id > 0 else int(offset_id or 0)
         kwargs: Dict[str, Any] = {
@@ -838,7 +1097,6 @@ class TelegramBrowserService:
 
             msg_id = int(msg.id)
             file_obj = getattr(msg, "file", None)
-            mime_type = str(getattr(file_obj, "mime_type", "") or "")
             media_subtype = self._classify_media_subtype(msg, media_type)
             has_thumb = self._has_visual_thumb(msg, media_type, media_subtype)
             date_val = getattr(msg, "date", None)
@@ -854,10 +1112,9 @@ class TelegramBrowserService:
                 if (self.video_streamer is not None and media_type in ("video", "audio"))
                 else ""
             )
-            is_image_document = media_subtype == "document" and mime_type.lower().startswith("image/")
             full_image_url = (
                 self.video_streamer.get_tg_thumb_url(int(chat_id), msg_id, full=True)
-                if (self.video_streamer is not None and (media_subtype == "photo" or is_image_document))
+                if (self.video_streamer is not None and media_subtype == "photo")
                 else ""
             )
 
@@ -940,8 +1197,16 @@ class TelegramBrowserService:
             "has_more": bool(has_more and next_offset_id > 0),
         }
         if cache_key is not None:
-            self._cache_put(self._message_page_cache, cache_key, result, self._MSG_CACHE_MAX)
-        return result
+            stripped = self._strip_messages_for_cache(result)
+            self._cache_put(self._message_page_cache, cache_key, stripped, self._MSG_CACHE_MAX)
+            if getattr(self, "history_cache", None) is not None:
+                db_key = self._message_persistent_key(
+                    chat_id, norm_topic, norm_filter, norm_query, offset_id, req_limit
+                )
+                await asyncio.to_thread(
+                    self.history_cache.put, self._current_api_id(), "messages", db_key, stripped
+                )
+        return {**result, "from_cache": False, "cache_stale": False}
 
     @staticmethod
     def resolve_tg_link(url_or_ref: str) -> Optional[Dict[str, Any]]:

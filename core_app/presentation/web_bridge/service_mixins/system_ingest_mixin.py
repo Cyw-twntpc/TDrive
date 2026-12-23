@@ -146,6 +146,12 @@ class SystemIngestServiceMixin:
         self._pending_update_installer_path = ""
         return self.update_manager.launch_installer(target)
 
+    def get_session_logs(self, level: str = "ALL", limit: int = 500) -> Dict[str, Any]:
+        """Read sanitized log entries from the active session JSONL log file."""
+        from core_app.presentation.web_bridge.service_diagnostics import read_session_logs
+
+        return read_session_logs(level=level, limit=limit)
+
     async def list_tg_dialogs(self, search_query: str = "") -> Dict[str, Any]:
         """List accessible Telegram dialogs excluding TDrive internal channels."""
         client = await _facade().utils.ensure_client_connected(self._shared_state)
@@ -161,7 +167,18 @@ class SystemIngestServiceMixin:
         offset_date: float = 0.0,
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
-        """List one paginated page of Telegram dialogs with offset-date pagination."""
+        """List one paginated page of Telegram dialogs with SWR local cache shortcut."""
+        tg_browser = self.ingest_service.tg_browser_service
+        if not force_refresh and hasattr(tg_browser, "get_cached_dialogs_page"):
+            cached = await asyncio.to_thread(
+                tg_browser.get_cached_dialogs_page,
+                "all",
+                str(search_query or ""),
+                int(limit or 25),
+                float(offset_date or 0.0),
+            )
+            if cached is not None:
+                return {"success": True, **cached}
         client = await _facade().utils.ensure_client_connected(self._shared_state)
         if not client:
             return {
@@ -171,7 +188,7 @@ class SystemIngestServiceMixin:
                 "has_more": False,
                 "next_offset_date": 0.0,
             }
-        res = await self.ingest_service.tg_browser_service.list_dialogs_page(
+        res = await tg_browser.list_dialogs_page(
             client,
             search_query=str(search_query or ""),
             limit=int(limit or 25),
@@ -180,13 +197,23 @@ class SystemIngestServiceMixin:
         )
         return {"success": True, **res}
 
-    async def list_tg_forum_topics(self, chat_id: int) -> Dict[str, Any]:
-        """List forum topics for a Telegram supergroup/forum."""
+    async def list_tg_forum_topics(self, chat_id: int, force_refresh: bool = False) -> Dict[str, Any]:
+        """List forum topics for a Telegram supergroup/forum with SWR local cache shortcut."""
+        tg_browser = self.ingest_service.tg_browser_service
+        if not force_refresh and hasattr(tg_browser, "get_cached_forum_topics"):
+            cached = await asyncio.to_thread(tg_browser.get_cached_forum_topics, int(chat_id))
+            if cached is not None:
+                return {"success": True, **cached}
         client = await _facade().utils.ensure_client_connected(self._shared_state)
         if not client:
             return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "topics": []}
-        topics = await self.ingest_service.tg_browser_service.list_forum_topics(client, int(chat_id))
-        return {"success": True, "topics": topics}
+        if hasattr(tg_browser, "list_forum_topics_cached"):
+            res = await tg_browser.list_forum_topics_cached(
+                client, int(chat_id), force_refresh=bool(force_refresh)
+            )
+            return {"success": True, **res}
+        topics = await tg_browser.list_forum_topics(client, int(chat_id))
+        return {"success": True, "topics": topics, "from_cache": False, "cache_stale": False}
 
     async def list_tg_messages(
         self,
@@ -199,11 +226,24 @@ class SystemIngestServiceMixin:
         around_msg_id: Optional[int] = None,
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Fetch paginated Telegram messages/media for Timeline or Media Grid modes."""
+        """Fetch paginated Telegram messages/media with SWR local cache shortcut."""
+        tg_browser = self.ingest_service.tg_browser_service
+        if not force_refresh and not around_msg_id and hasattr(tg_browser, "get_cached_messages"):
+            cached = await asyncio.to_thread(
+                tg_browser.get_cached_messages,
+                int(chat_id),
+                topic_id,
+                str(media_filter or "all"),
+                str(search_query or ""),
+                int(offset_id),
+                int(limit),
+            )
+            if cached is not None:
+                return {"success": True, **cached}
         client = await _facade().utils.ensure_client_connected(self._shared_state)
         if not client:
             return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "messages": []}
-        res = await self.ingest_service.tg_browser_service.list_messages(
+        res = await tg_browser.list_messages(
             client,
             chat_id=int(chat_id),
             topic_id=topic_id,
