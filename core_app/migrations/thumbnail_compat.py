@@ -279,6 +279,8 @@ def repair_cross_folder_dedup_thumb_links(main_db: Any) -> int:
 
 def _query_active_media_files(main_db: Any, *, include_images: bool = False) -> List[Dict[str, Any]]:
     """Query active (non-trashed) video (and optionally image) files joined with their folder(s)."""
+    from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
+
     allowed_exts = (
         VIDEO_THUMBNAIL_EXTENSIONS | IMAGE_THUMBNAIL_EXTENSIONS
         if include_images
@@ -288,9 +290,22 @@ def _query_active_media_files(main_db: Any, *, include_images: bool = False) -> 
         cur = conn.cursor()
         cur.execute(
             """
+            WITH RECURSIVE folder_tree(folder_id, id, parent_id, name, folder_type) AS (
+                SELECT fd.id, fd.id, fd.parent_id, fd.name, fd.folder_type
+                FROM folders fd
+                UNION ALL
+                SELECT ft.folder_id, p.id, p.parent_id, p.name, p.folder_type
+                FROM folders p
+                JOIN folder_tree ft ON ft.parent_id = p.id
+            )
             SELECT m.folder_id, m.file_id, m.name, f.size, f.hash,
                    COALESCE(f.has_thumb, 0) AS has_thumb,
-                   f.thumb_src_folder_id, f.forward_key
+                   f.thumb_src_folder_id, f.forward_key,
+                   m.id AS map_id, f.preview_msg_id,
+                   EXISTS (
+                       SELECT 1 FROM folder_tree ft
+                       WHERE ft.folder_id = m.folder_id AND ft.folder_type = ?
+                   ) AS is_in_shared_zone
             FROM file_folder_map m
             JOIN files f ON m.file_id = f.id
             JOIN folders fd ON m.folder_id = fd.id
@@ -305,7 +320,8 @@ def _query_active_media_files(main_db: Any, *, include_images: bool = False) -> 
                   WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
               )
             ORDER BY m.file_id ASC, m.folder_id ASC
-            """
+            """,
+            (FOLDER_TYPE_SHARED_ROOT,),
         )
         rows = [dict(row) for row in cur.fetchall()]
     media: List[Dict[str, Any]] = []
@@ -428,6 +444,8 @@ async def backfill_missing_video_thumbnails(
     include_images: bool = False,
     attempted_file_ids: Optional[Set[int]] = None,
     busy_poll_seconds: float = 2.0,
+    video_player: Any = None,
+    defer_legacy_videos_to_preview_backfill: bool = False,
 ) -> Dict[str, int]:
     """Actively backfill missing thumbnails for existing cloud videos (and optionally images).
 
@@ -466,6 +484,15 @@ async def backfill_missing_video_thumbnails(
         fid = int(v["file_id"])
         folders_by_fid[fid].add(int(v["folder_id"]))
         if fid in existing_ids or fid in attempted:
+            continue
+        if (
+            defer_legacy_videos_to_preview_backfill
+            and v.get("media_kind") == "video"
+            and v.get("preview_msg_id") is None
+            and not bool(v.get("is_in_shared_zone"))
+        ):
+            # Pass 2 (backfill_legacy_video_thumbs_and_previews) upgrades non-Shared-Zone legacy
+            # videos in one HTTP Range pass for both the 25% cover and the Animated WebP preview.
             continue
         if fid not in candidates:
             candidates[fid] = v
@@ -532,6 +559,36 @@ async def backfill_missing_video_thumbnails(
                     forward_key=forward_key,
                 )
                 thumb_bytes = await _extract_media_thumbnail_from_bytes(full_bytes, ext, media_kind="video")
+
+            # Large non-faststart MP4/MOV/M4V fallback: stream via the local HTTP proxy (HTTP Range)
+            # instead of downloading > max_fallback_full_bytes through StreamBuffer.
+            if (
+                not thumb_bytes
+                and media_kind == "video"
+                and ext in _NON_FASTSTART_EXTENSIONS
+                and file_size > int(max_fallback_full_bytes)
+                and video_player is not None
+                and info.get("map_id") is not None
+            ):
+                try:
+                    if not getattr(video_player, "runner", None):
+                        await video_player.start()
+                    stream_url = video_player.get_stream_url(int(info["map_id"]))
+                    if stream_url:
+                        from core_app.application.file_system.thumbnail.video_generator import (
+                            VideoThumbnailGenerator,
+                        )
+
+                        thumb_bytes = await asyncio.to_thread(VideoThumbnailGenerator.generate, stream_url)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as range_exc:
+                    logger.debug(
+                        "HTTP Range thumbnail fallback failed for file_id=%s (%s): %s",
+                        fid,
+                        info.get("name"),
+                        range_exc,
+                    )
 
             if not thumb_bytes:
                 failed += 1
@@ -606,6 +663,8 @@ async def backfill_missing_media_thumbnails(
     max_image_bytes: int = 16 * 1024 * 1024,
     attempted_file_ids: Optional[Set[int]] = None,
     busy_poll_seconds: float = 2.0,
+    video_player: Any = None,
+    defer_legacy_videos_to_preview_backfill: bool = False,
 ) -> Dict[str, int]:
     """Actively backfill missing thumbnails for both existing cloud videos and images."""
     return await backfill_missing_video_thumbnails(
@@ -622,6 +681,8 @@ async def backfill_missing_media_thumbnails(
         include_images=True,
         attempted_file_ids=attempted_file_ids,
         busy_poll_seconds=busy_poll_seconds,
+        video_player=video_player,
+        defer_legacy_videos_to_preview_backfill=defer_legacy_videos_to_preview_backfill,
     )
 
 
@@ -1023,6 +1084,7 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
             refresh_callback=refresh_cb,
         )
 
+    video_player = getattr(service, "video_player", None)
     backfill_stats = await backfill_missing_media_thumbnails(
         main_db,
         thumb_manager,
@@ -1032,9 +1094,10 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
         transfer_service=transfer_service,
         refresh_callback=refresh_cb,
         attempted_file_ids=attempted,
+        video_player=video_player,
+        defer_legacy_videos_to_preview_backfill=(video_player is not None),
     )
 
-    video_player = getattr(service, "video_player", None)
     video_preview_attempted = getattr(service, "_v240_video_preview_backfill_attempted", None)
     if not isinstance(video_preview_attempted, set):
         video_preview_attempted = set()
