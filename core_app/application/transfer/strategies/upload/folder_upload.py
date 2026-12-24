@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import uuid
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.core import errors
 from core_app.core.errors import ErrorCode
@@ -35,6 +35,32 @@ def _to_extended_path(path: str) -> str:
 
 class UploadFolderMixin:
     """Mixin handling local folder tree traversal and recursive cloud upload orchestration."""
+
+    if TYPE_CHECKING:
+        context: Any
+
+        def _sync_sleep_inhibition(self) -> None: ...
+
+        async def _upload_single_file(
+            self,
+            client: Any,
+            main_task_id: str,
+            sub_task_id: str,
+            file_path: str,
+            parent_id: int,
+            progress_callback: Callable,
+            resume_context: Optional[List] = None,
+            pre_calculated_hash: Optional[str] = None,
+            known_total_size: Optional[int] = None,
+            known_file_details: Optional[Dict[str, Any]] = None,
+            is_new_task: bool = False,
+            semaphore_override: Optional[asyncio.Semaphore] = None,
+            external_thumb_bytes: bytes | None = None,
+            conflict_policy: str = "fail",
+            target_name: Optional[str] = None,
+        ) -> Any: ...
+
+        async def _finalize_thumbnails(self, client: Any, main_task_id: str) -> Any: ...
 
     def _scan_local_tree(
         self, local_folder_path: str
@@ -69,26 +95,34 @@ class UploadFolderMixin:
         base_folder_name: str,
         main_task_id: str,
         dir_walk_entries: Optional[list[tuple[str, list[str]]]] = None,
+        conflict_policy: str = "fail",
     ) -> dict[str, int]:
         """Create root and nested remote folders idempotently inside one WAL batch."""
         loop = asyncio.get_running_loop()
         if dir_walk_entries is None:
             scan_path_structure = _to_extended_path(local_folder_path)
-            dir_walk_entries = await loop.run_in_executor(
+            walk_entries: list[tuple[str, list[str]]] = await loop.run_in_executor(
                 None, lambda: [(root, list(dirs)) for root, dirs, _ in os.walk(scan_path_structure)]
             )
+        else:
+            walk_entries = dir_walk_entries
 
         local_folder_normalized = self.context._normalize_path(local_folder_path).lower()
 
         def _create_hierarchy_sync() -> tuple[dict[str, int], list[int]]:
             created_folder_ids: list[int] = []
             with self.context.db.batch_write():
+                effective_root_name = base_folder_name
+                if conflict_policy == "rename":
+                    unique_folder_fn = getattr(self.context.folder_repo, "ensure_unique_folder_name", None)
+                    if callable(unique_folder_fn):
+                        effective_root_name = unique_folder_fn(parent_id, base_folder_name)
                 try:
-                    root_remote_id = self.context.folder_repo.add_folder(parent_id, base_folder_name)
+                    root_remote_id = self.context.folder_repo.add_folder(parent_id, effective_root_name)
                     created_folder_ids.append(root_remote_id)
                 except errors.ItemAlreadyExistsError:
                     existing = self.context.folder_repo.get_folder_contents(parent_id)
-                    found = next((f for f in existing['folders'] if f['name'] == base_folder_name), None)
+                    found = next((f for f in existing['folders'] if f['name'] == effective_root_name), None)
                     if not found:
                         raise Exception(
                             get_localized_text(
@@ -99,7 +133,7 @@ class UploadFolderMixin:
                     root_remote_id = found['id']
 
                 path_to_remote_id = {local_folder_normalized: root_remote_id}
-                for root, dirs in dir_walk_entries:
+                for root, dirs in walk_entries:
                     current_remote_id = path_to_remote_id.get(self.context._normalize_path(root).lower())
                     if current_remote_id is None:
                         continue
@@ -133,6 +167,7 @@ class UploadFolderMixin:
         file_list: list[tuple[str, int]],
         path_to_remote_id: dict[str, int],
         progress_callback: Callable,
+        conflict_policy: str = "fail",
     ) -> tuple[list, int]:
         """Extract metadata, queue bulk child tasks in DB, and return coroutines plus verified total size."""
         mod = _facade()
@@ -167,6 +202,8 @@ class UploadFolderMixin:
         for (file_path, f_size, target_parent_id), meta in zip(valid_files, metas):
             sub_task_id = str(uuid.uuid4())
             real_total_size += f_size
+            if isinstance(meta, dict) and conflict_policy and conflict_policy != "fail":
+                meta["_conflict_policy"] = conflict_policy
             child_tasks_map[sub_task_id] = {
                 "file_path": file_path,
                 "parent_id": target_parent_id,
@@ -183,6 +220,7 @@ class UploadFolderMixin:
                     known_file_details=meta,
                     is_new_task=True,
                     semaphore_override=small_file_sem if f_size <= mod.fp.CHUNK_SIZE else None,
+                    conflict_policy=conflict_policy,
                 )
             )
 
@@ -195,7 +233,12 @@ class UploadFolderMixin:
         return tasks_to_run, total_size
 
     async def upload_folder_recursive(
-        self, parent_id: int, local_folder_path: str, main_task_id: str, progress_callback: Callable
+        self,
+        parent_id: int,
+        local_folder_path: str,
+        main_task_id: str,
+        progress_callback: Callable,
+        conflict_policy: str = "fail",
     ):
         """Recursively upload a local directory while preserving hierarchy and batching DB snapshots."""
         mod = _facade()
@@ -233,13 +276,19 @@ class UploadFolderMixin:
 
             try:
                 path_to_remote_id = await self._ensure_remote_folder_hierarchy(
-                    parent_id, local_folder_path, base_folder_name, main_task_id, dir_walk_entries=dir_walk_entries
+                    parent_id,
+                    local_folder_path,
+                    base_folder_name,
+                    main_task_id,
+                    dir_walk_entries=dir_walk_entries,
+                    conflict_policy=conflict_policy,
                 )
                 self.context._trigger_folder_refresh([parent_id, -1])
 
                 tasks_to_run, total_size = await self._build_folder_upload_tasks(
                     client, main_task_id, base_folder_name, parent_id, total_size,
-                    file_list, path_to_remote_id, progress_callback
+                    file_list, path_to_remote_id, progress_callback,
+                    conflict_policy=conflict_policy,
                 )
                 progress_callback(main_task_id, base_folder_name, -1, total_size, 'transferring', 0)
 

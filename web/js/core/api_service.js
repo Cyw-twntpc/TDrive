@@ -245,10 +245,43 @@ const ApiService = {
         ),
     getTrashItems: () =>
         ApiService._callBridgePreferSignal('get_trash_items_async', 'get_trash_items'),
-    moveItems: (items, targetFolderId) =>
-        ApiService._callBridgePreferSignalWithOptions(
+    checkNameConflicts: (targetFolderId, candidates) => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.check_name_conflicts_async === 'function' && window.tdrive_bridge.queryResultReady) {
+            return ApiService._callBridgeSignal(
+                'check_name_conflicts_async',
+                'queryResultReady',
+                Number(targetFolderId),
+                JSON.stringify(candidates || [])
+            );
+        }
+        return Promise.resolve({ success: true, conflicts: [] });
+    },
+    checkLocalDownloadConflicts: (items, destinationDir) => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.check_local_download_conflicts_async === 'function' && window.tdrive_bridge.queryResultReady) {
+            return ApiService._callBridgeSignal(
+                'check_local_download_conflicts_async',
+                'queryResultReady',
+                JSON.stringify(items || []),
+                String(destinationDir || '')
+            );
+        }
+        return Promise.resolve({ success: true, conflicts: [] });
+    },
+    moveItems: (items, targetFolderId, conflictPolicy = null) => {
+        if (conflictPolicy && window.tdrive_bridge && typeof window.tdrive_bridge.move_items_with_policy_async === 'function' && window.tdrive_bridge.queryResultReady) {
+            return ApiService._callBridgeSignalWithOptions(
+                'move_items_with_policy_async',
+                'queryResultReady',
+                { timeoutMs: 120000, cancelOnTimeout: false },
+                items,
+                targetFolderId,
+                String(conflictPolicy)
+            );
+        }
+        return ApiService._callBridgePreferSignalWithOptions(
             'move_items_async', 'move_items', { timeoutMs: 120000, cancelOnTimeout: false }, items, targetFolderId
-        ),
+        );
+    },
     createFolder: (parentId, folderName) =>
         ApiService._callBridgePreferSignalWithOptions(
             'create_folder_async', 'create_folder', { timeoutMs: 120000, cancelOnTimeout: false }, parentId, folderName
@@ -278,8 +311,20 @@ const ApiService = {
 
     uploadFiles: (parentId, files) =>
         ApiService._callBridgePreferSignal('upload_files_async', 'upload_files', parentId, files),
-    uploadFolder: (parentId, folderPath, taskId) =>
-        ApiService._callBridgePreferSignal('upload_folder_async', 'upload_folder', parentId, folderPath, taskId),
+    uploadFolder: (parentId, folderPath, taskId, conflictPolicy = null) => {
+        if (conflictPolicy && window.tdrive_bridge && typeof window.tdrive_bridge.upload_folder_with_policy_async === 'function' && window.tdrive_bridge.queryResultReady) {
+            return ApiService._callBridgeSignalWithOptions(
+                'upload_folder_with_policy_async',
+                'queryResultReady',
+                { timeoutMs: 120000, cancelOnTimeout: false },
+                parentId,
+                folderPath,
+                taskId,
+                String(conflictPolicy)
+            );
+        }
+        return ApiService._callBridgePreferSignal('upload_folder_async', 'upload_folder', parentId, folderPath, taskId);
+    },
     downloadItems: (items, destination) =>
         ApiService._callBridgePreferSignal('download_items_async', 'download_items', items, destination),
     

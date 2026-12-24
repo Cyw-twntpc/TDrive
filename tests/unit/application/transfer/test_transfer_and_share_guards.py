@@ -131,7 +131,8 @@ class TestP2OfflineLocalOpsAndDbBoundaries:
                 assert rename_res == {"success": True}
 
                 move_res = await file_service.move_items([{"id": created["id"], "type": "folder"}], target_id)
-                assert move_res == {"success": True}
+                assert move_res["success"] is True
+                assert move_res["moved"] == 1
 
                 del_res = await file_service.delete_items([{"id": created["id"], "type": "folder"}])
                 assert del_res == {"success": True}

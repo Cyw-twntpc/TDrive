@@ -1,8 +1,9 @@
+import os
 import sqlite3
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 from core_app.core import errors
 from core_app.core.settings_manager import get_localized_text
 from .base_repository import BaseRepository
@@ -11,6 +12,7 @@ from .base_repository import BaseRepository
 logger = logging.getLogger(__name__)
 
 AUDIO_EXTENSIONS = ('.mp3', '.wav', '.flac', '.ogg', '.opus', '.m4a', '.wma', '.aac')
+VALID_CONFLICT_POLICIES = frozenset({"fail", "overwrite", "rename", "skip"})
 
 
 class FileRepository(BaseRepository):
@@ -86,15 +88,62 @@ class FileRepository(BaseRepository):
             cursor.execute(query, params)
             return cursor.fetchone() is not None
 
-    def add_file(self, folder_id: int, name: str, modif_date_ts: float, 
+    def find_file_by_name_in_folder(
+        self, folder_id: int, name: str, exclude_id: int | None = None
+    ) -> int | None:
+        """Return the file_folder_map.id of a same-name file inside folder_id, or None."""
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            if exclude_id is not None:
+                cursor.execute(
+                    "SELECT id FROM file_folder_map WHERE folder_id = ? AND name = ? AND id != ? LIMIT 1",
+                    (folder_id, name, exclude_id),
+                )
+            else:
+                cursor.execute(
+                    "SELECT id FROM file_folder_map WHERE folder_id = ? AND name = ? LIMIT 1",
+                    (folder_id, name),
+                )
+            row = cursor.fetchone()
+            return int(row["id"]) if row else None
+
+    @staticmethod
+    def _resolve_unique_file_name_with_cursor(cursor, folder_id: int, desired_name: str) -> str:
+        """Pick a collision-free filename inside folder_id using 'stem (N).ext' numbering."""
+        cursor.execute(
+            "SELECT 1 FROM file_folder_map WHERE folder_id = ? AND name = ? LIMIT 1",
+            (folder_id, desired_name),
+        )
+        if cursor.fetchone() is None:
+            return desired_name
+        base_name, ext = os.path.splitext(desired_name)
+        counter = 1
+        while True:
+            candidate = f"{base_name} ({counter}){ext}"
+            cursor.execute(
+                "SELECT 1 FROM file_folder_map WHERE folder_id = ? AND name = ? LIMIT 1",
+                (folder_id, candidate),
+            )
+            if cursor.fetchone() is None:
+                return candidate
+            counter += 1
+
+    def ensure_unique_file_name(self, folder_id: int, desired_name: str) -> str:
+        """Return a collision-free file name inside folder_id by appending ' (N)' before extension."""
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            return self._resolve_unique_file_name_with_cursor(cursor, folder_id, desired_name)
+
+    def add_file(self, folder_id: int, name: str, modif_date_ts: float,
                  file_id: int | None = None, file_hash: str | None = None, size: float | None = None,
                  preview_msg_id: int | None = None, preview_hash: str | None = None,
                  map_msg_id: int | None = None, has_thumb: bool = False,
-                 forward_key: str | None = None):
+                 forward_key: str | None = None, conflict_policy: str = "fail"):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
             )
+        policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "fail"
 
         with self.db.batch_write():
             with self.db.transaction() as conn:
@@ -104,7 +153,21 @@ class FileRepository(BaseRepository):
                         get_localized_text("errors.CANNOT_ADD_FILE_IN_TRASH", "Cannot add files inside the Recycle Bin.")
                     )
 
-                self._check_name_collision(cursor, folder_id, name, 'file')
+                if policy == "rename":
+                    name = self._resolve_unique_file_name_with_cursor(cursor, folder_id, name)
+                elif policy == "overwrite":
+                    cursor.execute(
+                        "SELECT id FROM file_folder_map WHERE folder_id = ? AND name = ? LIMIT 1",
+                        (folder_id, name),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is not None:
+                        from .trash_repository import TrashRepository
+
+                        TrashRepository(self.db).soft_delete_item(int(existing['id']), 'file')
+                else:
+                    # Both "fail" and "skip" reject collisions here so add_file always returns (file_id, ui_id).
+                    self._check_name_collision(cursor, folder_id, name, 'file')
                 
                 target_file_id = file_id
                 target_size = size
@@ -156,7 +219,7 @@ class FileRepository(BaseRepository):
                 
                 ui_file_id = cursor.lastrowid
 
-                self._update_folder_size_recursively(cursor, folder_id, target_size)
+                self._update_folder_size_recursively(cursor, folder_id, float(target_size or 0.0))
                 
                 return target_file_id, ui_file_id
 
@@ -241,12 +304,13 @@ class FileRepository(BaseRepository):
                 self._check_name_collision(cursor, info['folder_id'], new_name, 'file', exclude_id=map_id)
                 self._execute_write(cursor, "UPDATE file_folder_map SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), map_id), score=1)
 
-    def move_file(self, map_id: int, new_parent_id: int):
+    def move_file(self, map_id: int, new_parent_id: int, conflict_policy: str = "fail") -> str:
+        policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "fail"
         with self.db.batch_write():
             with self.db.transaction() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
-                    SELECT m.folder_id, m.name, m.file_id, f.size 
+                    SELECT m.folder_id, m.name, m.file_id, f.size
                     FROM file_folder_map m JOIN files f ON m.file_id = f.id WHERE m.id = ?
                 """, (map_id,))
                 info = cursor.fetchone()
@@ -256,7 +320,8 @@ class FileRepository(BaseRepository):
                     raise errors.InvalidOperationError(
                         get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
                     )
-                if old_parent_id == new_parent_id: return
+                if old_parent_id == new_parent_id:
+                    return "moved"
 
                 if new_parent_id is None or new_parent_id <= 0:
                     raise errors.InvalidOperationError("Destination folder ID must be positive.")
@@ -265,19 +330,46 @@ class FileRepository(BaseRepository):
                 if not dest: raise errors.PathNotFoundError(f"Dest folder {new_parent_id} not found")
                 if self._is_folder_in_trash(cursor, new_parent_id): raise errors.InvalidOperationError("Use delete to move to Recycle Bin")
 
-                self._check_name_collision(cursor, new_parent_id, info['name'], 'file')
-                self._execute_write(cursor, "UPDATE file_folder_map SET folder_id = ?, modif_date = ? WHERE id = ?", 
-                               (new_parent_id, time.time(), map_id), score=5)
-                
+                cursor.execute(
+                    "SELECT id FROM file_folder_map WHERE folder_id = ? AND name = ? LIMIT 1",
+                    (new_parent_id, info['name']),
+                )
+                existing = cursor.fetchone()
+                target_name = info['name']
+                outcome = "moved"
+
+                if existing is not None:
+                    if policy == "skip":
+                        return "skipped"
+                    if policy == "rename":
+                        target_name = self._resolve_unique_file_name_with_cursor(cursor, new_parent_id, info['name'])
+                        outcome = "renamed"
+                    elif policy == "overwrite":
+                        if int(existing['id']) != int(map_id):
+                            from .trash_repository import TrashRepository
+
+                            TrashRepository(self.db).soft_delete_item(int(existing['id']), 'file')
+                        outcome = "overwritten"
+                    else:
+                        self._check_name_collision(cursor, new_parent_id, info['name'], 'file')
+
+                self._execute_write(
+                    cursor,
+                    "UPDATE file_folder_map SET folder_id = ?, name = ?, modif_date = ? WHERE id = ?",
+                    (new_parent_id, target_name, time.time(), map_id),
+                    score=5,
+                )
+
                 # Mark source folder so thumbnails don't break during move gap
                 # ONLY update if it's NULL (meaning this is the first move since the package was created)
                 cursor.execute("SELECT thumb_src_folder_id FROM files WHERE id = ?", (info['file_id'],))
                 curr_src = cursor.fetchone()['thumb_src_folder_id']
                 if curr_src is None:
                     self._execute_write(cursor, "UPDATE files SET thumb_src_folder_id = ? WHERE id = ?", (old_parent_id, info['file_id']), score=1)
-                
+
                 self._update_folder_size_recursively(cursor, old_parent_id, -info['size'])
                 self._update_folder_size_recursively(cursor, new_parent_id, info['size'])
+                return outcome
 
     def update_file_preview_info(self, file_id: int, msg_id: int, hash_val: str):
         with self.db.transaction() as conn:
@@ -287,7 +379,7 @@ class FileRepository(BaseRepository):
         self,
         search_term: str,
         base_folder_id: int,
-        progress_callback: callable,
+        progress_callback: Callable,
         cancel_event: Optional[threading.Event] = None,
     ):
         if cancel_event and cancel_event.is_set():
@@ -302,7 +394,8 @@ class FileRepository(BaseRepository):
             is_global_search = bool(root_check and root_check['parent_id'] is None and root_check['name'] == 'TDrive')
 
         # Batching variables
-        folders_batch, files_batch = [], []
+        folders_batch: list[dict] = []
+        files_batch: list[dict] = []
         
         def yield_batch():
             nonlocal folders_batch, files_batch

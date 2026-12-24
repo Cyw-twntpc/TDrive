@@ -72,6 +72,47 @@ const ActionController = {
         return true;
     },
 
+    async _resolveConflictPolicies(conflicts, operation) {
+        const decisions = new Map();
+        if (!Array.isArray(conflicts) || conflicts.length === 0) return decisions;
+
+        const hasDialog = ActionController._uiModals && typeof ActionController._uiModals.showConflictDialog === 'function';
+        if (!hasDialog) {
+            return null;
+        }
+
+        let applyAllAction = null;
+        for (let i = 0; i < conflicts.length; i++) {
+            const conflict = conflicts[i];
+            const key = `${conflict.type || 'file'}:${conflict.name}`;
+            if (applyAllAction) {
+                decisions.set(key, applyAllAction);
+                continue;
+            }
+            let messageKey = 'dialog.conflict_msg_upload';
+            if (operation === 'move') messageKey = 'dialog.conflict_msg_move';
+            else if (operation === 'download') messageKey = 'dialog.conflict_msg_download';
+            if (conflict.type === 'folder') {
+                messageKey = 'dialog.conflict_msg_folder_merge';
+            }
+            const res = await ActionController._uiModals.showConflictDialog({
+                title: window.t('dialog.conflict_title'),
+                message: window.t(messageKey).replace('{name}', conflict.name),
+                itemName: conflict.name,
+                itemType: conflict.type || 'file',
+                remainingCount: conflicts.length - i,
+            });
+            if (!res || res.action === 'cancel') {
+                return null;
+            }
+            decisions.set(key, res.action);
+            if (res.applyToAll) {
+                applyAllAction = res.action;
+            }
+        }
+        return decisions;
+    },
+
     async executeMove(items, targetFolderId) {
         if (!items || items.length === 0) return;
         if (!ActionController._appState.isSearching && targetFolderId === ActionController._appState.currentFolderId) return;
@@ -97,14 +138,46 @@ const ActionController = {
             ActionController._uiModals.showAlert(window.t('dialog.invalid_move'), window.t('dialog.invalid_move_sub'), 'btn-danger');
             return;
         }
+
+        let resolvedItems = items;
+        let hasPolicy = false;
+        if (typeof ActionController._apiService.checkNameConflicts === 'function') {
+            const checkRes = await ActionController._apiService.checkNameConflicts(
+                targetFolderId,
+                items.map(it => ({ id: it.id, name: it.name, type: it.type }))
+            );
+            const conflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
+            if (conflicts.length > 0) {
+                const decisions = await ActionController._resolveConflictPolicies(conflicts, 'move');
+                if (decisions === null) return;
+                resolvedItems = [];
+                for (const item of items) {
+                    const action = decisions.get(`${item.type}:${item.name}`);
+                    if (action === 'skip') continue;
+                    if (action === 'overwrite' || action === 'rename') {
+                        hasPolicy = true;
+                        resolvedItems.push({ ...item, conflict_policy: action });
+                    } else {
+                        resolvedItems.push(item);
+                    }
+                }
+                if (resolvedItems.length === 0) {
+                    ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
+                    return;
+                }
+            }
+        }
+
         ActionController._uiManager.startProgress();
         ActionController._uiManager.setInteractionLock(true);
 
         try {
-            const result = await ActionController._apiService.moveItems(items, targetFolderId);
+            const result = hasPolicy
+                ? await ActionController._apiService.moveItems(resolvedItems, targetFolderId, 'fail')
+                : await ActionController._apiService.moveItems(resolvedItems, targetFolderId);
             if (result.success) {
                 await ActionController._refreshAllCallback();
-                ActionController._notify('success', window.t('ux.toast_moved').replace('{count}', String(items.length)));
+                ActionController._notify('success', window.t('ux.toast_moved').replace('{count}', String(resolvedItems.length)));
             } else {
                 ActionController._uiManager.handleBackendError(result);
             }
@@ -298,10 +371,34 @@ const ActionController = {
             }
         }
 
-        if (itemsToDownload.length > 0) {
-            itemsToDownload.forEach(item => TransferModel.addDownload(item));
-            ActionController._apiService.downloadItems(itemsToDownload, destinationDir);
-            ActionController._notify('info', window.t('ux.toast_download_queued').replace('{count}', String(itemsToDownload.length)));
+        let resolvedDownloads = itemsToDownload;
+        if (resolvedDownloads.length > 0 && typeof ActionController._apiService.checkLocalDownloadConflicts === 'function') {
+            const checkRes = await ActionController._apiService.checkLocalDownloadConflicts(resolvedDownloads, destinationDir);
+            const conflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
+            if (conflicts.length > 0) {
+                const decisions = await ActionController._resolveConflictPolicies(conflicts, 'download');
+                if (decisions === null) return;
+                resolvedDownloads = [];
+                for (const item of itemsToDownload) {
+                    const action = decisions.get(`${item.type}:${item.name}`);
+                    if (action === 'skip') continue;
+                    if (action === 'overwrite' || action === 'rename') {
+                        resolvedDownloads.push({ ...item, conflict_policy: action });
+                    } else {
+                        resolvedDownloads.push(item);
+                    }
+                }
+                if (resolvedDownloads.length === 0) {
+                    ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
+                    return;
+                }
+            }
+        }
+
+        if (resolvedDownloads.length > 0) {
+            resolvedDownloads.forEach(item => TransferModel.addDownload(item));
+            ActionController._apiService.downloadItems(resolvedDownloads, destinationDir);
+            ActionController._notify('info', window.t('ux.toast_download_queued').replace('{count}', String(resolvedDownloads.length)));
         }
     },
 
@@ -337,19 +434,26 @@ const ActionController = {
         }
 
         const currentContents = ActionController._appState.currentFolderContents || { files: [], folders: [] };
+        const folderCandidates = folders.map(folderPath => ({
+            folderPath,
+            folderName: folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath,
+        }));
+        const folderConflicts = folderCandidates
+            .filter(c => (currentContents.folders || []).some(f => f.name === c.folderName))
+            .map(c => ({ name: c.folderName, type: 'folder' }));
+        let folderDecisions = new Map();
+        if (folderConflicts.length > 0) {
+            const resolved = await ActionController._resolveConflictPolicies(folderConflicts, 'upload');
+            if (resolved === null) return;
+            folderDecisions = resolved;
+        }
+
         let queuedFolders = 0;
-        for (const folderPath of folders) {
-            const folderName = folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath;
-            const isDuplicate = (currentContents.files || []).some(f => f.name === folderName)
-                || (currentContents.folders || []).some(f => f.name === folderName);
-            if (isDuplicate) {
-                const dupMsg = window.t('dialog.file_exists').replace('{name}', folderName);
-                if (!ActionController._notify('warning', dupMsg)) {
-                    ActionController._uiModals.showAlert(
-                        window.t('dialog.ul_failed'),
-                        dupMsg
-                    );
-                }
+        let skippedFolders = 0;
+        for (const { folderPath, folderName } of folderCandidates) {
+            const policy = folderDecisions.get(`folder:${folderName}`) || null;
+            if (policy === 'skip') {
+                skippedFolders += 1;
                 continue;
             }
 
@@ -368,7 +472,9 @@ const ActionController = {
                 TransferView.updateAllUI();
             }
             queuedFolders += 1;
-            const res = await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId);
+            const res = policy
+                ? await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId, policy)
+                : await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId);
             if (res && res.success === false) {
                 TransferModel.updateTask({
                     id: taskId,
@@ -382,6 +488,8 @@ const ActionController = {
         }
         if (queuedFolders > 0) {
             ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', String(queuedFolders)));
+        } else if (skippedFolders > 0 && files.length === 0) {
+            ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
         }
     },
 
@@ -401,47 +509,59 @@ const ActionController = {
             if (!localPaths || localPaths.length === 0) return;
 
             const parentId = ActionController._appState.currentFolderId;
-            const filesToUpload = [];
-            const duplicateNames = [];
-
+            const existingFiles = (ActionController._appState.currentFolderContents?.files) || [];
+            const candidates = [];
             localPaths.forEach(path => {
                 const fileName = String(path || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
                 if (!fileName) return;
-                const isDuplicate = ActionController._appState.currentFolderContents.files.some(f => f.name === fileName) ||
-                    ActionController._appState.currentFolderContents.folders.some(f => f.name === fileName);
+                candidates.push({ path, fileName });
+            });
 
-                if (isDuplicate) {
-                    duplicateNames.push(fileName);
+            const conflicts = candidates
+                .filter(c => existingFiles.some(f => f.name === c.fileName))
+                .map(c => ({ name: c.fileName, type: 'file' }));
+
+            let decisions = new Map();
+            if (conflicts.length > 0) {
+                const resolved = await ActionController._resolveConflictPolicies(conflicts, 'upload');
+                if (resolved === null) return;
+                decisions = resolved;
+            }
+
+            const filesToUpload = [];
+            const skippedNames = [];
+            candidates.forEach(({ path, fileName }) => {
+                const policy = decisions.get(`file:${fileName}`) || null;
+                if (policy === 'skip') {
+                    skippedNames.push(fileName);
                     return;
                 }
-
                 const fileToUploadData = {
                     localPath: path,
                     name: fileName,
                     task_id: crypto.randomUUID(),
                     parentFolderId: parentId,
-                    isFolder: false 
+                    isFolder: false,
+                    conflict_policy: (policy === 'overwrite' || policy === 'rename') ? policy : null,
                 };
                 TransferModel.addUpload(fileToUploadData);
                 filesToUpload.push(fileToUploadData);
             });
 
-            if (duplicateNames.length > 0) {
-                const previewNames = duplicateNames.slice(0, 3).join(', ');
-                const suffix = duplicateNames.length > 3 ? ` (+${duplicateNames.length - 3})` : '';
-                const dupToastMsg = window.t('ux.toast_upload_duplicates_skipped')
-                    .replace('{count}', String(duplicateNames.length))
-                    .replace('{names}', `${previewNames}${suffix}`);
-                if (!ActionController._notify('warning', dupToastMsg, { duration: 2400 })) {
-                    ActionController._uiModals.showAlert(
-                        window.t('dialog.ul_failed'),
-                        window.t('dialog.file_exists').replace('{name}', duplicateNames[0])
-                    );
-                }
+            if (filesToUpload.length === 0 && skippedNames.length > 0) {
+                ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
+                return;
             }
 
             if (filesToUpload.length > 0) {
-                ActionController._apiService.uploadFiles(parentId, filesToUpload.map(f => ({ local_path: f.localPath, task_id: f.task_id })));
+                ActionController._apiService.uploadFiles(
+                    parentId,
+                    filesToUpload.map(f => {
+                        const entry = { local_path: f.localPath, task_id: f.task_id };
+                        if (f.conflict_policy) entry.conflict_policy = f.conflict_policy;
+                        return entry;
+                    })
+                );
                 ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', String(filesToUpload.length)));
             }
         } finally {
@@ -462,15 +582,16 @@ const ActionController = {
             const folderName = String(folderPath || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
             if (!folderName) return;
 
-            const isDuplicate = ActionController._appState.currentFolderContents.files.some(f => f.name === folderName) ||
-                ActionController._appState.currentFolderContents.folders.some(f => f.name === folderName);
-
+            const isDuplicate = (ActionController._appState.currentFolderContents?.folders || []).some(f => f.name === folderName);
+            let policy = null;
             if (isDuplicate) {
-                const dupMsg = window.t('dialog.file_exists').replace('{name}', folderName);
-                if (!ActionController._notify('warning', dupMsg)) {
-                    ActionController._uiModals.showAlert(window.t('dialog.ul_failed'), dupMsg);
+                const decisions = await ActionController._resolveConflictPolicies([{ name: folderName, type: 'folder' }], 'upload');
+                if (decisions === null) return;
+                policy = decisions.get(`folder:${folderName}`) || null;
+                if (policy === 'skip') {
+                    ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
+                    return;
                 }
-                return;
             }
 
             const taskId = crypto.randomUUID();
@@ -484,7 +605,11 @@ const ActionController = {
                 size: 0
             });
 
-            ActionController._apiService.uploadFolder(parentId, folderPath, taskId);
+            if (policy) {
+                ActionController._apiService.uploadFolder(parentId, folderPath, taskId, policy);
+            } else {
+                ActionController._apiService.uploadFolder(parentId, folderPath, taskId);
+            }
             ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', '1'));
 
         } finally {

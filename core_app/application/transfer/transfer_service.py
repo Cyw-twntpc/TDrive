@@ -420,11 +420,20 @@ class TransferService:
                 cancelled.discard(item.get('task_id'))
         return await self.uploader.start('files', parent_id, upload_items, progress_callback)
 
-    async def upload_folder_recursive(self, parent_id: int, local_folder_path: str, main_task_id: str, progress_callback: Callable):
+    async def upload_folder_recursive(
+        self,
+        parent_id: int,
+        local_folder_path: str,
+        main_task_id: str,
+        progress_callback: Callable,
+        conflict_policy: str = "fail",
+    ):
         cancelled = getattr(self, "_cancelled_task_ids", None)
         if isinstance(cancelled, set):
             cancelled.discard(main_task_id)
-        return await self.uploader.start('folder', parent_id, local_folder_path, main_task_id, progress_callback)
+        return await self.uploader.start(
+            'folder', parent_id, local_folder_path, main_task_id, progress_callback, conflict_policy=conflict_policy
+        )
 
     async def download_items(self, items: List[Dict], destination_dir: str, progress_callback: Callable):
         cancelled = getattr(self, "_cancelled_task_ids", None)
@@ -652,6 +661,8 @@ class TransferService:
         is_upload = task_info['type'] == 'upload'
         if not task_info.get("is_folder"):
             if is_upload:
+                details = task_info.get('file_details')
+                details_dict = details if isinstance(details, dict) else {}
                 return [
                     self.uploader._upload_single_file(
                         client, task_id, task_id,
@@ -660,7 +671,9 @@ class TransferService:
                         resume_context=task_info.get('split_files_info'),
                         pre_calculated_hash=task_info.get('file_hash'),
                         known_total_size=task_info.get('total_size'),
-                        known_file_details=task_info.get('file_details'),
+                        known_file_details=details,
+                        conflict_policy=str(details_dict.get("_conflict_policy") or "fail"),
+                        target_name=details_dict.get("_target_name"),
                     )
                 ]
             return [
@@ -678,6 +691,8 @@ class TransferService:
                 continue
             sub_data['status'] = 'queued'
             if is_upload:
+                details = sub_data.get('file_details')
+                details_dict = details if isinstance(details, dict) else {}
                 tasks_to_run.append(
                     self.uploader._upload_single_file(
                         client, task_id, sub_id,
@@ -686,7 +701,9 @@ class TransferService:
                         resume_context=sub_data.get('split_files_info'),
                         pre_calculated_hash=sub_data.get('file_hash'),
                         known_total_size=sub_data.get('total_size'),
-                        known_file_details=sub_data.get('file_details'),
+                        known_file_details=details,
+                        conflict_policy=str(details_dict.get("_conflict_policy") or "fail"),
+                        target_name=details_dict.get("_target_name"),
                     )
                 )
             else:

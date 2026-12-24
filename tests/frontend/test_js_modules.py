@@ -1082,6 +1082,7 @@ def test_p0_avatar_xss_and_external_folder_drop_upload(js_env):
         const origClassify = ActionController._apiService.classifyLocalPaths;
         const origUploadFolder = ActionController._apiService.uploadFolder;
         const origNotify = ActionController._notify;
+        const origConflictDialog = ActionController._uiModals.showConflictDialog;
         const origFolderId = AppState.currentFolderId;
         const origContents = AppState.currentFolderContents;
         const origFolderMap = AppState.folderMap;
@@ -1093,6 +1094,7 @@ def test_p0_avatar_xss_and_external_folder_drop_upload(js_env):
             AppState.folderMap = new Map([[1, { id: 1, parent_id: null, name: 'TDrive' }]]);
             AppState.currentFolderContents = { files: [], folders: [{ name: 'DupDir' }] };
             ActionController._notify = () => true;
+            ActionController._uiModals.showConflictDialog = async () => ({ action: 'skip', applyToAll: false });
             ActionController._apiService.classifyLocalPaths = async () => ({
                 files: [],
                 folders: ['C:\\\\drop\\\\DropDirA', 'C:\\\\drop\\\\DupDir', 'C:\\\\drop\\\\FailDir']
@@ -1127,6 +1129,7 @@ def test_p0_avatar_xss_and_external_folder_drop_upload(js_env):
             ActionController._apiService.classifyLocalPaths = origClassify;
             ActionController._apiService.uploadFolder = origUploadFolder;
             ActionController._notify = origNotify;
+            ActionController._uiModals.showConflictDialog = origConflictDialog;
             AppState.currentFolderId = origFolderId;
             AppState.currentFolderContents = origContents;
             AppState.folderMap = origFolderMap;

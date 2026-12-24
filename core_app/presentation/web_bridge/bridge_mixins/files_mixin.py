@@ -301,3 +301,27 @@ class FilesBridgeMixin:
     @Slot(int, str)
     def get_file_extended_details_async(self, map_id: int, request_id: str):
         self._run_background_task(self._service.get_file_extended_details(map_id), self.queryResultReady, request_id)
+
+    @Slot(int, str, str)
+    def check_name_conflicts_async(self, target_folder_id: int, candidates_json: str, request_id: str):
+        async def _op():
+            try:
+                candidates = json.loads(candidates_json) if candidates_json else []
+                if not isinstance(candidates, list):
+                    raise ValueError("candidates_json must be a JSON array")
+            except (TypeError, ValueError) as exc:
+                logger.warning("Invalid candidates_json in check_name_conflicts_async: %s", exc)
+                return {"success": False, "conflicts": [], "error_code": ErrorCode.INVALID_OPERATION}
+            return await self._service.check_name_conflicts(target_folder_id, candidates)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(list, int, str, str)
+    def move_items_with_policy_async(
+        self, items: list, target_folder_id: int, conflict_policy: str, request_id: str
+    ):
+        self._run_background_task(
+            self._service.move_items(items, target_folder_id, conflict_policy=str(conflict_policy or "fail")),
+            self.queryResultReady,
+            request_id,
+        )

@@ -6,7 +6,7 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.core import errors
 from core_app.core.errors import ErrorCode
@@ -23,6 +23,16 @@ def _facade():
 
 class UploadDedupMixin:
     """Mixin handling hash deduplication, resume reconciliation, and orphan cleanup."""
+
+    if TYPE_CHECKING:
+        context: Any
+
+        async def _generate_upload_previews(
+            self,
+            file_path: str,
+            external_thumb_bytes: bytes | None = None,
+            external_only: bool = False,
+        ) -> Any: ...
 
     async def _backfill_dedup_thumbnail_if_missing(
         self,
@@ -136,6 +146,7 @@ class UploadDedupMixin:
         is_new_task: bool,
         progress_callback: Callable,
         file_path: Optional[str] = None,
+        conflict_policy: str = "fail",
     ) -> None:
         """Handle sec-upload deduplication and idempotent resume reconciliation for existing file hashes."""
         mod = _facade()
@@ -143,11 +154,21 @@ class UploadDedupMixin:
         logger.debug(f"Sec-upload (Deduplication) triggered for {file_name}")
         try:
             def _dedup_add():
-                fid, ui_id = self.context.file_repo.add_file(parent_id, file_name, time.time(), file_id=existing_file_id)
+                if conflict_policy == "fail":
+                    fid, ui_id = self.context.file_repo.add_file(
+                        parent_id, file_name, time.time(), file_id=existing_file_id
+                    )
+                else:
+                    fid, ui_id = self.context.file_repo.add_file(
+                        parent_id, file_name, time.time(),
+                        file_id=existing_file_id, conflict_policy=conflict_policy,
+                    )
                 self.context.controller.record_created_artifact(main_task_id, 'file', ui_id)
                 return fid
 
             await loop.run_in_executor(None, _dedup_add)
+            if conflict_policy == "overwrite":
+                self.context._trigger_folder_refresh([parent_id])
             if file_path:
                 await self._backfill_dedup_thumbnail_if_missing(main_task_id, parent_id, existing_file_id, file_path)
             await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
@@ -220,22 +241,38 @@ class UploadDedupMixin:
         preview_msg_id,
         preview_hash,
         has_thumb: bool,
+        conflict_policy: str = "fail",
     ):
         """Insert file record into main_db, reusing existing file_id on concurrent hash collision."""
         try:
-            fid, ui_id = self.context.file_repo.add_file(
-                parent_id, file_name, time.time(),
-                file_hash=file_hash, size=total_size,
-                preview_msg_id=preview_msg_id, preview_hash=preview_hash,
-                map_msg_id=None, has_thumb=has_thumb,
-            )
+            if conflict_policy == "fail":
+                fid, ui_id = self.context.file_repo.add_file(
+                    parent_id, file_name, time.time(),
+                    file_hash=file_hash, size=total_size,
+                    preview_msg_id=preview_msg_id, preview_hash=preview_hash,
+                    map_msg_id=None, has_thumb=has_thumb,
+                )
+            else:
+                fid, ui_id = self.context.file_repo.add_file(
+                    parent_id, file_name, time.time(),
+                    file_hash=file_hash, size=total_size,
+                    preview_msg_id=preview_msg_id, preview_hash=preview_hash,
+                    map_msg_id=None, has_thumb=has_thumb,
+                    conflict_policy=conflict_policy,
+                )
             return fid, ui_id, False
         except sqlite3.IntegrityError:
             existing_id = self.context.file_repo.find_file_by_hash(file_hash)
             if existing_id:
-                fid, ui_id = self.context.file_repo.add_file(
-                    parent_id, file_name, time.time(), file_id=existing_id
-                )
+                if conflict_policy == "fail":
+                    fid, ui_id = self.context.file_repo.add_file(
+                        parent_id, file_name, time.time(), file_id=existing_id
+                    )
+                else:
+                    fid, ui_id = self.context.file_repo.add_file(
+                        parent_id, file_name, time.time(), file_id=existing_id,
+                        conflict_policy=conflict_policy,
+                    )
                 return fid, ui_id, True
             raise
 

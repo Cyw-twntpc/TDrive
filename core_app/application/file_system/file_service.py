@@ -338,20 +338,72 @@ class FileService:
             logger.error(f"Unknown error renaming item {item_id}.", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
 
-    async def move_items(self, items: List[Dict[str, Any]], target_folder_id: int) -> Dict[str, Any]:
-        """Move files/folders into target_folder_id and trigger defragmentation checks."""
-        old_parent_ids = None
+    async def check_name_conflicts(
+        self, target_folder_id: int, candidates: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Return existing same-name file/folder entries in target_folder_id matching candidates."""
+        try:
+            def _sync_check():
+                db = DatabaseConnection()
+                file_repo = FileRepository(db)
+                folder_repo = FolderRepository(db)
+                conflicts: List[Dict[str, Any]] = []
+                for cand in candidates or []:
+                    if not isinstance(cand, dict):
+                        continue
+                    name = str(cand.get("name") or "")
+                    item_type = str(cand.get("type") or "file")
+                    if not name:
+                        continue
+                    exclude_id = cand.get("id")
+                    exclude_int = int(exclude_id) if exclude_id is not None else None
+                    if item_type == "folder":
+                        existing_id = folder_repo.find_folder_by_name_in_parent(
+                            target_folder_id, name, exclude_id=exclude_int
+                        )
+                    else:
+                        existing_id = file_repo.find_file_by_name_in_folder(
+                            target_folder_id, name, exclude_id=exclude_int
+                        )
+                    if existing_id is not None:
+                        conflicts.append({
+                            "name": name,
+                            "type": item_type,
+                            "existing_id": existing_id,
+                        })
+                return conflicts
+
+            conflicts = await asyncio.to_thread(_sync_check)
+            return {"success": True, "conflicts": conflicts}
+        except Exception as e:
+            logger.error(f"Error checking name conflicts in folder {target_folder_id}: {e}", exc_info=True)
+            return {"success": False, "conflicts": [], "error_code": errors.ErrorCode.INTERNAL_ERROR}
+
+    async def move_items(
+        self,
+        items: List[Dict[str, Any]],
+        target_folder_id: int,
+        conflict_policy: str = "fail",
+    ) -> Dict[str, Any]:
+        """Move files/folders into target_folder_id with conflict policy and trigger defragmentation checks."""
+        from core_app.infrastructure.database.main_db.repositories.file_repository import VALID_CONFLICT_POLICIES
+
+        default_policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "fail"
+        defrag_folder_ids = None
         try:
             def _sync_move():
                 db = DatabaseConnection()
                 file_repo = FileRepository(db)
                 folder_repo = FolderRepository(db)
                 old_parents = set()
+                counts = {"moved": 0, "renamed": 0, "overwritten": 0, "merged": 0, "skipped": 0}
                 with db.batch_write():
                     conn = db._get_conn()
                     cursor = conn.cursor()
                     for item in items:
                         item_id, item_type = item['id'], item['type']
+                        raw_item_policy = item.get("conflict_policy") or default_policy
+                        item_policy = raw_item_policy if raw_item_policy in VALID_CONFLICT_POLICIES else "fail"
                         parent_col = "parent_id" if item_type == 'folder' else "folder_id"
                         table_name = "folders" if item_type == 'folder' else "file_folder_map"
                         cursor.execute(f"SELECT {parent_col} FROM {table_name} WHERE id = ?", (item_id,))
@@ -359,13 +411,28 @@ class FileService:
                         if row and row[parent_col] is not None:
                             old_parents.add(row[parent_col])
                         if item_type == 'folder':
-                            folder_repo.move_folder(item_id, target_folder_id)
+                            outcome = folder_repo.move_folder(item_id, target_folder_id, conflict_policy=item_policy)
                         else:
-                            file_repo.move_file(item_id, target_folder_id)
-                return list(old_parents)
+                            outcome = file_repo.move_file(item_id, target_folder_id, conflict_policy=item_policy)
+                        if outcome in counts:
+                            counts[outcome] += 1
+                    extra_ids = []
+                    if counts["overwritten"] > 0 or counts["merged"] > 0:
+                        cursor.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'Recycle Bin' LIMIT 1")
+                        rb_row = cursor.fetchone()
+                        if rb_row is not None:
+                            extra_ids.append(int(rb_row['id']))
+                return list(old_parents) + extra_ids, counts
 
-            old_parent_ids = await asyncio.shield(asyncio.to_thread(_sync_move))
-            return {"success": True}
+            defrag_folder_ids, counts = await asyncio.shield(asyncio.to_thread(_sync_move))
+            return {
+                "success": True,
+                "moved": counts["moved"] + counts["renamed"],
+                "renamed": counts["renamed"],
+                "overwritten": counts["overwritten"],
+                "merged": counts["merged"],
+                "skipped": counts["skipped"],
+            }
         except errors.PathNotFoundError as e:
             logger.error(f"Exception: {e}")
             return {"success": False, "error_code": errors.ErrorCode.PATH_NOT_FOUND}
@@ -379,8 +446,8 @@ class FileService:
             logger.error(f"Unknown error moving items: {e}", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
         finally:
-            if old_parent_ids is not None:
-                self.defrag_worker.evaluate_folders(old_parent_ids + [target_folder_id])
+            if defrag_folder_ids is not None:
+                self.defrag_worker.evaluate_folders(defrag_folder_ids + [target_folder_id])
 
     def get_all_audio_files_sync(self) -> Dict[str, Any]:
         """Synchronously return all active cloud audio files with folder metadata."""

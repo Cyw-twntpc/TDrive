@@ -1,5 +1,6 @@
 """Auth, file/folder CRUD, transfer, share, and runtime facade delegates for TDriveService."""
 
+import os
 from typing import Any, Callable, Dict, List, Optional
 
 
@@ -115,8 +116,21 @@ class FilesTransferServiceMixin:
     async def get_trash_items(self) -> Dict[str, Any]:
         return await self._file_service.get_trash_items()
 
-    async def move_items(self, items: List[Dict[str, Any]], target_folder_id: int) -> Dict[str, Any]:
-        return await self._file_service.move_items(items, target_folder_id)
+    async def check_name_conflicts(
+        self, target_folder_id: int, candidates: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        return await self._file_service.check_name_conflicts(target_folder_id, candidates)
+
+    async def move_items(
+        self,
+        items: List[Dict[str, Any]],
+        target_folder_id: int,
+        conflict_policy: str = "fail",
+    ) -> Dict[str, Any]:
+        res = await self._file_service.move_items(items, target_folder_id, conflict_policy=conflict_policy)
+        if isinstance(res, dict) and res.get("success") and (res.get("overwritten", 0) or res.get("merged", 0)):
+            self._invalidate_media_proxy_caches()
+        return res
 
     # --- Transfer Service ---
     def get_transfer_config(self) -> Dict[str, Any]:
@@ -132,11 +146,46 @@ class FilesTransferServiceMixin:
         self._schedule_background_task(task_coro)
         return {"success": True}
 
-    def upload_folder(self, parent_id: int, folder_path: str, task_id: str, progress_callback: Callable) -> Dict[str, Any]:
+    def upload_folder(
+        self,
+        parent_id: int,
+        folder_path: str,
+        task_id: str,
+        progress_callback: Callable,
+        conflict_policy: str = "fail",
+    ) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)
-        task_coro = self._transfer_service.upload_folder_recursive(parent_id, folder_path, task_id, adapter)
+        task_coro = self._transfer_service.upload_folder_recursive(
+            parent_id, folder_path, task_id, adapter, conflict_policy=conflict_policy
+        )
         self._schedule_background_task(task_coro)
         return {"success": True}
+
+    def check_local_download_conflicts(self, items: List[Dict[str, Any]], destination_dir: str) -> Dict[str, Any]:
+        """Inspect destination_dir for existing local files/folders matching sanitized download item names."""
+        from core_app.infrastructure.local_fs import file_processor as fp
+
+        if not destination_dir or not os.path.isdir(destination_dir):
+            return {"success": True, "conflicts": []}
+
+        conflicts: List[Dict[str, Any]] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            raw_name = str(item.get("name") or "")
+            item_type = str(item.get("type") or "file")
+            if not raw_name:
+                continue
+            fallback = "folder" if item_type == "folder" else "unnamed"
+            safe_name = fp.sanitize_local_filename(raw_name, fallback=fallback)
+            candidate = os.path.join(destination_dir, safe_name)
+            if os.path.exists(candidate):
+                conflicts.append({
+                    "name": raw_name,
+                    "type": item_type,
+                    "local_path": candidate,
+                })
+        return {"success": True, "conflicts": conflicts}
 
     def download_items(self, items: List[Dict], destination_dir: str, progress_callback: Callable) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)

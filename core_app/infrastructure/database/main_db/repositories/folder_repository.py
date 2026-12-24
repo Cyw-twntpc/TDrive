@@ -229,7 +229,71 @@ class FolderRepository(BaseRepository):
             self._check_name_collision(cursor, info['parent_id'], new_name, 'folder', exclude_id=folder_id)
             self._execute_write(cursor, "UPDATE folders SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), folder_id), score=1)
 
-    def move_folder(self, folder_id: int, new_parent_id: int):
+    def find_folder_by_name_in_parent(
+        self, parent_id: int, name: str, exclude_id: int | None = None
+    ) -> int | None:
+        """Return the folders.id of a same-name sibling folder under parent_id, or None."""
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            if exclude_id is not None:
+                cursor.execute(
+                    "SELECT id FROM folders WHERE parent_id = ? AND name = ? AND id != ? LIMIT 1",
+                    (parent_id, name, exclude_id),
+                )
+            else:
+                cursor.execute(
+                    "SELECT id FROM folders WHERE parent_id = ? AND name = ? LIMIT 1",
+                    (parent_id, name),
+                )
+            row = cursor.fetchone()
+            return int(row["id"]) if row else None
+
+    @staticmethod
+    def _resolve_unique_folder_name_with_cursor(cursor, parent_id: int, desired_name: str) -> str:
+        """Pick a collision-free folder name under parent_id using 'name (2)' numbering."""
+        candidate = desired_name
+        counter = 1
+        while True:
+            cursor.execute("SELECT 1 FROM folders WHERE parent_id = ? AND name = ? LIMIT 1", (parent_id, candidate))
+            if cursor.fetchone() is None:
+                return candidate
+            counter += 1
+            candidate = f"{desired_name} ({counter})"
+
+    def _merge_folder_into_existing(
+        self, cursor, src_folder_id: int, dest_folder_id: int, old_parent_id: int, conflict_policy: str
+    ) -> None:
+        """Recursively merge all children of src_folder_id into dest_folder_id, then delete empty source."""
+        from .file_repository import FileRepository
+
+        file_repo = FileRepository(self.db)
+        cursor.execute("SELECT id FROM file_folder_map WHERE folder_id = ?", (src_folder_id,))
+        child_files = [int(row['id']) for row in cursor.fetchall()]
+        for child_map_id in child_files:
+            file_repo.move_file(child_map_id, dest_folder_id, conflict_policy=conflict_policy)
+
+        cursor.execute("SELECT id FROM folders WHERE parent_id = ?", (src_folder_id,))
+        child_folders = [int(row['id']) for row in cursor.fetchall()]
+        for child_folder_id in child_folders:
+            self.move_folder(child_folder_id, dest_folder_id, conflict_policy=conflict_policy)
+
+        cursor.execute("SELECT COUNT(*) FROM file_folder_map WHERE folder_id = ?", (src_folder_id,))
+        remaining_files = int(cursor.fetchone()[0])
+        cursor.execute("SELECT COUNT(*) FROM folders WHERE parent_id = ?", (src_folder_id,))
+        remaining_folders = int(cursor.fetchone()[0])
+        if remaining_files > 0 or remaining_folders > 0:
+            raise errors.InvalidOperationError(
+                f"Cannot remove source folder {src_folder_id} after merge: "
+                f"{remaining_files} files and {remaining_folders} folders remain."
+            )
+
+        # Child moves already updated total_size across old_parent_id and dest_folder_id chains.
+        self._execute_write(cursor, "DELETE FROM folders WHERE id = ?", (src_folder_id,), score=2)
+
+    def move_folder(self, folder_id: int, new_parent_id: int, conflict_policy: str = "fail") -> str:
+        from .file_repository import VALID_CONFLICT_POLICIES
+
+        policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "fail"
         with self.db.batch_write():
             with self.db.transaction() as conn:
                 cursor = conn.cursor()
@@ -245,7 +309,8 @@ class FolderRepository(BaseRepository):
                         get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
                     )
                 old_parent_id = info['parent_id']
-                if old_parent_id == new_parent_id: return
+                if old_parent_id == new_parent_id:
+                    return "moved"
 
                 if new_parent_id is None or new_parent_id <= 0:
                     raise errors.InvalidOperationError("Destination folder ID must be positive.")
@@ -253,8 +318,8 @@ class FolderRepository(BaseRepository):
                 dest = cursor.fetchone()
                 if not dest: raise errors.PathNotFoundError(f"Dest {new_parent_id} not found")
                 if self._is_folder_in_trash(cursor, new_parent_id): raise errors.InvalidOperationError("Use delete to move to Recycle Bin")
-                
-                check_id = new_parent_id
+
+                check_id: int | None = new_parent_id
                 visited = set()
                 while check_id is not None and check_id not in visited:
                     if check_id == folder_id: raise errors.InvalidOperationError("Cannot move folder into itself")
@@ -263,11 +328,37 @@ class FolderRepository(BaseRepository):
                     res = cursor.fetchone()
                     check_id = res['parent_id'] if res else None
 
-                self._check_name_collision(cursor, new_parent_id, info['name'], 'folder')
-                self._execute_write(cursor, "UPDATE folders SET parent_id = ?, modif_date = ? WHERE id = ?", 
-                               (new_parent_id, time.time(), folder_id), score=5)
+                cursor.execute(
+                    "SELECT id FROM folders WHERE parent_id = ? AND name = ? LIMIT 1",
+                    (new_parent_id, info['name']),
+                )
+                existing = cursor.fetchone()
+                target_name = info['name']
+                outcome = "moved"
+
+                if existing is not None:
+                    dest_folder_id = int(existing['id'])
+                    if policy == "skip":
+                        return "skipped"
+                    if policy == "rename":
+                        target_name = self._resolve_unique_folder_name_with_cursor(cursor, new_parent_id, info['name'])
+                        outcome = "renamed"
+                    elif policy == "overwrite":
+                        if dest_folder_id != int(folder_id):
+                            self._merge_folder_into_existing(cursor, int(folder_id), dest_folder_id, old_parent_id, "overwrite")
+                        return "merged"
+                    else:
+                        self._check_name_collision(cursor, new_parent_id, info['name'], 'folder')
+
+                self._execute_write(
+                    cursor,
+                    "UPDATE folders SET parent_id = ?, name = ?, modif_date = ? WHERE id = ?",
+                    (new_parent_id, target_name, time.time(), folder_id),
+                    score=5,
+                )
                 self._update_folder_size_recursively(cursor, old_parent_id, -info['total_size'])
                 self._update_folder_size_recursively(cursor, new_parent_id, info['total_size'])
+                return outcome
 
     def get_folder_contents_recursive(self, folder_id: int) -> dict | None:
         with self._db_lock:
@@ -385,7 +476,7 @@ class FolderRepository(BaseRepository):
                 )
                 rows.extend(cursor.fetchall())
 
-        result = {}
+        result: dict[int, list[int]] = {}
         for row in rows:
             src = row['thumb_src_folder_id']
             if src not in result:

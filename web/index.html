@@ -1527,6 +1527,29 @@
         </div>
     </div>
 
+    <div id="conflict-modal" class="modal-overlay hidden unselectable">
+        <div class="modal-content small-modal">
+            <div class="modal-header">
+                <h2 id="conflict-title" data-i18n="dialog.conflict_title"></h2>
+                <button id="conflict-close-btn" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <p id="conflict-message"></p>
+                <p id="conflict-item-name" style="font-weight: 600; word-break: break-all; margin-top: 8px;"></p>
+                <label id="conflict-apply-all-wrap" class="hidden" style="display: flex; align-items: center; gap: 8px; margin-top: 12px; cursor: pointer;">
+                    <input type="checkbox" id="conflict-apply-all-checkbox">
+                    <span data-i18n="dialog.conflict_apply_all"></span>
+                </label>
+            </div>
+            <div class="modal-footer" style="flex-wrap: wrap; gap: 8px;">
+                <button id="conflict-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+                <button id="conflict-skip-btn" class="btn btn-secondary" data-i18n="dialog.conflict_btn_skip"></button>
+                <button id="conflict-rename-btn" class="btn btn-secondary" data-i18n="dialog.conflict_btn_rename"></button>
+                <button id="conflict-overwrite-btn" class="btn btn-danger" data-i18n="dialog.conflict_btn_overwrite"></button>
+            </div>
+        </div>
+    </div>
+
     <div id="move-modal" class="modal-overlay hidden unselectable">
         <div class="modal-content medium-modal">
             <div class="modal-header">

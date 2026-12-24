@@ -91,9 +91,40 @@ class DownloadStrategy(TransferStrategy):
                     "chunks": [{"part_num": c[0], "message_id": c[1], "part_hash": c[2]} for c in chunks]
                 }
 
-                save_path = await loop.run_in_executor(
-                    None, fp.get_unique_filepath, destination_dir, file_details['name'], reserved_paths
-                )
+                conflict_policy = str(item.get("conflict_policy") or "rename")
+                if conflict_policy == "skip":
+                    safe_name = fp.sanitize_local_filename(file_details['name'])
+                    candidate_path = os.path.join(destination_dir, safe_name)
+                    if os.path.exists(candidate_path):
+                        progress_callback(
+                            task_id, file_details['name'], file_details['size'], file_details['size'],
+                            'completed', 0, is_folder=False,
+                        )
+                        continue
+                    norm_candidate = os.path.normcase(os.path.abspath(candidate_path))
+                    if norm_candidate in reserved_paths:
+                        save_path = await loop.run_in_executor(
+                            None, fp.get_unique_filepath, destination_dir, file_details['name'], reserved_paths
+                        )
+                    else:
+                        reserved_paths.add(norm_candidate)
+                        save_path = candidate_path
+                elif conflict_policy == "overwrite":
+                    safe_name = fp.sanitize_local_filename(file_details['name'])
+                    candidate_path = os.path.join(destination_dir, safe_name)
+                    norm_candidate = os.path.normcase(os.path.abspath(candidate_path))
+                    if norm_candidate in reserved_paths:
+                        # Avoid two items in the same batch clobbering the same .tdrive.part temp file.
+                        save_path = await loop.run_in_executor(
+                            None, fp.get_unique_filepath, destination_dir, file_details['name'], reserved_paths
+                        )
+                    else:
+                        reserved_paths.add(norm_candidate)
+                        save_path = candidate_path
+                else:
+                    save_path = await loop.run_in_executor(
+                        None, fp.get_unique_filepath, destination_dir, file_details['name'], reserved_paths
+                    )
 
                 await self.context.controller.add_download_task_async(
                     task_id, db_id, save_path, file_details['size'], is_folder=False, file_details=file_details
@@ -146,9 +177,16 @@ class DownloadStrategy(TransferStrategy):
                 return
             
             root_folder_name = contents['folder_name']
-            local_root_path = await loop.run_in_executor(
-                None, fp.get_unique_dirpath, dest_path, root_folder_name, reserved_paths
-            )
+            conflict_policy = str(folder_item.get("conflict_policy") or "rename")
+            if conflict_policy in ("overwrite", "skip"):
+                safe_root_name = fp.sanitize_local_filename(root_folder_name, fallback="folder")
+                local_root_path = os.path.join(dest_path, safe_root_name)
+                if reserved_paths is not None:
+                    reserved_paths.add(os.path.normcase(os.path.abspath(local_root_path)))
+            else:
+                local_root_path = await loop.run_in_executor(
+                    None, fp.get_unique_dirpath, dest_path, root_folder_name, reserved_paths
+                )
             os.makedirs(local_root_path, exist_ok=True)
             
             total_size = 0
@@ -161,6 +199,8 @@ class DownloadStrategy(TransferStrategy):
                 if item['type'] == 'folder':
                     os.makedirs(full_local_path, exist_ok=True)
                 elif item['type'] == 'file':
+                    if conflict_policy == "skip" and os.path.exists(full_local_path):
+                        continue
                     total_size += item['size']
                     file_items.append({
                         "db_id": item['id'],

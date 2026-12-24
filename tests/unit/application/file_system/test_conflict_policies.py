@@ -1,0 +1,888 @@
+"""Unit tests for same-name conflict policies across repositories, FileService, upload, and download."""
+
+import asyncio
+import hashlib
+import os
+import time
+from collections import defaultdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from core_app.application.file_system.file_service import FileService
+from core_app.application.transfer.dispatcher import TransferDispatcher
+from core_app.application.transfer.strategies.download_strategy import DownloadStrategy
+from core_app.application.transfer.strategies.upload_strategy import UploadStrategy
+from core_app.core import errors
+from core_app.core.errors import ErrorCode
+from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
+from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
+
+
+def _get_root_id(db) -> int:
+    with db.main_db.locked_connection() as conn:
+        row = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()
+        return int(row["id"])
+
+
+def _get_folder_total_size(db, folder_id: int) -> float:
+    with db.main_db.locked_connection() as conn:
+        row = conn.execute("SELECT total_size FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        return float(row["total_size"]) if row else 0.0
+
+
+def _norm_path(path: str) -> str:
+    """Normalize paths the same way the strategy context does, including Windows long-path prefixes."""
+    if not path:
+        return ""
+    cleaned = path.replace("\\\\?\\", "")
+    return os.path.normpath(os.path.abspath(cleaned))
+
+
+def _make_upload_context(in_memory_db):
+    """Build a lightweight TransferService-like context backed by in-memory repositories."""
+    queue_repo = SimpleNamespace(
+        get_main_task_status=lambda _task_id: "uploading",
+        update_sub_task_status=lambda *a, **k: None,
+        mark_task_transferring=lambda *a, **k: None,
+        add_task_thumbnail=lambda *a, **k: None,
+    )
+    controller = SimpleNamespace(
+        queue_repo=queue_repo,
+        add_upload_task_async=AsyncMock(),
+        add_download_task_async=AsyncMock(),
+        add_child_tasks_bulk_async=AsyncMock(),
+        mark_sub_task_completed_async=AsyncMock(),
+        mark_sub_task_failed_async=AsyncMock(),
+        mark_failed_async=AsyncMock(),
+        record_created_artifact_async=AsyncMock(),
+        record_created_artifact=MagicMock(),
+        update_progress=MagicMock(),
+        update_transferred_bytes=AsyncMock(),
+        set_file_hash_async=AsyncMock(),
+        get_created_artifacts=MagicMock(return_value=[]),
+        get_task_async=AsyncMock(return_value=None),
+        get_main_task_status_async=AsyncMock(return_value="completed"),
+        update_task_total_size_async=AsyncMock(),
+    )
+    shared_state = SimpleNamespace(
+        group_id=-1001,
+        api_id=1,
+        active_tasks={},
+        background_tasks=set(),
+        client=MagicMock(),
+    )
+    return SimpleNamespace(
+        db=in_memory_db.main_db,
+        controller=controller,
+        file_repo=FileRepository(in_memory_db.main_db),
+        folder_repo=FolderRepository(in_memory_db.main_db),
+        trash_repo=TrashRepository(in_memory_db.main_db),
+        metadata_manager=SimpleNamespace(
+            process_file_transfer=AsyncMock(),
+            sync_db_to_cloud=AsyncMock(),
+            get_file_chunks=AsyncMock(return_value=[]),
+        ),
+        thumb_manager=None,
+        watcher=SimpleNamespace(add_watch=MagicMock()),
+        shared_state=shared_state,
+        _semaphore=asyncio.Semaphore(4),
+        _active_sub_tasks=defaultdict(set),
+        _cancelled_task_ids=set(),
+        _normalize_path=_norm_path,
+        _trigger_folder_refresh=MagicMock(),
+        concurrency_limit=2,
+    )
+
+
+def _prepare_upload_strategy(monkeypatch, in_memory_db):
+    """Create an UploadStrategy whose previews and chunk dispatch are stubbed for DB conflict tests."""
+    ctx = _make_upload_context(in_memory_db)
+    strategy = UploadStrategy(ctx)
+    monkeypatch.setattr(strategy, "_generate_upload_previews", AsyncMock(return_value=(None, None, None)))
+    monkeypatch.setattr(strategy, "_finalize_doc_preview", AsyncMock(return_value=(None, None, None)))
+    dispatch_mock = AsyncMock(return_value=[])
+    monkeypatch.setattr(TransferDispatcher, "dispatch_upload", dispatch_mock)
+    client = MagicMock()
+    client.delete_messages = AsyncMock()
+    return ctx, strategy, client, dispatch_mock
+
+
+def _make_download_context(contents=None, *, task_status="downloading", client=None):
+    """Build a lightweight TransferService-like context for DownloadStrategy conflict tests."""
+    queue_repo = SimpleNamespace(get_main_task_status=lambda _task_id: task_status)
+    controller = SimpleNamespace(
+        queue_repo=queue_repo,
+        add_download_task_async=AsyncMock(),
+        add_child_tasks_bulk_async=AsyncMock(),
+        mark_sub_task_completed_async=AsyncMock(),
+        mark_sub_task_failed_async=AsyncMock(),
+        mark_failed_async=AsyncMock(),
+        update_progress=MagicMock(),
+        update_transferred_bytes=AsyncMock(),
+        get_task_async=AsyncMock(return_value={"status": "completed"}),
+        get_main_task_status_async=AsyncMock(return_value="completed"),
+    )
+    shared_state = SimpleNamespace(
+        client=client or MagicMock(),
+        active_tasks={},
+        background_tasks=set(),
+        api_id=1,
+        download_rate_limiter=None,
+    )
+    return SimpleNamespace(
+        shared_state=shared_state,
+        folder_repo=SimpleNamespace(get_folder_contents_recursive=lambda _fid: contents),
+        metadata_manager=SimpleNamespace(),
+        controller=controller,
+        watcher=SimpleNamespace(add_watch=MagicMock()),
+        _active_sub_tasks=defaultdict(set),
+        _cancelled_task_ids=set(),
+        _semaphore=asyncio.Semaphore(4),
+        file_repo=SimpleNamespace(get_file_details=lambda _id: None),
+    )
+
+
+class TestRepositoryConflictPolicies:
+    def test_add_file_overwrite_rename_skip_and_fail(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        trash_repo = TrashRepository(in_memory_db.main_db)
+
+        _, ui_1 = file_repo.add_file(root_id, "report.txt", time.time(), file_hash="h1", size=100)
+
+        with pytest.raises(errors.ItemAlreadyExistsError):
+            file_repo.add_file(root_id, "report.txt", time.time(), file_hash="h2", size=200, conflict_policy="fail")
+
+        with pytest.raises(errors.ItemAlreadyExistsError):
+            file_repo.add_file(root_id, "report.txt", time.time(), file_hash="h2", size=200, conflict_policy="skip")
+
+        # rename keeps both with stem (1).ext
+        _, ui_ren = file_repo.add_file(
+            root_id, "report.txt", time.time(), file_hash="h2", size=200, conflict_policy="rename"
+        )
+        details_ren = file_repo.get_file_details(ui_ren)
+        assert details_ren is not None
+        assert details_ren["name"] == "report (1).txt"
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(300.0)
+
+        # overwrite soft-deletes old file into Recycle Bin and keeps total_size exact
+        _, ui_ow = file_repo.add_file(
+            root_id, "report.txt", time.time(), file_hash="h3", size=50, conflict_policy="overwrite"
+        )
+        assert ui_ow != ui_1
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(250.0)
+        trashed = trash_repo.get_trashed_items()
+        assert any(item["id"] == ui_1 and item["name"] == "report.txt" for item in trashed["files"])
+
+    def test_dotfile_and_extensionless_rename(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        file_repo.add_file(root_id, "README", time.time(), file_hash="r1", size=10)
+        _, r2 = file_repo.add_file(root_id, "README", time.time(), file_hash="r2", size=10, conflict_policy="rename")
+        assert file_repo.get_file_details(r2)["name"] == "README (1)"
+
+        file_repo.add_file(root_id, ".gitignore", time.time(), file_hash="g1", size=10)
+        _, g2 = file_repo.add_file(
+            root_id, ".gitignore", time.time(), file_hash="g2", size=10, conflict_policy="rename"
+        )
+        assert file_repo.get_file_details(g2)["name"] == ".gitignore (1)"
+
+    def test_move_file_and_nested_folder_merge_preserve_sizes(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+        trash_repo = TrashRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        src_proj = folder_repo.add_folder(src, "proj")
+        dst_proj = folder_repo.add_folder(dst, "proj")
+
+        file_repo.add_file(src_proj, "a.txt", time.time(), file_hash="a_new", size=40)
+        file_repo.add_file(src_proj, "only_src.txt", time.time(), file_hash="os1", size=30)
+        _, old_a = file_repo.add_file(dst_proj, "a.txt", time.time(), file_hash="a_old", size=10)
+        file_repo.add_file(dst_proj, "only_dst.txt", time.time(), file_hash="od1", size=20)
+
+        assert folder_repo.move_folder(src_proj, dst, conflict_policy="skip") == "skipped"
+        assert folder_repo.move_folder(src_proj, dst, conflict_policy="overwrite") == "merged"
+
+        # Empty source folder deleted; dst/proj has a_new(40), only_src(30), only_dst(20) = 90
+        assert folder_repo.check_folder_exists(src_proj) is False
+        assert _get_folder_total_size(in_memory_db, src) == pytest.approx(0.0)
+        assert _get_folder_total_size(in_memory_db, dst_proj) == pytest.approx(90.0)
+        assert _get_folder_total_size(in_memory_db, dst) == pytest.approx(90.0)
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(90.0)
+        assert any(item["id"] == old_a for item in trash_repo.get_trashed_items()["files"])
+
+        # Circular merge must remain blocked even with overwrite
+        sub = folder_repo.add_folder(dst_proj, "sub")
+        with pytest.raises(errors.InvalidOperationError):
+            folder_repo.move_folder(dst_proj, sub, conflict_policy="overwrite")
+
+    def test_file_repository_move_file_all_policies(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+        trash_repo = TrashRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        _, src_map = file_repo.add_file(src, "doc.txt", time.time(), file_hash="src_hash", size=40)
+        _, dst_map = file_repo.add_file(dst, "doc.txt", time.time(), file_hash="dst_hash", size=10)
+
+        def _map_folder(map_id: int) -> int:
+            with in_memory_db.main_db.locked_connection() as conn:
+                row = conn.execute("SELECT folder_id FROM file_folder_map WHERE id = ?", (map_id,)).fetchone()
+                return int(row["folder_id"])
+
+        # Moving into the same folder is a no-op reported as moved.
+        assert file_repo.move_file(src_map, src, conflict_policy="fail") == "moved"
+
+        with pytest.raises(errors.ItemAlreadyExistsError):
+            file_repo.move_file(src_map, dst, conflict_policy="fail")
+
+        # Skip leaves the source untouched and preserves exact folder sizes.
+        assert file_repo.move_file(src_map, dst, conflict_policy="skip") == "skipped"
+        assert _map_folder(src_map) == src
+        assert file_repo.get_file_details(src_map)["name"] == "doc.txt"
+        assert _get_folder_total_size(in_memory_db, src) == pytest.approx(40.0)
+        assert _get_folder_total_size(in_memory_db, dst) == pytest.approx(10.0)
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(50.0)
+
+        # Rename moves the file under stem (1).ext while both folders keep exact sizes.
+        assert file_repo.move_file(src_map, dst, conflict_policy="rename") == "renamed"
+        assert _map_folder(src_map) == dst
+        assert file_repo.get_file_details(src_map)["name"] == "doc (1).txt"
+        assert _get_folder_total_size(in_memory_db, src) == pytest.approx(0.0)
+        assert _get_folder_total_size(in_memory_db, dst) == pytest.approx(50.0)
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(50.0)
+
+        # Overwrite moves the old colliding map entry into Recycle Bin and keeps sizes exact.
+        _, src_map2 = file_repo.add_file(src, "doc.txt", time.time(), file_hash="src_hash2", size=25)
+        assert file_repo.move_file(src_map2, dst, conflict_policy="overwrite") == "overwritten"
+        assert _map_folder(src_map2) == dst
+        assert file_repo.get_file_details(src_map2)["name"] == "doc.txt"
+        assert any(
+            item["id"] == dst_map and item["name"] == "doc.txt" for item in trash_repo.get_trashed_items()["files"]
+        )
+        assert _get_folder_total_size(in_memory_db, src) == pytest.approx(0.0)
+        assert _get_folder_total_size(in_memory_db, dst) == pytest.approx(65.0)
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(65.0)
+
+    def test_folder_repository_move_folder_fail_and_rename(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        src_proj = folder_repo.add_folder(src, "Project")
+        dst_proj = folder_repo.add_folder(dst, "Project")
+        file_repo.add_file(src_proj, "a.txt", time.time(), file_hash="a_src", size=15)
+        file_repo.add_file(dst_proj, "b.txt", time.time(), file_hash="b_dst", size=10)
+
+        with pytest.raises(errors.ItemAlreadyExistsError):
+            folder_repo.move_folder(src_proj, dst, conflict_policy="fail")
+        assert folder_repo.find_folder_by_name_in_parent(dst, "Project") == dst_proj
+        assert _get_folder_total_size(in_memory_db, src) == pytest.approx(15.0)
+
+        assert folder_repo.move_folder(src_proj, dst, conflict_policy="rename") == "renamed"
+        with in_memory_db.main_db.locked_connection() as conn:
+            row = conn.execute("SELECT parent_id, name FROM folders WHERE id = ?", (src_proj,)).fetchone()
+        assert row["parent_id"] == dst
+        assert row["name"] == "Project (2)"
+        assert folder_repo.find_folder_by_name_in_parent(dst, "Project (2)") == src_proj
+        assert _get_folder_total_size(in_memory_db, src_proj) == pytest.approx(15.0)
+        assert _get_folder_total_size(in_memory_db, src) == pytest.approx(0.0)
+        assert _get_folder_total_size(in_memory_db, dst) == pytest.approx(25.0)
+        assert _get_folder_total_size(in_memory_db, root_id) == pytest.approx(25.0)
+
+
+class TestFileServiceConflictAndRenameGuards:
+    @pytest.mark.asyncio
+    async def test_check_name_conflicts_move_policy_and_rename_stays_blocked(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        _, f_src = file_repo.add_file(src, "doc.pdf", time.time(), file_hash="d1", size=12)
+        _, f_dst = file_repo.add_file(dst, "doc.pdf", time.time(), file_hash="d2", size=8)
+        file_repo.add_file(dst, "other.pdf", time.time(), file_hash="d3", size=5)
+
+        from core_app.core.shared_state import SharedState
+
+        svc = FileService(
+            shared_state=SharedState(loop=asyncio.get_running_loop()),
+            thumb_manager=MagicMock(),
+        )
+        try:
+            check = await svc.check_name_conflicts(
+                dst, [{"name": "doc.pdf", "type": "file"}, {"name": "missing.pdf", "type": "file"}]
+            )
+            assert check["success"] is True
+            assert check["conflicts"] == [{"name": "doc.pdf", "type": "file", "existing_id": f_dst}]
+
+            # Rename collision must continue failing with ITEM_ALREADY_EXISTS
+            ren_res = await svc.rename_item(f_dst, "other.pdf", "file")
+            assert ren_res["success"] is False
+            assert ren_res["error_code"] == ErrorCode.ITEM_ALREADY_EXISTS
+
+            # Move overwrite succeeds and reports overwritten count
+            move_res = await svc.move_items([{"id": f_src, "type": "file"}], dst, conflict_policy="overwrite")
+            assert move_res["success"] is True
+            assert move_res["overwritten"] == 1
+        finally:
+            svc.defrag_worker.stop()
+            bg_tasks = list(svc.shared_state.background_tasks)
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+
+class TestDownloadStrategyConflictPolicies:
+    @pytest.mark.asyncio
+    async def test_download_items_skip_and_overwrite(self, tmp_path, monkeypatch):
+        existing_file = tmp_path / "notes.txt"
+        existing_file.write_bytes(b"ORIGINAL")
+
+        events = []
+
+        def progress_cb(*args, **kwargs):
+            events.append((args, kwargs))
+
+        fake_context = SimpleNamespace(
+            shared_state=SimpleNamespace(client=MagicMock(), active_tasks={}, api_id=1),
+            file_repo=SimpleNamespace(
+                get_file_details=lambda db_id: {
+                    "id": db_id,
+                    "file_id": 100,
+                    "name": "notes.txt",
+                    "size": 8,
+                    "hash": "h" * 64,
+                    "forward_key": None,
+                }
+            ),
+            metadata_manager=SimpleNamespace(get_file_chunks=AsyncMock(return_value=[[1, 10, "p"]])),
+            controller=SimpleNamespace(add_download_task_async=AsyncMock(), mark_failed_async=AsyncMock()),
+        )
+        strategy = DownloadStrategy(fake_context)
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.download_strategy.utils.ensure_client_connected",
+            AsyncMock(return_value=fake_context.shared_state.client),
+        )
+
+        # Skip must complete immediately without modifying existing file
+        await strategy.download_items(
+            [{"task_id": "t_skip", "db_id": 1, "type": "file", "name": "notes.txt", "conflict_policy": "skip"}],
+            str(tmp_path),
+            progress_cb,
+        )
+        assert existing_file.read_bytes() == b"ORIGINAL"
+        assert any(args[0] == "t_skip" and args[4] == "completed" for args, _ in events)
+        assert fake_context.controller.add_download_task_async.await_count == 0
+
+        # Overwrite targets exact save_path (no (1) suffix)
+        captured_paths = []
+
+        async def fake_dl_single(client, main_id, sub_id, save_path, file_details, cb, **kw):
+            captured_paths.append(save_path)
+
+        monkeypatch.setattr(strategy, "_download_single_item", fake_dl_single)
+        await strategy.download_items(
+            [{"task_id": "t_ow", "db_id": 1, "type": "file", "name": "notes.txt", "conflict_policy": "overwrite"}],
+            str(tmp_path),
+            progress_cb,
+        )
+        assert captured_paths == [str(existing_file)]
+
+    @pytest.mark.asyncio
+    async def test_download_items_rename_policy(self, tmp_path, monkeypatch):
+        existing_file = tmp_path / "notes.txt"
+        existing_file.write_bytes(b"ORIGINAL")
+        events = []
+
+        def progress_cb(*args, **kwargs):
+            events.append((args, kwargs))
+
+        fake_context = SimpleNamespace(
+            shared_state=SimpleNamespace(client=MagicMock(), active_tasks={}, api_id=1),
+            file_repo=SimpleNamespace(
+                get_file_details=lambda db_id: {
+                    "id": db_id,
+                    "file_id": 100,
+                    "name": "notes.txt",
+                    "size": 8,
+                    "hash": "h" * 64,
+                    "forward_key": None,
+                }
+            ),
+            metadata_manager=SimpleNamespace(get_file_chunks=AsyncMock(return_value=[[1, 10, "p"]])),
+            controller=SimpleNamespace(add_download_task_async=AsyncMock(), mark_failed_async=AsyncMock()),
+        )
+        strategy = DownloadStrategy(fake_context)
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.download_strategy.utils.ensure_client_connected",
+            AsyncMock(return_value=fake_context.shared_state.client),
+        )
+        captured_paths = []
+
+        async def fake_dl_single(client, main_id, sub_id, save_path, file_details, cb, **kw):
+            captured_paths.append(save_path)
+
+        monkeypatch.setattr(strategy, "_download_single_item", fake_dl_single)
+
+        await strategy.download_items(
+            [{"task_id": "t_ren", "db_id": 1, "type": "file", "name": "notes.txt", "conflict_policy": "rename"}],
+            str(tmp_path),
+            progress_cb,
+        )
+        assert captured_paths == [str(tmp_path / "notes (1).txt")]
+        assert existing_file.read_bytes() == b"ORIGINAL"
+
+        # Omitting conflict_policy defaults to rename for single-file downloads.
+        await strategy.download_items(
+            [{"task_id": "t_default", "db_id": 1, "type": "file", "name": "notes.txt"}],
+            str(tmp_path),
+            progress_cb,
+        )
+        assert captured_paths[-1] == str(tmp_path / "notes (1).txt")
+        assert fake_context.controller.add_download_task_async.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_download_folder_conflict_policies(self, tmp_path):
+        contents = {
+            "folder_name": "Folder",
+            "items": [
+                {
+                    "id": 1,
+                    "type": "file",
+                    "name": "a.txt",
+                    "relative_path": "a.txt",
+                    "size": 5,
+                    "hash": "ha",
+                    "file_id": 11,
+                    "forward_key": None,
+                },
+                {
+                    "id": 2,
+                    "type": "file",
+                    "name": "b.txt",
+                    "relative_path": "b.txt",
+                    "size": 7,
+                    "hash": "hb",
+                    "file_id": 12,
+                    "forward_key": None,
+                },
+            ],
+        }
+        events = []
+
+        def progress_cb(*args, **kwargs):
+            events.append((args, kwargs))
+
+        for policy in ("rename", "skip", "overwrite"):
+            dest = tmp_path / policy
+            existing_root = dest / "Folder"
+            existing_root.mkdir(parents=True)
+            original_a = existing_root / "a.txt"
+            original_a.write_bytes(b"ORIGINAL")
+
+            ctx = _make_download_context(contents)
+            strategy = DownloadStrategy(ctx)
+            strategy._download_single_item = AsyncMock()
+            await strategy._download_folder(
+                MagicMock(),
+                "t_folder",
+                {
+                    "task_id": "t_folder",
+                    "db_id": 5,
+                    "name": "Folder",
+                    "type": "folder",
+                    "conflict_policy": policy,
+                },
+                str(dest),
+                progress_cb,
+                reserved_paths=set(),
+            )
+
+            ctx.controller.add_child_tasks_bulk_async.assert_awaited_once()
+            _main_id, child_map = ctx.controller.add_child_tasks_bulk_async.await_args.args
+            save_paths = {child["file_details"]["name"]: child["save_path"] for child in child_map.values()}
+            if policy == "rename":
+                assert set(save_paths) == {"a.txt", "b.txt"}
+                assert save_paths["a.txt"] == str(dest / "Folder (1)" / "a.txt")
+                assert save_paths["b.txt"] == str(dest / "Folder (1)" / "b.txt")
+                assert (dest / "Folder (1)").is_dir()
+            elif policy == "skip":
+                assert set(save_paths) == {"b.txt"}
+                assert save_paths["b.txt"] == str(dest / "Folder" / "b.txt")
+                ctx.controller.add_download_task_async.assert_awaited_once()
+                assert ctx.controller.add_download_task_async.await_args.args[3] == 7
+            else:
+                assert set(save_paths) == {"a.txt", "b.txt"}
+                assert save_paths["a.txt"] == str(dest / "Folder" / "a.txt")
+                assert save_paths["b.txt"] == str(dest / "Folder" / "b.txt")
+            assert original_a.read_bytes() == b"ORIGINAL"
+
+    @pytest.mark.asyncio
+    async def test_download_overwrite_atomic_part_preserves_original_on_cancel(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        from core_app.infrastructure.database.forward_db import ForwardRepository
+
+        save_path = tmp_path / "file.bin"
+        save_path.write_bytes(b"ORIGINAL")
+        part_path = tmp_path / "file.bin.tdrive.part"
+        media_rec = {"telegram_channel_id": -100900, "forward_msg_id": 55, "file_size": 12}
+        monkeypatch.setattr(ForwardRepository, "get_media_by_key", lambda self, _key: media_rec)
+
+        client = MagicMock()
+        client.get_messages = AsyncMock(return_value=[SimpleNamespace(id=55, media=object())])
+
+        async def fake_iter_download(_media, offset=0):
+            yield b"PARTIAL"
+            raise asyncio.CancelledError()
+
+        client.iter_download = fake_iter_download
+        progress_cb = MagicMock()
+        ui_cb = MagicMock()
+        ctx = _make_download_context(task_status="cancelled", client=client)
+        strategy = DownloadStrategy(ctx)
+        file_details = {"name": "file.bin", "size": 12, "forward_key": "forward-key-1"}
+
+        with pytest.raises(asyncio.CancelledError):
+            await strategy._download_forwarded_item(
+                client, "t_cancel", "t_cancel", str(save_path), file_details, ui_cb, progress_cb
+            )
+
+        assert save_path.read_bytes() == b"ORIGINAL"
+        assert not part_path.exists()
+        ui_cb.assert_called()
+        ctx.controller.mark_sub_task_completed_async.assert_not_awaited()
+
+
+class TestUploadStrategyConflictPolicies:
+    @pytest.mark.asyncio
+    async def test_upload_single_file_skip_policy(self, tmp_path, in_memory_db, monkeypatch):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        _, existing_map = ctx.file_repo.add_file(folder_id, "doc.txt", time.time(), file_hash="old-hash", size=5)
+        local_file = tmp_path / "doc.txt"
+        content = b"new-document-content"
+        local_file.write_bytes(content)
+        progress_cb = MagicMock()
+
+        await strategy._upload_single_file(
+            client,
+            "task_skip",
+            "task_skip",
+            str(local_file),
+            folder_id,
+            progress_cb,
+            known_total_size=len(content),
+            is_new_task=True,
+            conflict_policy="skip",
+        )
+
+        ctx.controller.mark_sub_task_completed_async.assert_awaited_once_with("task_skip", "task_skip")
+        dispatch_mock.assert_not_awaited()
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt") == existing_map
+        assert ctx.file_repo.get_file_details(existing_map)["hash"] == "old-hash"
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_rename_policy(self, tmp_path, in_memory_db, monkeypatch):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        _, existing_map = ctx.file_repo.add_file(folder_id, "doc.txt", time.time(), file_hash="old-hash", size=5)
+        local_file = tmp_path / "doc.txt"
+        content = b"new-document-content"
+        local_file.write_bytes(content)
+        progress_cb = MagicMock()
+
+        await strategy._upload_single_file(
+            client,
+            "task_rename",
+            "task_rename",
+            str(local_file),
+            folder_id,
+            progress_cb,
+            known_total_size=len(content),
+            is_new_task=True,
+            conflict_policy="rename",
+        )
+
+        ctx.controller.mark_sub_task_completed_async.assert_awaited_once_with("task_rename", "task_rename")
+        dispatch_mock.assert_awaited_once()
+        renamed_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc (1).txt")
+        assert renamed_map is not None and renamed_map != existing_map
+        assert ctx.file_repo.get_file_details(renamed_map)["hash"] == hashlib.sha256(content).hexdigest()
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt") == existing_map
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_overwrite_policy(self, tmp_path, in_memory_db, monkeypatch):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        _, existing_map = ctx.file_repo.add_file(folder_id, "doc.txt", time.time(), file_hash="old-hash", size=5)
+        local_file = tmp_path / "doc.txt"
+        content = b"new-document-content"
+        local_file.write_bytes(content)
+        progress_cb = MagicMock()
+
+        await strategy._upload_single_file(
+            client,
+            "task_overwrite",
+            "task_overwrite",
+            str(local_file),
+            folder_id,
+            progress_cb,
+            known_total_size=len(content),
+            is_new_task=True,
+            conflict_policy="overwrite",
+        )
+
+        ctx.controller.mark_sub_task_completed_async.assert_awaited_once_with("task_overwrite", "task_overwrite")
+        dispatch_mock.assert_awaited_once()
+        new_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt")
+        assert new_map is not None and new_map != existing_map
+        assert ctx.file_repo.get_file_details(new_map)["hash"] == hashlib.sha256(content).hexdigest()
+        assert any(item["id"] == existing_map for item in ctx.trash_repo.get_trashed_items()["files"])
+        ctx._trigger_folder_refresh.assert_any_call([folder_id])
+        assert _get_folder_total_size(in_memory_db, folder_id) == pytest.approx(float(len(content)))
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_fail_policy(self, tmp_path, in_memory_db, monkeypatch):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        _, existing_map = ctx.file_repo.add_file(folder_id, "doc.txt", time.time(), file_hash="old-hash", size=5)
+        local_file = tmp_path / "doc.txt"
+        content = b"new-document-content"
+        local_file.write_bytes(content)
+        progress_cb = MagicMock()
+
+        await strategy._upload_single_file(
+            client,
+            "task_fail",
+            "task_fail",
+            str(local_file),
+            folder_id,
+            progress_cb,
+            known_total_size=len(content),
+            is_new_task=True,
+            conflict_policy="fail",
+        )
+
+        ctx.controller.mark_sub_task_failed_async.assert_awaited_once_with(
+            "task_fail", "task_fail", ErrorCode.ITEM_ALREADY_EXISTS
+        )
+        ctx.controller.mark_sub_task_completed_async.assert_not_awaited()
+        dispatch_mock.assert_awaited_once()
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt") == existing_map
+        assert not ctx.trash_repo.get_trashed_items()["files"]
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_resume_honors_persisted_conflict_policy(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        _, existing_map = ctx.file_repo.add_file(folder_id, "doc.txt", time.time(), file_hash="old-hash", size=3)
+        local_file = tmp_path / "doc.txt"
+        content = b"resumed-content"
+        local_file.write_bytes(content)
+        progress_cb = MagicMock()
+
+        await strategy._upload_single_file(
+            client,
+            "task_resume",
+            "task_resume",
+            str(local_file),
+            folder_id,
+            progress_cb,
+            known_total_size=len(content),
+            known_file_details={"_conflict_policy": "overwrite"},
+            is_new_task=False,
+            conflict_policy="fail",
+        )
+
+        ctx.controller.mark_sub_task_completed_async.assert_awaited_once_with("task_resume", "task_resume")
+        dispatch_mock.assert_awaited_once()
+        new_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt")
+        assert new_map is not None and new_map != existing_map
+        assert any(item["id"] == existing_map for item in ctx.trash_repo.get_trashed_items()["files"])
+        ctx._trigger_folder_refresh.assert_any_call([folder_id])
+
+    @pytest.mark.asyncio
+    async def test_dedup_upload_conflict_policies(self, in_memory_db, monkeypatch):
+        ctx, strategy, client, _dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        content = b"shared-content"
+        content_hash = hashlib.sha256(content).hexdigest()
+        file_id, old_map = ctx.file_repo.add_file(
+            folder_id, "doc.txt", time.time(), file_hash=content_hash, size=len(content)
+        )
+        progress_cb = MagicMock()
+
+        # "fail" rejects the colliding filename while leaving the old map entry active.
+        await strategy._try_dedup_upload(
+            client,
+            "t_dedup_fail",
+            "t_dedup_fail",
+            folder_id,
+            "doc.txt",
+            file_id,
+            content_hash,
+            len(content),
+            [],
+            0,
+            True,
+            progress_cb,
+            file_path=None,
+            conflict_policy="fail",
+        )
+        ctx.controller.mark_sub_task_failed_async.assert_awaited_once_with(
+            "t_dedup_fail", "t_dedup_fail", ErrorCode.ITEM_ALREADY_EXISTS
+        )
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt") == old_map
+        assert not ctx.trash_repo.get_trashed_items()["files"]
+        ctx.controller.record_created_artifact.assert_not_called()
+
+        # "overwrite" soft-deletes the old map entry and links a new row to existing file_id.
+        await strategy._try_dedup_upload(
+            client,
+            "t_dedup_ow",
+            "t_dedup_ow",
+            folder_id,
+            "doc.txt",
+            file_id,
+            content_hash,
+            len(content),
+            [],
+            0,
+            True,
+            progress_cb,
+            file_path=None,
+            conflict_policy="overwrite",
+        )
+        new_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt")
+        assert new_map is not None and new_map != old_map
+        assert ctx.file_repo.get_file_details(new_map)["file_id"] == file_id
+        assert any(item["id"] == old_map for item in ctx.trash_repo.get_trashed_items()["files"])
+        ctx._trigger_folder_refresh.assert_any_call([folder_id])
+        ctx.controller.record_created_artifact.assert_called_once()
+
+        # "rename" keeps the collision-free stem (1).ext mapping to the same file_id.
+        await strategy._try_dedup_upload(
+            client,
+            "t_dedup_ren",
+            "t_dedup_ren",
+            folder_id,
+            "doc.txt",
+            file_id,
+            content_hash,
+            len(content),
+            [],
+            0,
+            True,
+            progress_cb,
+            file_path=None,
+            conflict_policy="rename",
+        )
+        renamed_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc (1).txt")
+        assert renamed_map is not None
+        assert ctx.file_repo.get_file_details(renamed_map)["file_id"] == file_id
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc.txt") == new_map
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "policy,expect_new_root",
+        [("rename", True), ("skip", False), ("overwrite", False), ("fail", False)],
+    )
+    async def test_ensure_remote_folder_hierarchy_conflict_policies(
+        self, tmp_path, in_memory_db, monkeypatch, policy, expect_new_root
+    ):
+        ctx, strategy, _client, _dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        parent_id = ctx.folder_repo.add_folder(root_id, "parent")
+        existing_id = ctx.folder_repo.add_folder(parent_id, "Folder")
+        existing_sub_id = ctx.folder_repo.add_folder(existing_id, "sub")
+
+        local_root = tmp_path / "Folder"
+        (local_root / "sub").mkdir(parents=True)
+        entries = [(str(local_root), ["sub"]), (str(local_root / "sub"), [])]
+
+        path_map = await strategy._ensure_remote_folder_hierarchy(
+            parent_id,
+            str(local_root),
+            "Folder",
+            "task_hi",
+            dir_walk_entries=entries,
+            conflict_policy=policy,
+        )
+
+        root_key = _norm_path(str(local_root)).lower()
+        sub_key = _norm_path(str(local_root / "sub")).lower()
+        if expect_new_root:
+            new_id = path_map[root_key]
+            assert new_id != existing_id
+            assert ctx.folder_repo.find_folder_by_name_in_parent(parent_id, "Folder (2)") == new_id
+            created_sub = ctx.folder_repo.find_folder_by_name_in_parent(new_id, "sub")
+            assert created_sub is not None
+            assert path_map[sub_key] == created_sub
+            ctx.controller.record_created_artifact_async.assert_any_await("task_hi", "folder", new_id)
+        else:
+            assert path_map[root_key] == existing_id
+            assert path_map[sub_key] == existing_sub_id
+            ctx.controller.record_created_artifact_async.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy", ["rename", "skip", "overwrite", "fail"])
+    async def test_build_folder_upload_tasks_propagates_conflict_policy(
+        self, tmp_path, in_memory_db, monkeypatch, policy
+    ):
+        import core_app.application.transfer.strategies.upload_strategy as upload_strategy_mod
+
+        ctx, strategy, _client, _dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        monkeypatch.setattr(upload_strategy_mod, "extract_metadata", lambda _p: {"meta": "value"})
+        upload_mock = MagicMock(return_value=None)
+        monkeypatch.setattr(strategy, "_upload_single_file", upload_mock)
+
+        local_file = tmp_path / "a.txt"
+        local_file.write_bytes(b"data")
+        path_to_remote_id = {_norm_path(str(tmp_path)).lower(): 77}
+
+        tasks, total_size = await strategy._build_folder_upload_tasks(
+            MagicMock(),
+            "task_build",
+            "Folder",
+            77,
+            4,
+            [(str(local_file), 4)],
+            path_to_remote_id,
+            MagicMock(),
+            conflict_policy=policy,
+        )
+
+        assert total_size == 4
+        assert tasks == [None]
+        ctx.controller.add_child_tasks_bulk_async.assert_awaited_once()
+        main_task_id, child_map = ctx.controller.add_child_tasks_bulk_async.await_args.args
+        assert main_task_id == "task_build"
+        child = next(iter(child_map.values()))
+        assert child["file_details"]["meta"] == "value"
+        if policy != "fail":
+            assert child["file_details"]["_conflict_policy"] == policy
+        else:
+            assert "_conflict_policy" not in child["file_details"]
+        upload_mock.assert_called_once()
+        call = upload_mock.call_args
+        assert call.kwargs["known_file_details"] == child["file_details"]
+        assert call.kwargs["conflict_policy"] == policy

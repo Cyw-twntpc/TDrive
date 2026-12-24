@@ -159,3 +159,32 @@ class TransferBridgeMixin:
             return await asyncio.to_thread(self._service.reorder_queued_tasks, ordered_ids)
 
         self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(int, str, str, str, str)
+    def upload_folder_with_policy_async(
+        self, parent_id: int, folder_path: str, task_id: str, conflict_policy: str, request_id: str
+    ):
+        async def _op():
+            return self._service.upload_folder(
+                parent_id,
+                folder_path,
+                task_id,
+                self.transfer_progress_updated.emit,
+                conflict_policy=str(conflict_policy or "fail"),
+            )
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(str, str, str)
+    def check_local_download_conflicts_async(self, items_json: str, destination_dir: str, request_id: str):
+        async def _op():
+            try:
+                items = json.loads(items_json) if items_json else []
+                if not isinstance(items, list):
+                    raise ValueError("items_json must be a JSON array")
+            except (TypeError, ValueError) as exc:
+                logger.warning("Invalid items_json in check_local_download_conflicts_async: %s", exc)
+                return {"success": False, "conflicts": []}
+            return await asyncio.to_thread(self._service.check_local_download_conflicts, items, destination_dir)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)

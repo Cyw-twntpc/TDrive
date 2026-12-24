@@ -281,5 +281,89 @@ const UIModals = {
                 input.select();
             }
         });
+    },
+
+    /**
+     * Shows a same-name conflict dialog allowing overwrite, rename, skip, or cancel.
+     * @param {Object} options
+     * @param {string} options.title - Modal title.
+     * @param {string} options.message - Description text.
+     * @param {string} options.itemName - Conflicting file or folder name.
+     * @param {'file'|'folder'} [options.itemType='file'] - Conflicting item type.
+     * @param {number} [options.remainingCount=1] - Remaining conflicts including current item.
+     * @returns {Promise<{action: 'overwrite'|'rename'|'skip'|'cancel', applyToAll: boolean}>}
+     */
+    async showConflictDialog({ title, message, itemName, itemType = 'file', remainingCount = 1 } = {}) {
+        return new Promise(resolve => {
+            const modalId = 'conflict-modal';
+            const modal = document.getElementById(modalId);
+            if (!modal) {
+                resolve({ action: 'cancel', applyToAll: false });
+                return;
+            }
+
+            const titleEl = modal.querySelector('#conflict-title');
+            const messageEl = modal.querySelector('#conflict-message');
+            const itemNameEl = modal.querySelector('#conflict-item-name');
+            const applyAllWrap = modal.querySelector('#conflict-apply-all-wrap');
+            const applyAllCheckbox = modal.querySelector('#conflict-apply-all-checkbox');
+            const overwriteBtn = modal.querySelector('#conflict-overwrite-btn');
+            const renameBtn = modal.querySelector('#conflict-rename-btn');
+            const skipBtn = modal.querySelector('#conflict-skip-btn');
+            const cancelBtn = modal.querySelector('#conflict-cancel-btn');
+            const closeBtn = modal.querySelector('#conflict-close-btn');
+
+            if (titleEl) titleEl.textContent = title || window.t('dialog.conflict_title');
+            if (messageEl) messageEl.textContent = message || '';
+            if (itemNameEl) {
+                itemNameEl.textContent = itemType === 'folder' ? `${itemName}/` : String(itemName || '');
+            }
+            if (applyAllCheckbox) applyAllCheckbox.checked = false;
+            if (applyAllWrap) applyAllWrap.classList.toggle('hidden', !(remainingCount > 1));
+
+            let settled = false;
+            const finish = (action) => {
+                if (settled) return;
+                settled = true;
+                const applyToAll = action !== 'cancel' && Boolean(applyAllCheckbox?.checked && remainingCount > 1);
+                cleanup();
+                resolve({ action, applyToAll });
+            };
+
+            const onOverwrite = () => finish('overwrite');
+            const onRename = () => finish('rename');
+            const onSkip = () => finish('skip');
+            const onCancel = () => finish('cancel');
+            const onDocKeyDown = (e) => {
+                if (modal.classList.contains('hidden')) {
+                    cleanup();
+                    return;
+                }
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    finish('cancel');
+                }
+            };
+
+            const cleanup = () => {
+                UIManager.toggleModal(modalId, false);
+                overwriteBtn?.removeEventListener('click', onOverwrite);
+                renameBtn?.removeEventListener('click', onRename);
+                skipBtn?.removeEventListener('click', onSkip);
+                cancelBtn?.removeEventListener('click', onCancel);
+                closeBtn?.removeEventListener('click', onCancel);
+                document.removeEventListener('keydown', onDocKeyDown, true);
+            };
+
+            overwriteBtn?.addEventListener('click', onOverwrite);
+            renameBtn?.addEventListener('click', onRename);
+            skipBtn?.addEventListener('click', onSkip);
+            cancelBtn?.addEventListener('click', onCancel);
+            closeBtn?.addEventListener('click', onCancel);
+            document.addEventListener('keydown', onDocKeyDown, true);
+
+            UIManager.toggleModal(modalId, true);
+        });
     }
 };

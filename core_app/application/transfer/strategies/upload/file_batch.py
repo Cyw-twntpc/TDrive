@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.core import errors
 from core_app.core.errors import ErrorCode
@@ -21,6 +21,78 @@ def _facade():
 
 class UploadFileBatchMixin:
     """Mixin handling file batch scheduling and single-file upload execution."""
+
+    if TYPE_CHECKING:
+        context: Any
+
+        def _sync_sleep_inhibition(self) -> None: ...
+
+        async def _finalize_thumbnails_batch(self, client: Any, main_task_ids: List[str]) -> None: ...
+
+        async def _try_dedup_upload(
+            self,
+            client: Any,
+            main_task_id: str,
+            sub_task_id: str,
+            parent_id: int,
+            file_name: str,
+            existing_file_id: int,
+            original_file_hash: str,
+            total_size: int,
+            split_files_info: List,
+            last_uploaded: int,
+            is_new_task: bool,
+            progress_callback: Callable,
+            file_path: Optional[str] = None,
+            conflict_policy: str = "fail",
+        ) -> None: ...
+
+        async def _generate_upload_previews(
+            self,
+            file_path: str,
+            external_thumb_bytes: bytes | None = None,
+            external_only: bool = False,
+        ) -> Any: ...
+
+        async def _upload_preview_payload(
+            self,
+            client: Any,
+            sub_task_id: str,
+            payload_bytes: bytes,
+            hidden_progress_fn: Callable,
+            label: str,
+        ) -> tuple[Optional[int], Optional[str]]: ...
+
+        async def _finalize_doc_preview(
+            self,
+            client: Any,
+            sub_task_id: str,
+            file_path: str,
+            doc_preview_task: Any,
+            make_hidden_progress: Callable,
+            thumb_bytes: Any,
+            preview_msg_id: Any,
+            preview_hash: Any,
+        ) -> Any: ...
+
+        def _insert_or_dedup_uploaded_file(
+            self,
+            parent_id: int,
+            file_name: str,
+            file_hash: str,
+            total_size: float,
+            preview_msg_id: Any,
+            preview_hash: Any,
+            has_thumb: bool,
+            conflict_policy: str = "fail",
+        ) -> Any: ...
+
+        async def _cleanup_orphan_uploaded_messages(
+            self,
+            client: Any,
+            split_files_info: Optional[List],
+            preview_msg_id: Optional[int],
+        ) -> None: ...
 
     async def upload_files(self, parent_id: int, upload_items: List[Dict[str, Any]], progress_callback: Callable):
         """Queue and upload a batch of individual local files concurrently."""
@@ -45,7 +117,9 @@ class UploadFileBatchMixin:
             for item in upload_items:
                 task_id = item['task_id']
                 file_path = item['local_path']
-                file_name = os.path.basename(file_path)
+                target_name = item.get('target_name')
+                conflict_policy = str(item.get('conflict_policy') or 'fail')
+                file_name = target_name or os.path.basename(file_path)
 
                 try:
                     total_size = await loop.run_in_executor(None, os.path.getsize, file_path)
@@ -55,6 +129,12 @@ class UploadFileBatchMixin:
                     err_code = ErrorCode.PATH_NOT_FOUND if isinstance(exc, FileNotFoundError) else ErrorCode.TASK_FAILED
                     progress_callback(task_id, file_name, 0, 0, 'failed', 0, is_folder=False, error_code=err_code)
                     continue
+
+                if isinstance(meta, dict):
+                    if conflict_policy and conflict_policy != 'fail':
+                        meta['_conflict_policy'] = conflict_policy
+                    if target_name:
+                        meta['_target_name'] = target_name
 
                 await self.context.controller.add_upload_task_async(
                     task_id, file_path, parent_id, total_size, is_folder=False, file_hash=None, file_details=meta
@@ -70,6 +150,8 @@ class UploadFileBatchMixin:
                         known_total_size=total_size,
                         known_file_details=meta,
                         is_new_task=True,
+                        conflict_policy=conflict_policy,
+                        target_name=target_name,
                     )
                 )
                 self.context.shared_state.active_tasks[task_id] = task
@@ -208,23 +290,28 @@ class UploadFileBatchMixin:
         file_path: str,
         parent_id: int,
         progress_callback: Callable,
-        resume_context: List = None,
-        pre_calculated_hash: str = None,
-        known_total_size: int = None,
-        known_file_details: Dict[str, Any] = None,
+        resume_context: Optional[List] = None,
+        pre_calculated_hash: Optional[str] = None,
+        known_total_size: Optional[int] = None,
+        known_file_details: Optional[Dict[str, Any]] = None,
         is_new_task: bool = False,
-        semaphore_override: asyncio.Semaphore = None,
+        semaphore_override: Optional[asyncio.Semaphore] = None,
         external_thumb_bytes: bytes | None = None,
+        conflict_policy: str = "fail",
+        target_name: Optional[str] = None,
     ):
         """Upload one file (with deduplication, preview generation, chunk dispatch, and DB persistence)."""
         mod = _facade()
-        file_name = os.path.basename(file_path)
+        details_dict = known_file_details if isinstance(known_file_details, dict) else {}
+        file_name = target_name or details_dict.get("_target_name") or os.path.basename(file_path)
+        policy = conflict_policy if conflict_policy != "fail" else str(details_dict.get("_conflict_policy") or "fail")
         pending_chunk_writes: List[asyncio.Future] = []
         last_uploaded = mod.fp.compute_completed_parts_bytes(resume_context, known_total_size)
 
         curr_task = asyncio.current_task()
         if curr_task is not None:
-            curr_task._tdrive_main_task_id = main_task_id
+            # Custom attribute attached to asyncio.Task and read by PrioritySemaphore.reorder_waiters.
+            curr_task._tdrive_main_task_id = main_task_id  # type: ignore[attr-defined]
             # Register queued task without overwriting an active parent handle (e.g. resume_transfer)
             existing = self.context.shared_state.active_tasks.get(sub_task_id)
             if existing is None or existing.done():
@@ -264,6 +351,24 @@ class UploadFileBatchMixin:
 
                     if not await loop.run_in_executor(None, os.path.exists, file_path):
                         raise FileNotFoundError(f"File not found: {file_path}")
+
+                    # Resolve same-name conflict policies before hashing or uploading chunks.
+                    if policy == "skip":
+                        find_fn = getattr(self.context.file_repo, "find_file_by_name_in_folder", None)
+                        existing_in_folder = (
+                            await loop.run_in_executor(None, find_fn, parent_id, file_name)
+                            if callable(find_fn)
+                            else None
+                        )
+                        if existing_in_folder is not None:
+                            await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
+                            if main_task_id == sub_task_id:
+                                progress_callback(main_task_id, file_name, total_size, total_size, 'completed', 0)
+                            return None
+                    elif policy == "rename" and is_new_task:
+                        unique_fn = getattr(self.context.file_repo, "ensure_unique_file_name", None)
+                        if callable(unique_fn):
+                            file_name = await loop.run_in_executor(None, unique_fn, parent_id, file_name)
 
                     mark_xfer = getattr(queue_repo, "mark_task_transferring", None)
                     if callable(mark_xfer):
@@ -309,7 +414,8 @@ class UploadFileBatchMixin:
                         total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else actual_size
 
                     if not original_file_hash:
-                        original_file_hash = await loop.run_in_executor(None, mod.crypto_handler.hash_data, file_path)
+                        computed_hash: str = await loop.run_in_executor(None, mod.crypto_handler.hash_data, file_path)
+                        original_file_hash = computed_hash
                         await self.context.controller.set_file_hash_async(sub_task_id, original_file_hash)
 
                     existing_file_id = await loop.run_in_executor(
@@ -321,6 +427,7 @@ class UploadFileBatchMixin:
                             existing_file_id, original_file_hash, total_size, split_files_info,
                             last_uploaded, is_new_task, progress_callback,
                             file_path=file_path,
+                            conflict_policy=policy,
                         )
                         return None
 
@@ -362,8 +469,11 @@ class UploadFileBatchMixin:
                         self._insert_or_dedup_uploaded_file,
                         parent_id, file_name, original_file_hash, total_size,
                         preview_msg_id, preview_hash, bool(thumb_bytes),
+                        policy,
                     )
                     await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
+                    if policy == "overwrite":
+                        self.context._trigger_folder_refresh([parent_id])
 
                     if reused_existing:
                         orphan_chunks = [
