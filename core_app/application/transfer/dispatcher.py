@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import itertools
 import logging
 import os
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 CALLBACK_ELAPSED = 0.5
 MAX_INFLIGHT_UPLOAD_CHUNKS = 12
 MAX_INFLIGHT_DOWNLOAD_CHUNKS = 12
+MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS = 2
 MAX_CHUNK_FAILOVER_ATTEMPTS = 3
 PART_SUFFIX = ".tdrive.part"
 
@@ -30,6 +32,7 @@ class TransferDispatcher:
     _upload_rr_counter = itertools.count()
     _chunk_buffer_sems: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
     _download_chunk_buffer_sems: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    _main_account_failover_sems: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     @classmethod
     def _get_chunk_buffer_sem(cls, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
@@ -47,6 +50,15 @@ class TransferDispatcher:
         if sem is None:
             sem = asyncio.Semaphore(MAX_INFLIGHT_DOWNLOAD_CHUNKS)
             cls._download_chunk_buffer_sems[loop] = sem
+        return sem
+
+    @classmethod
+    def _get_main_account_failover_sem(cls, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+        """Return a per-event-loop semaphore capping shared upload+download RPCs on the main account."""
+        sem = cls._main_account_failover_sems.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS)
+            cls._main_account_failover_sems[loop] = sem
         return sem
 
     @staticmethod
@@ -235,6 +247,7 @@ class TransferDispatcher:
         last_exc: Exception | None = None
         cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
         has_fallback = len(candidates) > 1
+        main_client = getattr(shared_state, 'client', None)
 
         for attempt_idx, client in enumerate(candidates):
             client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
@@ -244,22 +257,30 @@ class TransferDispatcher:
                     await asyncio.sleep(min(remaining, 60.0))
 
             target_idx, target_upload_group_id = utils.get_upload_target(shared_state, group_id)
+            resolved_upload_group_id = target_upload_group_id if target_upload_group_id is not None else group_id
             policy_token = telegram_comms._CHUNK_RETRY_POLICY.set(
                 (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
+            )
+            use_main_sem = main_client is not None and client is main_client
+            main_sem_ctx = (
+                TransferDispatcher._get_main_account_failover_sem(asyncio.get_running_loop())
+                if use_main_sem
+                else contextlib.nullcontext()
             )
             try:
                 upload_limiter = getattr(shared_state, 'upload_rate_limiter', None)
                 throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
                     progress_cb, upload_limiter
                 )
-                message = await telegram_comms.upload_single_chunk(
-                    client, target_upload_group_id, part_bytes, throttled_cb
-                )
-                await TransferDispatcher._consume_remaining_throttled_bytes(
-                    upload_limiter, len(part_bytes), accounted_ref
-                )
+                async with main_sem_ctx:
+                    message = await telegram_comms.upload_single_chunk(
+                        client, resolved_upload_group_id, part_bytes, throttled_cb
+                    )
+                    await TransferDispatcher._consume_remaining_throttled_bytes(
+                        upload_limiter, len(part_bytes), accounted_ref
+                    )
                 global_msg_id = utils.encode_global_msg_id(target_idx, message.id)
-                logger.debug(f"Upload chunk {part_num} ({client_name}): target_group={target_upload_group_id} (idx={target_idx}), global_id={global_msg_id}")
+                logger.debug(f"Upload chunk {part_num} ({client_name}): target_group={resolved_upload_group_id} (idx={target_idx}), global_id={global_msg_id}")
                 shared_state.current_group_msg_count += 1
                 await telegram_comms.check_and_rotate_group_if_needed(shared_state)
                 return global_msg_id
@@ -325,30 +346,37 @@ class TransferDispatcher:
                     if bot_cache:
                         worker_message = bot_cache.get((target_group_id, raw_msg_id))
 
-                if worker_message is None:
-                    client_msgs = await client.get_messages(target_group_id, ids=[raw_msg_id])
-                    if not client_msgs or not client_msgs[0]:
-                        raise ValueError(f"Worker {client_name} could not access message {raw_msg_id} in group {target_group_id}")
-                    worker_message = client_msgs[0]
+                use_main_sem = main_client is not None and client is main_client
+                main_sem_ctx = (
+                    TransferDispatcher._get_main_account_failover_sem(loop)
+                    if use_main_sem
+                    else contextlib.nullcontext()
+                )
+                async with main_sem_ctx:
+                    if worker_message is None:
+                        client_msgs = await client.get_messages(target_group_id, ids=[raw_msg_id])
+                        if not client_msgs or not client_msgs[0]:
+                            raise ValueError(f"Worker {client_name} could not access message {raw_msg_id} in group {target_group_id}")
+                        worker_message = client_msgs[0]
 
-                policy_token = telegram_comms._CHUNK_RETRY_POLICY.set(
-                    (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
-                )
-                try:
-                    download_limiter = getattr(shared_state, 'download_rate_limiter', None)
-                    throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
-                        progress_cb, download_limiter
+                    policy_token = telegram_comms._CHUNK_RETRY_POLICY.set(
+                        (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
                     )
-                    encrypted_bytes = await telegram_comms.download_single_chunk(
-                        client, worker_message, throttled_cb
+                    try:
+                        download_limiter = getattr(shared_state, 'download_rate_limiter', None)
+                        throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
+                            progress_cb, download_limiter
+                        )
+                        encrypted_bytes = await telegram_comms.download_single_chunk(
+                            client, worker_message, throttled_cb
+                        )
+                    finally:
+                        telegram_comms._CHUNK_RETRY_POLICY.reset(policy_token)
+                    if not encrypted_bytes:
+                        raise ValueError(f"Download failed for chunk {part_num}")
+                    await TransferDispatcher._consume_remaining_throttled_bytes(
+                        download_limiter, len(encrypted_bytes), accounted_ref
                     )
-                finally:
-                    telegram_comms._CHUNK_RETRY_POLICY.reset(policy_token)
-                if not encrypted_bytes:
-                    raise ValueError(f"Download failed for chunk {part_num}")
-                await TransferDispatcher._consume_remaining_throttled_bytes(
-                    download_limiter, len(encrypted_bytes), accounted_ref
-                )
 
                 actual_hash = await loop.run_in_executor(None, cr.hash_bytes, encrypted_bytes)
                 if actual_hash != part_hash:

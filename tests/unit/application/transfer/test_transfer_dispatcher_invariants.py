@@ -358,3 +358,195 @@ class TestPreferredDownloadClientRouting:
         assert all(client is not bot2 for client, _ in worker_fetches)
         assert download_mock.await_count == 2
         assert (tmp_path / "downloaded.bin").exists()
+
+
+class TestMainAccountFailoverCap:
+    """Verify MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS == 2 shared across concurrent upload and download RPCs."""
+
+    @pytest.mark.asyncio
+    async def test_shared_main_account_semaphore_caps_mixed_upload_and_download(self, tmp_path, monkeypatch):
+        from core_app.application.transfer.dispatcher import MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
+        from core_app.infrastructure.telegram import telegram_comms
+        from core_app.core import crypto_handler as cr
+
+        assert MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS == 2
+
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client.tdrive_worker_name = "Main_Account"
+        main_client.get_messages = AsyncMock(return_value=[SimpleNamespace(id=101)])
+
+        state = _make_download_state([], main_client)
+        state.active_group_index = 1
+        state.current_group_msg_count = 0
+        state.max_group_messages = 999999
+
+        in_flight = 0
+        peak_in_flight = 0
+
+        async def fake_upload(client, gid, data, cb):
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            await asyncio.sleep(0.04)
+            in_flight -= 1
+            return SimpleNamespace(id=500)
+
+        payload = b"chunk-data"
+        payload_hash = cr.hash_bytes(payload)
+
+        async def fake_download(client, msg, cb):
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            await asyncio.sleep(0.04)
+            in_flight -= 1
+            return payload
+
+        monkeypatch.setattr(telegram_comms, "upload_single_chunk", fake_upload)
+        monkeypatch.setattr(telegram_comms, "download_single_chunk", fake_download)
+        monkeypatch.setattr(telegram_comms, "check_and_rotate_group_if_needed", AsyncMock())
+        monkeypatch.setattr(
+            "core_app.infrastructure.local_fs.file_processor.decrypt_bytes_and_write",
+            lambda *a, **kw: None,
+        )
+
+        loop = asyncio.get_running_loop()
+        tasks = [
+            TransferDispatcher._upload_chunk_with_failover(state, 10001, i + 1, b"x", lambda c, t: None)
+            for i in range(3)
+        ] + [
+            TransferDispatcher._download_chunk_with_failover(
+                state,
+                loop,
+                b"k" * 32,
+                str(tmp_path / f"f{i}.bin"),
+                10001,
+                101,
+                1,
+                payload_hash,
+                lambda c, t: None,
+                msg_map={(10001, 101): SimpleNamespace(id=101)},
+            )
+            for i in range(3)
+        ]
+        await asyncio.gather(*tasks)
+        assert peak_in_flight == 2
+        assert in_flight == 0
+
+    @pytest.mark.asyncio
+    async def test_healthy_worker_bots_bypass_main_account_semaphore(self, monkeypatch):
+        from core_app.application.transfer.dispatcher import MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
+        from core_app.infrastructure.telegram import telegram_comms
+
+        bots = [_make_worker_bot(7001 + i, f"bot{i}") for i in range(4)]
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client.tdrive_worker_name = "Main_Account"
+        state = _make_download_state(bots, main_client)
+        state.active_group_index = 1
+        state.current_group_msg_count = 0
+        state.max_group_messages = 999999
+
+        in_flight = 0
+        peak_in_flight = 0
+        used_clients = []
+
+        async def fake_upload(client, gid, data, cb):
+            nonlocal in_flight, peak_in_flight
+            used_clients.append(client)
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            await asyncio.sleep(0.04)
+            in_flight -= 1
+            return SimpleNamespace(id=700)
+
+        monkeypatch.setattr(telegram_comms, "upload_single_chunk", fake_upload)
+        monkeypatch.setattr(telegram_comms, "check_and_rotate_group_if_needed", AsyncMock())
+
+        tasks = [
+            TransferDispatcher._upload_chunk_with_failover(
+                state, 10001, i + 1, f"chunk-{i}".encode(), lambda c, t: None
+            )
+            for i in range(4)
+        ]
+        await asyncio.gather(*tasks)
+
+        assert peak_in_flight == 4
+        assert peak_in_flight > MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
+        assert len(set(id(c) for c in used_clients)) == 4
+        assert all(c is not main_client for c in used_clients)
+        assert in_flight == 0
+
+    @pytest.mark.asyncio
+    async def test_main_account_semaphore_releases_permits_on_exception_and_cancellation(self, monkeypatch):
+        from core_app.application.transfer.dispatcher import MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
+        from core_app.infrastructure.telegram import telegram_comms
+
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client.tdrive_worker_name = "Main_Account"
+        state = _make_download_state([], main_client)
+        state.active_group_index = 1
+        state.current_group_msg_count = 0
+        state.max_group_messages = 999999
+
+        loop = asyncio.get_running_loop()
+        sem = TransferDispatcher._get_main_account_failover_sem(loop)
+        both_entered = asyncio.Event()
+        release_phase1 = asyncio.Event()
+        active_phase1 = 0
+        active_phase2 = 0
+        peak_phase2 = 0
+
+        async def fake_upload(client, gid, data, cb):
+            nonlocal active_phase1, active_phase2, peak_phase2
+            if data == b"err" or data == b"cancel":
+                active_phase1 += 1
+                if active_phase1 == 2:
+                    both_entered.set()
+                await both_entered.wait()
+                await release_phase1.wait()
+                if data == b"err":
+                    raise RuntimeError("rpc failed")
+                await asyncio.Event().wait()
+            active_phase2 += 1
+            peak_phase2 = max(peak_phase2, active_phase2)
+            try:
+                await asyncio.sleep(0.04)
+            finally:
+                active_phase2 -= 1
+            return SimpleNamespace(id=800)
+
+        monkeypatch.setattr(telegram_comms, "upload_single_chunk", fake_upload)
+        monkeypatch.setattr(telegram_comms, "check_and_rotate_group_if_needed", AsyncMock())
+
+        err_task = asyncio.create_task(
+            TransferDispatcher._upload_chunk_with_failover(state, 10001, 1, b"err", lambda c, t: None)
+        )
+        cancel_task = asyncio.create_task(
+            TransferDispatcher._upload_chunk_with_failover(state, 10001, 2, b"cancel", lambda c, t: None)
+        )
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        assert sem._value == 0
+
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+        assert sem._value == 1
+
+        release_phase1.set()
+        with pytest.raises(RuntimeError, match="rpc failed"):
+            await err_task
+        assert sem._value == MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
+
+        await asyncio.gather(
+            *[
+                TransferDispatcher._upload_chunk_with_failover(state, 10001, i + 3, b"clean", lambda c, t: None)
+                for i in range(2)
+            ]
+        )
+        assert peak_phase2 == 2
+        assert active_phase2 == 0
+        assert sem._value == MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
