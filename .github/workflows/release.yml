@@ -153,6 +153,8 @@ jobs:
             }
           }
           "path=$manifestPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          # Clear the failed gh exit code so the step succeeds when falling back to a full installer.
+          $global:LASTEXITCODE = 0
       - name: Build PyInstaller bundle, manifest, full and optional delta installer
         shell: pwsh
         run: |
