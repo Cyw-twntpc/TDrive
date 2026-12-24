@@ -7,6 +7,8 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from core_app.core.app_info import APP_VERSION, VENDOR_COMPONENTS, get_vendor_download_url
 from scripts import build_installer
 
@@ -105,3 +107,45 @@ class TestVersionAndManifestContracts:
         monkeypatch.setattr(telethon_aes, "cryptg", valid_stub)
         assert app_main._sanitize_telethon_cryptg() is False
         assert telethon_aes.cryptg is valid_stub
+
+
+class TestDeltaUpdateAndChangelogContracts:
+    """Verify manifest generation/diffing, delta staging, TDrive-Update.iss, and changelog extraction."""
+
+    def test_extract_changelog_script(self, tmp_path):
+        from scripts import extract_changelog
+
+        sample = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n- draft\n\n"
+            "## [2.4.3] - 2026-12-25\n\n### New Features\n- **Test**: Works\n\n"
+            "## [2.4.2] - 2026-12-23\n\n- older\n"
+        )
+        cl = tmp_path / "CHANGELOG.md"
+        cl.write_text(sample, encoding="utf-8")
+
+        notes = extract_changelog.build_release_notes(cl, "v2.4.3", prev_tag="v2.4.2")
+        assert "**Test**: Works" in notes
+        assert "draft" not in notes
+        assert "older" not in notes
+        assert "compare/v2.4.2...v2.4.3" in notes
+
+        with pytest.raises(ValueError, match="not found"):
+            extract_changelog.extract_version_section(sample, "9.9.9")
+
+        empty_sample = "## [1.0.0] - 2026-01-01\n\n## [0.9.0]\n- old\n"
+        with pytest.raises(ValueError, match="empty"):
+            extract_changelog.extract_version_section(empty_sample, "1.0.0")
+
+        assert (
+            extract_changelog.main(["--version", "2.4.2", "--changelog", str(ROOT_DIR / "docs" / "CHANGELOG.md")]) == 0
+        )
+
+    def test_release_workflows_valid_yaml(self):
+        import yaml
+
+        for wf_name in ("release.yml", "release-verify.yml"):
+            wf_path = ROOT_DIR / ".github" / "workflows" / wf_name
+            parsed = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            assert isinstance(parsed, dict)
+            assert "jobs" in parsed

@@ -1,0 +1,211 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<VERSION>)"
+        required: false
+        type: string
+      dry_run:
+        description: "Build and verify without publishing GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-frozen:
+    name: Reusable Frozen Build Smoke Test & OS Real
+    uses: ./.github/workflows/release-verify.yml
+
+  verify-contracts:
+    name: Packaging Contracts, Lockfile & Changelog
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Verify lockfile
+        run: uv lock --check
+      - name: Run packaging contract tests
+        run: uv run --frozen pytest tests/unit/core/test_packaging_contracts.py tests/unit/core/test_packaging_and_crypto_perf.py -v --tb=short
+      - name: Validate tag matches VERSION and changelog entry exists
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $version = (Get-Content -Raw VERSION).Trim()
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } elseif ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$version" }
+          if ($tag -ne "v$version") {
+            throw "Release tag '$tag' does not match VERSION '$version' (expected v$version)."
+          }
+          uv run --frozen python scripts/extract_changelog.py --version $version --changelog docs/CHANGELOG.md
+
+  build-and-publish:
+    name: Build Full & Delta Installers and Publish Release
+    needs: [verify-frozen, verify-contracts]
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - name: Sync locked dependencies
+        run: uv sync --frozen --group dev
+      - name: Resolve version and previous stable tag
+        id: meta
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw VERSION).Trim()
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } elseif ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$version" }
+          if ($tag -ne "v$version") {
+            throw "Release tag '$tag' does not match VERSION '$version' (expected v$version)."
+          }
+          $allTags = @(git tag --sort=-v:refname | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          $prevTag = ""
+          $foundCurr = $false
+          foreach ($t in $allTags) {
+            if ($t -eq $tag) {
+              $foundCurr = $true
+              continue
+            }
+            if ($foundCurr -or (-not $allTags.Contains($tag))) {
+              $vA = [version]($t.TrimStart('v'))
+              $vCurr = [version]($version)
+              if ($vA -lt $vCurr) {
+                $prevTag = $t
+                break
+              }
+            }
+          }
+          $prevVer = if ($prevTag) { $prevTag.TrimStart('v') } else { "" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prev_version=$prevVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved tag=$tag version=$version prev_tag=$prevTag"
+      - name: Ensure Inno Setup 6 is installed
+        id: iscc
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            choco install innosetup --no-progress -y
+            $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $found) {
+            throw "ISCC.exe not found after checking preinstalled paths and chocolatey."
+          }
+          "path=$found" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Using ISCC at $found"
+      - name: Download previous release manifest if available
+        id: prev_manifest
+        shell: pwsh
+        run: |
+          $prevTag = "${{ steps.meta.outputs.prev_tag }}"
+          $manifestPath = ""
+          if ($prevTag) {
+            New-Item -ItemType Directory -Force -Path prev_manifest | Out-Null
+            try {
+              gh release download $prevTag -p "TDrive-Manifest-*.json" -D prev_manifest 2>$null
+              $dl = Get-ChildItem -Path prev_manifest -Filter "TDrive-Manifest-*.json" | Select-Object -First 1
+              if ($dl) {
+                $manifestPath = $dl.FullName
+                Write-Host "Downloaded previous manifest: $manifestPath"
+              }
+            } catch {
+              Write-Host "No previous manifest found for $prevTag; will skip delta update."
+            }
+          }
+          "path=$manifestPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Build PyInstaller bundle, manifest, full and optional delta installer
+        shell: pwsh
+        run: |
+          $buildArgs = @("scripts/build_installer.py", "--iscc", "${{ steps.iscc.outputs.path }}")
+          $prevManifest = "${{ steps.prev_manifest.outputs.path }}"
+          if ($prevManifest) {
+            $buildArgs += @("--prev-manifest", $prevManifest)
+          }
+          uv run --frozen python @buildArgs
+      - name: Verify frozen build output
+        run: uv run --frozen python scripts/verify_frozen_build.py --dist-dir dist/TDrive
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $argsList = @(
+            "scripts/extract_changelog.py",
+            "--version", "${{ steps.meta.outputs.version }}",
+            "--changelog", "docs/CHANGELOG.md",
+            "--output", "release_notes.md"
+          )
+          $prevTag = "${{ steps.meta.outputs.prev_tag }}"
+          if ($prevTag) {
+            $argsList += @("--prev-tag", $prevTag)
+          }
+          uv run --frozen python @argsList
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tdrive-release-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/installer/*
+            release_notes.md
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $assets = @(
+            "dist/installer/TDrive-Setup-$ver.exe",
+            "dist/installer/TDrive-Manifest-$ver.json"
+          )
+          $deltaFiles = Get-ChildItem -Path dist/installer -Filter "TDrive-Update-*-to-$ver.exe" -ErrorAction SilentlyContinue
+          foreach ($d in $deltaFiles) {
+            $assets += $d.FullName
+          }
+          $exists = $false
+          try {
+            gh release view $tag | Out-Null
+            $exists = $true
+          } catch {
+            $exists = $false
+          }
+          if ($exists) {
+            gh release edit $tag --title "TDrive $tag" --notes-file release_notes.md --draft=false
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag --title "TDrive $tag" --notes-file release_notes.md @assets
+          }

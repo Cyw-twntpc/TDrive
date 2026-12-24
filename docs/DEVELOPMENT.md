@@ -57,20 +57,29 @@ TDrive uses a two-stage Windows build pipeline managed by **`scripts/build_insta
 * **Verified Downloads:** Downloads `vlc.zip` and `LibreOffice.zip` from the GitHub `runtime-assets` release tag, verifies SHA-256 checksums, and extracts them atomically into `%LOCALAPPDATA%\TDrive\vendor\`.
 * **Protocol & Silent Upgrade:** Registers `HKCU\Software\Classes\tdrive` and supports silent in-app upgrades via `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER`.
 
-### 3. Running the Build Script
+### 3. Build Manifest, Delta Updates & Automated Cloud Release
+* **Per-Build Manifest (`TDrive-Manifest-<APP_VERSION>.json`):** `scripts/build_installer.py` writes a deterministic SHA-256 + size manifest for every file under `dist/TDrive/` whenever the bundle exists (rejecting leaked `_internal/core_app/vendor/` entries).
+* **Adjacent-Version Delta Installer (`installer/TDrive-Update.iss`):** When `--prev-manifest <path>` is provided, `scripts/build_installer.py` diffs manifests, stages only added/modified files plus a generated `[InstallDelete]` list for removed files, and compiles `dist/installer/TDrive-Update-<prev>-to-<next>.exe`. `InitializeSetup` verifies the installed version matches `PrevAppVersion`, and `UpdateManager` automatically selects the delta package only when `current_version == prev` and a verified GitHub `asset.digest` SHA-256 is present (falling back to the full installer otherwise).
+* **Changelog & GitHub Actions Release Pipeline:** Maintain English release notes under `docs/CHANGELOG.md` using `## [X.Y.Z] - YYYY-MM-DD` headings. Pushing a `vX.Y.Z` tag (or running `.github/workflows/release.yml` via `workflow_dispatch`) runs reusable verification (`.github/workflows/release-verify.yml`), builds the full installer, manifest, and optional delta installer, extracts notes via `scripts/extract_changelog.py`, and publishes the GitHub Release.
+
+### 4. Running the Build Script
 
 ```powershell
-# Full build: PyInstaller Onedir + Inno Setup installer
-venv\Scripts\python.exe scripts\build_installer.py
+# Full build: PyInstaller Onedir + manifest + Inno Setup installer
+uv run --frozen python scripts/build_installer.py
+
+# Build with adjacent-version delta update installer
+uv run --frozen python scripts/build_installer.py --prev-manifest prev/TDrive-Manifest-2.4.1.json
 
 # Skip PyInstaller and compile Inno Setup only (specify ISCC.exe if not in PATH)
-venv\Scripts\python.exe scripts\build_installer.py --skip-pyinstaller --iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+uv run --frozen python scripts/build_installer.py --skip-pyinstaller --iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
-# Run PyInstaller Onedir build only
-venv\Scripts\python.exe scripts\build_installer.py --skip-inno
+# Run PyInstaller Onedir build + manifest only
+uv run --frozen python scripts/build_installer.py --skip-inno
+
 ```
 
-### 4. Environment Overrides (Testing Releases & Mirrors)
+### 5. Environment Overrides (Testing Releases & Mirrors)
 Defined in `core_app/core/app_info.py`:
 * `TDRIVE_UPDATE_API_URL`: Override the GitHub Releases API endpoint queried by `UpdateManager`.
 * `TDRIVE_VENDOR_BASE_URL`: Override the base URL used by `VendorComponentManager` to fetch `vlc.zip`, `LibreOffice.zip`, and `ffmpeg.zip`.
