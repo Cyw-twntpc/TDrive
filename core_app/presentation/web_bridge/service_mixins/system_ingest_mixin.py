@@ -177,7 +177,7 @@ class SystemIngestServiceMixin:
                 int(limit or 25),
                 float(offset_date or 0.0),
             )
-            if cached is not None:
+            if isinstance(cached, dict):
                 return {"success": True, **cached}
         client = await _facade().utils.ensure_client_connected(self._shared_state)
         if not client:
@@ -202,7 +202,7 @@ class SystemIngestServiceMixin:
         tg_browser = self.ingest_service.tg_browser_service
         if not force_refresh and hasattr(tg_browser, "get_cached_forum_topics"):
             cached = await asyncio.to_thread(tg_browser.get_cached_forum_topics, int(chat_id))
-            if cached is not None:
+            if isinstance(cached, dict):
                 return {"success": True, **cached}
         client = await _facade().utils.ensure_client_connected(self._shared_state)
         if not client:
@@ -238,7 +238,7 @@ class SystemIngestServiceMixin:
                 int(offset_id),
                 int(limit),
             )
-            if cached is not None:
+            if isinstance(cached, dict):
                 return {"success": True, **cached}
         client = await _facade().utils.ensure_client_connected(self._shared_state)
         if not client:

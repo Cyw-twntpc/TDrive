@@ -147,7 +147,7 @@ class PlaylistManager:
         repo = FileRepository(self._get_db())
         all_audio = repo.get_all_audio_files()
         by_map_id = {item["id"]: item for item in all_audio}
-        by_hash = {}
+        by_hash: dict[str, dict[str, Any]] = {}
         for item in all_audio:
             by_hash.setdefault(item["file_hash"], item)
 
@@ -312,8 +312,11 @@ class PlaylistManager:
             return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
 
         def _matches_target(item: dict[str, Any]) -> bool:
+            raw_map_id = item.get("map_id")
+            if raw_map_id is None:
+                return False
             try:
-                return int(item.get("map_id")) == target_map_id
+                return int(raw_map_id) == target_map_id
             except (TypeError, ValueError):
                 return False
 

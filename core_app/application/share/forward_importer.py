@@ -6,7 +6,7 @@ import logging
 import sqlite3
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from core_app.application.share.share_packager import build_import_folder_name
 from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_IMPORT
@@ -23,6 +23,16 @@ def _facade():
 
 class ShareForwardImportMixin:
     """Mixin handling share import forwarding, DB materialization, and atomic rollback."""
+
+    if TYPE_CHECKING:
+        shared_state: Any
+        main_db: Any
+        def _emit_progress(self, *args: Any, **kwargs: Any) -> None: ...
+        def _sanitize_import_name(self, name: Any, fallback: str = ...) -> str: ...
+        def _sanitize_avatar_b64(self, value: Any) -> Optional[str]: ...
+        @staticmethod
+        def _validate_package_chunks(file_hash: str, chunks: Any) -> List[List[Any]]: ...
+        async def _resolve_relay_peer(self, client: Any, invite_hash: str) -> Any: ...
 
     async def _forward_relay_file_to_storage(
         self,
@@ -611,8 +621,9 @@ class ShareForwardImportMixin:
             hash_to_file_id[fhash] = new_fid
             if inserted_file_ids is not None:
                 inserted_file_ids.append(new_fid)
-            if decoded_thumbs.get(fhash):
-                new_thumbs_by_file_id[new_fid] = decoded_thumbs[fhash]
+            thumb_raw = decoded_thumbs.get(fhash)
+            if thumb_raw:
+                new_thumbs_by_file_id[new_fid] = thumb_raw
 
         await self._upload_import_maps(
             client, file_repo, newly_created_files, new_chunks_by_hash, files_map, rollback_msgs_by_group

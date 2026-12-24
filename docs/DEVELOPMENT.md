@@ -77,6 +77,8 @@ uv run --frozen python scripts/build_installer.py --skip-pyinstaller --iscc "C:\
 # Run PyInstaller Onedir build + manifest only
 uv run --frozen python scripts/build_installer.py --skip-inno
 
+# Static type checking (enforced in CI)
+uv run --frozen mypy core_app/core core_app/migrations core_app/application core_app/infrastructure
 ```
 
 ### 5. Environment Overrides (Testing Releases & Mirrors)

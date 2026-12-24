@@ -8,10 +8,17 @@ import secrets
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Union, cast
 
 from core_app.core import utils
 from core_app.core.errors import ErrorCode
+
+if TYPE_CHECKING:
+    from core_app.application.ingest.contracts import IngestProgressEvent
+    from core_app.application.ingest.forward_ingest_service import ForwardIngestService
+    from core_app.application.ingest.ytdlp_ingest import YtDlpIngestPipeline
+    from core_app.core.settings_manager import SettingsManager
+    from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +31,94 @@ def _facade():
 
 class TelegramIngestRunnerMixin:
     """Mixin ingesting Telegram messages via zero-traffic forward, encrypted upload, or local download."""
+
+    if TYPE_CHECKING:
+        shared_state: Any
+        transfer_service: Any
+        forward_service: ForwardIngestService
+        settings_manager: SettingsManager
+        ytdlp_pipeline: YtDlpIngestPipeline
+        queue_repo: QueueRepository
+        _active_ingest_tasks: Dict[str, asyncio.Task[Any]]
+        _paused_task_ids: Set[str]
+
+        @staticmethod
+        def _sanitize_title(raw_title: Optional[str], fallback: str = "media") -> str: ...
+        @staticmethod
+        def _unique_local_path(dest_dir: Path, filename: str) -> Path: ...
+        def _emit_progress(self, payload: Union[Dict[str, Any], IngestProgressEvent]) -> None: ...
+        def _emit_refresh(self, folder_id: Optional[int]) -> None: ...
+        def resolve_default_target_folder_id(self) -> Optional[int]: ...
+        def forward_metadata_manager_sync_needed(self) -> bool: ...
+
+        async def _resolve_web_ingest_destination(
+            self,
+            *,
+            target_url: str,
+            resolved_mode: str,
+            target_folder_id: Optional[int],
+            local_dir: Optional[str],
+            allow_duplicate: bool,
+        ) -> Dict[str, Any]: ...
+
+        def _make_upload_progress_adapter(
+            self,
+            *,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            total_bytes: int = 0,
+            save_mode: str = "cloud",
+            base_pct: int = 60,
+            span_pct: int = 40,
+        ) -> Any: ...
+
+        async def _mark_task_cancelled(
+            self,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            *,
+            save_mode: Optional[str] = None,
+        ) -> None: ...
+
+        async def _mark_task_paused(
+            self,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            *,
+            save_mode: Optional[str] = None,
+        ) -> None: ...
+
+        @staticmethod
+        def _build_ingest_progress(
+            *,
+            task_id: str,
+            strategy: str,
+            stage: str,
+            stage_progress: int,
+            domain: str,
+            file_name: str,
+            status: str,
+            progress: int,
+            save_mode: Optional[str] = None,
+            track_mode: Optional[str] = None,
+            local_path: Optional[str] = None,
+            uploaded_bytes: Optional[int] = None,
+            downloaded_bytes: Optional[int] = None,
+            total_bytes: Optional[int] = None,
+            speed: Optional[float] = None,
+            eta: Optional[float] = None,
+            sleep_seconds: Optional[float] = None,
+            error_code: Optional[str] = None,
+            error_detail: Optional[str] = None,
+            last_log: Optional[str] = None,
+            log_available: Optional[bool] = None,
+        ) -> IngestProgressEvent: ...
 
     @staticmethod
     def _cleanup_tg_part_files(dest_dir: Optional[Path], task_id: str) -> None:
@@ -200,7 +295,7 @@ class TelegramIngestRunnerMixin:
         now = time.time()
         display_name = str(items[0].get("file_name") or items[0].get("text") or f"Telegram ({len(items)})")[:80]
         total_bytes = sum(int(i.get("file_size") or 0) for i in items)
-        normalized_items = [
+        normalized_items: List[Dict[str, Any]] = [
             {
                 "chat_id": int(i["chat_id"]),
                 "msg_id": int(i["msg_id"]),
@@ -321,7 +416,7 @@ class TelegramIngestRunnerMixin:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
         async def _tg_worker() -> None:
-            results = []
+            results: List[Dict[str, Any]] = []
             saved_paths: List[str] = []
             downloaded_total = 0
             completed_set = set(completed_keys)
@@ -336,6 +431,7 @@ class TelegramIngestRunnerMixin:
                         continue
 
                     fname = item.get("file_name")
+                    res: Dict[str, Any]
                     if norm_mode == "local" and dest_dir is not None:
                         msgs = await client.get_messages(src_chat_id, ids=src_msg_id)
                         msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
@@ -365,7 +461,7 @@ class TelegramIngestRunnerMixin:
                             client,
                             src_chat_id=src_chat_id,
                             src_msg_id=src_msg_id,
-                            target_folder_id=int(folder_id),
+                            target_folder_id=cast(int, folder_id),
                             file_name=fname,
                             fallback_encrypt_cb=_encrypt_fallback,
                         )

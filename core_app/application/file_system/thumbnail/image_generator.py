@@ -29,7 +29,7 @@ class ImageThumbnailGenerator:
 
             orig_size = reader.size()
             if orig_size.isValid() and (orig_size.width() > 400 or orig_size.height() > 400):
-                reader.setScaledSize(orig_size.scaled(400, 400, Qt.KeepAspectRatio))
+                reader.setScaledSize(orig_size.scaled(400, 400, Qt.AspectRatioMode.KeepAspectRatio))
 
             image = reader.read()
             del reader
@@ -51,12 +51,14 @@ class ImageThumbnailGenerator:
     def _generate_thumbnail(image: QImage) -> Optional[bytes]:
         try:
             if image.width() > 400 or image.height() > 400:
-                thumb_img = image.scaled(400, 400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                thumb_img = image.scaled(
+                    400, 400, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
             else:
                 thumb_img = image
 
             if thumb_img.hasAlphaChannel():
-                canvas = QImage(thumb_img.size(), QImage.Format_RGB32)
+                canvas = QImage(thumb_img.size(), QImage.Format.Format_RGB32)
                 canvas.fill(QColor(255, 255, 255))
                 painter = QPainter(canvas)
                 try:
@@ -64,8 +66,8 @@ class ImageThumbnailGenerator:
                 finally:
                     painter.end()
                 thumb_img = canvas
-            elif thumb_img.format() not in (QImage.Format_RGB32, QImage.Format_RGB888):
-                thumb_img = thumb_img.convertToFormat(QImage.Format_RGB888)
+            elif thumb_img.format() not in (QImage.Format.Format_RGB32, QImage.Format.Format_RGB888):
+                thumb_img = thumb_img.convertToFormat(QImage.Format.Format_RGB888)
 
             return ImageThumbnailGenerator._qimage_to_bytes(thumb_img, "JPG", quality=80)
         except Exception as e:
@@ -76,9 +78,9 @@ class ImageThumbnailGenerator:
     def _qimage_to_bytes(image: QImage, format_str: str, quality: int = -1) -> Optional[bytes]:
         byte_array = QByteArray()
         buffer = QBuffer(byte_array)
-        buffer.open(QIODevice.WriteOnly)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
         try:
-            saved = image.save(buffer, format_str, quality)
+            saved = image.save(buffer, format_str, quality)  # type: ignore[call-overload]  # PySide6 stubs require bytes, runtime requires str
         finally:
             buffer.close()
         if not saved or byte_array.isEmpty():

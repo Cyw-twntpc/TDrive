@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from typing import Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
@@ -21,6 +21,9 @@ def _facade():
 
 class UploadPreviewsMixin:
     """Mixin handling thumbnail/preview generation, cloud upload, and finalization."""
+
+    if TYPE_CHECKING:
+        context: Any
 
     @staticmethod
     def _encode_external_thumbnail(raw_bytes: bytes) -> Optional[bytes]:
@@ -149,7 +152,7 @@ class UploadPreviewsMixin:
             )
 
             if thumbs:
-                thumbs_by_folder = defaultdict(dict)
+                thumbs_by_folder: Dict[int, Dict[int, bytes]] = defaultdict(dict)
                 for item in thumbs:
                     thumbs_by_folder[item['target_folder_id']][item['file_id']] = item['thumbnail_blob']
 

@@ -422,7 +422,7 @@ async def download_data_as_bytes(client, group_id: int, msg_ids: List[int], orig
 
         loop = asyncio.get_running_loop()
         for idx, message in enumerate(messages):
-            encrypted_bytes = await _retry_with_backoff(lambda m=message: m.download_media(file=bytes))
+            encrypted_bytes = await _retry_with_backoff(lambda m=message: m.download_media(file=bytes))  # type: ignore[misc]
             if not encrypted_bytes:
                 logger.error(f"download_data_as_bytes: message {idx} returned empty media; aborting to avoid corrupt data")
                 return None
@@ -580,7 +580,7 @@ async def download_encrypted_chunk(
 ) -> Optional[bytes]:
     """Download the raw AES-256-GCM ciphertext bytes of a single Telegram chunk with retry."""
     policy = _CHUNK_RETRY_POLICY.get()
-    retry_kwargs = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
+    retry_kwargs: dict[str, Any] = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
     try:
         if prefetched_msg is not None:
             msg = prefetched_msg
@@ -748,7 +748,7 @@ async def forward_messages_batched(
     for i in range(0, len(raw_msg_ids), batch_size):
         batch = raw_msg_ids[i:i + batch_size]
         res = await _retry_with_backoff(
-            lambda b=batch: client.forward_messages(
+            lambda b=batch: client.forward_messages(  # type: ignore[misc]
                 to_peer,
                 b,
                 from_peer=from_peer,
@@ -810,6 +810,6 @@ async def delete_messages_batched(client, peer: Any, raw_msg_ids: List[int], bat
     deleted = 0
     for i in range(0, len(unique_ids), batch_size):
         batch = unique_ids[i:i + batch_size]
-        await _retry_with_backoff(lambda b=batch: client.delete_messages(peer, b))
+        await _retry_with_backoff(lambda b=batch: client.delete_messages(peer, b))  # type: ignore[misc]
         deleted += len(batch)
     return deleted

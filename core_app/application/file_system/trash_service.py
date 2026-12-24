@@ -131,6 +131,7 @@ class TrashService:
     ) -> None:
         """Delete cloud metadata maps, batched preview/thumb Telegram messages, and local caches."""
         try:
+            assert self.shared_state.metadata_manager is not None
             await self.shared_state.metadata_manager.handle_deletion(
                 client, self.shared_state.group_id, self.shared_state.api_id, deletion_results
             )

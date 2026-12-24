@@ -9,7 +9,7 @@ import itertools
 import re
 import time
 import sqlite3
-from typing import Dict, List, OrderedDict, Any
+from typing import Any, Dict, List, OrderedDict, Optional
 from collections import OrderedDict as SysOrderedDict, defaultdict
 
 from core_app.core import utils
@@ -48,9 +48,9 @@ class MetadataManager:
         self._sync_pending = False
         
         # Folder-level locks for map file updates
-        self._folder_locks = defaultdict(asyncio.Lock)
-        self._last_snapshot_msg_id = None
-        self._last_snapshot_group_id = None
+        self._folder_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._last_snapshot_msg_id: Optional[int] = None
+        self._last_snapshot_group_id: Optional[int] = None
         self._clutter_cleaned = False
         
         # Setup SyncManager callback
@@ -80,11 +80,15 @@ class MetadataManager:
         try:
             while True:
                 self._sync_pending = False
+                gid = self.shared_state.group_id
+                aid = self.shared_state.api_id
+                if gid is None or aid is None:
+                    return False
                 logger.debug("Executing adaptive background sync...")
                 ok = await self.sync_db_to_cloud(
                     self.shared_state.client,
-                    self.shared_state.group_id,
-                    self.shared_state.api_id
+                    gid,
+                    aid
                 )
                 if ok is False:
                     return False
@@ -155,7 +159,7 @@ class MetadataManager:
             except Exception as ge:
                 logger.warning(f"Could not discover TDrive groups from client: {ge}")
 
-        if hasattr(self, 'shared_state') and self.shared_state and getattr(self.shared_state, 'group_id', None):
+        if hasattr(self, 'shared_state') and self.shared_state and self.shared_state.group_id:
             group_ids_to_search.append(self.shared_state.group_id)
 
         unique_group_ids: list[int] = []
@@ -311,8 +315,8 @@ class MetadataManager:
 
                 self.db._create_tables()
 
-                statements = []
-                current_stmt = []
+                statements: list[str] = []
+                current_stmt: list[str] = []
                 for line in sql_dump.replace('\r\n', '\n').split('\n'):
                     if not line.strip() and not current_stmt:
                         continue
@@ -573,7 +577,7 @@ class MetadataManager:
                 legacy_downloads.append((global_msg_id, msg))
 
     async def _fetch_map_files_batch(
-        self, client, api_id: int, map_msg_ids: List[int], default_group_id: int = None, evict_cache: bool = True
+        self, client, api_id: int, map_msg_ids: List[int], default_group_id: Optional[int] = None, evict_cache: bool = True
     ) -> Dict[int, Dict]:
         """Fetch map payloads in batched 100-ID Telegram RPCs, optionally keeping them cached."""
         results: Dict[int, Dict] = {}
@@ -729,7 +733,7 @@ class MetadataManager:
             return chunks
 
         logger.warning(f"get_file_chunks: map_data missing or malformed for file_id={file_id}, returning raw={file_data}")
-        return file_data or []
+        return file_data if isinstance(file_data, list) else []
 
     async def get_files_chunks_batch(self, client, api_id: int, file_ids: List[int]) -> Dict[int, List[List[Any]]]:
         """Batch-fetch chunk lists for multiple file_ids using 100-ID Telegram RPC slices."""
@@ -768,13 +772,14 @@ class MetadataManager:
 
 
 
-    async def process_file_transfer(self, client, api_id: int, 
-                                    folder_id: int, file_id: int, chunks: List[List], metadata: Dict = None):
+    async def process_file_transfer(self, client, api_id: int,
+                                    folder_id: int, file_id: int, chunks: List[List], metadata: Optional[Dict] = None):
         """
         Saves file chunk mapping and metadata to an independent Map File.
         """
         logger.info(f"process_file_transfer: file_id={file_id}, target_group_index={self.shared_state.active_group_index}")
         target_gid = self.shared_state.active_telegram_group_id
+        assert target_gid is not None
         map_data = {str(file_id): {'c': chunks, 'm': metadata or {}}}
         map_global_msg_id = await self.save_map_file(client, target_gid, api_id, map_data)
         self.shared_state.current_group_msg_count += 1
@@ -875,6 +880,7 @@ class MetadataManager:
                     if db_info and db_info['thumbs_db_msg_id']:
                         g_idx, old_raw_id = utils.decode_global_msg_id(db_info['thumbs_db_msg_id'])
                         old_target_gid = self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
+                        assert old_target_gid is not None
                         logger.debug(f"Downloading existing thumbs.db for folder {folder_id} before update...")
                         old_db_bytes = await telegram_comms.download_data_as_bytes(
                             client, old_target_gid, [old_raw_id], db_info['thumbs_db_hash']

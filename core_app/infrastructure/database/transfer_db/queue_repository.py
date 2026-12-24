@@ -110,7 +110,14 @@ class QueueRepository:
             except Exception as e:
                 logger.error(f'Error creating sub tasks: {e}')
 
-    def update_main_task_status(self, task_id: str, status: str, updated_at: float, error_msg: str=None, error_code: str=None):
+    def update_main_task_status(
+        self,
+        task_id: str,
+        status: str,
+        updated_at: float,
+        error_msg: Optional[str] = None,
+        error_code: Optional[str] = None,
+    ):
         """Update main task status, timestamp, and optional error message/code."""
         # Support both error_msg and error_code callers while storing in error_message.
         resolved_error = error_msg if error_msg is not None else error_code
@@ -209,12 +216,22 @@ class QueueRepository:
             with conn:
                 conn.execute('UPDATE sub_tasks SET preview_msg_id = ? WHERE sub_task_id = ?', (msg_id, sub_task_id))
 
-    def add_progress_part(self, sub_task_id: str, part_num: int, message_id: int=None, part_hash: str=None):
+    def add_progress_part(
+        self, sub_task_id: str, part_num: int, message_id: Optional[int] = None, part_hash: Optional[str] = None
+    ):
         with self.db.locked_connection() as conn:
             with conn:
                 conn.execute('\n                INSERT OR REPLACE INTO task_progress (sub_task_id, part_num, message_id, part_hash)\n                VALUES (?, ?, ?, ?)\n                ', (sub_task_id, part_num, message_id, part_hash))
 
-    def record_progress_part(self, main_task_id: str, sub_task_id: str, part_num: int, updated_at: float, message_id: int=None, part_hash: str=None):
+    def record_progress_part(
+        self,
+        main_task_id: str,
+        sub_task_id: str,
+        part_num: int,
+        updated_at: float,
+        message_id: Optional[int] = None,
+        part_hash: Optional[str] = None,
+    ):
         """Atomically record a chunk part while ensuring terminal or paused statuses never regress."""
         with self.db.locked_connection() as conn:
             with conn:
@@ -283,7 +300,7 @@ class QueueRepository:
         return None
 
     def get_all_tasks(self) -> Dict[str, Dict[str, Any]]:
-        result = {'uploads': {}, 'downloads': {}}
+        result: Dict[str, Dict[str, Any]] = {'uploads': {}, 'downloads': {}}
         with self.db.locked_connection() as conn:
             try:
                 cursor = conn.cursor()

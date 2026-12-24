@@ -1,6 +1,7 @@
 """Independent in-memory SQLite database connection for share records and relay deduplication."""
 
 import logging
+import sqlite3
 import threading
 from typing import Optional
 
@@ -43,7 +44,7 @@ class ShareDatabaseConnection(InMemorySqliteMixin):
             return
 
         self.db_path = db_path
-        self._connection = None
+        self._connection: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
         self._batch_depth = 0
         self._pending_batch_score = 0

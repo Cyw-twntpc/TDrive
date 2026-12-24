@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 class BotManager:
     """Orchestrates worker bot persistence, @BotFather provisioning, recovery, and pool startup."""
 
-    def __init__(self, db: DatabaseConnection = None):
+    def __init__(self, db: Optional[DatabaseConnection] = None):
         self.db = db if db else DatabaseConnection()
         self._repo = BotRepository(self.db)
         self._botfather = BotFatherClient()
@@ -171,7 +171,7 @@ class BotManager:
                 self._botfather.invalidate_mybots_cache()
                 bf_msg_id, bf_bots = await self._query_mybots_list(shared_state)
                 bf_bot = next((b for b in bf_bots if b['username'] == username), None) if bf_bots else None
-            if not bf_bot:
+            if not bf_bot or bf_msg_id is None:
                 logger.error(f"[init] @{username} not found in BotFather /mybots list.")
                 return False
 
@@ -279,7 +279,7 @@ class BotManager:
     ) -> Optional[int]:
         """Fetch token for a BotFather bot absent from DB, save it, and boot/invite it."""
         bot_data = next((b for b in bf_bots if b['username'] == username), None)
-        if not bot_data:
+        if not bot_data or bf_msg_id is None:
             return bf_msg_id
         logger.info(f"[recover] @{username} found in BotFather but not in DB. Getting token...")
         options_msg_id = await self._click_bot_button(shared_state, bf_msg_id, bot_data['callback_data'])
@@ -313,7 +313,7 @@ class BotManager:
         username = bot_info['username']
         logger.info(f"[recover] Verifying @{username} (token may be expired)...")
         bf_bot = next((b for b in bf_bots if b['username'] == username), None)
-        if not bf_bot:
+        if not bf_bot or bf_msg_id is None:
             return bf_msg_id
 
         options_msg_id = await self._click_bot_button(shared_state, bf_msg_id, bf_bot['callback_data'])

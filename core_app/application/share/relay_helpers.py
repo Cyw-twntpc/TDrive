@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from core_app.application.share.share_packager import compress_avatar_bytes
 
@@ -19,6 +19,17 @@ def _facade():
 
 class ShareRelayMixin:
     """Mixin managing relay channel setup, live verification, and sender-side forwarding."""
+
+    if TYPE_CHECKING:
+        shared_state: Any
+        thumb_manager: Any
+        main_db: Any
+        share_db: Any
+        share_repo: Any
+        _sharer_profile_cache: Any
+        _PROFILE_CACHE_TTL_SEC: float
+        _pending_create_rollback: Optional[Dict[str, Any]]
+        def _emit_progress(self, *args: Any, **kwargs: Any) -> None: ...
 
     async def _ensure_relay_ready(self, client) -> Tuple[Optional[int], Optional[str]]:
         """Ensure the sender's private TDrive_Share relay channel and invite hash are ready."""

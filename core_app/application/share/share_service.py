@@ -493,6 +493,7 @@ class ShareService(ShareRelayMixin, ShareForwardImportMixin):
                     )
                     tree_materialized = True
                     for fid, thumbs_dict in folder_thumbs_map.items():
+                        assert self.shared_state.metadata_manager is not None
                         await self.shared_state.metadata_manager.update_folder_thumbnails(
                             client, self.shared_state.group_id, fid, thumbs_dict, self.thumb_manager,
                         )

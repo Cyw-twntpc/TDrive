@@ -7,7 +7,7 @@ import threading
 import time
 import weakref
 from collections import defaultdict
-from typing import Any, Callable, List, Set
+from typing import Any, Callable, List, Optional, Set
 from telethon.errors import FloodWaitError
 
 from core_app.core import crypto_handler as cr
@@ -389,9 +389,8 @@ class TransferDispatcher:
 
                 offset = (part_num - 1) * fp.CHUNK_SIZE
                 if file_handle is not None:
-                    await loop.run_in_executor(
-                        None,
-                        lambda _enc=encrypted_bytes, _off=offset: fp.decrypt_bytes_and_write(
+                    def _write_with_handle(_enc: bytes = encrypted_bytes, _off: int = offset) -> None:
+                        fp.decrypt_bytes_and_write(
                             _enc,
                             final_path,
                             key,
@@ -399,19 +398,20 @@ class TransferDispatcher:
                             file_handle=file_handle,
                             write_lock=write_lock,
                             file_hash=file_hash,
-                        ),
-                    )
+                        )
+
+                    await loop.run_in_executor(None, _write_with_handle)
                 else:
-                    await loop.run_in_executor(
-                        None,
-                        lambda _enc=encrypted_bytes, _off=offset: fp.decrypt_bytes_and_write(
+                    def _write_direct(_enc: bytes = encrypted_bytes, _off: int = offset) -> None:
+                        fp.decrypt_bytes_and_write(
                             _enc,
                             final_path,
                             key,
                             _off,
                             file_hash=file_hash,
-                        ),
-                    )
+                        )
+
+                    await loop.run_in_executor(None, _write_direct)
                 return
             except asyncio.CancelledError:
                 raise
@@ -451,8 +451,8 @@ class TransferDispatcher:
         total_size: int,
         producer_factory: Callable,
         progress_callback: Callable | None = None,
-        resume_context: List = None,
-        chunk_callback: Callable[[int, int, str], None] = None,
+        resume_context: Optional[List] = None,
+        chunk_callback: Optional[Callable[[int, int, str], None]] = None,
         log_label: str = "Upload",
     ) -> list:
         """Shared bounded-RAM producer/worker upload loop with bot failover."""
@@ -543,8 +543,8 @@ class TransferDispatcher:
         file_path: str,
         original_file_hash: str,
         progress_callback: Callable | None = None,
-        resume_context: List = None,
-        chunk_callback: Callable[[int, int, str], None] = None,
+        resume_context: Optional[List] = None,
+        chunk_callback: Optional[Callable[[int, int, str], None]] = None,
     ) -> list:
         """Stream-encrypt a file and upload parts concurrently with bot failover and bounded RAM."""
         loop = asyncio.get_running_loop()
@@ -611,8 +611,8 @@ class TransferDispatcher:
         total_size: int,
         start_part_num: int = 1,
         progress_callback: Callable | None = None,
-        resume_context: List = None,
-        chunk_callback: Callable[[int, int, str], None] = None,
+        resume_context: Optional[List] = None,
+        chunk_callback: Optional[Callable[[int, int, str], None]] = None,
     ) -> list:
         """Encrypt and upload an unbounded async stream of <=8 MB plaintext chunks without touching local disk."""
         async def producer_factory(cur_loop, key, completed_parts, chunk_buf_sem, queue, max_workers):
@@ -661,8 +661,8 @@ class TransferDispatcher:
         file_details: dict,
         save_path: str,
         progress_callback: Callable | None = None,
-        completed_parts: Set[int] = None,
-        chunk_callback: Callable[[int], None] = None,
+        completed_parts: Optional[Set[int]] = None,
+        chunk_callback: Optional[Callable[[int], None]] = None,
     ) -> None:
         """Fetch message metadata in batches and download/decrypt file chunks concurrently."""
         if completed_parts is None:
@@ -815,6 +815,8 @@ class TransferDispatcher:
                     queue.task_done()
 
         def _close_download_handle_safely() -> None:
+            if download_handle is None:
+                return
             if write_lock is not None:
                 with write_lock:
                     try:

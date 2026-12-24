@@ -83,7 +83,7 @@ class BaseRepository:
             raise errors.ItemAlreadyExistsError(msg)
 
     def _update_folder_size_recursively(self, cursor: sqlite3.Cursor, folder_id: int, size_delta: float):
-        current_id = folder_id
+        current_id: int | None = folder_id
         visited = set()
         while current_id is not None and current_id not in visited:
             visited.add(current_id)
@@ -104,7 +104,7 @@ class BaseRepository:
         bin_row = cursor.fetchone()
         recycle_bin_id = bin_row['id'] if bin_row else None
         visited = set()
-        curr_id = folder_id
+        curr_id: int | None = folder_id
         while curr_id is not None:
             if curr_id in visited:
                 return False

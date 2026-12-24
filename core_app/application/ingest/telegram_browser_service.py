@@ -197,10 +197,10 @@ class TelegramBrowserService:
                 self.history_cache.invalidate()
             return
         target_chat_id = int(chat_id)
-        for key in [k for k in self._topic_cache if k[0] == target_chat_id]:
-            self._topic_cache.pop(key, None)
-        for key in [k for k in self._message_page_cache if k[0] == target_chat_id]:
-            self._message_page_cache.pop(key, None)
+        for topic_key in [k for k in self._topic_cache if k[0] == target_chat_id]:
+            self._topic_cache.pop(topic_key, None)
+        for msg_key in [k for k in self._message_page_cache if k[0] == target_chat_id]:
+            self._message_page_cache.pop(msg_key, None)
         if getattr(self, "history_cache", None) is not None:
             prefix = f"{target_chat_id}|"
             self.history_cache.invalidate(scope="dialogs")
@@ -509,7 +509,7 @@ class TelegramBrowserService:
         date_obj = getattr(last_msg, "date", None) if last_msg is not None else None
         if not date_obj:
             date_obj = getattr(dialog, "date", None)
-        ts = date_obj.timestamp() if hasattr(date_obj, "timestamp") else float(date_obj or 0.0)
+        ts = date_obj.timestamp() if date_obj is not None and hasattr(date_obj, "timestamp") else float(date_obj or 0.0)
         is_out = bool(getattr(last_msg, "out", False)) if last_msg is not None else False
         sender_name = ""
         if dtype == "group" and last_msg is not None and not is_out:
@@ -1100,7 +1100,7 @@ class TelegramBrowserService:
             media_subtype = self._classify_media_subtype(msg, media_type)
             has_thumb = self._has_visual_thumb(msg, media_type, media_subtype)
             date_val = getattr(msg, "date", None)
-            ts = date_val.timestamp() if hasattr(date_val, "timestamp") else float(date_val or 0.0)
+            ts = date_val.timestamp() if date_val is not None and hasattr(date_val, "timestamp") else float(date_val or 0.0)
 
             thumb_url = (
                 self.video_streamer.get_tg_thumb_url(int(chat_id), msg_id)
@@ -1222,9 +1222,12 @@ class TelegramBrowserService:
         if scheme == "tg":
             qs = parse_qs(parsed.query)
             if parsed.netloc.lower() == "resolve":
-                domain = (qs.get("domain") or [None])[0]
-                post = (qs.get("post") or [None])[0]
-                topic = (qs.get("thread") or [None])[0]
+                domain_vals = qs.get("domain")
+                domain = domain_vals[0] if domain_vals else None
+                post_vals = qs.get("post")
+                post = post_vals[0] if post_vals else None
+                topic_vals = qs.get("thread")
+                topic = topic_vals[0] if topic_vals else None
                 if domain:
                     return {
                         "chat_id": None,

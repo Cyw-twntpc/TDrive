@@ -3,17 +3,80 @@
 import asyncio
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from core_app.application.ingest.contracts import IngestProgressEvent
 from core_app.application.ingest.ephemeral_cookies import sweep_stale_cookie_files
 from core_app.core.errors import ErrorCode
+
+if TYPE_CHECKING:
+    from core_app.application.ingest.stream_ingest import StreamIngestPipeline
+    from core_app.application.ingest.url_router import IngestUrlRouter
+    from core_app.application.ingest.ytdlp_ingest import YtDlpIngestPipeline
+    from core_app.application.ingest.ytdlp_manager import YtDlpManager
+    from core_app.core.settings_manager import SettingsManager
+    from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+    from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 logger = logging.getLogger(__name__)
 
 
 class IngestTaskRegistryMixin:
     """Mixin managing ingest task lifecycle, tools status, cancellation, and crash recovery."""
+
+    if TYPE_CHECKING:
+        vendor_manager: Any
+        ytdlp_manager: YtDlpManager
+        ytdlp_pipeline: YtDlpIngestPipeline
+        stream_pipeline: StreamIngestPipeline
+        settings_manager: SettingsManager
+        url_router: IngestUrlRouter
+        queue_repo: QueueRepository
+        file_repo: FileRepository
+        main_db: Any
+        forward_db: Any
+        _tools_ensure_lock: asyncio.Lock
+        _active_ingest_tasks: Dict[str, asyncio.Task[Any]]
+        _paused_task_ids: Set[str]
+        _stage_update_tasks: Set[asyncio.Task[Any]]
+
+        def _emit_progress(self, payload: Union[Dict[str, Any], IngestProgressEvent]) -> None: ...
+
+        async def enqueue_telegram_ingest(
+            self,
+            items: List[Dict[str, Any]],
+            target_folder_id: Optional[int] = None,
+            mode: str = "forward",
+            local_dir: Optional[str] = None,
+            reuse_task_id: Optional[str] = None,
+        ) -> Dict[str, Any]: ...
+
+        async def enqueue_web_ingest(
+            self,
+            url: str,
+            target_folder_id: Optional[int] = None,
+            strategy: Optional[str] = None,
+            format_id: str = "bestvideo+bestaudio/best",
+            vcodec: str = "avc1",
+            acodec: str = "mp4a",
+            estimated_bytes: int = 0,
+            subtitle_mode: Optional[str] = None,
+            subtitle_langs: Optional[List[str]] = None,
+            title: Optional[str] = None,
+            thumbnail_url: Optional[str] = None,
+            cookies: Optional[List[Dict[str, Any]]] = None,
+            headers: Optional[Dict[str, str]] = None,
+            allow_duplicate: bool = False,
+            save_mode: str = "cloud",
+            local_dir: Optional[str] = None,
+            track_mode: str = "av",
+            time_frame: Optional[Tuple[float, float]] = None,
+            split_chapters: bool = False,
+            playlist_position: Optional[int] = None,
+            requires_playlist_items: bool = False,
+            include_auto_subs: Optional[bool] = None,
+            reuse_task_id: Optional[str] = None,
+        ) -> Dict[str, Any]: ...
 
     def get_ingest_tools_status(self) -> Dict[str, Any]:
         """Report managed availability and versions for FFmpeg, yt-dlp, and Deno."""

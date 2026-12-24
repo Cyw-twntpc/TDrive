@@ -103,7 +103,7 @@ class TransferController:
 
     def add_upload_task(self, task_id: str, file_path: str, parent_id: int, 
                         total_size: int, is_folder: bool = False, 
-                        file_hash: str = None, file_details: Dict = None):
+                        file_hash: Optional[str] = None, file_details: Optional[Dict] = None):
         now = time.time()
         
         main_task_data = {
@@ -134,7 +134,7 @@ class TransferController:
 
     def add_download_task(self, task_id: str, db_id: int, save_path: str, 
                           total_size: int, is_folder: bool = False,
-                          file_details: Dict = None):
+                          file_details: Optional[Dict] = None):
         now = time.time()
         
         main_task_data = {
@@ -186,7 +186,10 @@ class TransferController:
         p_hash = extra_info[1] if extra_info and len(extra_info) >= 2 else None
 
         if isinstance(self.queue_repo, QueueRepository):
-            self.queue_repo.record_progress_part(main_task_id, sub_task_id, part_num, time.time(), msg_id, p_hash)
+            # QueueRepository.record_progress_part accepts None defaults at runtime (implicit Optional outside scope).
+            self.queue_repo.record_progress_part(
+                main_task_id, sub_task_id, part_num, time.time(), msg_id, p_hash  # type: ignore[arg-type]
+            )
             return
 
         self.queue_repo.add_progress_part(sub_task_id, part_num, msg_id, p_hash)

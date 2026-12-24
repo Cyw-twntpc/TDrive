@@ -14,7 +14,7 @@ class LRUCache:
     def __init__(self, capacity_mb: int = 100):
         self.capacity_bytes = capacity_mb * 1024 * 1024
         self.current_size = 0
-        self.cache = OrderedDict()
+        self.cache: OrderedDict[int, bytes] = OrderedDict()
         self._timestamps: dict[int, float] = {}
 
     def get(self, key: int) -> Optional[bytes]:
@@ -78,7 +78,7 @@ class ImagePreviewer:
     def _prepare_for_jpeg(image: QImage) -> QImage:
         """Flatten alpha channels onto white and normalize to an RGB format suitable for JPEG."""
         if image.hasAlphaChannel():
-            canvas = QImage(image.size(), QImage.Format_RGB32)
+            canvas = QImage(image.size(), QImage.Format.Format_RGB32)
             canvas.fill(QColor(255, 255, 255))
             painter = QPainter(canvas)
             try:
@@ -86,8 +86,8 @@ class ImagePreviewer:
             finally:
                 painter.end()
             return canvas
-        if image.format() not in (QImage.Format_RGB32, QImage.Format_RGB888):
-            return image.convertToFormat(QImage.Format_RGB888)
+        if image.format() not in (QImage.Format.Format_RGB32, QImage.Format.Format_RGB888):
+            return image.convertToFormat(QImage.Format.Format_RGB888)
         return image
 
     @staticmethod
@@ -156,7 +156,7 @@ class ImagePreviewer:
                     if orig_size.isValid():
                         if orig_size.width() <= 1920 and orig_size.height() <= 1080:
                             return None
-                        reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.KeepAspectRatio))
+                        reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.AspectRatioMode.KeepAspectRatio))
 
                     image = reader.read()
                     err = reader.error()
@@ -201,7 +201,7 @@ class ImagePreviewer:
                     if orig_size.isValid():
                         needs_preview = orig_size.width() > 1920 or orig_size.height() > 1080
                         if needs_preview:
-                            reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.KeepAspectRatio))
+                            reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.AspectRatioMode.KeepAspectRatio))
 
                     image = reader.read()
                     err = reader.error()
@@ -216,11 +216,19 @@ class ImagePreviewer:
                         else:
                             needs_preview = image.width() > 1920 or image.height() > 1080
                             if needs_preview:
-                                preview_img = image.scaled(1920, 1080, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                                preview_img = image.scaled(
+                                    1920, 1080,
+                                    Qt.AspectRatioMode.KeepAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation,
+                                )
                                 preview_bytes = ImagePreviewer._qimage_to_bytes(preview_img, "JPG", quality=85)
 
                         if image.width() > 400 or image.height() > 400:
-                            thumb_img = image.scaled(400, 400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                            thumb_img = image.scaled(
+                                400, 400,
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
                         else:
                             thumb_img = image
                         thumb_bytes = ImagePreviewer._qimage_to_bytes(thumb_img, "JPG", quality=80)
@@ -244,7 +252,11 @@ class ImagePreviewer:
             if image.width() <= 1920 and image.height() <= 1080:
                 return None
 
-            preview_img = image.scaled(1920, 1080, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            preview_img = image.scaled(
+                1920, 1080,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
             return self._qimage_to_bytes(preview_img, "JPG", quality=85)
         except Exception as e:
             logger.error(f"Preview generation failed: {e}")
@@ -256,9 +268,10 @@ class ImagePreviewer:
             image = ImagePreviewer._prepare_for_jpeg(image)
         byte_array = QByteArray()
         buffer = QBuffer(byte_array)
-        buffer.open(QIODevice.WriteOnly)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
         try:
-            saved = image.save(buffer, format_str, quality)
+            # PySide6 stubs type format as bytes, but runtime requires str.
+            saved = image.save(buffer, format_str, quality)  # type: ignore[call-overload]
         finally:
             buffer.close()
         if not saved or byte_array.isEmpty():

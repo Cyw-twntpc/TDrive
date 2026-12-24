@@ -69,7 +69,7 @@ def _collect_folder_children(
     folder_id: int,
     visited_folders: Set[int],
     unique_files: Dict[str, Dict[str, Any]],
-    counters: Dict[str, int],
+    counters: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     """Recursively collect child folders and files for a folder_id."""
     if folder_id in visited_folders:
@@ -118,7 +118,7 @@ def _collect_folder_children(
 def _register_file_row(
     row,
     unique_files: Dict[str, Dict[str, Any]],
-    counters: Dict[str, int],
+    counters: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """Record file metadata into unique_files and return its package tree node."""
     forward_key = row["forward_key"] if "forward_key" in row.keys() else None
@@ -183,10 +183,14 @@ def collect_selection_tree(
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
+        raw_item_id = item.get("id")
+        if raw_item_id is None:
+            logger.debug("Skipping share item with invalid id %r: missing id", raw_item_id)
+            continue
         try:
-            item_id = int(item.get("id"))
+            item_id = int(raw_item_id)
         except (TypeError, ValueError) as exc:
-            logger.debug("Skipping share item with invalid id %r: %s", item.get("id"), exc)
+            logger.debug("Skipping share item with invalid id %r: %s", raw_item_id, exc)
             continue
         if item_type not in ("folder", "file") or (item_type, item_id) in seen_roots:
             continue

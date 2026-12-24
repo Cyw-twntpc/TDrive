@@ -228,7 +228,7 @@ class YtDlpManager:
         """Persist timestamp of the most recent update check."""
         self.base_dir.mkdir(parents=True, exist_ok=True)
         current = float(now) if now is not None else time.time()
-        payload = {"last_checked_at": current}
+        payload: Dict[str, Any] = {"last_checked_at": current}
         if version_tag:
             payload["last_version"] = version_tag
         tmp_path = self.base_dir / f".update_meta_{os.getpid()}.tmp"

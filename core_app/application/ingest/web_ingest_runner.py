@@ -8,12 +8,20 @@ import secrets
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
-from core_app.application.ingest.contracts import IngestTaskFileDetails
+from core_app.application.ingest.contracts import IngestProgressEvent, IngestTaskFileDetails
 from core_app.core import utils
 from core_app.core.errors import ErrorCode
+
+if TYPE_CHECKING:
+    from core_app.application.ingest.stream_ingest import StreamIngestPipeline
+    from core_app.application.ingest.url_router import IngestUrlRouter
+    from core_app.application.ingest.ytdlp_ingest import YtDlpIngestPipeline
+    from core_app.application.ingest.ytdlp_manager import YtDlpManager
+    from core_app.core.settings_manager import SettingsManager
+    from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +34,113 @@ def _facade():
 
 class WebIngestRunnerMixin:
     """Mixin implementing Strategy 1/2 URL parsing and local/cloud web ingest jobs."""
+
+    if TYPE_CHECKING:
+        shared_state: Any
+        transfer_service: Any
+        vendor_manager: Any
+        settings_manager: SettingsManager
+        url_router: IngestUrlRouter
+        ytdlp_manager: YtDlpManager
+        ytdlp_pipeline: YtDlpIngestPipeline
+        stream_pipeline: StreamIngestPipeline
+        queue_repo: QueueRepository
+        _active_ingest_tasks: Dict[str, asyncio.Task[Any]]
+        _paused_task_ids: Set[str]
+
+        def _emit_progress(self, payload: Union[Dict[str, Any], IngestProgressEvent]) -> None: ...
+        def _emit_refresh(self, folder_id: Optional[int]) -> None: ...
+        def _schedule_stage_update(self, task_id: str, stage: str) -> None: ...
+        async def _drain_stage_updates(self) -> None: ...
+        def check_duplicate_url(self, url: str) -> Optional[Dict[str, Any]]: ...
+        def resolve_default_target_folder_id(self) -> Optional[int]: ...
+
+        async def ensure_ingest_tools(
+            self,
+            *,
+            force_update_ytdlp: bool = False,
+            progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        ) -> Dict[str, Any]: ...
+
+        async def _mark_task_cancelled(
+            self,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            *,
+            save_mode: Optional[str] = None,
+        ) -> None: ...
+
+        async def _mark_task_paused(
+            self,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            *,
+            save_mode: Optional[str] = None,
+        ) -> None: ...
+
+        def _make_upload_progress_adapter(
+            self,
+            *,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            total_bytes: int = 0,
+            save_mode: str = "cloud",
+            base_pct: int = 60,
+            span_pct: int = 40,
+        ) -> Any: ...
+
+        def _make_stream_progress_adapter(
+            self,
+            *,
+            task_id: str,
+            domain: str,
+            file_name: str,
+            estimated_bytes: int = 0,
+        ) -> Callable[..., None]: ...
+
+        def _make_ytdlp_progress_handler(
+            self,
+            *,
+            task_id: str,
+            strategy: str,
+            save_mode: str,
+            track_mode: str,
+            domain: str,
+            file_name: str,
+            fallback_total_bytes: int,
+        ) -> Callable[[Dict[str, Any]], None]: ...
+
+        @staticmethod
+        def _build_ingest_progress(
+            *,
+            task_id: str,
+            strategy: str,
+            stage: str,
+            stage_progress: int,
+            domain: str,
+            file_name: str,
+            status: str,
+            progress: int,
+            save_mode: Optional[str] = None,
+            track_mode: Optional[str] = None,
+            local_path: Optional[str] = None,
+            uploaded_bytes: Optional[int] = None,
+            downloaded_bytes: Optional[int] = None,
+            total_bytes: Optional[int] = None,
+            speed: Optional[float] = None,
+            eta: Optional[float] = None,
+            sleep_seconds: Optional[float] = None,
+            error_code: Optional[str] = None,
+            error_detail: Optional[str] = None,
+            last_log: Optional[str] = None,
+            log_available: Optional[bool] = None,
+        ) -> IngestProgressEvent: ...
 
     @staticmethod
     def _sanitize_title(raw_title: Optional[str], fallback: str = "media") -> str:

@@ -5,7 +5,7 @@ import sqlite3
 from core_app.core.settings_manager import SettingsManager
 import time
 import os
-from typing import TYPE_CHECKING, List, Dict, Any, Callable, Optional
+from typing import TYPE_CHECKING, List, Dict, Any, Callable, Optional, cast
 from collections import defaultdict
 
 if TYPE_CHECKING:
@@ -75,7 +75,8 @@ class PrioritySemaphore(asyncio.Semaphore):
 
         if self._waiters is None:
             self._waiters = collections.deque()
-        fut = self._get_loop().create_future()
+        # asyncio.Semaphore inherits _LoopBoundMixin._get_loop at runtime (omitted from typeshed).
+        fut = self._get_loop().create_future()  # type: ignore[attr-defined]
         current_task = asyncio.current_task()
         fut._tdrive_main_task_id = getattr(current_task, "_tdrive_main_task_id", None) if current_task else None
         self._waiters.append(fut)
@@ -116,7 +117,11 @@ class PrioritySemaphore(asyncio.Semaphore):
         fallback_rank = len(rank)
         waiters_list = list(self._waiters)
         # Stable sort preserves relative FIFO order for untagged waiters or sibling subfiles.
-        waiters_list.sort(key=lambda fut: rank.get(getattr(fut, "_tdrive_main_task_id", None), fallback_rank))
+        def _waiter_rank(fut: Any) -> int:
+            tid = getattr(fut, "_tdrive_main_task_id", None)
+            return rank.get(tid, fallback_rank) if tid is not None else fallback_rank
+
+        waiters_list.sort(key=_waiter_rank)
         self._waiters = collections.deque(waiters_list)
         return len(waiters_list)
 
@@ -140,7 +145,12 @@ class TransferService:
 
         self.metadata_manager = metadata_manager
         self.controller = TransferController()
-        self.watcher = FileStatusWatcher(self.shared_state.loop, self.folder_repo, status_change_callback=lambda x: None)
+        # FileStatusWatcher calls FolderRepository methods despite stale DatabaseConnection type hint.
+        self.watcher = FileStatusWatcher(
+            self.shared_state.loop,
+            self.folder_repo,  # type: ignore[arg-type]
+            status_change_callback=lambda x: None,
+        )
         self.thumb_manager = thumb_manager
         
         settings = SettingsManager()
@@ -178,8 +188,8 @@ class TransferService:
         self._progress_callback: Optional[Callable] = None
         
         self._refresh_callback: Optional[Callable] = None
-        self._last_refresh_time = 0
-        self._pending_refresh_folders = set()
+        self._last_refresh_time: float = 0
+        self._pending_refresh_folders: set[int] = set()
         self._refresh_timer_task: Optional[asyncio.TimerHandle] = None
 
         # Initialize Strategies
@@ -381,7 +391,7 @@ class TransferService:
                 continue
             sub_task = self.shared_state.active_tasks.get(sub_id)
             if sub_task and not sub_task.done():
-                if loop_running:
+                if loop is not None and loop_running:
                     try:
                         running_loop = asyncio.get_running_loop()
                     except RuntimeError:
@@ -518,7 +528,7 @@ class TransferService:
         active_tasks = getattr(self.shared_state, "active_tasks", None) or {}
         task = active_tasks.get(task_id)
         if task and not task.done():
-            if loop_running:
+            if loop is not None and loop_running:
                 loop.call_soon_threadsafe(task.cancel)
             else:
                 task.cancel()
@@ -527,7 +537,7 @@ class TransferService:
         for sub_id in sub_tasks:
             sub_task = active_tasks.get(sub_id)
             if sub_task and not sub_task.done():
-                if loop_running:
+                if loop is not None and loop_running:
                     loop.call_soon_threadsafe(sub_task.cancel)
                 else:
                     sub_task.cancel()
@@ -723,7 +733,8 @@ class TransferService:
         if isinstance(cancelled, set):
             cancelled.discard(task_id)
         resume_task = asyncio.current_task()
-        self.shared_state.active_tasks[task_id] = resume_task
+        if resume_task is not None:
+            self.shared_state.active_tasks[task_id] = resume_task
         self.sync_sleep_inhibition()
         try:
             task_info = await self.controller.get_task_async(task_id)
@@ -783,7 +794,11 @@ class TransferService:
                 already_completed = (not task_info.get("is_folder")) and latest_info.get("status") == "completed"
                 if is_upload_resume:
                     await self.uploader._finalize_thumbnails(client, task_id)
-                    await self.metadata_manager.sync_db_to_cloud(client, self.shared_state.group_id, self.shared_state.api_id)
+                    await self.metadata_manager.sync_db_to_cloud(
+                        client,
+                        cast(int, self.shared_state.group_id),
+                        cast(int, self.shared_state.api_id),
+                    )
 
                 if not already_completed:
                     await self.controller.mark_sub_task_completed_async(task_id, task_id)

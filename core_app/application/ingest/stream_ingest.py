@@ -213,7 +213,8 @@ class StreamIngestPipeline:
             existing_task = await asyncio.to_thread(self.queue_repo.get_task, task_id)
             existing_details: Dict[str, Any] = {}
             if existing_task is not None:
-                existing_details = await asyncio.to_thread(self.queue_repo.get_sub_task_file_details, task_id) or {}
+                loaded_details = await asyncio.to_thread(self.queue_repo.get_sub_task_file_details, task_id)
+                existing_details = loaded_details or {}
             # A retry must reuse the persisted key material, otherwise chunks uploaded earlier
             # (encrypted under the old virtual_hash) would be mixed with chunks under a new key.
             if resume_state is None and existing_details.get("virtual_hash"):

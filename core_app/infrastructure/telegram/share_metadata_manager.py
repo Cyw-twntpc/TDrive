@@ -57,10 +57,14 @@ class ShareMetadataManager:
         try:
             while True:
                 self._sync_pending = False
+                gid = self.shared_state.group_id
+                aid = self.shared_state.api_id
+                if gid is None or aid is None:
+                    return False
                 ok = await self.sync_db_to_cloud(
                     self.shared_state.client,
-                    self.shared_state.group_id,
-                    self.shared_state.api_id,
+                    gid,
+                    aid,
                 )
                 if ok is False:
                     return False
@@ -106,7 +110,7 @@ class ShareMetadataManager:
         existing_map = getattr(self.shared_state, "group_id_map", None) if self.shared_state else None
         if existing_map:
             candidates.extend(existing_map.values())
-        if self.shared_state and getattr(self.shared_state, "group_id", None):
+        if self.shared_state and self.shared_state.group_id is not None:
             candidates.append(self.shared_state.group_id)
 
         unique: list[int] = []
@@ -170,7 +174,7 @@ class ShareMetadataManager:
         logger.info(f"Found share DB snapshot (ID: {snapshot_msg.id}). Downloading...")
 
         dl_res = snapshot_msg.download_media(file=bytes) if hasattr(snapshot_msg, "download_media") else None
-        encrypted_bytes = await dl_res if (asyncio.iscoroutine(dl_res) or hasattr(dl_res, "__await__")) else dl_res
+        encrypted_bytes = await dl_res if (dl_res is not None and (asyncio.iscoroutine(dl_res) or hasattr(dl_res, "__await__"))) else dl_res
         if not encrypted_bytes:
             logger.error("Share DB snapshot download returned empty bytes.")
             return False
@@ -221,8 +225,8 @@ class ShareMetadataManager:
 
                 self.db._create_tables()
 
-                statements = []
-                current_stmt = []
+                statements: list[str] = []
+                current_stmt: list[str] = []
                 for line in sql_dump.replace("\r\n", "\n").split("\n"):
                     if not line.strip() and not current_stmt:
                         continue
@@ -330,7 +334,7 @@ class ShareMetadataManager:
                         prev_gid = self._last_snapshot_group_id or group_id
                         if self._last_snapshot_msg_id and (prev_gid != group_id or self._last_snapshot_msg_id != msg.id):
                             await telegram_comms._retry_with_backoff(
-                                lambda pg=prev_gid, mid=self._last_snapshot_msg_id: client.delete_messages(pg, [mid])
+                                lambda pg=prev_gid, mid=self._last_snapshot_msg_id: client.delete_messages(pg, [mid])  # type: ignore[misc]
                             )
                         self._last_snapshot_msg_id = msg.id
                         self._last_snapshot_group_id = group_id
@@ -343,7 +347,7 @@ class ShareMetadataManager:
                             ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
                             if ids_to_del:
                                 await telegram_comms._retry_with_backoff(
-                                    lambda ids=ids_to_del: client.delete_messages(group_id, ids)
+                                    lambda ids=ids_to_del: client.delete_messages(group_id, ids)  # type: ignore[misc]
                                 )
                     except Exception:
                         logger.warning("Failed to clean up old share DB snapshots.", exc_info=True)

@@ -28,9 +28,9 @@ class AudioPlayerManager:
         self._vlc_lock = threading.Lock()
         self._vlc_executor: Optional[ThreadPoolExecutor] = None
         self._state_callback = state_callback
-        self._vlc_mod = None
-        self._vlc_instance = None
-        self._player = None
+        self._vlc_mod: Any = None
+        self._vlc_instance: Any = None
+        self._player: Any = None
         self._timer: Optional[QTimer] = None
 
         self._current_file_id: Optional[int] = None
@@ -73,7 +73,8 @@ class AudioPlayerManager:
         app = QCoreApplication.instance()
         slot_name = "start" if start else "stop"
         if app is not None and QThread.currentThread() != self._timer.thread():
-            QMetaObject.invokeMethod(self._timer, slot_name, Qt.ConnectionType.QueuedConnection)
+            # PySide6 stubs type member as bytes, but runtime requires str.
+            QMetaObject.invokeMethod(self._timer, slot_name, Qt.ConnectionType.QueuedConnection)  # type: ignore[call-overload]
         elif start:
             self._timer.start()
         else:
@@ -439,7 +440,8 @@ class AudioPlayerManager:
                     pass
                 app = QCoreApplication.instance()
                 if app is not None and QThread.currentThread() != timer.thread():
-                    QMetaObject.invokeMethod(timer, "deleteLater", Qt.ConnectionType.QueuedConnection)
+                    # PySide6 stubs type member as bytes, but runtime requires str.
+                    QMetaObject.invokeMethod(timer, "deleteLater", Qt.ConnectionType.QueuedConnection)  # type: ignore[call-overload]
                 else:
                     timer.deleteLater()
 

@@ -392,7 +392,7 @@ class YtDlpIngestPipeline:
             + [{"lang": code, "is_auto": True} for code in auto_subs]
         )
 
-        parsed_entries = []
+        parsed_entries: List[Dict[str, Any]] = []
         url_counts: Dict[str, int] = {}
         for idx, e in enumerate(entries_raw or []):
             if not isinstance(e, dict):

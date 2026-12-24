@@ -4,12 +4,12 @@ import logging
 from typing import Dict, Callable, Optional, List, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from core_app.infrastructure.database.main_db.database import DatabaseConnection
+    pass
 
 logger = logging.getLogger(__name__)
 
 class FileStatusWatcher:
-    def __init__(self, loop: asyncio.AbstractEventLoop, db_handler: 'DatabaseConnection', status_change_callback: Callable[[List[Dict]], None], check_interval: float = 3.0):
+    def __init__(self, loop: asyncio.AbstractEventLoop, db_handler: Any, status_change_callback: Callable[[List[Dict]], None], check_interval: float = 3.0):
         self._loop = loop
         self._db = db_handler
         self._callback = status_change_callback

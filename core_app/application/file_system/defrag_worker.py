@@ -63,6 +63,7 @@ class DefragWorker:
                 for f_id in fragmented:
                     if f_id not in self.queued_folders:
                         self.queued_folders.add(f_id)
+                        assert self.queue is not None
                         await self.queue.put(f_id)
                         logger.info(f"Folder {f_id} queued for defragmentation.")
             except asyncio.CancelledError:
@@ -93,6 +94,7 @@ class DefragWorker:
             discard_on_exit = True
             try:
                 # Wait for a folder to process
+                assert self.queue is not None
                 folder_id = await self.queue.get()
                 
                 # Check if system is idle

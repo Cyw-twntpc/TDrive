@@ -241,6 +241,12 @@ class PreviewService:
                 )
             if db_bytes:
                 await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
+                if callable(getattr(self.thumb_manager, "set_folder_thumbs_version", None)):
+                    await asyncio.to_thread(
+                        self.thumb_manager.set_folder_thumbs_version,
+                        int(pkg['id']),
+                        int(pkg['thumbs_db_msg_id']),
+                    )
 
         tasks = [
             _download_and_import(pkg)
@@ -332,7 +338,7 @@ class PreviewService:
         if msg is None:
             return None
         if callable(getattr(client, "download_media", None)):
-            kwargs = {"file": bytes}
+            kwargs: Dict[str, Any] = {"file": bytes}
             if thumb:
                 kwargs["thumb"] = -1
             raw = await client.download_media(msg, **kwargs)
@@ -889,6 +895,7 @@ class PreviewService:
             if not client:
                 return {"success": False}
 
+            assert self.shared_state.metadata_manager is not None
             map_data = await self.shared_state.metadata_manager.fetch_map_file(
                 client, self.shared_state.api_id, row['map_msg_id']
             )

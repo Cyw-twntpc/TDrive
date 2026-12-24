@@ -282,7 +282,13 @@ class TestTDriveServiceFacadeCoverage:
                 list_dialogs=AsyncMock(return_value=[]),
                 list_dialogs_page=AsyncMock(return_value={"dialogs": [], "next_offset_date": 0.0, "has_more": False}),
                 list_forum_topics=AsyncMock(return_value=[]),
+                list_forum_topics_cached=AsyncMock(
+                    return_value={"topics": [], "from_cache": False, "cache_stale": False}
+                ),
                 list_messages=AsyncMock(return_value={"messages": []}),
+                get_cached_dialogs_page=MagicMock(return_value=None),
+                get_cached_forum_topics=MagicMock(return_value=None),
+                get_cached_messages=MagicMock(return_value=None),
                 resolve_tg_link=MagicMock(return_value={"chat_id": -1001}),
                 resolve_tg_target=AsyncMock(return_value={"chat_id": -1001}),
                 get_original_source_for_file=MagicMock(return_value={"src_msg_id": 5}),
@@ -385,6 +391,15 @@ class TestTDriveServiceFacadeCoverage:
             assert page_down["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             assert page_down["dialogs"] == []
             assert page_down["has_more"] is False
+            # Non-dict cache payloads must fall through to the disconnected check instead of unpacking.
+            tg_browser = svc.ingest_service.tg_browser_service
+            tg_browser.get_cached_dialogs_page.return_value = MagicMock()
+            try:
+                bad_cache_res = await svc.list_tg_dialogs_page("q")
+                assert bad_cache_res["success"] is False
+                assert bad_cache_res["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
+            finally:
+                tg_browser.get_cached_dialogs_page.return_value = None
             assert (await svc.list_tg_forum_topics(-1001))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             assert (await svc.list_tg_messages(-1001))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             assert svc.resolve_tg_link("https://t.me/x")["chat_id"] == -1001

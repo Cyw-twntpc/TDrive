@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Set, Union, cast
+
+from core_app.application.ingest.contracts import IngestProgressEvent
 
 from core_app.application.ingest.forward_ingest_service import ForwardIngestService
 from core_app.application.ingest.mse_capture import mux_mse_session
@@ -22,6 +24,14 @@ from core_app.infrastructure.database.main_db.repositories.file_repository impor
 from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    class _UploadProgressCallback(Protocol):
+        """Callable upload progress adapter carrying terminal error_code state."""
+
+        error_code: Optional[str]
+
+        def __call__(self, _tid: str, *args: Any, **kwargs: Any) -> None: ...
 
 
 class _IngestPipelineError(RuntimeError):
@@ -120,12 +130,12 @@ class IngestService(
         """Register a thread-safe provider returning live (cookies, headers) for retry/resume."""
         self._request_context_provider = provider
 
-    def _emit_progress(self, payload: Dict[str, Any]) -> None:
+    def _emit_progress(self, payload: Union[Dict[str, Any], IngestProgressEvent]) -> None:
         cb = self._progress_callback
         if cb is None:
             return
         try:
-            cb(payload)
+            cb(cast(Dict[str, Any], payload))
         except Exception as exc:
             logger.debug("Ingest progress callback failed: %s", exc)
 
@@ -148,7 +158,7 @@ class IngestService(
         save_mode: str = "cloud",
         base_pct: int = 60,
         span_pct: int = 40,
-    ) -> Callable[..., None]:
+    ) -> "_UploadProgressCallback":
         """Adapt UploadStrategy's progress contract into ingest progress events."""
         uploaded = 0
 
@@ -159,7 +169,7 @@ class IngestService(
                 speed = args[1]
             elif len(args) >= 4:
                 if args[3] == "failed":
-                    _cb.error_code = kwargs.get("error_code") or ErrorCode.TASK_FAILED
+                    typed_cb.error_code = kwargs.get("error_code") or ErrorCode.TASK_FAILED
                 return
             else:
                 return
@@ -179,8 +189,9 @@ class IngestService(
                 )
             )
 
-        _cb.error_code = None
-        return _cb
+        typed_cb: Any = _cb
+        typed_cb.error_code = None
+        return typed_cb
 
     def _make_stream_progress_adapter(
         self,

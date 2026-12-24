@@ -1,5 +1,6 @@
 import os
 import logging
+import sqlite3
 import time
 import datetime
 from core_app.core import errors
@@ -117,8 +118,8 @@ class TrashRepository(BaseRepository):
                             thumbs_by_folder[row['id']] = row['thumbs_db_msg_id']
 
                 # Find all files in these folders (Need map_ids for trash cleanup)
-                map_ids = []
-                files_by_id = {}
+                map_ids: list[int] = []
+                files_by_id: dict[int, sqlite3.Row] = {}
                 for batch in _chunks(all_folder_ids):
                     f_ph = ','.join(['?'] * len(batch))
                     cursor.execute(f"SELECT id FROM file_folder_map WHERE folder_id IN ({f_ph})", batch)
@@ -145,7 +146,7 @@ class TrashRepository(BaseRepository):
                     self._execute_write(cursor, f"DELETE FROM trash_metadata WHERE item_type = 'file' AND item_id IN ({m_ph})", batch, score=0)
 
                 # Set-based orphan check & batch delete instead of per-file N+1 queries
-                orphan_ids = []
+                orphan_ids: list[int] = []
                 unique_file_ids = list(files_by_id.keys())
                 for batch in _chunks(unique_file_ids):
                     id_ph = ','.join(['?'] * len(batch))

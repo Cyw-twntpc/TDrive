@@ -37,7 +37,7 @@ class StreamBuffer:
         self._preview_cache = preview_cache
 
         # Cache: (file_id, chunk_index) -> decrypted_bytes
-        self._cache = OrderedDict()
+        self._cache: OrderedDict[Tuple[int, int], bytes] = OrderedDict()
         self._cache_timestamps: Dict[Tuple[int, int], float] = {}
         self._chunk_map_cache: OrderedDict[int, Dict[int, int]] = OrderedDict()
         self._chunk_map_cache_limit = 64
@@ -59,7 +59,7 @@ class StreamBuffer:
 
         # Lock to protect shared mutable state across coroutines
         self._state_lock = asyncio.Lock()
-        self._forwarded_msg_cache: OrderedDict[str, object] = OrderedDict()
+        self._forwarded_msg_cache: OrderedDict[str, Any] = OrderedDict()
         # Short-lived LRU cache of get_messages results prefetched during prewarm_stream.
         self._prefetched_msgs: OrderedDict[tuple[int, int, int], tuple[float, object]] = OrderedDict()
         self._prefetched_msgs_max = 64
@@ -662,7 +662,7 @@ class StreamBuffer:
             return
         shared_state = getattr(self, "shared_state", None)
         main_client = getattr(shared_state, "client", None) if shared_state is not None else None
-        if not self._is_client_usable(main_client) or not callable(getattr(main_client, "get_messages", None)):
+        if main_client is None or not self._is_client_usable(main_client) or not callable(getattr(main_client, "get_messages", None)):
             return
 
         sender_cache = self._get_msg_sender_cache()

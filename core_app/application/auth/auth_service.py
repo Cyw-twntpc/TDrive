@@ -89,7 +89,7 @@ class AuthService:
 
     # --- Credential Management ---
 
-    def _get_saved_api_credentials(self) -> Optional[tuple[int, str]]:
+    def _get_saved_api_credentials(self) -> tuple[Optional[int], Optional[str]]:
         try:
             info_path = './file/user_data/info.json'
             if not os.path.exists(info_path):
@@ -138,7 +138,7 @@ class AuthService:
             logger.info("API credentials have been successfully encrypted and saved.")
             
             # Trigger session save on credential update
-            if self.shared_state.client and self.shared_state.client.session:
+            if self.shared_state.client and self.shared_state.client.session and self.shared_state.api_id is not None:
                 SessionManager.save_session(self.shared_state.client.session, self.shared_state.api_id)
                 
         except Exception as e:
@@ -535,6 +535,7 @@ class AuthService:
         share_db = ShareDatabaseConnection()
         if not getattr(self.shared_state, 'share_metadata_manager', None):
             self.shared_state.share_metadata_manager = ShareMetadataManager(share_db, self.shared_state)
+        assert self.shared_state.share_metadata_manager is not None
         await self.shared_state.share_metadata_manager.initialize_db(
             client, group_id=group_ids_list, api_id=self.shared_state.api_id,
         )
@@ -547,6 +548,7 @@ class AuthService:
         forward_db = ForwardDatabaseConnection()
         if not getattr(self.shared_state, 'forward_metadata_manager', None):
             self.shared_state.forward_metadata_manager = ForwardMetadataManager(forward_db, self.shared_state)
+        assert self.shared_state.forward_metadata_manager is not None
         await self.shared_state.forward_metadata_manager.initialize_db(
             client, group_id=group_ids_list, api_id=self.shared_state.api_id,
         )
@@ -571,6 +573,7 @@ class AuthService:
                 db = DatabaseConnection()
                 if not getattr(self.shared_state, 'metadata_manager', None):
                     self.shared_state.metadata_manager = MetadataManager(db, self.shared_state)
+                assert self.shared_state.metadata_manager is not None
 
                 group_ids_list = list(self.shared_state.group_id_map.values())
                 await asyncio.gather(

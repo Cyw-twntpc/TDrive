@@ -29,7 +29,7 @@ class DownloadStrategy(TransferStrategy):
             return
 
         loop = asyncio.get_running_loop()
-        tasks_to_run = []
+        tasks_to_run: List[Any] = []
         single_file_entries = []
         reserved_paths: set[str] = set()
         for item in items:
@@ -315,7 +315,7 @@ class DownloadStrategy(TransferStrategy):
             self._sync_sleep_inhibition()
 
     async def _resolve_initial_downloaded_bytes(
-        self, main_task_id: str, sub_task_id: str, file_details: Dict, resume_parts: set = None, is_new_task: bool = False
+        self, main_task_id: str, sub_task_id: str, file_details: Dict, resume_parts: Optional[set] = None, is_new_task: bool = False
     ) -> int:
         """Determine starting byte offset from resumed part count or completed subtask state."""
         if resume_parts:
@@ -493,7 +493,7 @@ class DownloadStrategy(TransferStrategy):
     async def _download_single_item(self, client, main_task_id: str, sub_task_id: str, 
                                     save_path: str, file_details: Dict,
                                     progress_callback: Callable,
-                                    resume_parts: set = None,
+                                    resume_parts: Optional[set] = None,
                                     is_new_task: bool = False,
                                     semaphore_override: asyncio.Semaphore | None = None):
         pending_chunk_writes: List[asyncio.Future] = []
@@ -527,7 +527,8 @@ class DownloadStrategy(TransferStrategy):
 
         curr_task = asyncio.current_task()
         if curr_task is not None:
-            curr_task._tdrive_main_task_id = main_task_id
+            # Custom attribute attached to asyncio.Task and read by PrioritySemaphore.reorder_waiters.
+            curr_task._tdrive_main_task_id = main_task_id  # type: ignore[attr-defined]
             # Register queued task without overwriting an active parent handle (e.g. resume_transfer)
             existing = self.context.shared_state.active_tasks.get(sub_task_id)
             if existing is None or existing.done():

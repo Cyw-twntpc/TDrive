@@ -73,9 +73,9 @@ class VideoStreamer:
         self.app.router.add_get('/tg_thumb/{chat_id}/{msg_id}', self.handle_tg_thumb)
         self.app.router.add_get('/tg_avatar/{entity_id}', self.handle_tg_avatar)
         self.app.router.add_get('/tg_preview/{chat_id}/{msg_id}', self.handle_tg_preview)
-        self.runner = None
-        self.site = None
-        self.port = None
+        self.runner: web.AppRunner | None = None
+        self.site: web.TCPSite | None = None
+        self.port: int | None = None
         self.session_token = secrets.token_urlsafe(16)
         self._file_info_cache: dict[int, tuple[float, object]] = {}
         self._doc_bytes_cache: OrderedDict[tuple[int, bool], tuple[float, bytes]] = OrderedDict()
@@ -154,13 +154,17 @@ class VideoStreamer:
 
     async def start(self):
         self._closing = False
-        self.runner = web.AppRunner(self.app, shutdown_timeout=self._RUNNER_SHUTDOWN_TIMEOUT_SEC)
-        await self.runner.setup()
-        self.site = web.TCPSite(self.runner, '127.0.0.1', 0)
-        await self.site.start()
+        runner = web.AppRunner(self.app, shutdown_timeout=self._RUNNER_SHUTDOWN_TIMEOUT_SEC)
+        self.runner = runner
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        self.site = site
+        await site.start()
 
-        if self.site._server and self.site._server.sockets:
-            self.port = self.site._server.sockets[0].getsockname()[1]
+        server = site._server
+        sockets = getattr(server, "sockets", None) if server else None
+        if sockets:
+            self.port = sockets[0].getsockname()[1]
             logger.info(f"Streaming Proxy started on http://127.0.0.1:{self.port}")
         else:
             logger.error("Failed to retrieve bound port for Streaming Proxy.")
@@ -354,7 +358,8 @@ class VideoStreamer:
         ext = os.path.splitext(file_name or '')[1].lower()
         mime_type = AUDIO_MIME_TYPES.get(ext) or VIDEO_MIME_TYPES.get(ext)
         if not mime_type:
-            mime_type, _ = mimetypes.guess_type(file_name)
+            # Preserve existing runtime behavior if file_name is None.
+            mime_type, _ = mimetypes.guess_type(file_name)  # type: ignore[arg-type]
         return mime_type or 'application/octet-stream'
 
     @staticmethod
@@ -466,17 +471,25 @@ class VideoStreamer:
             while remaining > 0:
                 if request.transport and request.transport.is_closing():
                     break
-                read_kwargs = {"category": category}
                 if forward_key:
-                    read_kwargs["forward_key"] = forward_key
-                data = await self.buffer.read(
-                    content_id,
-                    offset,
-                    min(remaining, 512 * 1024),
-                    file_size,
-                    file_hash,
-                    **read_kwargs,
-                )
+                    data = await self.buffer.read(
+                        content_id,
+                        offset,
+                        min(remaining, 512 * 1024),
+                        file_size,
+                        file_hash,
+                        category=category,
+                        forward_key=forward_key,
+                    )
+                else:
+                    data = await self.buffer.read(
+                        content_id,
+                        offset,
+                        min(remaining, 512 * 1024),
+                        file_size,
+                        file_hash,
+                        category=category,
+                    )
                 if not data:
                     break
                 try:

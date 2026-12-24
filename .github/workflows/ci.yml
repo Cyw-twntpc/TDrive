@@ -81,8 +81,8 @@ jobs:
           uv run --frozen mypy
           core_app/core
           core_app/migrations
-          core_app/application/ingest/url_router.py
-          core_app/application/file_system/preview_cache_manager.py
+          core_app/application
+          core_app/infrastructure
 
   unit-and-property:
     name: Unit & Property Tests (Ubuntu)

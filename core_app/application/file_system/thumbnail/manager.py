@@ -39,7 +39,7 @@ class ThumbnailManager:
         self._max_cache_bytes = max_cache_bytes
         self._lock = threading.RLock()
         self._db_handler = DatabaseConnection()
-        self.conn = None
+        self.conn: Optional[sqlite3.Connection] = None
         self._cached_total_bytes: int = 0
         self._pending_access_updates: Dict[int, float] = {}
         self._last_access_flush: float = time.monotonic()

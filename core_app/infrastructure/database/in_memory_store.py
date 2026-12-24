@@ -3,7 +3,8 @@
 import contextlib
 import logging
 import sqlite3
-from typing import Optional
+import threading
+from typing import TYPE_CHECKING, Any, Optional
 
 from core_app.infrastructure.database.sync_port import SyncManagerPort
 
@@ -15,6 +16,17 @@ class InMemorySqliteMixin:
 
     _DB_LABEL: str = "main"
     _SAVEPOINT_PREFIX: str = "tdrive"
+
+    if TYPE_CHECKING:
+        _instance: Optional[Any]
+        _connection: Optional[sqlite3.Connection]
+        _db_lock: threading.RLock
+        _batch_depth: int
+        _pending_batch_score: int
+        _savepoint_seq: int
+        _initialized: bool
+        sync_manager: Any
+        def _init_db(self) -> None: ...
 
     def _wal_batch_ctx(self):
         tl = getattr(self, "transaction_logger", None)

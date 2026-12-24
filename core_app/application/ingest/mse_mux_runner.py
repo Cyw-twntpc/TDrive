@@ -6,13 +6,18 @@ import secrets
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Union
 from urllib.parse import urlparse
 
-from core_app.application.ingest.contracts import IngestTaskFileDetails
+from core_app.application.ingest.contracts import IngestProgressEvent, IngestTaskFileDetails
 from core_app.application.ingest.mse_capture import MseCaptureSession
 from core_app.core import utils
 from core_app.core.errors import ErrorCode
+
+if TYPE_CHECKING:
+    from core_app.application.ingest.url_router import IngestUrlRouter
+    from core_app.application.ingest.ytdlp_ingest import YtDlpIngestPipeline
+    from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 
 
 def _facade():
@@ -23,6 +28,114 @@ def _facade():
 
 class MseMuxRunnerMixin:
     """Mixin orchestrating MSE captured-buffer muxing and local/cloud persistence."""
+
+    if TYPE_CHECKING:
+        shared_state: Any
+        transfer_service: Any
+        url_router: IngestUrlRouter
+        ytdlp_pipeline: YtDlpIngestPipeline
+        queue_repo: QueueRepository
+        _active_ingest_tasks: Dict[str, asyncio.Task[Any]]
+
+        @staticmethod
+        def _sanitize_title(raw_title: Optional[str], fallback: str = "media") -> str: ...
+        @staticmethod
+        def _unique_local_path(dest_dir: Path, filename: str) -> Path: ...
+        def _emit_progress(self, payload: Union[Dict[str, Any], IngestProgressEvent]) -> None: ...
+        def _emit_refresh(self, folder_id: Optional[int]) -> None: ...
+        def _schedule_stage_update(self, task_id: str, stage: str) -> None: ...
+        async def _drain_stage_updates(self) -> None: ...
+
+        async def _resolve_web_ingest_destination(
+            self,
+            *,
+            target_url: str,
+            resolved_mode: str,
+            target_folder_id: Optional[int],
+            local_dir: Optional[str],
+            allow_duplicate: bool,
+        ) -> Dict[str, Any]: ...
+
+        async def _persist_web_ingest_task(
+            self,
+            *,
+            task_id: str,
+            estimated_bytes: int,
+            initial_local_path: str,
+            remote_target_id: int,
+            file_details: IngestTaskFileDetails,
+        ) -> None: ...
+
+        async def ensure_ingest_tools(
+            self,
+            *,
+            force_update_ytdlp: bool = False,
+            progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        ) -> Dict[str, Any]: ...
+
+        def _make_upload_progress_adapter(
+            self,
+            *,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            total_bytes: int = 0,
+            save_mode: str = "cloud",
+            base_pct: int = 60,
+            span_pct: int = 40,
+        ) -> Any: ...
+
+        async def _mark_task_terminal(
+            self,
+            task_id: str,
+            status: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            *,
+            save_mode: Optional[str] = None,
+            error_msg: str = "",
+            error_code: Optional[str] = None,
+            error_detail: Optional[str] = None,
+            last_log: Optional[str] = None,
+        ) -> None: ...
+
+        async def _mark_task_cancelled(
+            self,
+            task_id: str,
+            strategy: str,
+            domain: str,
+            file_name: str,
+            *,
+            save_mode: Optional[str] = None,
+        ) -> None: ...
+
+        @staticmethod
+        def _build_ingest_progress(
+            *,
+            task_id: str,
+            strategy: str,
+            stage: str,
+            stage_progress: int,
+            domain: str,
+            file_name: str,
+            status: str,
+            progress: int,
+            save_mode: Optional[str] = None,
+            track_mode: Optional[str] = None,
+            local_path: Optional[str] = None,
+            uploaded_bytes: Optional[int] = None,
+            downloaded_bytes: Optional[int] = None,
+            total_bytes: Optional[int] = None,
+            speed: Optional[float] = None,
+            eta: Optional[float] = None,
+            sleep_seconds: Optional[float] = None,
+            error_code: Optional[str] = None,
+            error_detail: Optional[str] = None,
+            last_log: Optional[str] = None,
+            log_available: Optional[bool] = None,
+        ) -> IngestProgressEvent: ...
 
     async def enqueue_mse_mux_ingest(
         self,

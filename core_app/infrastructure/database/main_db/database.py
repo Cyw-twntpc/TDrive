@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 import threading
 import time
 from typing import Optional
@@ -41,7 +42,7 @@ class DatabaseConnection(InMemorySqliteMixin):
             return
             
         self.db_path = db_path # Should be ':memory:' for production as per requirement
-        self._connection = None
+        self._connection: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
         self._batch_depth = 0
         self._pending_batch_score = 0

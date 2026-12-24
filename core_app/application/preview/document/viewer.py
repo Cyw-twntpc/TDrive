@@ -4,6 +4,7 @@ import os
 import shutil
 import threading
 from pathlib import Path
+from typing import cast
 
 from core_app.core import crypto_handler
 from core_app.core import utils
@@ -280,7 +281,7 @@ class DocumentPreviewer:
                                 f"DocumentPreviewer.get_preview: uploading generated preview to active group {upload_group_index}"
                             )
                             preview_upload_info = await upload_data_as_file(
-                                client, active_gid, preview_10p_bytes, preview_hash
+                                client, cast(int, active_gid), preview_10p_bytes, preview_hash
                             )
                             if preview_upload_info:
                                 raw_preview_msg_id = preview_upload_info[0][1]
@@ -329,7 +330,7 @@ class DocumentPreviewer:
                 await asyncio.to_thread(
                     file_service.preview_cache.put,
                     file_info['content_id'], pdf_bytes, 'document_preview',
-                    file_info['file_hash'], len(pdf_bytes), None, False
+                    file_info['file_hash'], len(cast(bytes, pdf_bytes)), None, False
                 )
 
             base64_data = await asyncio.to_thread(lambda b: __import__('base64').b64encode(b).decode('utf-8'), pdf_bytes)

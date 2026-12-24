@@ -74,6 +74,7 @@ class BotFatherClient:
             return self._cached_mybots
 
         client = shared_state.client
+        assert client is not None
         await client.send_message('BotFather', '/mybots')
         await asyncio.sleep(1)
 
@@ -99,6 +100,7 @@ class BotFatherClient:
     async def click_bot_button(self, shared_state: SharedState, bf_msg_id: int, callback_data: bytes) -> Optional[int]:
         """Click a bot entry in Level 0 /mybots list and return Level 1 options message ID."""
         client = shared_state.client
+        assert client is not None
         await client(GetBotCallbackAnswerRequest(peer='BotFather', msg_id=bf_msg_id, data=callback_data))
         await asyncio.sleep(0.5)
 
@@ -112,6 +114,7 @@ class BotFatherClient:
         """Open API Token screen from Level 1, extract the token, and navigate back to Level 0."""
         del options_msg_id
         client = shared_state.client
+        assert client is not None
         resp = await client.get_messages('BotFather', limit=1)
         if not resp or not resp[0].reply_markup:
             return None, None
@@ -141,6 +144,7 @@ class BotFatherClient:
         """Revoke the current bot token from Level 2, parse the replacement, and return to Level 0."""
         del token_msg_id
         client = shared_state.client
+        assert client is not None
         resp = await client.get_messages('BotFather', limit=1)
         if not resp or not resp[0].reply_markup:
             return None, None
@@ -179,6 +183,7 @@ class BotFatherClient:
 
     async def create_new_bot(self, shared_state: SharedState) -> Dict:
         """Run a /newbot conversation with @BotFather and return status plus credentials."""
+        assert shared_state.client is not None
         async with shared_state.client.conversation('BotFather', timeout=15) as conv:
             await conv.send_message('/newbot')
             resp = await conv.get_response()
