@@ -306,12 +306,25 @@ class TestLoggerConfig:
         assert log_filter.filter(rec_other) is True
 
     def test_setup_logging(self, tmp_path):
+        from core_app.core import logger_config
+
         log_dir = str(tmp_path / "log")
-        with patch("core_app.core.logger_config.LOG_DIR", log_dir):
-            setup_logging()
-            assert os.path.exists(log_dir)
-            files = os.listdir(log_dir)
-            assert any(f.startswith("tdrive_") and f.endswith(".json.log") for f in files)
+        root_logger = logging.getLogger()
+        prev_handlers = set(root_logger.handlers)
+        prev_active_path = logger_config._ACTIVE_DEBUG_LOG_PATH
+        try:
+            with patch("core_app.core.logger_config.LOG_DIR", log_dir):
+                setup_logging()
+                assert os.path.exists(log_dir)
+                files = os.listdir(log_dir)
+                assert any(f.startswith("tdrive_") and f.endswith(".json.log") for f in files)
+        finally:
+            for handler in list(root_logger.handlers):
+                if handler not in prev_handlers:
+                    root_logger.removeHandler(handler)
+                    if isinstance(handler, logging.FileHandler):
+                        handler.close()
+            logger_config._ACTIVE_DEBUG_LOG_PATH = prev_active_path
 
 
 class TestUtils:

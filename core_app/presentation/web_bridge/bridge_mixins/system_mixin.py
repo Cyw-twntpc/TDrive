@@ -276,10 +276,15 @@ class SystemBridgeMixin:
     @Slot(result=bool)
     def open_logs_folder(self) -> bool:
         """Open the application log directory in the OS file explorer."""
+        from core_app.core import logger_config as _lc
         from core_app.presentation.web_bridge import api_bridge as _ab
 
         try:
-            abs_log_dir = os.path.abspath(_ab.LOG_DIR)
+            target_log_dir = _ab.LOG_DIR if _ab.LOG_DIR != "./file/log" else _lc.LOG_DIR
+            if not target_log_dir:
+                logger.warning("Failed to open logs folder: empty LOG_DIR")
+                return False
+            abs_log_dir = os.path.abspath(target_log_dir)
             os.makedirs(abs_log_dir, exist_ok=True)
             if sys.platform == "win32" and hasattr(os, "startfile"):
                 os.startfile(abs_log_dir)

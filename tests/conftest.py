@@ -133,7 +133,7 @@ def isolated_user_data_paths():
     """
     temp_dir = tempfile.TemporaryDirectory(prefix="tdrive_isolated_user_data_")
     temp_user_data_dir = os.path.join(temp_dir.name, "user_data")
-    temp_log_dir = os.path.join(temp_dir.name, "log")
+    temp_log_dir = os.path.join(temp_dir.name, "logs")
     os.makedirs(temp_user_data_dir, exist_ok=True)
     os.makedirs(temp_log_dir, exist_ok=True)
 
@@ -280,13 +280,17 @@ def isolated_user_data_paths():
 
     mp.setattr(SessionManager, "get_session_path", staticmethod(patched_get_session_path))
 
-    # 7. logger_config.LOG_DIR
+    # 7. logger_config.LOG_DIR (and api_bridge.LOG_DIR re-export)
     from core_app.core import logger_config
 
-    temp_log_dir = os.path.join(temp_dir.name, "logs")
-    os.makedirs(temp_log_dir, exist_ok=True)
     mp.setattr(logger_config, "LOG_DIR", temp_log_dir)
     mp.setattr(logger_config, "_ACTIVE_DEBUG_LOG_PATH", None)
+    try:
+        from core_app.presentation.web_bridge import api_bridge as _api_bridge_mod
+
+        mp.setattr(_api_bridge_mod, "LOG_DIR", temp_log_dir)
+    except ImportError:
+        pass
     # 7b. Isolate UpdateManager default updates directory
     from core_app.application.system.update_manager import UpdateManager
 
@@ -419,6 +423,33 @@ def backup_and_restore_guard():
             shutil.rmtree(temp_dir, ignore_errors=True)
         except Exception as e:
             logger.error(f"Failed to remove temp backup directory {temp_dir}: {e}")
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_test_log_file_handlers():
+    """Close and detach any root FileHandler added during a test to prevent handle leaks."""
+    import logging
+    from core_app.core import logger_config
+
+    root_logger = logging.getLogger()
+    existing_handlers = set(root_logger.handlers)
+    yield
+    for handler in list(root_logger.handlers):
+        if handler not in existing_handlers and isinstance(handler, logging.FileHandler):
+            removed_path = getattr(handler, "baseFilename", None)
+            root_logger.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
+            if removed_path and logger_config._ACTIVE_DEBUG_LOG_PATH:
+                try:
+                    if os.path.normcase(os.path.abspath(logger_config._ACTIVE_DEBUG_LOG_PATH)) == os.path.normcase(
+                        os.path.abspath(removed_path)
+                    ):
+                        logger_config._ACTIVE_DEBUG_LOG_PATH = None
+                except OSError:
+                    logger_config._ACTIVE_DEBUG_LOG_PATH = None
 
 
 @pytest.fixture(autouse=True)

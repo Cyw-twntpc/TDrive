@@ -164,3 +164,68 @@ def test_isolated_user_data_paths_fixture(isolated_user_data_paths):
     assert session_path.startswith(isolated_user_data_paths)
 
     assert os.path.exists(isolated_user_data_paths)
+
+
+def test_log_dir_isolation_and_handler_cleanup(web_bridge, monkeypatch):
+    """Ensure logger_config.LOG_DIR and api_bridge.LOG_DIR are isolated and setup_logging leaks no FileHandler."""
+    import logging
+    from core_app.core import logger_config
+    from core_app.presentation.web_bridge import api_bridge
+
+    real_file_log = os.path.normcase(os.path.abspath("./file/log"))
+    real_file_logs = os.path.normcase(os.path.abspath("./file/logs"))
+    lc_abs = os.path.normcase(os.path.abspath(logger_config.LOG_DIR))
+    ab_abs = os.path.normcase(os.path.abspath(api_bridge.LOG_DIR))
+
+    assert lc_abs != real_file_log and lc_abs != real_file_logs
+    assert ab_abs != real_file_log and ab_abs != real_file_logs
+    assert lc_abs == ab_abs
+
+    opened = []
+    fallback_opened = []
+    if hasattr(os, "startfile"):
+        monkeypatch.setattr(os, "startfile", lambda path: opened.append(os.path.abspath(path)))
+
+    assert web_bridge.bridge.open_logs_folder() is True
+    if hasattr(os, "startfile"):
+        assert opened == [os.path.abspath(logger_config.LOG_DIR)]
+
+    # Explicitly exercise the non-startfile fallback via reveal_in_explorer.
+    with monkeypatch.context() as fallback_ctx:
+        fallback_ctx.delattr(os, "startfile", raising=False)
+        fallback_ctx.setattr(
+            api_bridge,
+            "reveal_in_explorer",
+            lambda path: fallback_opened.append(os.path.abspath(path)) or True,
+        )
+        assert web_bridge.bridge.open_logs_folder() is True
+    assert fallback_opened == [os.path.abspath(logger_config.LOG_DIR)]
+
+    # Drive the real teardown generator to verify FileHandler cleanup and stream closure.
+    import tests.conftest as conftest_module
+
+    root_logger = logging.getLogger()
+    baseline_handlers = set(root_logger.handlers)
+    before_count = sum(1 for h in root_logger.handlers if isinstance(h, logging.FileHandler))
+    gen = conftest_module._cleanup_test_log_file_handlers.__wrapped__()
+    next(gen)
+    added_file_handlers = []
+    try:
+        logger_config.setup_logging()
+        added_file_handlers = [
+            h for h in root_logger.handlers if h not in baseline_handlers and isinstance(h, logging.FileHandler)
+        ]
+        assert len(added_file_handlers) >= 1
+        for handler in added_file_handlers:
+            log_path = os.path.normcase(os.path.abspath(handler.baseFilename))
+            assert log_path != real_file_log and log_path != real_file_logs
+    finally:
+        next(gen, None)
+        for handler in list(root_logger.handlers):
+            if handler not in baseline_handlers and not isinstance(handler, logging.FileHandler):
+                root_logger.removeHandler(handler)
+    after_count = sum(1 for h in root_logger.handlers if isinstance(h, logging.FileHandler))
+    assert after_count == before_count
+    for handler in added_file_handlers:
+        stream = getattr(handler, "stream", None)
+        assert stream is None or stream.closed
