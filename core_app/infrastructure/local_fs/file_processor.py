@@ -228,9 +228,13 @@ def prepare_download_file(file_path: str, expected_size: int):
                 sparse_ok = False
                 if os.name == 'nt':
                     try:
-                        handle = msvcrt.get_osfhandle(f.fileno())
+                        get_osfhandle = getattr(msvcrt, "get_osfhandle", None)
+                        windll = getattr(ctypes, "windll", None)
+                        if get_osfhandle is None or windll is None:
+                            raise OSError("Windows sparse file APIs unavailable")
+                        handle = get_osfhandle(f.fileno())
                         bytes_returned = ctypes.c_ulong(0)
-                        if ctypes.windll.kernel32.DeviceIoControl(
+                        if windll.kernel32.DeviceIoControl(
                             handle, _FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(bytes_returned), None
                         ):
                             f.truncate(expected_size)

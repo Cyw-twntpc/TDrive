@@ -162,7 +162,7 @@ def _encode_animated_webp(rgb_frames: list, max_width: int = PREVIEW_STRIP_MAX_W
 
 def _capture_ffmpeg_frame(source: str, exe: str, seek_sec: str, max_dim: int, timeout: int) -> Optional[bytes]:
     """Extract a single JPEG frame from source using managed FFmpeg at the given seek timestamp."""
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     cmd = [
         str(exe),
         "-hide_banner",
@@ -196,7 +196,7 @@ def _probe_duration_ffmpeg(source: str, exe: str, deadline: Optional[float] = No
     """Probe media duration in seconds using managed ffprobe or FFmpeg stderr output."""
     if not exe or not os.path.isfile(exe):
         return None
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 1.0:

@@ -72,6 +72,9 @@ if sys.platform == "win32":
             ("PeakProcessMemoryUsed", ctypes.c_size_t),
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
+else:
+    # Non-Windows fallback keeps the symbol defined for static analyzers.
+    _JOBOBJECT_EXTENDED_LIMIT_INFORMATION: Any = None
 
 
 def assign_process_to_kill_job(pid: int) -> Optional[int]:
