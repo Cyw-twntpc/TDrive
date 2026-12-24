@@ -112,6 +112,61 @@ class TestVersionAndManifestContracts:
 class TestDeltaUpdateAndChangelogContracts:
     """Verify manifest generation/diffing, delta staging, TDrive-Update.iss, and changelog extraction."""
 
+    def test_generate_manifest_and_diff_and_traversal_guard(self, tmp_path):
+        import json
+
+        dist_prev = tmp_path / "dist_prev"
+        dist_curr = tmp_path / "dist_curr"
+        (dist_prev / "_internal").mkdir(parents=True)
+        (dist_curr / "_internal").mkdir(parents=True)
+        (dist_prev / "_internal" / "VERSION").write_text("2.4.1", encoding="utf-8")
+        (dist_prev / "same.dll").write_bytes(b"SAME")
+        (dist_prev / "removed.dll").write_bytes(b"OLD")
+
+        (dist_curr / "_internal" / "VERSION").write_text("2.4.2", encoding="utf-8")
+        (dist_curr / "same.dll").write_bytes(b"SAME")
+        (dist_curr / "added.dll").write_bytes(b"NEW")
+
+        prev_path = build_installer.generate_build_manifest(dist_prev, "2.4.1", tmp_path / "prev.json")
+        curr_path = build_installer.generate_build_manifest(dist_curr, "2.4.2", tmp_path / "curr.json")
+
+        prev_data = json.loads(prev_path.read_text(encoding="utf-8"))
+        curr_data = json.loads(curr_path.read_text(encoding="utf-8"))
+        changed, removed = build_installer.compute_manifest_diff(prev_data, curr_data)
+        assert changed == ["_internal/VERSION", "added.dll"]
+        assert removed == ["removed.dll"]
+
+        stage_dir = tmp_path / "stage"
+        del_file = tmp_path / "delete.iss"
+        build_installer.stage_delta_payload(dist_curr, changed, removed, stage_dir, del_file)
+        assert (stage_dir / "_internal" / "VERSION").read_text(encoding="utf-8") == "2.4.2"
+        assert (stage_dir / "added.dll").read_bytes() == b"NEW"
+        assert not (stage_dir / "same.dll").exists()
+        del_text = del_file.read_text(encoding="utf-8")
+        assert 'Type: files; Name: "{app}\\removed.dll"' in del_text
+
+        with pytest.raises(ValueError, match="Unsafe"):
+            build_installer.compute_manifest_diff(
+                {"files": {"../evil.exe": {"sha256": "0" * 64, "size": 1}}},
+                {"files": {}},
+            )
+
+    def test_manifest_rejects_leaked_vendor_files(self, tmp_path):
+        dist = tmp_path / "dist"
+        vendor = dist / "_internal" / "core_app" / "vendor" / "vlc"
+        vendor.mkdir(parents=True)
+        (vendor / "libvlc.dll").write_bytes(b"NO")
+        with pytest.raises(RuntimeError, match="vendor"):
+            build_installer.generate_build_manifest(dist, "2.4.2", tmp_path / "m.json")
+
+    def test_tdrive_update_iss_invariants(self):
+        iss_text = (ROOT_DIR / "installer" / "TDrive-Update.iss").read_text(encoding="utf-8")
+        # Delta updater must NEVER wipe _internal wholesale.
+        assert 'Name: "{app}\\_internal"' not in iss_text
+        assert "{#PrevAppVersion}" in iss_text
+        assert "/LAUNCHAFTER" in iss_text
+        assert "#include DeltaDeleteListFile" in iss_text
+
     def test_extract_changelog_script(self, tmp_path):
         from scripts import extract_changelog
 

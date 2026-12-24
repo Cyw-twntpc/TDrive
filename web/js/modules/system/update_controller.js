@@ -143,7 +143,11 @@ const SystemUpdateController = {
             } else {
                 if (dlBtn) {
                     const sizeSuffix = info.asset_size ? ` (${SystemManager._fmtBytes(info.asset_size)})` : '';
-                    dlBtn.textContent = `${SystemManager._t('update.btn_download', 'Download Update')}${sizeSuffix}`;
+                    const baseLabel = SystemManager._t('update.btn_download', 'Download Update');
+                    const deltaSuffix = info.update_package_type === 'delta'
+                        ? ` · ${SystemManager._t('update.badge_delta', 'Incremental Update')}`
+                        : '';
+                    dlBtn.textContent = `${baseLabel}${deltaSuffix}${sizeSuffix}`;
                     dlBtn.classList.remove('hidden');
                     dlBtn.disabled = false;
                 }

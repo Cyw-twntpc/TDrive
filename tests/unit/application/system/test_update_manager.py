@@ -426,3 +426,91 @@ class TestP1FailClosedUpdateVerification:
         ):
             res = mgr.launch_installer()
         assert res["success"] is True
+
+
+class TestDeltaUpdateAssetSelection:
+    """Verify adjacent-version delta selection and fail-closed fallback to full installer."""
+
+    def test_parse_delta_update_asset(self):
+        from core_app.application.system.update_manager import parse_delta_update_asset, _select_installer_assets
+
+        assert parse_delta_update_asset("TDrive-Update-2.4.2-to-2.4.3.exe") == ("2.4.2", "2.4.3")
+        assert parse_delta_update_asset("tdrive-update-2.4.2-to-2.4.3.exe") == ("2.4.2", "2.4.3")
+        assert parse_delta_update_asset("TDrive-Setup-2.4.3.exe") is None
+        assert parse_delta_update_asset("TDrive-Update-bad-to-2.4.3.exe") is None
+
+        # _select_installer_assets must NEVER return a delta package as a full fallback.
+        only_delta = [{"name": "TDrive-Update-2.4.2-to-2.4.3.exe", "size": 100}]
+        assert _select_installer_assets(only_delta) is None
+
+    @pytest.mark.asyncio
+    async def test_delta_selected_only_for_adjacent_verified_release(self, tmp_path):
+        delta_sha = "a" * 64
+        full_sha = "b" * 64
+        payload = [
+            {
+                "tag_name": "v2.4.3",
+                "draft": False,
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": "TDrive-Update-2.4.2-to-2.4.3.exe",
+                        "size": 1234,
+                        "digest": f"sha256:{delta_sha}",
+                        "browser_download_url": "https://github.com/Cyw-twntpc/TDrive/releases/download/v2.4.3/TDrive-Update-2.4.2-to-2.4.3.exe",
+                    },
+                    {
+                        "name": "TDrive-Setup-2.4.3.exe",
+                        "size": 99999,
+                        "digest": f"sha256:{full_sha}",
+                        "browser_download_url": "https://github.com/Cyw-twntpc/TDrive/releases/download/v2.4.3/TDrive-Setup-2.4.3.exe",
+                    },
+                ],
+            }
+        ]
+        settings = SettingsManager(settings_dir=str(tmp_path / "settings"))
+
+        # Adjacent version with valid SHA-256 selects delta
+        mgr_adj = UpdateManager(
+            current_version="2.4.2",
+            updates_dir=tmp_path / "u1",
+            settings_manager=settings,
+            session_factory=lambda: _FakeSession(lambda u, k: _FakeResponse(200, json_data=payload)),
+        )
+        res_adj = await mgr_adj.check_for_updates(force=True)
+        assert res_adj["update_package_type"] == "delta"
+        assert res_adj["asset_name"] == "TDrive-Update-2.4.2-to-2.4.3.exe"
+        assert res_adj["asset_sha256"] == delta_sha
+        assert res_adj["full_installer_name"] == "TDrive-Setup-2.4.3.exe"
+
+        # Non-adjacent version falls back to full installer
+        mgr_jump = UpdateManager(
+            current_version="2.4.0",
+            updates_dir=tmp_path / "u2",
+            settings_manager=settings,
+            session_factory=lambda: _FakeSession(lambda u, k: _FakeResponse(200, json_data=payload)),
+        )
+        res_jump = await mgr_jump.check_for_updates(force=True)
+        assert res_jump["update_package_type"] == "full"
+        assert res_jump["asset_name"] == "TDrive-Setup-2.4.3.exe"
+        assert res_jump["asset_sha256"] == full_sha
+
+        # Missing digest on delta falls back to full installer
+        payload_no_digest = [
+            {
+                **payload[0],
+                "assets": [
+                    {k: v for k, v in payload[0]["assets"][0].items() if k != "digest"},
+                    payload[0]["assets"][1],
+                ],
+            }
+        ]
+        mgr_nodig = UpdateManager(
+            current_version="2.4.2",
+            updates_dir=tmp_path / "u3",
+            settings_manager=settings,
+            session_factory=lambda: _FakeSession(lambda u, k: _FakeResponse(200, json_data=payload_no_digest)),
+        )
+        res_nodig = await mgr_nodig.check_for_updates(force=True)
+        assert res_nodig["update_package_type"] == "full"
+        assert res_nodig["asset_name"] == "TDrive-Setup-2.4.3.exe"

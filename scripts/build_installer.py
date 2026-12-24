@@ -1,7 +1,8 @@
-"""Build script for TDrive PyInstaller Onedir package and Inno Setup 6 installer."""
+"""Build script for TDrive PyInstaller Onedir package, build manifest, and Inno Setup installers."""
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -15,6 +16,9 @@ if str(ROOT_DIR) not in sys.path:
 
 from core_app.core.app_info import APP_VERSION, VENDOR_COMPONENTS, get_vendor_download_url  # noqa: E402
 
+MANIFEST_SCHEMA_VERSION = 1
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
 
 def compute_sha256(file_path: Path) -> str:
     """Return lowercase hex SHA-256 digest of file_path."""
@@ -23,6 +27,109 @@ def compute_sha256(file_path: Path) -> str:
         while chunk := fh.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest().lower()
+
+
+def _validate_manifest_rel_path(rel_path: str) -> str:
+    """Validate and normalize a manifest relative path, rejecting traversal or absolute entries."""
+    raw = str(rel_path or "").replace("\\", "/")
+    if not raw or raw.startswith("/") or ":" in raw:
+        raise ValueError(f"Unsafe manifest relative path: {rel_path!r}")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe manifest relative path segment: {rel_path!r}")
+    return "/".join(parts)
+
+
+def generate_build_manifest(dist_dir: Path, version: str, output_path: Path) -> Path:
+    """Walk dist_dir deterministically and write SHA-256 manifest JSON for delta diffing."""
+    dist_root = Path(dist_dir).resolve()
+    if not dist_root.is_dir():
+        raise FileNotFoundError(f"Build directory not found: {dist_root}")
+
+    files_map: dict[str, dict[str, object]] = {}
+    file_paths = sorted(
+        (p for p in dist_root.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(dist_root).as_posix(),
+    )
+    for file_path in file_paths:
+        rel_posix = _validate_manifest_rel_path(file_path.relative_to(dist_root).as_posix())
+        if rel_posix.startswith("_internal/core_app/vendor/"):
+            raise RuntimeError(f"Unexpected vendor file leaked into build manifest: {rel_posix}")
+        files_map[rel_posix] = {
+            "sha256": compute_sha256(file_path),
+            "size": file_path.stat().st_size,
+        }
+
+    manifest = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "version": str(version).strip().lstrip("vV"),
+        "files": files_map,
+    }
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    print(f"[build] Manifest written ({len(files_map)} files): {out_path}")
+    return out_path
+
+
+def compute_manifest_diff(prev_manifest: dict, curr_manifest: dict) -> tuple[list[str], list[str]]:
+    """Return sorted (changed_or_added, removed) POSIX relative path lists between two manifests."""
+    prev_files_raw = prev_manifest.get("files") if isinstance(prev_manifest, dict) else None
+    curr_files_raw = curr_manifest.get("files") if isinstance(curr_manifest, dict) else None
+    if not isinstance(prev_files_raw, dict) or not isinstance(curr_files_raw, dict):
+        raise ValueError("Invalid manifest structure: missing 'files' dict.")
+
+    prev_files = {_validate_manifest_rel_path(k): v for k, v in prev_files_raw.items()}
+    curr_files = {_validate_manifest_rel_path(k): v for k, v in curr_files_raw.items()}
+
+    changed_or_added: list[str] = []
+    for rel, curr_meta in sorted(curr_files.items()):
+        prev_meta = prev_files.get(rel)
+        if not isinstance(curr_meta, dict):
+            raise ValueError(f"Invalid current manifest entry for {rel!r}")
+        if (
+            not isinstance(prev_meta, dict)
+            or str(prev_meta.get("sha256") or "").lower() != str(curr_meta.get("sha256") or "").lower()
+            or prev_meta.get("size") != curr_meta.get("size")
+        ):
+            changed_or_added.append(rel)
+
+    removed = sorted(rel for rel in prev_files if rel not in curr_files)
+    return changed_or_added, removed
+
+
+def stage_delta_payload(
+    dist_dir: Path,
+    changed_files: list[str],
+    removed_files: list[str],
+    stage_dir: Path,
+    delete_list_path: Path,
+) -> None:
+    """Copy added/modified files into stage_dir and write Inno [InstallDelete] include file."""
+    dist_root = Path(dist_dir).resolve()
+    stage_root = Path(stage_dir)
+    if stage_root.exists():
+        shutil.rmtree(stage_root)
+    stage_root.mkdir(parents=True, exist_ok=True)
+
+    for rel in changed_files:
+        safe_rel = _validate_manifest_rel_path(rel)
+        src = dist_root / Path(*safe_rel.split("/"))
+        if not src.is_file():
+            raise FileNotFoundError(f"Delta source file missing from dist_dir: {src}")
+        dst = stage_root / Path(*safe_rel.split("/"))
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    delete_lines = ["; Auto-generated by scripts/build_installer.py for delta update"]
+    for rel in removed_files:
+        safe_rel = _validate_manifest_rel_path(rel)
+        win_rel = safe_rel.replace("/", "\\").replace('"', '""')
+        delete_lines.append(f'Type: files; Name: "{{app}}\\{win_rel}"')
+
+    del_path = Path(delete_list_path)
+    del_path.parent.mkdir(parents=True, exist_ok=True)
+    del_path.write_text("\n".join(delete_lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def find_iscc(explicit_path: str = "") -> Path | None:
@@ -103,9 +210,6 @@ def run_pyinstaller() -> Path:
     return dist_dir
 
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
 def get_inno_vendor_defines() -> list[str]:
     """Build validated /D flags so Inno Setup inherits vendor URLs and hashes from app_info."""
     mapping = (
@@ -150,15 +254,74 @@ def run_inno_setup(iscc_path: Path) -> Path:
     return setup_exe
 
 
+def run_inno_delta_update(
+    iscc_path: Path,
+    prev_manifest_path: Path,
+    curr_manifest_path: Path,
+    dist_dir: Path,
+    prev_version: str = "",
+) -> Path:
+    """Diff two manifests, stage changed payloads, and compile installer/TDrive-Update.iss."""
+    prev_manifest = json.loads(Path(prev_manifest_path).read_text(encoding="utf-8"))
+    curr_manifest = json.loads(Path(curr_manifest_path).read_text(encoding="utf-8"))
+
+    resolved_prev = str(prev_version or prev_manifest.get("version") or "").strip().lstrip("vV")
+    resolved_curr = str(curr_manifest.get("version") or APP_VERSION).strip().lstrip("vV")
+    if not resolved_prev or not resolved_curr:
+        raise ValueError("Both previous and current manifest versions must be non-empty.")
+    if resolved_prev == resolved_curr:
+        raise ValueError(f"Refusing to build self-patch delta update for identical version {resolved_curr}.")
+
+    changed, removed = compute_manifest_diff(prev_manifest, curr_manifest)
+    print(
+        f"[build] Delta diff v{resolved_prev} -> v{resolved_curr}: "
+        f"{len(changed)} added/modified, {len(removed)} removed"
+    )
+
+    stage_dir = ROOT_DIR / "build" / "delta_stage"
+    delete_list_path = ROOT_DIR / "build" / "delta_delete_list.iss"
+    stage_delta_payload(dist_dir, changed, removed, stage_dir, delete_list_path)
+
+    iss_file = ROOT_DIR / "installer" / "TDrive-Update.iss"
+    cmd = [
+        str(iscc_path),
+        f"/DMyAppVersion={resolved_curr}",
+        f"/DPrevAppVersion={resolved_prev}",
+        f"/DDeltaStageDir={stage_dir}",
+        f"/DDeltaDeleteListFile={delete_list_path}",
+        str(iss_file),
+    ]
+    print(f"[build] Compiling delta updater: {' '.join(cmd)}")
+    subprocess.run(cmd, cwd=ROOT_DIR, check=True)
+
+    delta_exe = ROOT_DIR / "dist" / "installer" / f"TDrive-Update-{resolved_prev}-to-{resolved_curr}.exe"
+    if not delta_exe.is_file():
+        raise FileNotFoundError(f"Expected delta updater output not found: {delta_exe}")
+
+    sha = compute_sha256(delta_exe)
+    print(f"[build] Delta updater compiled: {delta_exe}")
+    print(f"[build] Delta updater SHA-256: {sha}")
+    return delta_exe
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build TDrive Onedir bundle and Inno Setup installer.")
+    parser = argparse.ArgumentParser(description="Build TDrive Onedir bundle, manifest, and Inno Setup installers.")
     parser.add_argument("--skip-pyinstaller", action="store_true", help="Skip PyInstaller Onedir step.")
     parser.add_argument("--skip-inno", action="store_true", help="Skip Inno Setup compilation step.")
+    parser.add_argument("--skip-delta", action="store_true", help="Skip delta update package compilation.")
+    parser.add_argument("--prev-manifest", default="", help="Path to previous TDrive-Manifest-<prev>.json.")
+    parser.add_argument("--prev-version", default="", help="Optional override for previous version string.")
     parser.add_argument("--iscc", default="", help="Explicit path to ISCC.exe.")
     args = parser.parse_args()
 
+    dist_dir = ROOT_DIR / "dist" / "TDrive"
     if not args.skip_pyinstaller:
-        run_pyinstaller()
+        dist_dir = run_pyinstaller()
+
+    curr_manifest_path: Path | None = None
+    if isinstance(dist_dir, (Path, str, os.PathLike)) and Path(dist_dir).is_dir():
+        manifest_out = ROOT_DIR / "dist" / "installer" / f"TDrive-Manifest-{APP_VERSION}.json"
+        curr_manifest_path = generate_build_manifest(Path(dist_dir), APP_VERSION, manifest_out)
 
     if not args.skip_inno:
         iscc = find_iscc(args.iscc)
@@ -170,6 +333,21 @@ def main() -> int:
             )
             return 2
         run_inno_setup(iscc)
+
+        if not args.skip_delta:
+            if args.prev_manifest:
+                prev_manifest_path = Path(args.prev_manifest)
+                if curr_manifest_path is None:
+                    raise FileNotFoundError(f"Cannot build delta update without build directory: {dist_dir}")
+                run_inno_delta_update(
+                    iscc,
+                    prev_manifest_path,
+                    curr_manifest_path,
+                    dist_dir,
+                    prev_version=args.prev_version,
+                )
+            else:
+                print("[build] No --prev-manifest supplied; skipping delta update package.")
 
     return 0
 

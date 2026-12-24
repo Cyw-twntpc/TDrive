@@ -855,6 +855,7 @@
         "btn_check": "Check for Updates",
         "btn_view": "View Update",
         "btn_download": "Download Update",
+        "badge_delta": "Incremental Update",
         "btn_install": "Install & Restart",
         "btn_skip": "Skip This Version",
         "btn_later": "Remind Later",

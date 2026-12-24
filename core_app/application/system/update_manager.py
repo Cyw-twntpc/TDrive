@@ -43,20 +43,64 @@ def parse_semver(version_str: Optional[str]) -> Optional[Tuple[int, int, int]]:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
+_DELTA_ASSET_RE = re.compile(r"^TDrive-Update-(\d+\.\d+\.\d+)-to-(\d+\.\d+\.\d+)\.exe$", re.IGNORECASE)
+
+
+def parse_delta_update_asset(name: str) -> Optional[Tuple[str, str]]:
+    """Parse (from_version, to_version) from a delta updater filename, or return None."""
+    match = _DELTA_ASSET_RE.match(str(name or "").strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
 def _select_installer_assets(assets: list) -> Optional[dict]:
-    """Pick the primary Windows setup .exe asset from a GitHub release asset list."""
+    """Pick the primary Windows full setup .exe asset (never a delta update package)."""
     exe_assets = []
     for asset in assets or []:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
-        if name.lower().endswith(".exe"):
-            exe_assets.append(asset)
+        if not name.lower().endswith(".exe"):
+            continue
+        if parse_delta_update_asset(name) is not None:
+            continue
+        exe_assets.append(asset)
 
     for asset in exe_assets:
         if "setup" in str(asset.get("name") or "").lower():
             return asset
     return exe_assets[0] if exe_assets else None
+
+
+def _select_best_update_asset(
+    assets: list,
+    current_version: str,
+    target_version: str,
+) -> Tuple[Optional[dict], Optional[dict], str]:
+    """Select an adjacent-version verified delta asset when eligible, else fall back to full installer."""
+    full_asset = _select_installer_assets(assets)
+    clean_current = str(current_version or "").strip().lstrip("vV")
+    clean_target = str(target_version or "").strip().lstrip("vV")
+    curr_tuple = parse_semver(clean_current)
+    target_tuple = parse_semver(clean_target)
+
+    if curr_tuple is not None and target_tuple is not None and curr_tuple < target_tuple:
+        for asset in assets or []:
+            if not isinstance(asset, dict):
+                continue
+            parsed_delta = parse_delta_update_asset(str(asset.get("name") or ""))
+            if parsed_delta is None:
+                continue
+            from_ver, to_ver = parsed_delta
+            if from_ver != clean_current or to_ver != clean_target:
+                continue
+            dl_url = str(asset.get("browser_download_url") or "").strip()
+            sha256 = parse_github_asset_sha256(asset)
+            if dl_url and sha256:
+                return asset, full_asset, "delta"
+
+    return full_asset, full_asset, "full"
 
 
 class UpdateManager:
@@ -178,6 +222,11 @@ class UpdateManager:
                 "asset_size": 0,
                 "asset_sha256": "",
                 "download_url": "",
+                "update_package_type": "full",
+                "full_installer_name": "",
+                "full_installer_size": 0,
+                "full_installer_sha256": "",
+                "full_installer_url": "",
                 "is_frozen": bool(getattr(sys, "frozen", False)),
                 "downloaded_installer_path": "",
             }
@@ -189,11 +238,19 @@ class UpdateManager:
         skipped_version = str(self._get_settings().get("skippedUpdateVersion", "") or "").lstrip("vV")
         is_skipped = bool(update_available and not force and skipped_version == latest_version)
 
-        exe_asset = _select_installer_assets(best_release.get("assets") or [])
+        exe_asset, full_asset, package_type = _select_best_update_asset(
+            best_release.get("assets") or [],
+            self.current_version,
+            latest_version,
+        )
         asset_name = str(exe_asset.get("name") or "") if exe_asset else ""
         asset_size = int(exe_asset.get("size") or 0) if exe_asset else 0
         asset_sha256 = parse_github_asset_sha256(exe_asset)
         download_url = str(exe_asset.get("browser_download_url") or "") if exe_asset else ""
+        full_installer_name = str(full_asset.get("name") or "") if full_asset else ""
+        full_installer_size = int(full_asset.get("size") or 0) if full_asset else 0
+        full_installer_sha256 = parse_github_asset_sha256(full_asset)
+        full_installer_url = str(full_asset.get("browser_download_url") or "") if full_asset else ""
 
         existing_ready_path = ""
         if asset_name:
@@ -228,6 +285,11 @@ class UpdateManager:
             "asset_size": asset_size,
             "asset_sha256": asset_sha256,
             "download_url": download_url,
+            "update_package_type": package_type,
+            "full_installer_name": full_installer_name,
+            "full_installer_size": full_installer_size,
+            "full_installer_sha256": full_installer_sha256,
+            "full_installer_url": full_installer_url,
             "is_frozen": bool(getattr(sys, "frozen", False)),
             "downloaded_installer_path": existing_ready_path,
         }

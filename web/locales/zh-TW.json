@@ -855,6 +855,7 @@
         "btn_check": "檢查更新",
         "btn_view": "查看更新",
         "btn_download": "下載更新檔",
+        "badge_delta": "增量更新",
         "btn_install": "立即安裝並重啟",
         "btn_skip": "略過此版本",
         "btn_later": "稍後提醒",
