@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-25
+
 ### New Features
 - **Incremental Delta Updates**: Added per-build SHA-256 file manifests (`TDrive-Manifest-<version>.json`), adjacent-version Inno Setup delta installers (`TDrive-Update-<prev>-to-<next>.exe`), and automatic delta package selection in `UpdateManager` with fail-closed full-installer fallback.
 - **Automated Cloud Release Pipeline**: Added `docs/CHANGELOG.md`, `scripts/extract_changelog.py`, and a tag-triggered GitHub Actions release workflow publishing verified installers, manifests, and release notes directly.
