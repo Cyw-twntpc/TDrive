@@ -21,6 +21,7 @@ from core_app.application.system.power_manager import SleepInhibitor
 from core_app.core.errors import InvalidOperationError
 from core_app.core.logger_config import OneTimeFilter
 from core_app.core.shared_state import SharedState
+from core_app.core.utils import encode_global_msg_id
 from core_app.infrastructure.database.main_db.repositories.base_repository import BaseRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
@@ -79,18 +80,87 @@ class TestPhase2DefragAndRepoSafety:
         thumb_mgr.has_db.return_value = True
         thumb_mgr.update_thumbs_db.return_value = b"sqlite-thumb-bytes"
 
+        expected_global_msg_id = encode_global_msg_id(1, 555)
         with patch(
             "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
             AsyncMock(return_value=[("thumbs.db", 555)]),
         ):
-            await mgr.update_folder_thumbnails(
+            synced = await mgr.update_folder_thumbnails(
                 MagicMock(), -100123, folder_id, {fid_a: b"jpg"}, thumb_mgr, updated_file_ids=[fid_a]
             )
 
+        assert synced is True
+        thumb_mgr.set_folder_thumbs_version.assert_called_once_with(folder_id, expected_global_msg_id)
         row_a = conn.execute("SELECT thumb_src_folder_id FROM files WHERE id = ?", (fid_a,)).fetchone()[0]
         row_b = conn.execute("SELECT thumb_src_folder_id FROM files WHERE id = ?", (fid_b,)).fetchone()[0]
         assert row_a is None
         assert row_b == folder_id
+
+    @pytest.mark.asyncio
+    async def test_update_folder_thumbnails_returns_bool_on_skip_and_failure(self, in_memory_db):
+        db = in_memory_db.main_db
+        conn = db._get_conn()
+        root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name='TDrive'").fetchone()[0]
+        folder_id = FolderRepository(db).add_folder(root_id, "Thumbs")
+
+        state = SharedState()
+        state.active_group_index = 1
+        state.group_id_map = {1: -100123}
+        mgr = MetadataManager(db, state)
+
+        def _new_thumb_mgr():
+            thumb_mgr = MagicMock()
+            thumb_mgr.has_db.return_value = True
+            thumb_mgr.update_thumbs_db.return_value = b"sqlite-thumb-bytes"
+            return thumb_mgr
+
+        upload_target = "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file"
+        client = MagicMock()
+
+        # Empty serialized package -> False without upload or version recording.
+        thumb_mgr = _new_thumb_mgr()
+        thumb_mgr.update_thumbs_db.return_value = None
+        with patch(upload_target, AsyncMock(return_value=[("thumbs.db", 555)])) as mock_upload:
+            result = await mgr.update_folder_thumbnails(client, -100123, folder_id, {1: b"jpg"}, thumb_mgr)
+        assert result is False
+        mock_upload.assert_not_awaited()
+        thumb_mgr.set_folder_thumbs_version.assert_not_called()
+
+        # Empty upload info (None / []) -> False without version recording.
+        for upload_info in (None, []):
+            thumb_mgr = _new_thumb_mgr()
+            with patch(upload_target, AsyncMock(return_value=upload_info)):
+                result = await mgr.update_folder_thumbnails(client, -100123, folder_id, {1: b"jpg"}, thumb_mgr)
+            assert result is False
+            thumb_mgr.set_folder_thumbs_version.assert_not_called()
+
+        # Upload exception -> False without version recording.
+        thumb_mgr = _new_thumb_mgr()
+        with patch(upload_target, AsyncMock(side_effect=RuntimeError("upload failed"))):
+            result = await mgr.update_folder_thumbnails(client, -100123, folder_id, {1: b"jpg"}, thumb_mgr)
+        assert result is False
+        thumb_mgr.set_folder_thumbs_version.assert_not_called()
+
+        # Cancellation must propagate rather than returning False.
+        with patch(upload_target, AsyncMock(side_effect=asyncio.CancelledError())):
+            with pytest.raises(asyncio.CancelledError):
+                await mgr.update_folder_thumbnails(client, -100123, folder_id, {1: b"jpg"}, _new_thumb_mgr())
+
+        # Old package deletion failure is best-effort and still reports success.
+        old_msg_id = encode_global_msg_id(1, 123)
+        conn.execute(
+            "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?",
+            (old_msg_id, "oldhash", folder_id),
+        )
+        conn.commit()
+        thumb_mgr = _new_thumb_mgr()
+        delete_client = MagicMock()
+        delete_client.delete_messages = AsyncMock(side_effect=RuntimeError("delete failed"))
+        with patch(upload_target, AsyncMock(return_value=[("thumbs.db", 555)])):
+            result = await mgr.update_folder_thumbnails(delete_client, -100123, folder_id, {1: b"jpg"}, thumb_mgr)
+        assert result is True
+        delete_client.delete_messages.assert_awaited_once()
+        thumb_mgr.set_folder_thumbs_version.assert_called_once_with(folder_id, encode_global_msg_id(1, 555))
 
     def test_repo_guards_cycles_root_and_surviving_thumb_refs(self, in_memory_db):
         db = in_memory_db.main_db

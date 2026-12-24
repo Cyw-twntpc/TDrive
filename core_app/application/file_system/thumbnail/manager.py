@@ -71,6 +71,12 @@ class ThumbnailManager:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_local_thumbs_last_accessed ON local_thumbs(last_accessed_at)"
             )
+            self.conn.execute('''
+                CREATE TABLE IF NOT EXISTS folder_thumbs_sync (
+                    folder_id INTEGER PRIMARY KEY,
+                    thumbs_db_msg_id INTEGER NOT NULL
+                )
+            ''')
             self._cached_total_bytes = int(
                 self.conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
             )
@@ -408,6 +414,45 @@ class ThumbnailManager:
                 self.conn.commit()
             except Exception as e:
                 logger.error(f"Error deleting local thumbs: {e}")
+
+    def get_folder_thumbs_versions(self, folder_ids: list[int]) -> Dict[int, int]:
+        """Return stored cloud thumbs.db message IDs keyed by folder_id."""
+        if not folder_ids:
+            return {}
+        with self._lock:
+            if not self.conn:
+                return {}
+            try:
+                versions: Dict[int, int] = {}
+                for i in range(0, len(folder_ids), 900):
+                    batch = folder_ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = self.conn.execute(
+                        f"SELECT folder_id, thumbs_db_msg_id FROM folder_thumbs_sync WHERE folder_id IN ({placeholders})",
+                        batch,
+                    ).fetchall()
+                    for fid, mid in rows:
+                        versions[int(fid)] = int(mid)
+                return versions
+            except sqlite3.Error as e:
+                logger.warning(f"Error reading folder thumbnail sync versions: {e}")
+                return {}
+
+    def set_folder_thumbs_version(self, folder_id: int, msg_id: int) -> None:
+        """Persist the cloud thumbs.db message ID last imported for a folder."""
+        if not msg_id or int(msg_id) == 0:
+            return
+        with self._lock:
+            if not self.conn:
+                return
+            try:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO folder_thumbs_sync (folder_id, thumbs_db_msg_id) VALUES (?, ?)",
+                    (int(folder_id), int(msg_id)),
+                )
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.warning(f"Error saving folder thumbnail sync version: {e}")
 
     # --- Backward Compatibility Methods ---
 

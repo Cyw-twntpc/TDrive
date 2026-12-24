@@ -775,14 +775,58 @@ class TestVideoStreamerEdgePaths:
         assert (await streamer.handle_preview_document(ok_req_doc)).status == 503
         assert (await streamer.handle_preview_document_options(ok_req_doc)).status == 204
 
-        # Valid service: thumb 200/404, image 200/404, doc 200/206/416
+        # Valid service: thumb 200/404 + ETag revalidation, image 200/404, doc 200/206/416
+        thumb_bytes = b"\xff\xd8jpg"
+        thumb_get = MagicMock(side_effect=[thumb_bytes, None])
         streamer._file_service = MagicMock(
-            thumb_manager=MagicMock(get_thumbnail_bytes=MagicMock(side_effect=[b"\xff\xd8jpg", None])),
+            thumb_manager=MagicMock(get_thumbnail_bytes=thumb_get),
             preview_service=MagicMock(get_preview_bytes=AsyncMock(side_effect=[b"\x89PNG\r\n\x1a\nx", None])),
         )
         with patch.object(streamer, "_get_file_info", AsyncMock(return_value={"content_id": 1})):
-            assert (await streamer.handle_thumb(ok_req_thumb)).status == 200
+            first_thumb_resp = await streamer.handle_thumb(ok_req_thumb)
+            assert first_thumb_resp.status == 200
+            assert first_thumb_resp.body == thumb_bytes
+            assert first_thumb_resp.headers["Cache-Control"] == "private, no-cache"
+            assert first_thumb_resp.headers["Access-Control-Allow-Origin"] == "*"
+            etag = first_thumb_resp.headers["ETag"]
+            assert etag.startswith('"') and etag.endswith('"') and len(etag) > 2
             assert (await streamer.handle_thumb(ok_req_thumb)).status == 404
+
+            thumb_get.side_effect = None
+            thumb_get.return_value = thumb_bytes
+            exact_req = make_mocked_request(
+                "GET",
+                "/thumb/1?token=tok_ok",
+                match_info={"file_id": "1"},
+                headers={"If-None-Match": etag},
+            )
+            exact_resp = await streamer.handle_thumb(exact_req)
+            assert exact_resp.status == 304
+            assert exact_resp.headers["ETag"] == etag
+            wildcard_req = make_mocked_request(
+                "GET",
+                "/thumb/1?token=tok_ok",
+                match_info={"file_id": "1"},
+                headers={"If-None-Match": "*"},
+            )
+            assert (await streamer.handle_thumb(wildcard_req)).status == 304
+            multi_req = make_mocked_request(
+                "GET",
+                "/thumb/1?token=tok_ok",
+                match_info={"file_id": "1"},
+                headers={"If-None-Match": f'"other", {etag}'},
+            )
+            assert (await streamer.handle_thumb(multi_req)).status == 304
+            stale_req = make_mocked_request(
+                "GET",
+                "/thumb/1?token=tok_ok",
+                match_info={"file_id": "1"},
+                headers={"If-None-Match": '"stale"'},
+            )
+            stale_resp = await streamer.handle_thumb(stale_req)
+            assert stale_resp.status == 200
+            assert stale_resp.body == thumb_bytes
+            assert stale_resp.headers["ETag"] == etag
         assert (await streamer.handle_preview_image(ok_req_img)).status == 200
         assert (await streamer.handle_preview_image(ok_req_img)).status == 404
 

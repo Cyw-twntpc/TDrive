@@ -73,13 +73,26 @@ class PreviewService:
 
             expecting_thumb_file_ids = {row['file_id'] for row in files_info if row['has_thumb'] == 1}
             missing_file_ids = expecting_thumb_file_ids - {int(k) for k in thumbs.keys()}
-            if missing_file_ids:
-                await self._download_missing_thumb_packages(folder_id, files_info, missing_file_ids)
-                newly_fetched = await asyncio.to_thread(
-                    self.thumb_manager.get_thumbnails, list(missing_file_ids)
+            stale_folder_ids = await self._find_stale_thumb_folder_ids(
+                folder_id, [row for row in files_info if row['has_thumb'] == 1]
+            )
+            if missing_file_ids or stale_folder_ids:
+                await self._download_missing_thumb_packages(
+                    folder_id,
+                    files_info,
+                    missing_file_ids,
+                    extra_folder_ids=stale_folder_ids,
                 )
-                if newly_fetched:
-                    thumbs.update(newly_fetched)
+                if stale_folder_ids:
+                    refreshed = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
+                    if refreshed:
+                        thumbs.update(refreshed)
+                else:
+                    newly_fetched = await asyncio.to_thread(
+                        self.thumb_manager.get_thumbnails, list(missing_file_ids)
+                    )
+                    if newly_fetched:
+                        thumbs.update(newly_fetched)
 
             mapped = thumbs if return_file_id_keys else self._map_thumbnails_to_map_ids(thumbs, id_map)
             logger.debug(f"PreviewService returning {len(mapped)} thumbnails for {folder_id} (Mapped IDs)")
@@ -109,12 +122,19 @@ class PreviewService:
         file_ids = [row['file_id'] for row in files_info]
         existing_ids = await asyncio.to_thread(self.thumb_manager.get_existing_file_ids, file_ids)
         missing_file_ids = set(file_ids) - existing_ids
-        if missing_file_ids:
-            await self._download_missing_thumb_packages(folder_id, files_info, missing_file_ids)
-            newly_existing = await asyncio.to_thread(
-                self.thumb_manager.get_existing_file_ids, list(missing_file_ids)
+        stale_folder_ids = await self._find_stale_thumb_folder_ids(folder_id, files_info)
+        if missing_file_ids or stale_folder_ids:
+            await self._download_missing_thumb_packages(
+                folder_id,
+                files_info,
+                missing_file_ids,
+                extra_folder_ids=stale_folder_ids,
             )
-            existing_ids |= newly_existing
+            if missing_file_ids:
+                newly_existing = await asyncio.to_thread(
+                    self.thumb_manager.get_existing_file_ids, list(missing_file_ids)
+                )
+                existing_ids |= newly_existing
 
         return {
             int(row['map_id']): int(row['file_id'])
@@ -122,24 +142,79 @@ class PreviewService:
             if int(row['file_id']) in existing_ids
         }
 
-    async def _download_missing_thumb_packages(
-        self, folder_id: int, files_info, missing_file_ids: set[int]
-    ) -> None:
-        """Fetch remote folder thumbnail packages for file_ids absent from local SQLite cache."""
+    async def _find_stale_thumb_folder_ids(self, folder_id: int, files_info) -> set[int]:
+        """Return thumbnail source folder IDs whose local cloud-version marker is stale."""
+        if not files_info:
+            return set()
+        getter = getattr(self.thumb_manager, "get_folder_thumbs_versions", None)
+        if not callable(getter):
+            return set()
         needed_folders = {
-            row['thumb_src_folder_id'] if row['thumb_src_folder_id'] else folder_id
+            int(row['thumb_src_folder_id'] if row['thumb_src_folder_id'] else folder_id)
+            for row in files_info
+        }
+        if not needed_folders:
+            return set()
+        folder_ids = list(needed_folders)
+
+        def _get_cloud_folder_versions():
+            db = DatabaseConnection()
+            rows = []
+            with db.locked_connection() as conn:
+                cur = conn.cursor()
+                for i in range(0, len(folder_ids), 900):
+                    batch = folder_ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur.execute(
+                        f"SELECT id, thumbs_db_msg_id FROM folders WHERE id IN ({placeholders})",
+                        batch,
+                    )
+                    rows.extend(cur.fetchall())
+            return rows
+
+        rows = await asyncio.to_thread(_get_cloud_folder_versions)
+        local_versions = await asyncio.to_thread(getter, folder_ids)
+        if not isinstance(local_versions, dict):
+            return set()
+        return {
+            int(row['id'])
+            for row in rows
+            if row['thumbs_db_msg_id']
+            and int(row['thumbs_db_msg_id']) != 0
+            and local_versions.get(int(row['id'])) != int(row['thumbs_db_msg_id'])
+        }
+
+    async def _download_missing_thumb_packages(
+        self,
+        folder_id: int,
+        files_info,
+        missing_file_ids: set[int],
+        extra_folder_ids: set[int] | None = None,
+    ) -> None:
+        """Fetch remote folder thumbnail packages for missing file IDs or stale folders."""
+        needed_folders = {
+            int(row['thumb_src_folder_id'] if row['thumb_src_folder_id'] else folder_id)
             for row in files_info if row['file_id'] in missing_file_ids
         }
+        needed_folders.update(int(fid) for fid in (extra_folder_ids or set()))
         if not needed_folders:
             return
 
         def _get_package_cloud_info(f_ids):
             db = DatabaseConnection()
+            rows = []
+            folder_ids = list(f_ids)
             with db.locked_connection() as conn:
                 cur = conn.cursor()
-                placeholders = ",".join("?" for _ in f_ids)
-                cur.execute(f"SELECT id, thumbs_db_msg_id, thumbs_db_hash FROM folders WHERE id IN ({placeholders})", list(f_ids))
-                return cur.fetchall()
+                for i in range(0, len(folder_ids), 900):
+                    batch = folder_ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur.execute(
+                        f"SELECT id, thumbs_db_msg_id, thumbs_db_hash FROM folders WHERE id IN ({placeholders})",
+                        batch,
+                    )
+                    rows.extend(cur.fetchall())
+            return rows
 
         cloud_packages = await asyncio.to_thread(_get_package_cloud_info, needed_folders)
         client = await utils.ensure_client_connected(self.shared_state)
@@ -158,6 +233,12 @@ class PreviewService:
                 )
             if db_bytes:
                 await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
+                if callable(getattr(self.thumb_manager, "set_folder_thumbs_version", None)):
+                    await asyncio.to_thread(
+                        self.thumb_manager.set_folder_thumbs_version,
+                        int(pkg['id']),
+                        int(pkg['thumbs_db_msg_id']),
+                    )
 
         tasks = [
             _download_and_import(pkg)
@@ -562,6 +643,13 @@ class PreviewService:
             if info.get('in_shared_zone'):
                 return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
 
+            if self.shared_state.metadata_manager is None:
+                return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+            client = await utils.ensure_client_connected(self.shared_state)
+            if not client:
+                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+
             ratio = random.uniform(0.15, 0.85)
             thumb_bytes = await asyncio.to_thread(VideoThumbnailGenerator.generate_at_ratio, stream_url, ratio)
             if not thumb_bytes:
@@ -569,7 +657,55 @@ class PreviewService:
 
             content_id = int(info['content_id'])
             folder_id = int(info['folder_id'])
+            target_folder_id = int(info.get('thumb_src_folder_id') or folder_id)
+
+            prev_raw = await asyncio.to_thread(self.thumb_manager.get_thumbnail_bytes, content_id)
+            prev_thumb_bytes = bytes(prev_raw) if isinstance(prev_raw, (bytes, bytearray)) else None
+
+            def _rollback_local_thumb_sync():
+                try:
+                    if prev_thumb_bytes is not None:
+                        self.thumb_manager.save_thumbnails({content_id: prev_thumb_bytes})
+                    else:
+                        self.thumb_manager.delete_thumbnails([content_id])
+                except Exception as rollback_exc:
+                    logger.warning(
+                        "Failed rolling back local thumbnail for content_id=%s: %s",
+                        content_id,
+                        rollback_exc,
+                    )
+
             await asyncio.to_thread(self.thumb_manager.save_thumbnails, {content_id: thumb_bytes})
+            try:
+                synced = await self.shared_state.metadata_manager.update_folder_thumbnails(
+                    client,
+                    self.shared_state.group_id,
+                    target_folder_id,
+                    {content_id: thumb_bytes},
+                    self.thumb_manager,
+                    updated_file_ids=[content_id],
+                )
+            except asyncio.CancelledError:
+                _rollback_local_thumb_sync()
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Cloud thumbnail sync failed after local refresh for map_id=%s content_id=%s: %s",
+                    map_id,
+                    content_id,
+                    exc,
+                )
+                await asyncio.to_thread(_rollback_local_thumb_sync)
+                return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+
+            if not synced:
+                logger.warning(
+                    "Cloud thumbnail sync returned False for map_id=%s content_id=%s; rolled back local thumbnail.",
+                    map_id,
+                    content_id,
+                )
+                await asyncio.to_thread(_rollback_local_thumb_sync)
+                return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
             if int(info.get('has_thumb') or 0) == 0:
                 def _mark_has_thumb():
@@ -591,31 +727,6 @@ class PreviewService:
                                 )
 
                 await asyncio.to_thread(_mark_has_thumb)
-
-            client = await utils.ensure_client_connected(self.shared_state)
-            if not client:
-                return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-
-            target_folder_id = int(info.get('thumb_src_folder_id') or folder_id)
-            try:
-                await self.shared_state.metadata_manager.update_folder_thumbnails(
-                    client,
-                    self.shared_state.group_id,
-                    target_folder_id,
-                    {content_id: thumb_bytes},
-                    self.thumb_manager,
-                    updated_file_ids=[content_id],
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Cloud thumbnail sync failed after local refresh for map_id=%s content_id=%s: %s",
-                    map_id,
-                    content_id,
-                    exc,
-                )
-                return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
             return {
                 "success": True,

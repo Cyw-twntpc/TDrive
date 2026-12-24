@@ -342,7 +342,7 @@ const ApiService = {
 
     getThumbnailUrls: (folderId) => ApiService._callBridgeSignal('get_thumbnail_urls', 'queryResultReady', folderId),
     refreshVideoThumbnail: (mapId) =>
-        ApiService._callBridgeSignalWithTimeout('refresh_video_thumbnail', 'queryResultReady', 45000, Number(mapId)),
+        ApiService._callBridgeSignalWithTimeout('refresh_video_thumbnail', 'queryResultReady', 60000, Number(mapId)),
     preloadImage: (mapId) => ApiService._fireAndForget('preload_image', Number(mapId)),
     getThumbnails: (folderId) => ApiService._callBridgeSignal('get_thumbnails', 'queryResultReady', folderId),
     getPreview: (fileId) => ApiService._callBridgeSignal('get_preview', 'queryResultReady', fileId),

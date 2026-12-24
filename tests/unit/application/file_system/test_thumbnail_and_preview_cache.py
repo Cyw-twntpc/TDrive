@@ -451,3 +451,39 @@ def test_thumbnail_manager_get_existing_file_ids_ignores_empty_blobs(tmp_path):
         assert existing == {2}
     finally:
         tm.close()
+
+
+def test_folder_thumbs_sync_version_roundtrip(tmp_path):
+    db_path = str(tmp_path / "thumbs_sync.db")
+    tm = ThumbnailManager(db_path=db_path)
+    try:
+        assert tm.get_folder_thumbs_versions([]) == {}
+        assert tm.get_folder_thumbs_versions([1, 2]) == {}
+
+        tm.set_folder_thumbs_version(1, 111)
+        tm.set_folder_thumbs_version(2, 222)
+        tm.set_folder_thumbs_version(1, 333)
+        tm.set_folder_thumbs_version(3, 0)
+        assert tm.get_folder_thumbs_versions([1, 2, 3, 999]) == {1: 333, 2: 222}
+
+        # More than 900 folder IDs must be queried in chunked batches.
+        bulk_ids = list(range(1000, 1905))
+        for fid in bulk_ids:
+            tm.set_folder_thumbs_version(fid, fid * 10)
+        versions = tm.get_folder_thumbs_versions([2] + bulk_ids)
+        assert versions[2] == 222
+        assert versions[1904] == 19040
+        assert all(versions[fid] == fid * 10 for fid in bulk_ids)
+    finally:
+        tm.close()
+
+    # Closed connections are safe no-ops; persisted versions survive reopen.
+    assert tm.get_folder_thumbs_versions([1, 2]) == {}
+    tm.set_folder_thumbs_version(4, 444)
+
+    reopened = ThumbnailManager(db_path=db_path)
+    try:
+        assert reopened.get_folder_thumbs_versions([1, 2, 4]) == {1: 333, 2: 222}
+        assert reopened.get_folder_thumbs_versions([1000, 1904]) == {1000: 10000, 1904: 19040}
+    finally:
+        reopened.close()

@@ -1,5 +1,6 @@
 import asyncio
 from collections import OrderedDict
+import hashlib
 import hmac
 import logging
 import mimetypes
@@ -533,7 +534,7 @@ class VideoStreamer:
         return info
 
     async def handle_thumb(self, request: web.Request):
-        """Serve raw JPEG thumbnail bytes for map_id over localhost HTTP with long browser cache TTL."""
+        """Serve raw JPEG thumbnail bytes for map_id with ETag revalidation support."""
         token = request.query.get('token') or ''
         if not hmac.compare_digest(token, self.session_token):
             return web.Response(status=403, text="Forbidden")
@@ -549,14 +550,19 @@ class VideoStreamer:
             raw_bytes = await asyncio.to_thread(thumb_mgr.get_thumbnail_bytes, int(file_info['content_id']))
             if not raw_bytes:
                 return web.Response(status=404, text="Thumbnail not cached")
+            etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:32]}"'
+            headers = {
+                'Cache-Control': 'private, no-cache',
+                'ETag': etag,
+                'Access-Control-Allow-Origin': '*',
+            }
+            if_none_match = request.headers.get('If-None-Match', '')
+            if if_none_match and any(tag.strip() in (etag, '*') for tag in if_none_match.split(',')):
+                return web.Response(status=304, headers=headers)
             return web.Response(
                 status=200,
                 body=raw_bytes,
-                headers={
-                    'Content-Type': 'image/jpeg',
-                    'Cache-Control': 'private, max-age=86400',
-                    'Access-Control-Allow-Origin': '*',
-                },
+                headers={'Content-Type': 'image/jpeg', **headers},
             )
         except Exception as e:
             logger.error(f"HTTP thumbnail error: {e}", exc_info=True)

@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,8 @@ DEFAULT_THUMB_RATIO: float = 0.25
 PREVIEW_STRIP_RATIOS: tuple[float, ...] = (0.10, 0.22, 0.34, 0.46, 0.58, 0.70, 0.82, 0.94)
 PREVIEW_STRIP_MAX_WIDTH: int = 280
 PREVIEW_STRIP_FRAME_MS: int = 500
+# Hard wall-clock budget for manually refreshing an HTTP stream thumbnail.
+HTTP_CAPTURE_TIMEOUT_SEC: float = 35.0
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 
@@ -77,7 +80,7 @@ def _encode_rgb_thumbnail(rgb_frame) -> Optional[bytes]:
     h, w, ch = rgb_frame.shape
     bytes_per_line = ch * w
     # Detach QImage from the OpenCV numpy buffer via .copy() before scaling/saving.
-    qimg = QImage(rgb_frame.data, w, h, bytes_per_line, QImage.Format_RGB888).copy()
+    qimg = QImage(rgb_frame.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
     thumb_bytes = ImageThumbnailGenerator._generate_thumbnail(qimg)
     if thumb_bytes:
         return thumb_bytes
@@ -189,12 +192,18 @@ def _capture_ffmpeg_frame(source: str, exe: str, seek_sec: str, max_dim: int, ti
     return None
 
 
-def _probe_duration_ffmpeg(source: str, exe: str) -> Optional[float]:
+def _probe_duration_ffmpeg(source: str, exe: str, deadline: Optional[float] = None) -> Optional[float]:
     """Probe media duration in seconds using managed ffprobe or FFmpeg stderr output."""
     if not exe or not os.path.isfile(exe):
         return None
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    timeout = 20 if _is_http_source(source) else 15
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            return None
+        timeout = max(1, min(12, int(remaining)))
+    else:
+        timeout = 20 if _is_http_source(source) else 15
 
     ffprobe_exe = _resolve_managed_ffprobe_exe(exe)
     if ffprobe_exe:
@@ -228,6 +237,12 @@ def _probe_duration_ffmpeg(source: str, exe: str) -> Optional[float]:
         except Exception as exc:
             logger.debug("FFprobe duration probe failed for %s: %s", source, exc)
 
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            return None
+        timeout = max(1, min(12, int(remaining)))
+
     try:
         proc = subprocess.run(
             [str(exe), "-hide_banner", "-i", str(source)],
@@ -256,16 +271,34 @@ def _generate_with_ffmpeg(
     file_path: str,
     ffmpeg_path: Optional[str] = None,
     ratio: Optional[float] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[bytes]:
     """Extract a 400px JPEG thumbnail using managed FFmpeg when OpenCV cannot decode the video."""
     exe = ffmpeg_path or _resolve_managed_ffmpeg_exe()
     if not exe or not os.path.isfile(exe):
         return None
 
+    if deadline is not None:
+        seeks = ["1", "0"]
+        if ratio is not None:
+            clamped_ratio = max(0.0, min(0.99, float(ratio)))
+            duration = _probe_duration_ffmpeg(file_path, exe, deadline=deadline)
+            if duration and duration > 0:
+                seeks = [f"{duration * clamped_ratio:.2f}", "1"]
+        for seek_sec in seeks:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                break
+            timeout = max(1, min(12, int(remaining)))
+            frame_bytes = _capture_ffmpeg_frame(file_path, exe, seek_sec, max_dim=400, timeout=timeout)
+            if frame_bytes:
+                return frame_bytes
+        return None
+
     seeks = ["1", "0"]
     if ratio is not None:
         clamped_ratio = max(0.0, min(0.99, float(ratio)))
-        duration = _probe_duration_ffmpeg(file_path, exe)
+        duration = _probe_duration_ffmpeg(file_path, exe, deadline=deadline)
         if duration and duration > 0:
             seeks = [f"{duration * clamped_ratio:.2f}", "3", "1", "0"]
         else:
@@ -390,12 +423,15 @@ class VideoThumbnailGenerator:
         return None
 
     @staticmethod
-    def generate_at_ratio(source: str, ratio: float) -> Optional[bytes]:
+    def generate_at_ratio(source: str, ratio: float, deadline: Optional[float] = None) -> Optional[bytes]:
         """Capture a 400px JPEG thumbnail from a local path or HTTP stream at the given ratio."""
         try:
             clamped_ratio = max(0.05, min(0.95, float(ratio)))
         except (TypeError, ValueError):
             clamped_ratio = 0.5
+        if _is_http_source(source):
+            effective_deadline = deadline if deadline is not None else time.monotonic() + HTTP_CAPTURE_TIMEOUT_SEC
+            return _generate_with_ffmpeg(source, ratio=clamped_ratio, deadline=effective_deadline)
         cv2_reason: Optional[str] = None
         try:
             import cv2
@@ -438,7 +474,7 @@ class VideoThumbnailGenerator:
                 source,
                 cv2_reason,
             )
-        return _generate_with_ffmpeg(source, ratio=clamped_ratio)
+        return _generate_with_ffmpeg(source, ratio=clamped_ratio, deadline=deadline)
 
     @staticmethod
     def generate_with_preview(file_path: str) -> tuple[Optional[bytes], Optional[bytes]]:

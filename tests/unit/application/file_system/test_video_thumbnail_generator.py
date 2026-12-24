@@ -1,6 +1,7 @@
 """Unit tests for VideoThumbnailGenerator 25% static cover and 8-frame Animated WebP generation."""
 
 import io
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -140,36 +141,97 @@ class TestGenerateAtRatio:
             mock_ffmpeg.assert_not_called()
 
     def test_generate_at_ratio_failures_always_fall_back_without_frame_zero_retry(self, tmp_path):
+        local_source = str(tmp_path / "v.mp4")
         # Opened but frame_count <= 0
         cv2, cap, _frame = _fake_cv2(frame_count=0)
         with (
             patch.dict("sys.modules", {"cv2": cv2}),
             patch.object(vg, "_generate_with_ffmpeg", return_value=b"fb") as mock_ffmpeg,
         ):
-            assert VideoThumbnailGenerator.generate_at_ratio(str(tmp_path / "v.mp4"), 0.5) == b"fb"
+            assert VideoThumbnailGenerator.generate_at_ratio(local_source, 0.5) == b"fb"
         cap.set.assert_not_called()
         cap.read.assert_not_called()
-        mock_ffmpeg.assert_called_once_with(str(tmp_path / "v.mp4"), ratio=0.5)
+        mock_ffmpeg.assert_called_once_with(local_source, ratio=0.5, deadline=None)
 
-        # Decode failure -> no retry at frame 0
+        # HTTP sources bypass OpenCV and forward a bounded deadline to FFmpeg.
         cv2, cap, _frame = _fake_cv2(frame_count=100)
         cap.read.return_value = (False, None)
+        before = time.monotonic()
         with (
             patch.dict("sys.modules", {"cv2": cv2}),
             patch.object(vg, "_generate_with_ffmpeg", return_value=None) as mock_ffmpeg,
         ):
             assert VideoThumbnailGenerator.generate_at_ratio("http://127.0.0.1:9000/stream/1", 0.7) is None
-        cap.set.assert_called_once_with(cv2.CAP_PROP_POS_FRAMES, 70)
-        cap.read.assert_called_once()
-        mock_ffmpeg.assert_called_once_with("http://127.0.0.1:9000/stream/1", ratio=0.7)
+        after = time.monotonic()
+        cv2.VideoCapture.assert_not_called()
+        cap.set.assert_not_called()
+        cap.read.assert_not_called()
+        mock_ffmpeg.assert_called_once()
+        assert mock_ffmpeg.call_args.args == ("http://127.0.0.1:9000/stream/1",)
+        assert mock_ffmpeg.call_args.kwargs["ratio"] == 0.7
+        deadline_arg = mock_ffmpeg.call_args.kwargs["deadline"]
+        assert isinstance(deadline_arg, float)
+        assert before + vg.HTTP_CAPTURE_TIMEOUT_SEC <= deadline_arg <= after + vg.HTTP_CAPTURE_TIMEOUT_SEC
 
-        # cv2 unavailable on both local path and HTTP URL
+        # cv2 unavailable on a local path still falls back to FFmpeg without a deadline.
         with (
             patch.dict("sys.modules", {"cv2": None}),
+            patch.object(vg, "_generate_with_ffmpeg", return_value=b"local_thumb") as mock_ffmpeg,
+        ):
+            assert VideoThumbnailGenerator.generate_at_ratio(local_source, 9.0) == b"local_thumb"
+        mock_ffmpeg.assert_called_once_with(local_source, ratio=0.95, deadline=None)
+
+        # Uppercase HTTP:// URLs are treated as HTTP streams and never touch cv2.
+        fake_cv2 = MagicMock()
+        with (
+            patch.dict("sys.modules", {"cv2": fake_cv2}),
             patch.object(vg, "_generate_with_ffmpeg", return_value=b"http_thumb") as mock_ffmpeg,
         ):
-            assert VideoThumbnailGenerator.generate_at_ratio("http://127.0.0.1:9000/stream/2", 9.0) == b"http_thumb"
-        mock_ffmpeg.assert_called_once_with("http://127.0.0.1:9000/stream/2", ratio=0.95)
+            assert VideoThumbnailGenerator.generate_at_ratio("HTTP://127.0.0.1:9000/stream/2", 9.0) == b"http_thumb"
+        fake_cv2.VideoCapture.assert_not_called()
+        mock_ffmpeg.assert_called_once()
+        assert mock_ffmpeg.call_args.args == ("HTTP://127.0.0.1:9000/stream/2",)
+        assert mock_ffmpeg.call_args.kwargs["ratio"] == 0.95
+        assert isinstance(mock_ffmpeg.call_args.kwargs["deadline"], float)
+
+    def test_generate_at_ratio_http_deadline_caps_probe_and_seeks(self, tmp_path):
+        exe = tmp_path / "ffmpeg.exe"
+        exe.write_bytes(b"")
+        source = "HTTP://127.0.0.1:9000/stream/3"
+
+        # Known duration uses shortened [target, "1"] seeks and caps timeout by remaining budget.
+        with (
+            patch.object(vg, "_resolve_managed_ffmpeg_exe", return_value=str(exe)),
+            patch.object(vg, "_probe_duration_ffmpeg", return_value=10.0) as mock_probe,
+            patch.object(vg, "_capture_ffmpeg_frame", side_effect=[None, b"jpeg"]) as mock_capture,
+            patch.object(vg.time, "monotonic", return_value=100.0),
+        ):
+            assert VideoThumbnailGenerator.generate_at_ratio(source, 0.7, deadline=107.5) == b"jpeg"
+        mock_probe.assert_called_once_with(source, str(exe), deadline=107.5)
+        assert [c.args[2] for c in mock_capture.call_args_list] == ["7.00", "1"]
+        assert [c.kwargs["timeout"] for c in mock_capture.call_args_list] == [7, 7]
+
+        # Unknown duration uses ["1", "0"] fallback seeks with timeout capped at 12 seconds.
+        with (
+            patch.object(vg, "_resolve_managed_ffmpeg_exe", return_value=str(exe)),
+            patch.object(vg, "_probe_duration_ffmpeg", return_value=None),
+            patch.object(vg, "_capture_ffmpeg_frame", side_effect=[None, b"jpeg"]) as mock_capture,
+            patch.object(vg.time, "monotonic", return_value=100.0),
+        ):
+            assert VideoThumbnailGenerator.generate_at_ratio(source, 0.7, deadline=120.0) == b"jpeg"
+        assert [c.args[2] for c in mock_capture.call_args_list] == ["1", "0"]
+        assert [c.kwargs["timeout"] for c in mock_capture.call_args_list] == [12, 12]
+
+        # Expired budgets return None before any subprocess probe or capture is spawned.
+        with (
+            patch.object(vg, "_resolve_managed_ffmpeg_exe", return_value=str(exe)),
+            patch.object(vg.subprocess, "run") as mock_run,
+            patch.object(vg, "_capture_ffmpeg_frame") as mock_capture,
+            patch.object(vg.time, "monotonic", return_value=100.0),
+        ):
+            assert VideoThumbnailGenerator.generate_at_ratio(source, 0.7, deadline=100.5) is None
+        mock_run.assert_not_called()
+        mock_capture.assert_not_called()
 
 
 class TestAnimatedWebpEncoding:

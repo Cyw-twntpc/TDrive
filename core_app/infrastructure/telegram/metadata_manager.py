@@ -852,11 +852,12 @@ class MetadataManager:
         new_thumbs_map: Dict[int, bytes],
         thumb_manager: Any,
         updated_file_ids: list[int] | None = None,
-    ):
+    ) -> bool:
         """
         Thread-safe method to update thumbs.db for a specific folder.
         Handles download, merge, re-upload, and cleanup of old versions.
         thumbs_db_msg_id in DB is stored as a global_msg_id (bit-packed group_index + raw_msg_id).
+        Returns True when the updated package was persisted and uploaded successfully.
         """
         async with self._folder_locks[folder_id]:
             try:
@@ -884,61 +885,74 @@ class MetadataManager:
                 logger.debug(f"Updating thumbs.db for folder {folder_id} with {len(new_thumbs_map)} new items.")
                 
                 db_bytes = await asyncio.to_thread(thumb_manager.update_thumbs_db, folder_id, new_thumbs_map)
-                
-                if db_bytes:
-                    loop = asyncio.get_running_loop()
-                    db_hash = await loop.run_in_executor(None, cr.hash_bytes, db_bytes)
-                    
-                    upload_info = await telegram_comms.upload_data_as_file(
-                        client, target_gid, db_bytes, db_hash
+                if not db_bytes:
+                    logger.warning("Skipped thumbs.db upload for folder %s: serialized package is empty.", folder_id)
+                    return False
+
+                loop = asyncio.get_running_loop()
+                db_hash = await loop.run_in_executor(None, cr.hash_bytes, db_bytes)
+                assert target_gid is not None
+                upload_info = await telegram_comms.upload_data_as_file(
+                    client, target_gid, db_bytes, db_hash
+                )
+                if not upload_info:
+                    logger.warning("Failed to upload thumbs.db package for folder %s.", folder_id)
+                    return False
+
+                raw_new_msg_id = upload_info[0][1]
+                new_msg_id = utils.encode_global_msg_id(upload_group_index, raw_new_msg_id)
+
+                # 4-6. Read old msg id & update folder/file records atomically under batch_write + WAL
+                def _persist_folder_thumbs_meta():
+                    with self.db.batch_write():
+                        with self.db.transaction() as conn:
+                            cur = conn.cursor()
+                            cur.execute("SELECT thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,))
+                            row = cur.fetchone()
+                            old_id = row['thumbs_db_msg_id'] if row else None
+
+                            self.folder_repo.update_folder_thumbs_info(folder_id, new_msg_id, db_hash)
+                            if updated_file_ids is None:
+                                self.db._execute_write(
+                                    cur,
+                                    '''
+                                    UPDATE files SET thumb_src_folder_id = NULL 
+                                    WHERE id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)
+                                    ''',
+                                    (folder_id,),
+                                    score=1,
+                                )
+                            else:
+                                clean_ids = [int(fid) for fid in dict.fromkeys(updated_file_ids)]
+                                for i in range(0, len(clean_ids), 900):
+                                    batch = clean_ids[i:i + 900]
+                                    ph = ",".join("?" for _ in batch)
+                                    self.db._execute_write(
+                                        cur,
+                                        f"UPDATE files SET thumb_src_folder_id = NULL WHERE id IN ({ph}) AND id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)",
+                                        tuple(batch) + (folder_id,),
+                                        score=1,
+                                    )
+                            return old_id
+
+                old_msg_id = await asyncio.to_thread(_persist_folder_thumbs_meta)
+                if callable(getattr(thumb_manager, "set_folder_thumbs_version", None)):
+                    await asyncio.to_thread(
+                        thumb_manager.set_folder_thumbs_version, int(folder_id), int(new_msg_id)
                     )
-                    
-                    if upload_info:
-                        raw_new_msg_id = upload_info[0][1]
-                        new_msg_id = utils.encode_global_msg_id(upload_group_index, raw_new_msg_id)
 
-                        # 4-6. Read old msg id & update folder/file records atomically under batch_write + WAL
-                        def _persist_folder_thumbs_meta():
-                            with self.db.batch_write():
-                                with self.db.transaction() as conn:
-                                    cur = conn.cursor()
-                                    cur.execute("SELECT thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,))
-                                    row = cur.fetchone()
-                                    old_id = row['thumbs_db_msg_id'] if row else None
+                # 7. Delete Old Cloud Message (best-effort cleanup)
+                if old_msg_id and old_msg_id != new_msg_id and old_msg_id != 0:
+                    try:
+                        g_idx, old_del_raw_id = utils.decode_global_msg_id(old_msg_id)
+                        old_del_gid = self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
+                        await client.delete_messages(old_del_gid, [old_del_raw_id])
+                    except Exception as e:
+                        logger.warning(f"Failed to delete old thumbs.db message {old_msg_id}: {e}")
+                return True
 
-                                    self.folder_repo.update_folder_thumbs_info(folder_id, new_msg_id, db_hash)
-                                    if updated_file_ids is None:
-                                        self.db._execute_write(
-                                            cur,
-                                            '''
-                                            UPDATE files SET thumb_src_folder_id = NULL 
-                                            WHERE id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)
-                                            ''',
-                                            (folder_id,),
-                                            score=1,
-                                        )
-                                    else:
-                                        clean_ids = [int(fid) for fid in dict.fromkeys(updated_file_ids)]
-                                        for i in range(0, len(clean_ids), 900):
-                                            batch = clean_ids[i:i + 900]
-                                            ph = ",".join("?" for _ in batch)
-                                            self.db._execute_write(
-                                                cur,
-                                                f"UPDATE files SET thumb_src_folder_id = NULL WHERE id IN ({ph}) AND id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)",
-                                                tuple(batch) + (folder_id,),
-                                                score=1,
-                                            )
-                                    return old_id
-
-                        old_msg_id = await asyncio.to_thread(_persist_folder_thumbs_meta)
-                        # 7. Delete Old Cloud Message
-                        if old_msg_id and old_msg_id != new_msg_id and old_msg_id != 0:
-                            try:
-                                g_idx, old_del_raw_id = utils.decode_global_msg_id(old_msg_id)
-                                old_del_gid = self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
-                                await client.delete_messages(old_del_gid, [old_del_raw_id])
-                            except Exception as e:
-                                logger.warning(f"Failed to delete old thumbs.db message {old_msg_id}: {e}")
-
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.error(f"Error updating thumbs.db for folder {folder_id}: {e}", exc_info=True)
+                return False

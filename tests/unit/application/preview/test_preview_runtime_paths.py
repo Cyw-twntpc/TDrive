@@ -7,7 +7,9 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+from core_app.application.file_system.thumbnail.manager import ThumbnailManager
 
 import fitz
 from PIL import Image
@@ -773,13 +775,60 @@ class TestVideoPreviewBytesAndRefresh:
         ss.group_id_map = {1: -100111}
         tm = MagicMock()
         mm = MagicMock()
-        mm.update_folder_thumbnails = AsyncMock()
+        mm.update_folder_thumbnails = AsyncMock(return_value=True)
         ss.metadata_manager = mm
         svc = PreviewService(ss, tm)
+        client = MagicMock()
+        client.is_connected.return_value = True
 
-        # Capture failure -> TASK_FAILED
+        def _has_thumb() -> int:
+            with main_db.locked_connection() as conn:
+                return int(conn.execute("SELECT has_thumb FROM files WHERE id = ?", (content_id,)).fetchone()[0])
+
+        # Missing metadata_manager -> INTERNAL_ERROR before capture or local write.
+        ss.metadata_manager = None
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ) as mock_ensure,
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio"
+            ) as mock_gen,
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res == {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+        mock_ensure.assert_not_awaited()
+        mock_gen.assert_not_called()
+        tm.save_thumbnails.assert_not_called()
+        assert _has_thumb() == 0
+        ss.metadata_manager = mm
+
+        # Offline check happens before capture and local writes.
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=None),
+            ) as mock_ensure,
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio"
+            ) as mock_gen,
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res == {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+        mock_ensure.assert_awaited_once_with(ss)
+        mock_gen.assert_not_called()
+        tm.save_thumbnails.assert_not_called()
+        mm.update_folder_thumbnails.assert_not_awaited()
+        assert _has_thumb() == 0
+
+        # Capture failure -> TASK_FAILED.
         with (
             patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.6) as mock_uniform,
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
             patch(
                 "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
                 return_value=None,
@@ -790,50 +839,89 @@ class TestVideoPreviewBytesAndRefresh:
         mock_uniform.assert_called_once_with(0.15, 0.85)
         mock_gen.assert_called_once_with(stream_url, 0.6)
         tm.save_thumbnails.assert_not_called()
+        assert _has_thumb() == 0
 
-        # Local thumbnail saved + has_thumb updated before client connectivity check.
-        thumb_local = b"local_jpeg_bytes"
+        # Cloud sync returning False rolls back the previous local thumbnail bytes.
+        tm.reset_mock()
+        tm.get_thumbnail_bytes.return_value = b"prev_thumb_bytes"
+        mm.update_folder_thumbnails = AsyncMock(return_value=False)
+        thumb_rollback = b"thumb_sync_false"
         with (
             patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.42),
-            patch(
-                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
-                return_value=thumb_local,
-            ) as mock_gen,
-            patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
-                AsyncMock(return_value=None),
-            ),
-        ):
-            res = await svc.refresh_video_thumbnail(map_id, stream_url)
-        assert res == {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-        mock_gen.assert_called_once_with(stream_url, 0.42)
-        tm.save_thumbnails.assert_called_once_with({content_id: thumb_local})
-        mm.update_folder_thumbnails.assert_not_awaited()
-        with main_db.locked_connection() as conn:
-            assert conn.execute("SELECT has_thumb FROM files WHERE id = ?", (content_id,)).fetchone()[0] == 1
-
-        # Cloud sync failure after local save -> CONNECTION_FAILED
-        tm.reset_mock()
-        mm.update_folder_thumbnails = AsyncMock(side_effect=RuntimeError("cloud down"))
-        client = MagicMock()
-        client.is_connected.return_value = True
-        thumb_cloud_fail = b"thumb_cloud_fail"
-        with (
-            patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.5),
-            patch(
-                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
-                return_value=thumb_cloud_fail,
-            ),
             patch(
                 "core_app.application.file_system.preview_service.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_rollback,
+            ) as mock_gen,
         ):
             res = await svc.refresh_video_thumbnail(map_id, stream_url)
         assert res == {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
-        tm.save_thumbnails.assert_called_once_with({content_id: thumb_cloud_fail})
+        mock_gen.assert_called_once_with(stream_url, 0.42)
+        tm.get_thumbnail_bytes.assert_called_once_with(content_id)
+        assert tm.save_thumbnails.call_args_list == [
+            call({content_id: thumb_rollback}),
+            call({content_id: b"prev_thumb_bytes"}),
+        ]
+        tm.delete_thumbnails.assert_not_called()
+        mm.update_folder_thumbnails.assert_awaited_once_with(
+            client,
+            -100111,
+            folder_id,
+            {content_id: thumb_rollback},
+            tm,
+            updated_file_ids=[content_id],
+        )
+        assert _has_thumb() == 0
 
-        # Success uses thumb_src_folder_id when present and returns cache-busting version.
+        # Cloud sync exception with no previous local thumbnail rolls back by deleting the row.
+        tm.reset_mock()
+        tm.get_thumbnail_bytes.return_value = None
+        mm.update_folder_thumbnails = AsyncMock(side_effect=RuntimeError("cloud down"))
+        thumb_cloud_fail = b"thumb_cloud_fail"
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_cloud_fail,
+            ),
+        ):
+            res = await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert res == {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
+        assert tm.save_thumbnails.call_args_list == [call({content_id: thumb_cloud_fail})]
+        tm.delete_thumbnails.assert_called_once_with([content_id])
+        assert _has_thumb() == 0
+
+        # Cancellation during cloud upload restores the previous thumbnail and re-raises.
+        tm.reset_mock()
+        tm.get_thumbnail_bytes.return_value = b"prev_cancel_bytes"
+        mm.update_folder_thumbnails = AsyncMock(side_effect=asyncio.CancelledError())
+        thumb_cancel = b"thumb_cancel"
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_cancel,
+            ),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await svc.refresh_video_thumbnail(map_id, stream_url)
+        assert tm.save_thumbnails.call_args_list == [
+            call({content_id: thumb_cancel}),
+            call({content_id: b"prev_cancel_bytes"}),
+        ]
+        tm.delete_thumbnails.assert_not_called()
+        assert _has_thumb() == 0
+
+        # Success uses thumb_src_folder_id when present, marks has_thumb=1, and skips rollback.
         src_folder_id, _, _ = _seed_file_row(
             main_db,
             name="src_folder_anchor.png",
@@ -845,19 +933,20 @@ class TestVideoPreviewBytesAndRefresh:
         with main_db.batch_write():
             with main_db.transaction() as conn:
                 conn.execute("UPDATE files SET thumb_src_folder_id = ? WHERE id = ?", (src_folder_id, content_id))
-        mm.update_folder_thumbnails = AsyncMock()
+        mm.update_folder_thumbnails = AsyncMock(return_value=True)
         tm.reset_mock()
+        tm.get_thumbnail_bytes.return_value = b"prev_ok_bytes"
         thumb_ok = b"thumb_ok"
         with (
             patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.37) as mock_uniform,
             patch(
-                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
-                return_value=thumb_ok,
-            ) as mock_gen,
-            patch(
                 "core_app.application.file_system.preview_service.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                return_value=thumb_ok,
+            ) as mock_gen,
         ):
             res = await svc.refresh_video_thumbnail(map_id, stream_url)
         assert res["success"] is True
@@ -866,7 +955,8 @@ class TestVideoPreviewBytesAndRefresh:
         assert isinstance(res["version"], int)
         mock_uniform.assert_called_once_with(0.15, 0.85)
         mock_gen.assert_called_once_with(stream_url, 0.37)
-        tm.save_thumbnails.assert_called_once_with({content_id: thumb_ok})
+        assert tm.save_thumbnails.call_args_list == [call({content_id: thumb_ok})]
+        tm.delete_thumbnails.assert_not_called()
         mm.update_folder_thumbnails.assert_awaited_once_with(
             client,
             -100111,
@@ -875,22 +965,149 @@ class TestVideoPreviewBytesAndRefresh:
             tm,
             updated_file_ids=[content_id],
         )
+        assert _has_thumb() == 1
 
         # Unexpected exception -> TASK_FAILED; cancellation propagates.
-        with patch(
-            "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
-            side_effect=RuntimeError("boom"),
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                side_effect=RuntimeError("boom"),
+            ),
         ):
             assert await svc.refresh_video_thumbnail(map_id, stream_url) == {
                 "success": False,
                 "error_code": ErrorCode.TASK_FAILED,
             }
-        with patch(
-            "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
-            side_effect=asyncio.CancelledError(),
+        with (
+            patch(
+                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                AsyncMock(return_value=client),
+            ),
+            patch(
+                "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio",
+                side_effect=asyncio.CancelledError(),
+            ),
         ):
             with pytest.raises(asyncio.CancelledError):
                 await svc.refresh_video_thumbnail(map_id, stream_url)
+
+    @pytest.mark.asyncio
+    async def test_prepare_and_get_thumbnails_redownload_when_cloud_version_changes(self, in_memory_db, tmp_path):
+        main_db = in_memory_db["main_db"]
+        folder_id, content_id, map_id = _seed_file_row(main_db, name="stale.mp4", has_thumb=1)
+
+        def _build_package(blob: bytes, name: str) -> bytes:
+            pkg_mgr = ThumbnailManager(db_path=str(tmp_path / f"{name}.db"))
+            try:
+                pkg_mgr.save_thumbnails({content_id: blob})
+                pkg = pkg_mgr.build_package_bytes([content_id])
+                assert pkg is not None
+                return pkg
+            finally:
+                pkg_mgr.close()
+
+        tm = ThumbnailManager(db_path=str(tmp_path / "local_thumbs.db"))
+        try:
+            tm.save_thumbnails({content_id: b"old_thumb_bytes"})
+
+            ss = SharedState()
+            ss.group_id = -100111
+            ss.group_id_map = {1: -100111}
+            svc = PreviewService(ss, tm, preview_cache=MagicMock())
+            client = MagicMock()
+
+            first_msg_id = encode_global_msg_id(1, 300)
+            with main_db.locked_connection() as conn:
+                conn.execute(
+                    "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?",
+                    (first_msg_id, "hash_300", folder_id),
+                )
+                conn.commit()
+
+            first_pkg = _build_package(b"first_new_thumb", "pkg300")
+            with (
+                patch(
+                    "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                    AsyncMock(return_value=client),
+                ),
+                patch(
+                    "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                    AsyncMock(return_value=first_pkg),
+                ) as mock_download,
+            ):
+                assert await svc.prepare_folder_thumbnail_map_ids(folder_id) == {map_id: content_id}
+                assert mock_download.await_count == 1
+                mock_download.assert_awaited_once_with(client, -100111, [300], "hash_300")
+                assert tm.get_folder_thumbs_versions([folder_id]) == {folder_id: first_msg_id}
+                assert tm.get_thumbnail_bytes(content_id) == b"first_new_thumb"
+
+                # Local thumbnail is cached and cloud version matches -> no second download.
+                assert await svc.prepare_folder_thumbnail_map_ids(folder_id) == {map_id: content_id}
+                assert mock_download.await_count == 1
+
+            second_msg_id = encode_global_msg_id(1, 400)
+            with main_db.locked_connection() as conn:
+                conn.execute(
+                    "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?",
+                    (second_msg_id, "hash_400", folder_id),
+                )
+                conn.commit()
+            second_pkg = _build_package(b"second_new_thumb", "pkg400")
+            with (
+                patch(
+                    "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                    AsyncMock(return_value=client),
+                ),
+                patch(
+                    "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                    AsyncMock(return_value=second_pkg),
+                ) as mock_download,
+            ):
+                res = await svc.get_thumbnails(folder_id)
+                assert res == {
+                    "success": True,
+                    "thumbnails": {str(map_id): base64.b64encode(b"second_new_thumb").decode("utf-8")},
+                }
+                assert mock_download.await_count == 1
+                assert tm.get_folder_thumbs_versions([folder_id]) == {folder_id: second_msg_id}
+                assert tm.get_thumbnail_bytes(content_id) == b"second_new_thumb"
+
+                res_again = await svc.get_thumbnails(folder_id)
+                assert res_again == res
+                assert mock_download.await_count == 1
+
+            # Failed download leaves the version marker untouched and keeps serving local bytes.
+            failed_msg_id = encode_global_msg_id(1, 500)
+            with main_db.locked_connection() as conn:
+                conn.execute(
+                    "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?",
+                    (failed_msg_id, "hash_500", folder_id),
+                )
+                conn.commit()
+            with (
+                patch(
+                    "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                    AsyncMock(return_value=client),
+                ),
+                patch(
+                    "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                    AsyncMock(return_value=None),
+                ) as mock_download,
+            ):
+                res_failed = await svc.get_thumbnails(folder_id)
+                assert mock_download.await_count == 1
+                assert res_failed == {
+                    "success": True,
+                    "thumbnails": {str(map_id): base64.b64encode(b"second_new_thumb").decode("utf-8")},
+                }
+                assert tm.get_folder_thumbs_versions([folder_id]) == {folder_id: second_msg_id}
+                assert tm.get_thumbnail_bytes(content_id) == b"second_new_thumb"
+        finally:
+            tm.close()
 
 
 class TestVideoPreviewRoute:

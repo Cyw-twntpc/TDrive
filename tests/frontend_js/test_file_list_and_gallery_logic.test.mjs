@@ -468,3 +468,298 @@ test('Context menu shows refresh-video-thumb only for single non-shared video fi
     const mkv = { id: 14, name: 'clip.MKV', parent_id: 1 };
     assert.ok(idsOf(mkv, 'file', [{ ...mkv, type: 'file' }]).includes('refresh-video-thumb'));
 });
+
+test('FileListHandler.updateItemThumbnail caches URL and updates grid/list slots', () => {
+    const ctx = createBrowserContext({
+        AppState: { currentThumbnails: undefined },
+    });
+    loadScript(ctx, 'web/js/modules/file_system/file_list_controller.js');
+
+    const gridImg = ctx._makeElement('img');
+    gridImg.classList.add('hidden');
+    const gridIcon = ctx._makeElement('i');
+    const listImg = ctx._makeElement('img');
+    listImg.classList.add('hidden');
+    const listIcon = ctx._makeElement('i');
+    const slots = {
+        '.grid-thumb-img': gridImg,
+        '.grid-thumb-icon': gridIcon,
+        '.list-thumb-img': listImg,
+        '.list-thumb-icon': listIcon,
+    };
+    const itemEl = ctx._makeElement('div');
+    itemEl.querySelector = (selector) => slots[selector] ?? null;
+    ctx.document.querySelector = (selector) =>
+        selector === '.file-item[data-type="file"][data-id="7"]' ? itemEl : null;
+
+    const url = 'http://127.0.0.1:5555/thumb/7?token=t&v=123';
+    vm.runInContext(`FileListHandler.updateItemThumbnail(7, ${JSON.stringify(url)});`, ctx);
+
+    assert.equal(ctx.AppState.currentThumbnails[7], url);
+    assert.equal(gridImg.src, url);
+    assert.equal(gridImg.loading, 'lazy');
+    assert.equal(gridImg.classList.contains('hidden'), false);
+    assert.equal(gridIcon.classList.contains('hidden'), true);
+    assert.equal(listImg.src, url);
+    assert.equal(listImg.classList.contains('hidden'), false);
+    assert.equal(listIcon.classList.contains('hidden'), true);
+
+    vm.runInContext(`FileListHandler.updateItemThumbnail(8, 'data:image/jpeg;base64,abc');`, ctx);
+    assert.equal(ctx.AppState.currentThumbnails[7], url);
+    assert.equal(ctx.AppState.currentThumbnails[8], 'data:image/jpeg;base64,abc');
+    assert.equal(Object.keys(ctx.AppState.currentThumbnails).length, 2);
+
+    vm.runInContext(
+        `FileListHandler.updateItemThumbnail(null, 'http://bad');
+         FileListHandler.updateItemThumbnail(undefined, 'http://bad');
+         FileListHandler.updateItemThumbnail(7, '');
+         FileListHandler.updateItemThumbnail(7, null);`,
+        ctx
+    );
+    assert.equal(Object.keys(ctx.AppState.currentThumbnails).length, 2);
+    assert.equal(ctx.AppState.currentThumbnails[7], url);
+    assert.equal(gridImg.src, url);
+});
+
+test('ActionController.handleRefreshVideoThumbnail updates cache and hero DOM with duplicate and failure guards', async () => {
+    const setup = ({ mapId = '42', heroImgPresent = true, refreshImpl = null } = {}) => {
+        const calls = [];
+        const toasts = [];
+        const backendErrors = [];
+        const updatedItems = [];
+        const apiService = {
+            refreshVideoThumbnail: (id) => {
+                calls.push(id);
+                if (refreshImpl) return refreshImpl(id, calls.length);
+                return Promise.resolve({
+                    success: true,
+                    thumb_url: `http://127.0.0.1:5555/thumb/${id}?token=t&v=2`,
+                });
+            },
+        };
+        const uiManager = { handleBackendError: (err) => backendErrors.push(err) };
+        const ctx = createBrowserContext({
+            console: { error() {}, log() {}, warn() {} },
+            ApiService: apiService,
+            UIManager: {
+                escapeHtml: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+            },
+            AppState: { currentThumbnails: {} },
+            ToastManager: { show: (message, options) => toasts.push({ message, options }) },
+            FileListHandler: { updateItemThumbnail: (id, url) => updatedItems.push([id, url]) },
+        });
+        loadScript(ctx, 'web/js/modules/file_system/action_controller.js');
+        const controller = vm.runInContext('ActionController', ctx);
+        controller._apiService = apiService;
+        controller._uiManager = uiManager;
+        const heroVisual = ctx.document._registerElement('details-hero-visual');
+        heroVisual.dataset.mapId = String(mapId);
+        let heroImg = null;
+        if (heroImgPresent) {
+            heroImg = ctx._makeElement('img');
+            heroImg.src = 'http://old-thumb';
+            heroImg.classList.add('hidden');
+            ctx.document._registerElement('details-hero-thumb-img', heroImg);
+        }
+        return { ctx, calls, toasts, backendErrors, updatedItems, heroVisual, heroImg };
+    };
+
+    // Happy path updates the thumbnail cache and an existing matching hero image.
+    let h = setup();
+    let result = await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 42, type: 'file', name: 'clip.mp4' })`,
+        h.ctx
+    );
+    assert.equal(result.success, true);
+    assert.deepEqual([...h.calls], [42]);
+    assert.equal(h.toasts.length, 2);
+    assert.equal(h.toasts[0].message, 'files.refreshing_video_thumb');
+    assert.equal(h.toasts[0].options.type, 'info');
+    assert.equal(h.toasts[1].message, 'files.refresh_video_thumb_success');
+    assert.equal(h.toasts[1].options.type, 'success');
+    assert.equal(h.updatedItems.length, 1);
+    assert.deepEqual([...h.updatedItems[0]], [42, 'http://127.0.0.1:5555/thumb/42?token=t&v=2']);
+    assert.equal(h.heroImg.src, 'http://127.0.0.1:5555/thumb/42?token=t&v=2');
+    assert.equal(h.heroImg.classList.contains('hidden'), false);
+    assert.equal(h.heroVisual.innerHTML, '');
+
+    // Missing hero image falls back to injecting markup inside the hero visual container.
+    h = setup({ heroImgPresent: false });
+    await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 42, type: 'file', name: 'clip.mp4' })`,
+        h.ctx
+    );
+    assert.equal(
+        h.heroVisual.innerHTML,
+        '<img id="details-hero-thumb-img" src="http://127.0.0.1:5555/thumb/42?token=t&amp;v=2" class="details-hero-thumb">'
+    );
+
+    // Mismatched details modal mapId skips hero DOM mutation but still caches the new URL.
+    h = setup({ mapId: '99' });
+    await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 42, type: 'file', name: 'clip.mp4' })`,
+        h.ctx
+    );
+    assert.equal(h.heroImg.src, 'http://old-thumb');
+    assert.equal(h.heroImg.classList.contains('hidden'), true);
+    assert.equal(h.heroVisual.innerHTML, '');
+    assert.equal(h.updatedItems.length, 1);
+
+    // Duplicate clicks while a refresh is pending are ignored, and later calls proceed.
+    let releaseFirst;
+    const firstPending = new Promise((resolve) => {
+        releaseFirst = resolve;
+    });
+    h = setup({
+        refreshImpl: (id, n) => {
+            if (n === 1) return firstPending;
+            return Promise.resolve({
+                success: true,
+                thumb_url: `http://127.0.0.1:5555/thumb/${id}?token=t&v=3`,
+            });
+        },
+    });
+    const firstPromise = vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 7, type: 'file' })`,
+        h.ctx
+    );
+    const duplicateResult = await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 7, type: 'file' })`,
+        h.ctx
+    );
+    assert.equal(duplicateResult, null);
+    assert.deepEqual([...h.calls], [7]);
+    releaseFirst({
+        success: true,
+        thumb_url: 'http://127.0.0.1:5555/thumb/7?token=t&v=2',
+    });
+    await firstPromise;
+    assert.equal(vm.runInContext('ActionController._refreshingThumbIds.has(7)', h.ctx), false);
+    const retryResult = await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 7, type: 'file' })`,
+        h.ctx
+    );
+    assert.equal(retryResult.success, true);
+    assert.deepEqual([...h.calls], [7, 7]);
+
+    // Unsuccessful backend results invoke handleBackendError and clear the in-flight guard.
+    h = setup({
+        refreshImpl: () => Promise.resolve({ success: false, error_code: 'CONNECTION_FAILED' }),
+    });
+    const failureResult = await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 9, type: 'file' })`,
+        h.ctx
+    );
+    assert.equal(failureResult.success, false);
+    assert.equal(failureResult.error_code, 'CONNECTION_FAILED');
+    assert.equal(h.backendErrors.length, 1);
+    assert.equal(h.backendErrors[0].error_code, 'CONNECTION_FAILED');
+    assert.equal(h.updatedItems.length, 0);
+    assert.equal(vm.runInContext('ActionController._refreshingThumbIds.size', h.ctx), 0);
+    await vm.runInContext(`ActionController.handleRefreshVideoThumbnail({ id: 9, type: 'file' })`, h.ctx);
+    assert.equal(h.calls.length, 2);
+
+    // Rejected RPCs invoke handleBackendError and clear the in-flight guard.
+    h = setup({
+        refreshImpl: () => Promise.reject(new Error('network down')),
+    });
+    const rejectedResult = await vm.runInContext(
+        `ActionController.handleRefreshVideoThumbnail({ id: 10, type: 'file' })`,
+        h.ctx
+    );
+    assert.equal(rejectedResult, null);
+    assert.equal(h.backendErrors.length, 1);
+    assert.equal(h.backendErrors[0].message, 'dialog.err_backend');
+    assert.equal(h.updatedItems.length, 0);
+    assert.equal(vm.runInContext('ActionController._refreshingThumbIds.size', h.ctx), 0);
+});
+
+test('ActionView details refresh button locks and restores state around refresh', async () => {
+    const makeModal = ({ refreshImpl = null, buttonConnected = true } = {}) => {
+        const calls = [];
+        const uiModals = { showAlert() {} };
+        const ctx = createBrowserContext({
+            __uiModals: uiModals,
+            AppState: {
+                selectedItems: [{ id: 42, type: 'file', name: 'clip.mp4', parent_id: 1, size: 1024 }],
+                currentFolderId: 1,
+                folderMap: new Map(),
+                currentThumbnails: {},
+            },
+            UIManager: {
+                escapeHtml: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+                getFileTypeIcon: () => 'fas fa-file-video',
+                getFileTileClass: () => 'tile-video',
+                isInsideSharedZone: () => false,
+            },
+            FileListView: {
+                isVideoFile: (name) => /\.(mp4|mkv|webm|mov)$/i.test(String(name || '')),
+            },
+            ActionController: {
+                handleRefreshVideoThumbnail: (item) => {
+                    calls.push(item.id);
+                    if (refreshImpl) return refreshImpl(item, calls.length);
+                    return Promise.resolve({ success: true });
+                },
+            },
+        });
+        loadScript(ctx, 'web/js/modules/file_system/action_view.js');
+
+        const iconEl = ctx._makeElement('i');
+        const button = ctx._makeElement('button');
+        button.isConnected = buttonConnected;
+        button.querySelector = (selector) => (selector === 'i' ? iconEl : null);
+        let clickHandler = null;
+        button.addEventListener = (type, handler) => {
+            if (type === 'click') clickHandler = handler;
+        };
+        ctx.document._registerElement('details-refresh-thumb-btn', button);
+        ctx.document._registerElement('adv-details-spinner', ctx._makeElement('div'));
+        vm.runInContext('ActionView.showDetailsModal(AppState, __uiModals)', ctx);
+
+        return {
+            calls,
+            button,
+            iconEl,
+            click: () => {
+                assert.equal(typeof clickHandler, 'function');
+                return clickHandler();
+            },
+        };
+    };
+
+    // Pending refresh disables the button, spins the icon, and ignores concurrent clicks.
+    let release;
+    const pending = new Promise((resolve) => {
+        release = resolve;
+    });
+    let modal = makeModal({
+        refreshImpl: (item, n) => (n === 1 ? pending : Promise.resolve({ success: true })),
+    });
+    const clickPromise = modal.click();
+    assert.equal(modal.button.disabled, true);
+    assert.equal(modal.iconEl.classList.contains('fa-spin'), true);
+    await modal.click();
+    assert.deepEqual([...modal.calls], [42]);
+    release({ success: true });
+    await clickPromise;
+    assert.equal(modal.button.disabled, false);
+    assert.equal(modal.iconEl.classList.contains('fa-spin'), false);
+
+    // Rejected refresh still restores the button state via the finally block.
+    modal = makeModal({
+        refreshImpl: () => Promise.reject(new Error('refresh failed')),
+    });
+    await assert.rejects(modal.click());
+    assert.equal(modal.button.disabled, false);
+    assert.equal(modal.iconEl.classList.contains('fa-spin'), false);
+
+    // Detached buttons are not mutated after completion.
+    modal = makeModal({
+        refreshImpl: () => Promise.resolve({ success: true }),
+        buttonConnected: false,
+    });
+    await modal.click();
+    assert.equal(modal.button.disabled, true);
+    assert.equal(modal.iconEl.classList.contains('fa-spin'), true);
+});
