@@ -156,6 +156,28 @@ class SystemBridgeMixin:
                 self._service.apply_transfer_speed_limits(download_mbps=clamped)
             return
 
+        if key == "realtimeDemandThrottleEnabled":
+            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
+            self._settings_manager.set(key, enabled)
+            self._service.apply_realtime_throttle_settings(enabled=enabled)
+            return
+
+        if key == "realtimeDemandThrottleMbps":
+            from core_app.application.transfer.rate_limiter import clamp_realtime_throttle_mbps
+
+            clamped = clamp_realtime_throttle_mbps(val)
+            self._settings_manager.set(key, clamped)
+            self._service.apply_realtime_throttle_settings(throttle_mbps=clamped)
+            return
+
+        if key == "realtimeDemandIdleSeconds":
+            from core_app.application.transfer.rate_limiter import clamp_realtime_idle_seconds
+
+            clamped = clamp_realtime_idle_seconds(val)
+            self._settings_manager.set(key, clamped)
+            self._service.apply_realtime_throttle_settings(idle_seconds=clamped)
+            return
+
         if key == "preventSleepDuringTransfer":
             enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
             self._settings_manager.set(key, enabled)
@@ -219,6 +241,9 @@ class SystemBridgeMixin:
             upload_speed_limit_mbps=self._settings_manager.get("uploadSpeedLimitMbps", 0.0),
             download_speed_limit_mbps=self._settings_manager.get("downloadSpeedLimitMbps", 0.0),
             prevent_sleep_during_transfer=bool(self._settings_manager.get("preventSleepDuringTransfer", True)),
+            realtime_demand_throttle_enabled=bool(self._settings_manager.get("realtimeDemandThrottleEnabled", True)),
+            realtime_demand_throttle_mbps=self._settings_manager.get("realtimeDemandThrottleMbps", 1.0),
+            realtime_demand_idle_seconds=self._settings_manager.get("realtimeDemandIdleSeconds", 3.0),
         )
 
     @Slot(str, result=bool)

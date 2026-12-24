@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -191,3 +191,184 @@ async def test_p1_dispatcher_throttled_cb_retry_reset_and_runtime_disable():
     limiter.set_limit_mbps(0.0)
     await cb(800, 1000)
     assert [c.args[0] for c in mock_consume.call_args_list] == [500, 200]
+
+
+@pytest.mark.asyncio
+async def test_realtime_demand_controller_and_rate_limiter_temp_cap():
+    """Verify temporary cap min(base, cap) semantics, overlapping demands, idle restore, and shutdown."""
+    from core_app.application.transfer.realtime_demand import RealtimeDemandController
+
+    up = AsyncRateLimiter(0.5)
+    down = AsyncRateLimiter(5.0)
+    ctrl = RealtimeDemandController(
+        up,
+        down,
+        loop=asyncio.get_running_loop(),
+        enabled=True,
+        throttle_mbps=1.0,
+        idle_seconds=0.05,
+    )
+    ctrl._idle_seconds = 0.05  # speed up test teardown while preserving real TimerHandle behavior
+
+    try:
+        assert up.supports_dynamic_throttle() is True
+        assert down.supports_dynamic_throttle() is True
+
+        release_a = ctrl.begin_demand("thumb_a")
+        release_b = ctrl.begin_demand("thumb_b")
+        assert ctrl.is_throttled is True
+        assert ctrl.active_demand_count == 2
+        # Manual 0.5 MB/s limit stays lower than temporary 1.0 MB/s cap; 5.0 MB/s caps down to 1.0 MB/s
+        assert up.limit_mbps == 0.5
+        assert down.limit_mbps == 1.0
+
+        # Raising manual limit mid-throttle keeps temp cap active until demand finishes
+        down.set_limit_mbps(10.0)
+        assert down.limit_mbps == 1.0
+
+        # Idempotent double release must not prematurely decrement refcount
+        release_a()
+        release_a()
+        assert ctrl.active_demand_count == 1
+        assert ctrl.is_throttled is True
+
+        release_b()
+        assert ctrl.active_demand_count == 0
+        await asyncio.sleep(0.12)
+        assert ctrl.is_throttled is False
+        assert up.limit_mbps == 0.5
+        assert down.limit_mbps == 10.0
+
+        # Immediate re-demand must cancel the pending idle-restore timer and keep throttling active.
+        release_d1 = ctrl.begin_demand("d1")
+        release_d1()
+        await asyncio.sleep(0.02)
+        assert ctrl.is_throttled is True
+        release_d2 = ctrl.begin_demand("d2")
+        assert ctrl._restore_handle is None
+        await asyncio.sleep(0.06)
+        assert ctrl.is_throttled is True
+        assert ctrl.active_demand_count == 1
+        assert down.limit_mbps == 1.0
+        release_d2()
+        assert ctrl.active_demand_count == 0
+        await asyncio.sleep(0.10)
+        assert ctrl.is_throttled is False
+        assert up.limit_mbps == 0.5
+        assert down.limit_mbps == 10.0
+
+        # Mid-chunk dynamic throttling attaches callback even when currently unlimited
+        unlimited = AsyncRateLimiter(0.0)
+        unlimited.set_dynamic_throttle_enabled(True)
+        mock_consume = AsyncMock()
+        unlimited.consume = mock_consume
+        cb, ref = TransferDispatcher._make_throttled_progress_cb(lambda c, t: None, unlimited)
+        assert asyncio.iscoroutinefunction(cb)
+        await cb(100, 500)
+        assert mock_consume.call_count == 0
+        unlimited.set_temporary_cap_mbps(1.0)
+        await cb(350, 500)
+        assert [c.args[0] for c in mock_consume.call_args_list] == [250]
+
+        # Disabling while throttled clears temporary cap immediately
+        ctrl.begin_demand("stream")
+        assert ctrl.is_throttled is True
+        ctrl.configure(enabled=False)
+        assert ctrl.is_throttled is False
+        assert down.temporary_cap_mbps is None
+    finally:
+        ctrl.shutdown()
+
+
+def test_bridge_realtime_throttle_settings_and_defaults(web_bridge):
+    """Verify Bridge.save_setting and restore_default_settings persist and apply realtime throttle keys."""
+    bridge = web_bridge.bridge
+    ts = web_bridge.service._transfer_service
+    try:
+        bridge.save_setting("realtimeDemandThrottleMbps", json.dumps(2.5))
+        bridge.save_setting("realtimeDemandIdleSeconds", json.dumps(7.5))
+        bridge.save_setting("realtimeDemandThrottleEnabled", json.dumps(False))
+        assert SettingsManager().get("realtimeDemandThrottleMbps") == 2.5
+        assert SettingsManager().get("realtimeDemandIdleSeconds") == 7.5
+        assert SettingsManager().get("realtimeDemandThrottleEnabled") is False
+        assert ts.realtime_demand_controller.enabled is False
+        assert ts.realtime_demand_controller.throttle_mbps == 2.5
+        assert ts.realtime_demand_controller.idle_seconds == 7.5
+
+        # Invalid numeric values clamp cleanly to defaults
+        bridge.save_setting("realtimeDemandThrottleMbps", json.dumps("bad"))
+        bridge.save_setting("realtimeDemandIdleSeconds", json.dumps(-5))
+        assert SettingsManager().get("realtimeDemandThrottleMbps") == 1.0
+        assert SettingsManager().get("realtimeDemandIdleSeconds") == 0.5
+
+        bridge.restore_default_settings()
+        assert SettingsManager().get("realtimeDemandThrottleEnabled") is True
+        assert SettingsManager().get("realtimeDemandThrottleMbps") == 1.0
+        assert SettingsManager().get("realtimeDemandIdleSeconds") == 3.0
+    finally:
+        SettingsManager().restore_defaults()
+
+
+@pytest.mark.asyncio
+async def test_preview_service_and_stream_buffer_trigger_demand_only_on_remote_fetch(monkeypatch):
+    """Verify PreviewService and StreamBuffer engage demand on remote fetch and skip on cache hit."""
+    from core_app.application.file_system.preview_service import PreviewService
+    from core_app.application.preview.buffer import StreamBuffer
+    from core_app.application.transfer.realtime_demand import RealtimeDemandController
+    from core_app.core.shared_state import SharedState
+    from core_app.core.utils import encode_global_msg_id
+    from core_app.infrastructure.telegram import telegram_comms
+
+    state = SharedState(loop=asyncio.get_running_loop())
+    up = AsyncRateLimiter(0.0)
+    down = AsyncRateLimiter(0.0)
+    ctrl = RealtimeDemandController(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=5.0
+    )
+    state.realtime_demand_controller = ctrl
+
+    try:
+        # StreamBuffer memory cache hit must NOT trigger throttling
+        buf = StreamBuffer(shared_state=state)
+        buf._cache[(42, 0)] = b"CACHED_BYTES"
+        data = await buf._get_chunk(42, 0, "a" * 64, {1: 1})
+        assert data == b"CACHED_BYTES"
+        assert ctrl.is_throttled is False
+
+        # Cache miss invokes remote fetch while realtime demand is engaged, then releases it.
+        state.group_id = -1001
+        state.client = MagicMock(is_connected=MagicMock(return_value=True))
+        chunk_map = {1: encode_global_msg_id(1, 77)}
+        observed = {}
+
+        async def fake_download_data(client, target_gid, raw_ids, file_hash):
+            observed["throttled"] = ctrl.is_throttled
+            observed["active"] = ctrl.active_demand_count
+            observed["target_gid"] = target_gid
+            observed["raw_ids"] = raw_ids
+            return b"REMOTE_CHUNK"
+
+        monkeypatch.setattr(telegram_comms, "download_data_as_bytes", fake_download_data)
+        remote_data = await buf._download_chunk_from_candidates(42, 0, "a" * 64, chunk_map, "video_chunk")
+        assert remote_data == b"REMOTE_CHUNK"
+        assert observed == {"throttled": True, "active": 1, "target_gid": -1001, "raw_ids": [77]}
+        assert ctrl.active_demand_count == 0
+
+        async def failing_download_data(client, target_gid, raw_ids, file_hash):
+            assert ctrl.is_throttled is True
+            assert ctrl.active_demand_count == 1
+            raise RuntimeError("remote fetch boom")
+
+        monkeypatch.setattr(telegram_comms, "download_data_as_bytes", failing_download_data)
+        with pytest.raises(RuntimeError, match="remote fetch boom"):
+            await buf._download_chunk_from_candidates(42, 0, "a" * 64, chunk_map, "video_chunk")
+        assert ctrl.active_demand_count == 0
+
+        # PreviewService _realtime_demand engages during block and releases afterwards
+        ps = PreviewService(shared_state=state, thumb_manager=MagicMock())
+        async with ps._realtime_demand("unit_test"):
+            assert ctrl.is_throttled is True
+            assert ctrl.active_demand_count == 1
+        assert ctrl.active_demand_count == 0
+    finally:
+        ctrl.shutdown()

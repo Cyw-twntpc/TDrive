@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from collections import OrderedDict
 import hashlib
 import hmac
@@ -818,6 +819,13 @@ class VideoStreamer:
             return client
         return None
 
+    def _realtime_demand(self, reason: str):
+        """Return a realtime demand throttling context from the buffer's shared_state when wired."""
+        ctrl = getattr(getattr(self.buffer, "shared_state", None), "realtime_demand_controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "demand", None)):
+            return ctrl.demand(reason)
+        return contextlib.nullcontext()
+
     async def handle_tg_thumb(self, request: web.Request):
         """Serve Telegram message thumbnail bytes over localhost HTTP for #page-telegram."""
         token = request.query.get('token') or ''
@@ -905,9 +913,10 @@ class VideoStreamer:
                                     thumb = await client.download_media(msg, file=bytes)
                             return msg, thumb
 
-                        msg, thumb_bytes = await asyncio.wait_for(
-                            _fetch_thumb(), timeout=self._TG_THUMB_TIMEOUT_SEC
-                        )
+                        async with self._realtime_demand("tg_thumb"):
+                            msg, thumb_bytes = await asyncio.wait_for(
+                                _fetch_thumb(), timeout=self._TG_THUMB_TIMEOUT_SEC
+                            )
                     except asyncio.TimeoutError:
                         logger.warning(
                             "Telegram thumbnail request timed out after %.1fs (chat_id=%s, msg_id=%s, full=%s).",
@@ -1065,10 +1074,11 @@ class VideoStreamer:
                         return web.Response(status=404, text="Avatar unavailable")
 
                     try:
-                        raw = await asyncio.wait_for(
-                            client.download_profile_photo(entity_id, file=bytes, download_big=False),
-                            timeout=self._TG_AVATAR_TIMEOUT_SEC,
-                        )
+                        async with self._realtime_demand("tg_avatar"):
+                            raw = await asyncio.wait_for(
+                                client.download_profile_photo(entity_id, file=bytes, download_big=False),
+                                timeout=self._TG_AVATAR_TIMEOUT_SEC,
+                            )
                     except asyncio.TimeoutError:
                         logger.warning(
                             "Telegram avatar request timed out after %.1fs (entity_id=%s).",
@@ -1146,69 +1156,70 @@ class VideoStreamer:
             chat_id = int(request.match_info['chat_id'])
             msg_id = int(request.match_info['msg_id'])
 
-            async with self._get_tg_rpc_sem():
-                msgs = await client.get_messages(chat_id, ids=msg_id)
-            msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
-            if not msg or not getattr(msg, "media", None):
-                return web.Response(status=404, text="Telegram media not found")
+            async with self._realtime_demand("tg_preview"):
+                async with self._get_tg_rpc_sem():
+                    msgs = await client.get_messages(chat_id, ids=msg_id)
+                msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+                if not msg or not getattr(msg, "media", None):
+                    return web.Response(status=404, text="Telegram media not found")
 
-            file_size, mime_type = self._extract_tg_media_info(msg)
-            range_header = request.headers.get('Range')
+                file_size, mime_type = self._extract_tg_media_info(msg)
+                range_header = request.headers.get('Range')
 
-            if file_size <= 0:
+                if file_size <= 0:
+                    if range_header:
+                        return web.Response(status=416, headers={'Content-Range': 'bytes */0'}, text='Range Not Satisfiable')
+                    return web.Response(
+                        status=200,
+                        headers={'Content-Type': mime_type, 'Accept-Ranges': 'bytes', 'Content-Length': '0'},
+                        body=b'',
+                    )
+
+                start_byte, end_byte, invalid_range = self._parse_range_header(range_header, file_size)
+                if invalid_range:
+                    return web.Response(status=416, headers={'Content-Range': f'bytes */{file_size}'}, text='Range Not Satisfiable')
+
+                chunk_length = end_byte - start_byte + 1
+                headers = {'Content-Type': mime_type, 'Accept-Ranges': 'bytes', 'Content-Length': str(chunk_length)}
+                status_code = 200
                 if range_header:
-                    return web.Response(status=416, headers={'Content-Range': 'bytes */0'}, text='Range Not Satisfiable')
-                return web.Response(
-                    status=200,
-                    headers={'Content-Type': mime_type, 'Accept-Ranges': 'bytes', 'Content-Length': '0'},
-                    body=b'',
-                )
+                    status_code = 206
+                    headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{file_size}'
 
-            start_byte, end_byte, invalid_range = self._parse_range_header(range_header, file_size)
-            if invalid_range:
-                return web.Response(status=416, headers={'Content-Range': f'bytes */{file_size}'}, text='Range Not Satisfiable')
+                response = web.StreamResponse(status=status_code, headers=headers)
+                await response.prepare(request)
+                prepared = True
 
-            chunk_length = end_byte - start_byte + 1
-            headers = {'Content-Type': mime_type, 'Accept-Ranges': 'bytes', 'Content-Length': str(chunk_length)}
-            status_code = 200
-            if range_header:
-                status_code = 206
-                headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{file_size}'
+                align = 4096
+                aligned_offset = (start_byte // align) * align
+                skip = start_byte - aligned_offset
+                remaining = chunk_length
+                req_size = min(512 * 1024, max(64 * 1024, ((skip + remaining + align - 1) // align) * align))
 
-            response = web.StreamResponse(status=status_code, headers=headers)
-            await response.prepare(request)
-            prepared = True
-
-            align = 4096
-            aligned_offset = (start_byte // align) * align
-            skip = start_byte - aligned_offset
-            remaining = chunk_length
-            req_size = min(512 * 1024, max(64 * 1024, ((skip + remaining + align - 1) // align) * align))
-
-            stream = client.iter_download(msg.media, offset=aligned_offset, request_size=req_size)
-            async for chunk in stream:
-                if request.transport and request.transport.is_closing():
-                    break
-                raw = bytes(chunk)
-                if not raw:
-                    continue
-                if skip > 0:
-                    if len(raw) <= skip:
-                        skip -= len(raw)
+                stream = client.iter_download(msg.media, offset=aligned_offset, request_size=req_size)
+                async for chunk in stream:
+                    if request.transport and request.transport.is_closing():
+                        break
+                    raw = bytes(chunk)
+                    if not raw:
                         continue
-                    raw = raw[skip:]
-                    skip = 0
-                to_send = raw[:remaining]
-                if not to_send:
-                    break
-                try:
-                    await response.write(to_send)
-                except (ConnectionError, OSError) as write_exc:
-                    logger.debug("Client disconnected during stream write: %s", write_exc)
-                    return response
-                remaining -= len(to_send)
-                if remaining <= 0:
-                    break
+                    if skip > 0:
+                        if len(raw) <= skip:
+                            skip -= len(raw)
+                            continue
+                        raw = raw[skip:]
+                        skip = 0
+                    to_send = raw[:remaining]
+                    if not to_send:
+                        break
+                    try:
+                        await response.write(to_send)
+                    except (ConnectionError, OSError) as write_exc:
+                        logger.debug("Client disconnected during stream write: %s", write_exc)
+                        return response
+                    remaining -= len(to_send)
+                    if remaining <= 0:
+                        break
 
             if remaining <= 0 and hasattr(response, "write_eof"):
                 try:

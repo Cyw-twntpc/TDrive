@@ -203,8 +203,13 @@ class TransferDispatcher:
         base_progress_cb: Callable | None,
         rate_limiter,
     ) -> tuple[Callable | None, list[int] | None]:
-        """Return (callback, accounted_bytes_ref) throttling via async callback only when rate limiting is active."""
-        if rate_limiter is None or not rate_limiter.is_enabled():
+        """Return (callback, accounted_bytes_ref) throttling via async callback when active or dynamic."""
+        supports_dynamic = (
+            rate_limiter is not None
+            and callable(getattr(rate_limiter, "supports_dynamic_throttle", None))
+            and rate_limiter.supports_dynamic_throttle()
+        )
+        if rate_limiter is None or (not rate_limiter.is_enabled() and not supports_dynamic):
             return base_progress_cb, None
 
         accounted_ref = [0]

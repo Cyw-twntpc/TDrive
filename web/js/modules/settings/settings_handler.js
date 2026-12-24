@@ -45,6 +45,18 @@ const SettingsHandler = {
         return Math.round(Math.min(1024, parsed) * 100) / 100;
     },
 
+    _parseRealtimeMbps(raw) {
+        const parsed = parseFloat(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) return 1.0;
+        return Math.round(Math.max(0.1, Math.min(1024, parsed)) * 100) / 100;
+    },
+
+    _parseIdleSeconds(raw) {
+        const parsed = parseFloat(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) return 3.0;
+        return Math.round(Math.max(0.5, Math.min(30, parsed)) * 10) / 10;
+    },
+
     switchTab(tabId) {
         SettingsHandler._closeSelectMenu();
         const validTabs = ['general', 'system', 'transfers', 'components', 'about'];
@@ -342,6 +354,16 @@ const SettingsHandler = {
                 inputEl.closest('.setting-item')?.classList.toggle('is-disabled', !speedEnabled);
             }
         });
+
+        const realtimeToggle = document.getElementById('realtime-throttle-enabled-toggle');
+        const realtimeEnabled = realtimeToggle ? Boolean(realtimeToggle.checked) : true;
+        ['realtime-throttle-mbps-input', 'realtime-throttle-idle-input'].forEach((inputId) => {
+            const inputEl = document.getElementById(inputId);
+            if (inputEl) {
+                inputEl.disabled = !realtimeEnabled;
+                inputEl.closest('.setting-item')?.classList.toggle('is-disabled', !realtimeEnabled);
+            }
+        });
     },
 
     async refreshCacheStats() {
@@ -481,6 +503,9 @@ const SettingsHandler = {
             const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
             const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
             const downloadSpeedInput = document.getElementById('download-speed-limit-input');
+            const realtimeThrottleToggle = document.getElementById('realtime-throttle-enabled-toggle');
+            const realtimeThrottleMbpsInput = document.getElementById('realtime-throttle-mbps-input');
+            const realtimeThrottleIdleInput = document.getElementById('realtime-throttle-idle-input');
 
             if (langSelect && window.i18n) {
                 langSelect.value = settings.language || 'zh-TW';
@@ -547,6 +572,15 @@ const SettingsHandler = {
             }
             if (downloadSpeedInput) {
                 downloadSpeedInput.value = String(SettingsHandler._parseSpeedMbps(settings.downloadSpeedLimitMbps));
+            }
+            if (realtimeThrottleToggle) {
+                realtimeThrottleToggle.checked = SettingsHandler._boolVal(settings.realtimeDemandThrottleEnabled, true);
+            }
+            if (realtimeThrottleMbpsInput) {
+                realtimeThrottleMbpsInput.value = String(SettingsHandler._parseRealtimeMbps(settings.realtimeDemandThrottleMbps));
+            }
+            if (realtimeThrottleIdleInput) {
+                realtimeThrottleIdleInput.value = String(SettingsHandler._parseIdleSeconds(settings.realtimeDemandIdleSeconds));
             }
             const ingestTempInput = document.getElementById('ingest-temp-dir-input');
             const ingestProxyInput = document.getElementById('ingest-proxy-input');
@@ -654,6 +688,9 @@ const SettingsHandler = {
         const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
         const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
         const downloadSpeedInput = document.getElementById('download-speed-limit-input');
+        const realtimeThrottleToggle = document.getElementById('realtime-throttle-enabled-toggle');
+        const realtimeThrottleMbpsInput = document.getElementById('realtime-throttle-mbps-input');
+        const realtimeThrottleIdleInput = document.getElementById('realtime-throttle-idle-input');
 
         const selectedTheme = themeSelect && themeSelect.value === 'dark' ? 'dark' : 'light';
         const concurrencyLimit = concurrencySelect
@@ -725,6 +762,19 @@ const SettingsHandler = {
                 const val = SettingsHandler._parseSpeedMbps(downloadSpeedInput.value);
                 downloadSpeedInput.value = String(val);
                 window.tdrive_bridge.save_setting('downloadSpeedLimitMbps', JSON.stringify(val));
+            }
+            if (realtimeThrottleToggle) {
+                window.tdrive_bridge.save_setting('realtimeDemandThrottleEnabled', JSON.stringify(Boolean(realtimeThrottleToggle.checked)));
+            }
+            if (realtimeThrottleMbpsInput) {
+                const val = SettingsHandler._parseRealtimeMbps(realtimeThrottleMbpsInput.value);
+                realtimeThrottleMbpsInput.value = String(val);
+                window.tdrive_bridge.save_setting('realtimeDemandThrottleMbps', JSON.stringify(val));
+            }
+            if (realtimeThrottleIdleInput) {
+                const val = SettingsHandler._parseIdleSeconds(realtimeThrottleIdleInput.value);
+                realtimeThrottleIdleInput.value = String(val);
+                window.tdrive_bridge.save_setting('realtimeDemandIdleSeconds', JSON.stringify(val));
             }
         }
 
@@ -923,6 +973,21 @@ const SettingsHandler = {
         });
         SettingsHandler._bindSpeedLimitInput('upload-speed-limit-input', 'uploadSpeedLimitMbps');
         SettingsHandler._bindSpeedLimitInput('download-speed-limit-input', 'downloadSpeedLimitMbps');
+        SettingsHandler._bindSwitchSetting('realtime-throttle-enabled-toggle', 'realtimeDemandThrottleEnabled', () => {
+            SettingsHandler._syncDependentToggleStates();
+        });
+        document.getElementById('realtime-throttle-mbps-input')?.addEventListener('change', (e) => {
+            const val = SettingsHandler._parseRealtimeMbps(e.target.value);
+            e.target.value = String(val);
+            SettingsHandler.savePreference('realtimeDemandThrottleMbps', val);
+            SettingsHandler._notifyAutosaved();
+        });
+        document.getElementById('realtime-throttle-idle-input')?.addEventListener('change', (e) => {
+            const val = SettingsHandler._parseIdleSeconds(e.target.value);
+            e.target.value = String(val);
+            SettingsHandler.savePreference('realtimeDemandIdleSeconds', val);
+            SettingsHandler._notifyAutosaved();
+        });
         SettingsHandler._bindSwitchSetting('clipboard-watch-media-toggle', 'clipboardWatchMediaUrls');
         SettingsHandler._bindSwitchSetting('ytdlp-autoupdate-toggle', 'ytdlpAutoUpdate');
         document.getElementById('ingest-temp-dir-input')?.addEventListener('change', (e) => {

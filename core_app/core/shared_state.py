@@ -62,6 +62,10 @@ class SharedState:
         # --- Core Managers ---
         self.metadata_manager: Optional[Any] = None
         self.share_metadata_manager: Optional[Any] = None
+        self.forward_metadata_manager: Optional[Any] = None
+        self.upload_rate_limiter: Optional[Any] = None
+        self.download_rate_limiter: Optional[Any] = None
+        self.realtime_demand_controller: Optional[Any] = None
 
         # --- Share Relay Channel ---
         self.relay_channel_id: Optional[int] = None

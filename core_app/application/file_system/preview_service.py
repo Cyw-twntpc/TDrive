@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import logging
 import os
 import random
@@ -142,6 +143,13 @@ class PreviewService:
             if int(row['file_id']) in existing_ids
         }
 
+    def _realtime_demand(self, reason: str):
+        """Return a realtime demand throttling context when the controller is wired on shared_state."""
+        ctrl = getattr(self.shared_state, "realtime_demand_controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "demand", None)):
+            return ctrl.demand(reason)
+        return contextlib.nullcontext()
+
     async def _find_stale_thumb_folder_ids(self, folder_id: int, files_info) -> set[int]:
         """Return thumbnail source folder IDs whose local cloud-version marker is stale."""
         if not files_info:
@@ -233,12 +241,6 @@ class PreviewService:
                 )
             if db_bytes:
                 await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
-                if callable(getattr(self.thumb_manager, "set_folder_thumbs_version", None)):
-                    await asyncio.to_thread(
-                        self.thumb_manager.set_folder_thumbs_version,
-                        int(pkg['id']),
-                        int(pkg['thumbs_db_msg_id']),
-                    )
 
         tasks = [
             _download_and_import(pkg)
@@ -246,7 +248,8 @@ class PreviewService:
             if pkg['thumbs_db_msg_id'] and pkg['thumbs_db_msg_id'] != 0
         ]
         if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            async with self._realtime_demand("thumb_package"):
+                results = await asyncio.gather(*tasks, return_exceptions=True)
             for res in results:
                 if isinstance(res, Exception):
                     logger.warning(f"Failed downloading thumbnail package: {res}")
@@ -365,32 +368,36 @@ class PreviewService:
             logger.debug(f"Downloading preview for file map {map_id} (content {content_id})...")
             g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
-            return await telegram_comms.download_data_as_bytes(
-                client, target_gid, [raw_id], info['preview_hash']
-            )
+            async with self._realtime_demand("image_preview"):
+                return await telegram_comms.download_data_as_bytes(
+                    client, target_gid, [raw_id], info['preview_hash']
+                )
 
         forward_key = info['forward_key'] if 'forward_key' in info.keys() else None
         if forward_key:
             logger.debug(f"Downloading forwarded preview for file map {map_id} (content {content_id})...")
             try:
-                if (info['size'] or 0) <= 32 * 1024 * 1024:
-                    return await self._download_forwarded_bytes(client, str(forward_key))
-                return await self._download_forwarded_bytes(client, str(forward_key), thumb=True)
+                async with self._realtime_demand("forwarded_preview"):
+                    if (info['size'] or 0) <= 32 * 1024 * 1024:
+                        return await self._download_forwarded_bytes(client, str(forward_key))
+                    return await self._download_forwarded_bytes(client, str(forward_key), thumb=True)
             except Exception as fwd_e:
                 logger.warning(f"Forwarded preview download failed for map_id={map_id}: {fwd_e}")
                 return None
 
         logger.debug(f"No preview found for {map_id}, attempting fallback to original file...")
         try:
+            assert self.shared_state.metadata_manager is not None
             chunks = await self.shared_state.metadata_manager.get_file_chunks(
                 client, self.shared_state.api_id, content_id
             )
             if chunks and len(chunks) == 1:
                 g_idx, raw_id = utils.decode_global_msg_id(chunks[0][1])
                 target_gid = self.shared_state.get_telegram_group_id(g_idx)
-                return await telegram_comms.download_data_as_bytes(
-                    client, target_gid, [raw_id], info['file_hash']
-                )
+                async with self._realtime_demand("image_preview_fallback"):
+                    return await telegram_comms.download_data_as_bytes(
+                        client, target_gid, [raw_id], info['file_hash']
+                    )
             if chunks and len(chunks) > 1 and (info['size'] or 0) <= 32 * 1024 * 1024:
                 return await self.download_full_file(content_id, info['size'], info['file_hash'])
         except Exception as fb_e:
@@ -534,9 +541,10 @@ class PreviewService:
 
                 g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
                 target_gid = self.shared_state.get_telegram_group_id(g_idx)
-                data = await telegram_comms.download_data_as_bytes(
-                    client, target_gid, [raw_id], info['preview_hash']
-                )
+                async with self._realtime_demand("video_preview"):
+                    data = await telegram_comms.download_data_as_bytes(
+                        client, target_gid, [raw_id], info['preview_hash']
+                    )
                 if data:
                     if self.preview_cache:
                         await asyncio.to_thread(
@@ -769,43 +777,46 @@ class PreviewService:
 
         forward_key = await asyncio.to_thread(_get_forward_key)
         if forward_key:
-            fwd_bytes = await self._download_forwarded_bytes(client, str(forward_key))
+            async with self._realtime_demand("full_file_forwarded"):
+                fwd_bytes = await self._download_forwarded_bytes(client, str(forward_key))
             if fwd_bytes is None:
                 raise FileNotFoundError(f"Forwarded media missing for content_id={content_id}")
             return fwd_bytes
 
+        assert self.shared_state.metadata_manager is not None
         chunks = await self.shared_state.metadata_manager.get_file_chunks(
             client, self.shared_state.api_id, content_id
         )
         if not chunks:
             raise FileNotFoundError(f"No chunks found for content_id={content_id}")
 
-        groups_batches = []
-        current_target = None
-        current_ids = []
+        groups_batches: list[tuple[int, list[int]]] = []
+        current_target: Optional[int] = None
+        current_ids: list[int] = []
         for chunk in chunks:
             g_idx, raw_id = utils.decode_global_msg_id(chunk[1])
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
             if target_gid != current_target:
-                if current_ids:
+                if current_ids and current_target is not None:
                     groups_batches.append((current_target, current_ids))
                 current_target = target_gid
                 current_ids = [raw_id]
             else:
                 current_ids.append(raw_id)
-        if current_ids:
+        if current_ids and current_target is not None:
             groups_batches.append((current_target, current_ids))
 
         logger.debug(f"download_full_file: grouped {len(chunks)} chunks into {len(groups_batches)} batches for content_id={content_id}")
         final_bytes = bytearray()
-        for target_gid, raw_ids in groups_batches:
-            data_part = await telegram_comms.download_data_as_bytes(
-                client, target_gid, raw_ids, file_hash
-            )
-            if data_part is None:
-                logger.error(f"download_full_file: download failed for group={target_gid}, content_id={content_id}")
-                raise RuntimeError(f"Download failed for content_id={content_id}")
-            final_bytes.extend(data_part)
+        async with self._realtime_demand("full_file_preview"):
+            for target_gid, raw_ids in groups_batches:
+                data_part = await telegram_comms.download_data_as_bytes(
+                    client, target_gid, raw_ids, file_hash
+                )
+                if data_part is None:
+                    logger.error(f"download_full_file: download failed for group={target_gid}, content_id={content_id}")
+                    raise RuntimeError(f"Download failed for content_id={content_id}")
+                final_bytes.extend(data_part)
 
         return bytes(final_bytes)
 

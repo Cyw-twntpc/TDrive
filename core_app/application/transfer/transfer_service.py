@@ -14,7 +14,13 @@ if TYPE_CHECKING:
     from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 
 from core_app.application.transfer.transfer_controller import TransferController
-from core_app.application.transfer.rate_limiter import AsyncRateLimiter, clamp_speed_limit_mbps
+from core_app.application.transfer.rate_limiter import (
+    AsyncRateLimiter,
+    DEFAULT_REALTIME_IDLE_SECONDS,
+    DEFAULT_REALTIME_THROTTLE_MBPS,
+    clamp_speed_limit_mbps,
+)
+from core_app.application.transfer.realtime_demand import RealtimeDemandController
 from core_app.application.system.power_manager import SleepInhibitor
 from core_app.application.sync.file_status_watcher import FileStatusWatcher
 from core_app.core import utils
@@ -153,6 +159,15 @@ class TransferService:
         )
         self.shared_state.upload_rate_limiter = self.upload_rate_limiter
         self.shared_state.download_rate_limiter = self.download_rate_limiter
+        self.realtime_demand_controller = RealtimeDemandController(
+            self.upload_rate_limiter,
+            self.download_rate_limiter,
+            loop=getattr(self.shared_state, "loop", None),
+            enabled=bool(settings.get("realtimeDemandThrottleEnabled", True)),
+            throttle_mbps=settings.get("realtimeDemandThrottleMbps", DEFAULT_REALTIME_THROTTLE_MBPS),
+            idle_seconds=settings.get("realtimeDemandIdleSeconds", DEFAULT_REALTIME_IDLE_SECONDS),
+        )
+        self.shared_state.realtime_demand_controller = self.realtime_demand_controller
         self.sleep_inhibitor = SleepInhibitor(
             enabled=bool(settings.get("preventSleepDuringTransfer", True))
         )
@@ -178,6 +193,9 @@ class TransferService:
     def shutdown(self):
         """Stops the watcher and cancels all active tasks during shutdown."""
         logger.info("Shutting down TransferService...")
+        demand_ctrl = getattr(self, "realtime_demand_controller", None)
+        if demand_ctrl is not None:
+            demand_ctrl.shutdown()
         sleep_inhibitor = getattr(self, "sleep_inhibitor", None)
         if sleep_inhibitor is not None:
             sleep_inhibitor.release()
@@ -239,6 +257,22 @@ class TransferService:
             self._upload_limit_mbps,
             self._download_limit_mbps,
         )
+
+    def apply_realtime_throttle_settings(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        throttle_mbps: Optional[float] = None,
+        idle_seconds: Optional[float] = None,
+    ) -> None:
+        """Update realtime frontend-demand throttling settings on the active controller."""
+        ctrl = getattr(self, "realtime_demand_controller", None)
+        if ctrl is not None:
+            ctrl.configure(
+                enabled=enabled,
+                throttle_mbps=throttle_mbps,
+                idle_seconds=idle_seconds,
+            )
 
     def sync_sleep_inhibition(self) -> bool:
         """Synchronize OS sleep inhibition with whether any transfer tasks are currently running."""

@@ -1,11 +1,12 @@
 import asyncio
+import contextlib
 import itertools
 import logging
 import io
 import os
 import time
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 from telethon.errors import FloodWaitError
 
 from core_app.infrastructure.telegram import telegram_comms
@@ -70,6 +71,13 @@ class StreamBuffer:
         self._msg_sender_cache_max = 2048
         self._sender_probe_batch_size = 16
 
+    def _realtime_demand(self, reason: str):
+        """Return a realtime demand throttling context when configured on shared_state."""
+        ctrl = getattr(self.shared_state, "realtime_demand_controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "demand", None)):
+            return ctrl.demand(reason)
+        return contextlib.nullcontext()
+
     async def read_forwarded(
         self,
         forward_key: str,
@@ -97,59 +105,60 @@ class StreamBuffer:
         client = candidates[0]
 
         key_str = str(forward_key)
-        msg = self._forwarded_msg_cache.get(key_str)
-        if msg is not None:
-            self._forwarded_msg_cache.move_to_end(key_str)
-        else:
-            media_rec = await asyncio.to_thread(ForwardRepository().get_media_by_key, key_str)
-            if not media_rec:
-                raise KeyError(f"Forwarded media record {key_str} not found")
-            msgs = await client.get_messages(
-                int(media_rec["telegram_channel_id"]),
-                ids=int(media_rec["forward_msg_id"]),
-            )
-            msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
-            if not msg or not getattr(msg, "media", None):
-                raise IOError(f"Forwarded message missing media for forward_key={key_str}")
-            self._forwarded_msg_cache[key_str] = msg
-            while len(self._forwarded_msg_cache) > 64:
-                self._forwarded_msg_cache.popitem(last=False)
-
-        # Align Telethon offset down to 4 KB boundary for reliable MTProto slice alignment.
-        align = 4096
-        aligned_offset = (offset // align) * align
-        skip = offset - aligned_offset
-        req_size = max(64 * 1024, min(512 * 1024, ((skip + needed + align - 1) // align) * align))
-
         buf = io.BytesIO()
-        stream = client.iter_download(msg.media, offset=aligned_offset, request_size=req_size)
-        try:
-            async for chunk in stream:
-                raw = bytes(chunk)
-                if not raw:
-                    continue
-                if skip > 0:
-                    if len(raw) <= skip:
-                        skip -= len(raw)
+        async with self._realtime_demand("stream_forwarded_chunk"):
+            msg = self._forwarded_msg_cache.get(key_str)
+            if msg is not None:
+                self._forwarded_msg_cache.move_to_end(key_str)
+            else:
+                media_rec = await asyncio.to_thread(ForwardRepository().get_media_by_key, key_str)
+                if not media_rec:
+                    raise KeyError(f"Forwarded media record {key_str} not found")
+                msgs = await client.get_messages(
+                    int(media_rec["telegram_channel_id"]),
+                    ids=int(media_rec["forward_msg_id"]),
+                )
+                msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+                if not msg or not getattr(msg, "media", None):
+                    raise IOError(f"Forwarded message missing media for forward_key={key_str}")
+                self._forwarded_msg_cache[key_str] = msg
+                while len(self._forwarded_msg_cache) > 64:
+                    self._forwarded_msg_cache.popitem(last=False)
+
+            # Align Telethon offset down to 4 KB boundary for reliable MTProto slice alignment.
+            align = 4096
+            aligned_offset = (offset // align) * align
+            skip = offset - aligned_offset
+            req_size = max(64 * 1024, min(512 * 1024, ((skip + needed + align - 1) // align) * align))
+
+            stream = client.iter_download(msg.media, offset=aligned_offset, request_size=req_size)
+            try:
+                async for chunk in stream:
+                    raw = bytes(chunk)
+                    if not raw:
                         continue
-                    raw = raw[skip:]
-                    skip = 0
-                take = min(len(raw), needed - buf.tell())
-                if take > 0:
-                    buf.write(raw[:take])
-                if buf.tell() >= needed:
-                    break
-        finally:
-            if hasattr(stream, "aclose"):
-                try:
-                    await stream.aclose()
-                except Exception:
-                    pass
-            elif hasattr(stream, "close"):
-                try:
-                    await stream.close()
-                except Exception:
-                    pass
+                    if skip > 0:
+                        if len(raw) <= skip:
+                            skip -= len(raw)
+                            continue
+                        raw = raw[skip:]
+                        skip = 0
+                    take = min(len(raw), needed - buf.tell())
+                    if take > 0:
+                        buf.write(raw[:take])
+                    if buf.tell() >= needed:
+                        break
+            finally:
+                if hasattr(stream, "aclose"):
+                    try:
+                        await stream.aclose()
+                    except Exception:
+                        pass
+                elif hasattr(stream, "close"):
+                    try:
+                        await stream.close()
+                    except Exception:
+                        pass
 
         return buf.getvalue()
 
@@ -393,83 +402,84 @@ class StreamBuffer:
 
         decrypted_data = None
         last_exc: Exception | None = None
-        for attempt_idx, client in enumerate(candidates):
-            client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
-            has_fallback = attempt_idx < len(candidates) - 1
-            policy = (1, 0.0) if has_fallback else (2, 15.0)
-            policy_var = getattr(telegram_comms, "_CHUNK_RETRY_POLICY", None)
-            token = policy_var.set(policy) if policy_var is not None else None
-            try:
-                if self._preview_cache is not None:
-                    prefetched_msg = None
-                    cache_key = (id(client), target_gid, raw_id)
-                    prefetch_entry = self._prefetched_msgs.pop(cache_key, None)
-                    if prefetch_entry is not None:
-                        cached_at, cached_msg = prefetch_entry
-                        if (time.monotonic() - cached_at) <= self._prefetched_msgs_ttl:
-                            prefetched_msg = cached_msg
-                    if prefetched_msg is not None:
-                        encrypted_data = await telegram_comms.download_encrypted_chunk(
-                            client, target_gid, raw_id, prefetched_msg=prefetched_msg
-                        )
-                    else:
-                        encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
-                    if not encrypted_data:
-                        last_exc = None
-                        raise IOError(f"Empty encrypted chunk from {client_name}")
-                    key = cr.generate_key(file_hash[:32], file_hash[-32:])
-                    decrypted_data = await asyncio.to_thread(
-                        decrypt_with_migrations, encrypted_data, key, "file_chunk", file_hash[:32], file_hash[-32:]
-                    )
-                    # Store raw Telegram ciphertext directly on disk asynchronously (zero re-encryption)
-                    cache_ref = self._preview_cache
-
-                    async def _persist_chunk_bg(
-                        _cache_ref=cache_ref,
-                        _encrypted_data=encrypted_data,
-                        _decrypted_len=len(decrypted_data),
-                    ):
-                        try:
-                            await asyncio.to_thread(
-                                _cache_ref.put_chunk,
-                                file_id, chunk_idx, _encrypted_data, category, file_hash, _decrypted_len,
+        async with self._realtime_demand("stream_chunk"):
+            for attempt_idx, client in enumerate(candidates):
+                client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
+                has_fallback = attempt_idx < len(candidates) - 1
+                policy = (1, 0.0) if has_fallback else (2, 15.0)
+                policy_var = getattr(telegram_comms, "_CHUNK_RETRY_POLICY", None)
+                token = policy_var.set(policy) if policy_var is not None else None
+                try:
+                    if self._preview_cache is not None:
+                        prefetched_msg = None
+                        cache_key = (id(client), target_gid, raw_id)
+                        prefetch_entry = self._prefetched_msgs.pop(cache_key, None)
+                        if prefetch_entry is not None:
+                            cached_at, cached_msg = prefetch_entry
+                            if (time.monotonic() - cached_at) <= self._prefetched_msgs_ttl:
+                                prefetched_msg = cached_msg
+                        if prefetched_msg is not None:
+                            encrypted_data = await telegram_comms.download_encrypted_chunk(
+                                client, target_gid, raw_id, prefetched_msg=prefetched_msg
                             )
-                        except Exception as cache_exc:
-                            logger.debug("Background chunk cache write skipped for %s/%s: %s", file_id, chunk_idx, cache_exc)
+                        else:
+                            encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
+                        if not encrypted_data:
+                            last_exc = None
+                            raise IOError(f"Empty encrypted chunk from {client_name}")
+                        key = cr.generate_key(file_hash[:32], file_hash[-32:])
+                        decrypted_data = await asyncio.to_thread(
+                            decrypt_with_migrations, encrypted_data, key, "file_chunk", file_hash[:32], file_hash[-32:]
+                        )
+                        # Store raw Telegram ciphertext directly on disk asynchronously (zero re-encryption)
+                        cache_ref = self._preview_cache
 
-                    ss = self.shared_state
-                    if callable(getattr(type(ss), 'create_background_task', None)):
-                        ss.create_background_task(_persist_chunk_bg())
+                        async def _persist_chunk_bg(
+                            _cache_ref=cache_ref,
+                            _encrypted_data=encrypted_data,
+                            _decrypted_len=len(cast(bytes, decrypted_data)),
+                        ):
+                            try:
+                                await asyncio.to_thread(
+                                    _cache_ref.put_chunk,
+                                    file_id, chunk_idx, _encrypted_data, category, file_hash, _decrypted_len,
+                                )
+                            except Exception as cache_exc:
+                                logger.debug("Background chunk cache write skipped for %s/%s: %s", file_id, chunk_idx, cache_exc)
+
+                        ss = self.shared_state
+                        if callable(getattr(type(ss), 'create_background_task', None)):
+                            ss.create_background_task(_persist_chunk_bg())
+                        else:
+                            await _persist_chunk_bg()
                     else:
-                        await _persist_chunk_bg()
-                else:
-                    decrypted_data = await telegram_comms.download_data_as_bytes(
-                        client, target_gid, [raw_id], file_hash
+                        decrypted_data = await telegram_comms.download_data_as_bytes(
+                            client, target_gid, [raw_id], file_hash
+                        )
+                        if not decrypted_data:
+                            last_exc = None
+                            raise IOError(f"Empty decrypted chunk from {client_name}")
+                    last_exc = None
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except FloodWaitError as fw:
+                    decrypted_data = None
+                    last_exc = fw
+                    self._mark_client_cooldown(client, fw.seconds)
+                    logger.warning(
+                        f"Buffer: {client_name} hit FloodWait ({fw.seconds}s) on chunk {chunk_idx+1}; failing over."
                     )
-                    if not decrypted_data:
-                        last_exc = None
-                        raise IOError(f"Empty decrypted chunk from {client_name}")
-                last_exc = None
-                break
-            except asyncio.CancelledError:
-                raise
-            except FloodWaitError as fw:
-                decrypted_data = None
-                last_exc = fw
-                self._mark_client_cooldown(client, fw.seconds)
-                logger.warning(
-                    f"Buffer: {client_name} hit FloodWait ({fw.seconds}s) on chunk {chunk_idx+1}; failing over."
-                )
-            except Exception as dl_err:
-                decrypted_data = None
-                last_exc = dl_err
-                logger.warning(
-                    f"Buffer: chunk {chunk_idx+1} download failed on {client_name} "
-                    f"(attempt {attempt_idx + 1}/{len(candidates)}): {dl_err}"
-                )
-            finally:
-                if token is not None and policy_var is not None:
-                    policy_var.reset(token)
+                except Exception as dl_err:
+                    decrypted_data = None
+                    last_exc = dl_err
+                    logger.warning(
+                        f"Buffer: chunk {chunk_idx+1} download failed on {client_name} "
+                        f"(attempt {attempt_idx + 1}/{len(candidates)}): {dl_err}"
+                    )
+                finally:
+                    if token is not None and policy_var is not None:
+                        policy_var.reset(token)
 
         if not decrypted_data:
             logger.error(f"Buffer: failed to download chunk {chunk_idx+1} for file {file_id}")

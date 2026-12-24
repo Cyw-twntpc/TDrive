@@ -248,6 +248,21 @@ class FilesTransferServiceMixin:
         if self._preview_cache is not None and hasattr(self._preview_cache, "set_max_cache_size_gb"):
             self._preview_cache.set_max_cache_size_gb(limit_gb)
 
+    def apply_realtime_throttle_settings(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        throttle_mbps: Optional[float] = None,
+        idle_seconds: Optional[float] = None,
+    ) -> None:
+        """Forward realtime demand throttle setting updates through the service facade."""
+        if self._transfer_service is not None and hasattr(self._transfer_service, "apply_realtime_throttle_settings"):
+            self._transfer_service.apply_realtime_throttle_settings(
+                enabled=enabled,
+                throttle_mbps=throttle_mbps,
+                idle_seconds=idle_seconds,
+            )
+
     def apply_default_runtime_settings(
         self,
         *,
@@ -257,6 +272,9 @@ class FilesTransferServiceMixin:
         upload_speed_limit_mbps: float = 0.0,
         download_speed_limit_mbps: float = 0.0,
         prevent_sleep_during_transfer: bool = True,
+        realtime_demand_throttle_enabled: bool = True,
+        realtime_demand_throttle_mbps: float = 1.0,
+        realtime_demand_idle_seconds: float = 3.0,
     ) -> None:
         """Apply restored default runtime settings across transfer and cache services."""
         self.set_preview_cache_limit_gb(int(preview_cache_limit_gb))
@@ -265,6 +283,11 @@ class FilesTransferServiceMixin:
             enabled=bool(speed_limit_enabled),
             upload_mbps=upload_speed_limit_mbps,
             download_mbps=download_speed_limit_mbps,
+        )
+        self.apply_realtime_throttle_settings(
+            enabled=bool(realtime_demand_throttle_enabled),
+            throttle_mbps=realtime_demand_throttle_mbps,
+            idle_seconds=realtime_demand_idle_seconds,
         )
         self.set_transfer_prevent_sleep(bool(prevent_sleep_during_transfer))
 
