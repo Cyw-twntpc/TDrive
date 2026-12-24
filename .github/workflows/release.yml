@@ -137,14 +137,18 @@ jobs:
           $manifestPath = ""
           if ($prevTag) {
             New-Item -ItemType Directory -Force -Path prev_manifest | Out-Null
-            try {
-              gh release download $prevTag -p "TDrive-Manifest-*.json" -D prev_manifest 2>$null
+            # Do not let a missing manifest fail the job (e.g. older release without manifest).
+            $PSNativeCommandUseErrorActionPreference = $false
+            $ErrorActionPreference = 'Continue'
+            gh release download $prevTag -p "TDrive-Manifest-*.json" -D prev_manifest 2>$null
+            if ($LASTEXITCODE -eq 0) {
               $dl = Get-ChildItem -Path prev_manifest -Filter "TDrive-Manifest-*.json" | Select-Object -First 1
               if ($dl) {
                 $manifestPath = $dl.FullName
                 Write-Host "Downloaded previous manifest: $manifestPath"
               }
-            } catch {
+            }
+            if (-not $manifestPath) {
               Write-Host "No previous manifest found for $prevTag; will skip delta update."
             }
           }
@@ -196,16 +200,18 @@ jobs:
           foreach ($d in $deltaFiles) {
             $assets += $d.FullName
           }
-          $exists = $false
-          try {
-            gh release view $tag | Out-Null
-            $exists = $true
-          } catch {
-            $exists = $false
-          }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
           if ($exists) {
             gh release edit $tag --title "TDrive $tag" --notes-file release_notes.md --draft=false
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
             gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
           } else {
             gh release create $tag --title "TDrive $tag" --notes-file release_notes.md @assets
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
           }
