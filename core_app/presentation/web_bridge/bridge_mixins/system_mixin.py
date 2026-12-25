@@ -94,6 +94,12 @@ class SystemBridgeMixin:
         coro = asyncio.to_thread(self._settings_manager.get_all)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
+    @Slot(result=str)
+    def get_account_scope(self) -> str:
+        """Return a stable string identifier scoping per-path UI preferences to the active account."""
+        api_id = getattr(getattr(self._service, "_shared_state", None), "api_id", None)
+        return str(api_id) if api_id else "default"
+
     def _get_settings_coordinator(self):
         """Return a SettingsCoordinator bound to the current settings manager and service."""
         coordinator = getattr(self, "_settings_coordinator", None)

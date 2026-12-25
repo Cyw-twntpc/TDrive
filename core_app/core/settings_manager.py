@@ -1,3 +1,4 @@
+import copy
 import json
 import math
 import os
@@ -45,6 +46,8 @@ class SettingsManager:
         "skippedUpdateVersion": "",
         "onboardingCompleted": False,
         "viewMode": "list",
+        "viewModeScope": "per_path",
+        "folderViewModes": {},
         "sortKey": "name",
         "sortOrder": "asc",
         "sidebarCollapsed": False,
@@ -85,7 +88,7 @@ class SettingsManager:
                 
         if not os.path.exists(self.settings_file):
             logger.info("Settings file not found. Creating default settings file.")
-            initial = self.DEFAULT_SETTINGS.copy()
+            initial = copy.deepcopy(self.DEFAULT_SETTINGS)
             # Omit autoStartOnBoot on true first boot so startup resolver can inspect installer registry choice
             initial.pop("autoStartOnBoot", None)
             self._save(initial)
@@ -128,11 +131,15 @@ class SettingsManager:
                 return default
             return coerced if math.isfinite(coerced) else default
         if isinstance(default, str):
+            if key == "viewModeScope":
+                return "global" if value == "global" else "per_path"
             if value is None:
                 return default
             return str(value)
         if isinstance(default, list):
             return list(value) if isinstance(value, list) else list(default)
+        if isinstance(default, dict):
+            return copy.deepcopy(value) if isinstance(value, dict) else {}
         return value
 
     @classmethod
@@ -150,11 +157,11 @@ class SettingsManager:
                 cached = _SETTINGS_CACHE.get(self.settings_file)
                 if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
                     result = {
-                        k: (list(v) if isinstance(v, list) else v)
+                        k: (copy.deepcopy(v) if isinstance(v, (list, dict)) else v)
                         for k, v in self.DEFAULT_SETTINGS.items()
                     }
                     result.update({
-                        k: (list(v) if isinstance(v, list) else v)
+                        k: (copy.deepcopy(v) if isinstance(v, (list, dict)) else v)
                         for k, v in cached[2].items()
                     })
                     return result
@@ -165,22 +172,22 @@ class SettingsManager:
             if isinstance(settings, dict):
                 settings = self._normalize_settings_dict(settings)
                 with _CACHE_LOCK:
-                    _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, dict(settings))
+                    _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, copy.deepcopy(settings))
             # Merge with defaults to ensure missing keys are present
             result = {
-                k: (list(v) if isinstance(v, list) else v)
+                k: (copy.deepcopy(v) if isinstance(v, (list, dict)) else v)
                 for k, v in self.DEFAULT_SETTINGS.items()
             }
             if isinstance(settings, dict):
                 result.update({
-                    k: (list(v) if isinstance(v, list) else v)
+                    k: (copy.deepcopy(v) if isinstance(v, (list, dict)) else v)
                     for k, v in settings.items()
                 })
             return result
         except Exception as e:
             logger.error(f"Error reading settings file: {e}")
             return {
-                k: (list(v) if isinstance(v, list) else v)
+                k: (copy.deepcopy(v) if isinstance(v, (list, dict)) else v)
                 for k, v in self.DEFAULT_SETTINGS.items()
             }
 
@@ -229,7 +236,7 @@ class SettingsManager:
                     f.flush()
                 os.replace(tmp_path, self.settings_file)
                 stat = os.stat(self.settings_file)
-                _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, dict(settings))
+                _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, copy.deepcopy(settings))
                 _ACTIVE_LANG_CACHE = None
             except Exception as e:
                 logger.error(f"Error saving settings file: {e}")
@@ -241,7 +248,7 @@ class SettingsManager:
 
     def restore_defaults(self):
         """Restores all settings to their default values and saves to file."""
-        self._save(self.DEFAULT_SETTINGS.copy())
+        self._save(copy.deepcopy(self.DEFAULT_SETTINGS))
         logger.info("Settings restored to default values.")
 
 

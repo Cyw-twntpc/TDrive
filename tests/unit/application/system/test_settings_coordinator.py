@@ -8,9 +8,11 @@ from core_app.application.system.settings_coordinator import (
     SettingsCoordinator,
     clamp_preview_cache_limit_gb,
     normalize_bool,
+    normalize_folder_view_modes,
     normalize_ingest_proxy,
     normalize_language,
     normalize_theme,
+    normalize_view_mode_scope,
     parse_setting_raw_value,
 )
 
@@ -73,6 +75,18 @@ def test_pure_normalizers():
     assert normalize_language("") == "zh-TW"
     assert normalize_language("en-US") == "en-US"
     assert normalize_ingest_proxy("  socks5://127.0.0.1:1080  ") == "socks5://127.0.0.1:1080"
+    assert normalize_view_mode_scope("global") == "global"
+    assert normalize_view_mode_scope("per_path") == "per_path"
+    assert normalize_view_mode_scope("invalid") == "per_path"
+    assert normalize_folder_view_modes("bad") == {}
+    assert normalize_folder_view_modes(
+        {
+            "123": {"10": "grid", "11": "list", "12": "bogus", "": "grid"},
+            "empty": {"1": "invalid"},
+            "": {"2": "grid"},
+            "non_dict": ["grid"],
+        }
+    ) == {"123": {"10": "grid", "11": "list"}}
 
 
 def test_save_setting_declarative_specs_and_unknown_key():
@@ -149,3 +163,28 @@ def test_restore_defaults_returns_all_signals_and_dispatches_runtime():
         "clipboard_media_watch_toggled": False,
         "ingest_proxy_changed": "http://127.0.0.1:7890",
     }
+
+
+def test_settings_manager_dict_deep_copy_and_scope_normalization(tmp_path):
+    from core_app.core.settings_manager import SettingsManager
+
+    mgr = SettingsManager(settings_dir=str(tmp_path), settings_filename="settings_test.json")
+    data = mgr.get_all()
+    assert data["viewModeScope"] == "per_path"
+    assert data["folderViewModes"] == {}
+
+    # Mutating returned dict must not leak into DEFAULT_SETTINGS or cache.
+    data["folderViewModes"]["acc"] = {"1": "grid"}
+    assert SettingsManager.DEFAULT_SETTINGS["folderViewModes"] == {}
+    assert mgr.get_all()["folderViewModes"] == {}
+
+    mgr.set("viewModeScope", "invalid")
+    assert mgr.get("viewModeScope") == "per_path"
+    mgr.set("viewModeScope", "global")
+    assert mgr.get("viewModeScope") == "global"
+    mgr.set("folderViewModes", "not-a-dict")
+    assert mgr.get("folderViewModes") == {}
+
+    mgr.restore_defaults()
+    assert mgr.get("viewModeScope") == "per_path"
+    assert mgr.get("folderViewModes") == {}

@@ -56,6 +56,33 @@ def normalize_ingest_proxy(value: Any) -> str:
     return str(value or "").strip()
 
 
+def normalize_view_mode_scope(value: Any) -> str:
+    """Normalize view mode scope strictly to 'global' or 'per_path'."""
+    return "global" if value == "global" else "per_path"
+
+
+def normalize_folder_view_modes(value: Any) -> Dict[str, Dict[str, str]]:
+    """Sanitize nested account -> folderId -> view mode mapping, dropping invalid entries."""
+    if not isinstance(value, dict):
+        return {}
+    sanitized: Dict[str, Dict[str, str]] = {}
+    for account_key, folder_map in value.items():
+        if not isinstance(account_key, str) or not account_key or not isinstance(folder_map, dict):
+            continue
+        clean_folders: Dict[str, str] = {}
+        for folder_id, mode in folder_map.items():
+            if not isinstance(folder_id, (str, int)) or isinstance(folder_id, bool):
+                continue
+            folder_key = str(folder_id).strip()
+            if not folder_key:
+                continue
+            if mode in ("grid", "list"):
+                clean_folders[folder_key] = mode
+        if clean_folders:
+            sanitized[account_key] = clean_folders
+    return sanitized
+
+
 @dataclass(frozen=True)
 class SettingSpec:
     """Declarative rule defining normalization, runtime side effect, and UI signal for a setting."""
@@ -152,6 +179,12 @@ _SETTING_SPECS: Dict[str, SettingSpec] = {
         normalizer=normalize_ingest_proxy,
         ui_signal="ingest_proxy_changed",
         apply_proxy=True,
+    ),
+    "viewModeScope": SettingSpec(
+        normalizer=normalize_view_mode_scope,
+    ),
+    "folderViewModes": SettingSpec(
+        normalizer=normalize_folder_view_modes,
     ),
 }
 

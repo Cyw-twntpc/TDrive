@@ -312,6 +312,7 @@ class TestSettingsManagerProperties:
         """set/get roundtrip for JSON-compatible values."""
         from core_app.core.settings_manager import SettingsManager
 
+        assume(key not in SettingsManager.DEFAULT_SETTINGS)
         sm = SettingsManager(settings_dir=str(tmp_path))
         sm.set(key, value)
         result = sm.get(key)
