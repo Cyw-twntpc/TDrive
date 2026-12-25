@@ -800,12 +800,12 @@ class TestSniffWorkerAndVlcTrackMenus:
                 widget.select_subtitle_track(3)
                 fake_player.video_set_spu.assert_called_once_with(3)
 
-                # Single audio track hides audio button; empty SPU hides subtitle button
+                # Single audio track hides audio button; subtitle button stays visible for external imports
                 fake_player.audio_get_track_description.return_value = [(-1, b"Disable"), (1, b"Default")]
                 fake_player.video_get_spu_description.return_value = [(-1, b"Disable")]
                 widget.refresh_track_menus()
                 assert widget.audio_track_button.isHidden() is True
-                assert widget.subtitle_track_button.isHidden() is True
+                assert widget.subtitle_track_button.isHidden() is False
             finally:
                 widget.close_player()
                 widget.deleteLater()

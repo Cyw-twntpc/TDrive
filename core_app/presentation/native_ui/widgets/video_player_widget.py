@@ -1,10 +1,14 @@
 import sys
+import os
+import shutil
+import tempfile
 import logging
 import threading
+from pathlib import Path
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                                QPushButton, QSlider, QFrame, QLabel, QToolTip, QApplication,
-                               QStyle, QStyleOptionSlider, QSizePolicy, QMenu)
+                               QStyle, QStyleOptionSlider, QSizePolicy, QMenu, QFileDialog)
 from PySide6.QtCore import (Qt, QTimer, Signal, QEvent, QRectF, QPointF, QPoint, QSize,
                             QPropertyAnimation, QVariantAnimation, QParallelAnimationGroup,
                             QPauseAnimation, QSequentialAnimationGroup, QEasingCurve)
@@ -13,6 +17,20 @@ from PySide6.QtGui import (QAction, QCursor, QPainter, QColor, QPen, QPalette, Q
 
 from core_app.application.preview import vlc_runtime
 from core_app.core.settings_manager import get_localized_text
+from core_app.presentation.native_ui.widgets.video_player_theme import (
+    build_player_button_styles,
+    build_player_menu_stylesheet,
+    build_player_root_stylesheet,
+    get_video_player_palette,
+    normalize_player_theme,
+)
+from core_app.presentation.native_ui.widgets.video_subtitle_support import (
+    SUBTITLE_FILE_DIALOG_FILTER,
+    CloudSubtitlePickerDialog,
+    is_subtitle_file,
+    prepare_utf8_subtitle_bytes,
+    prepare_utf8_subtitle_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +166,26 @@ def _render_player_icon(kind: str, size: int = 18, color: str = "#E6ECF5") -> QI
         painter.setPen(qcolor)
         painter.drawText(QRectF(0.0, 0.0, s, s), int(Qt.AlignmentFlag.AlignCenter), "CC")
         _reset_pen()
+    elif kind == "chevron_down":
+        pen = QPen(qcolor, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(0.22 * s, 0.36 * s)
+        path.lineTo(0.50 * s, 0.64 * s)
+        path.lineTo(0.78 * s, 0.36 * s)
+        painter.drawPath(path)
+        _reset_pen()
+    elif kind == "chevron_up":
+        pen = QPen(qcolor, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(0.22 * s, 0.64 * s)
+        path.lineTo(0.50 * s, 0.36 * s)
+        path.lineTo(0.78 * s, 0.64 * s)
+        painter.drawPath(path)
+        _reset_pen()
     else:
         path = QPainterPath()
         path.addEllipse(QRectF(0.22 * s, 0.22 * s, 0.56 * s, 0.56 * s))
@@ -210,9 +248,15 @@ class _CinemaSlider(QSlider):
         self._thumb_radius_hover = float(thumb_radius_hover)
         self._h_margin = float(horizontal_margin)
         self._hovered = False
+        self._theme = "dark"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet("QSlider { background: transparent; border: none; }")
         self.setFixedHeight(22)
+
+    def apply_theme(self, theme: str) -> None:
+        """Update cached slider theme name and trigger a repaint."""
+        self._theme = normalize_player_theme(theme)
+        self.update()
 
     def set_hovered(self, hovered: bool) -> None:
         """Update hover/expanded visual state."""
@@ -258,40 +302,42 @@ class _CinemaSlider(QSlider):
         ratio = max(0.0, min(1.0, float(self.value() - self.minimum()) / float(span)))
         fill_x = left + track_w * ratio
 
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
+
         # Base translucent pill track
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 46 if expanded else 36))
+        painter.setBrush(pal["slider_track_hover"] if expanded else pal["slider_track"])
         painter.drawRoundedRect(QRectF(left, cy - radius, track_w, th), radius, radius)
 
-        # Ambient cerulean glow + gradient progress fill
+        # Ambient glow + gradient progress fill
         fill_w = max(0.0, fill_x - left)
         if fill_w > 0.5:
             if expanded:
                 glow_h = th + 5.0
-                painter.setBrush(QColor(92, 150, 248, 52))
+                painter.setBrush(pal["slider_glow"])
                 painter.drawRoundedRect(
                     QRectF(left - 1.0, cy - glow_h / 2.0, fill_w + 2.0, glow_h),
                     glow_h / 2.0,
                     glow_h / 2.0,
                 )
             grad = QLinearGradient(left, cy, right, cy)
-            grad.setColorAt(0.0, QColor("#4A85EE"))
-            grad.setColorAt(1.0, QColor("#8BC2FF"))
+            grad.setColorAt(0.0, pal["slider_fill_0"])
+            grad.setColorAt(1.0, pal["slider_fill_1"])
             painter.setBrush(grad)
             painter.drawRoundedRect(QRectF(left, cy - radius, fill_w, th), radius, radius)
 
         # Soft circular drop shadow behind the thumb
-        painter.setBrush(QColor(0, 0, 0, 96))
+        painter.setBrush(QColor(0, 0, 0, 96 if pal["is_dark"] else 54))
         painter.drawEllipse(QPointF(fill_x, cy + 1.0), tr + 1.4, tr + 1.4)
 
         # Subtle luminous halo when hovered/dragging
         if expanded:
-            painter.setBrush(QColor(139, 194, 255, 72))
+            painter.setBrush(pal["slider_halo"])
             painter.drawEllipse(QPointF(fill_x, cy), tr + 2.6, tr + 2.6)
 
         # Pure white circular thumb
-        painter.setBrush(QColor("#F8FAFC"))
-        painter.setPen(QPen(QColor(110, 168, 254, 190 if expanded else 110), 1.25))
+        painter.setBrush(pal["slider_thumb"])
+        painter.setPen(QPen(pal["slider_thumb_border_hover"] if expanded else pal["slider_thumb_border"], 1.25))
         painter.drawEllipse(QPointF(fill_x, cy), tr, tr)
         painter.end()
 
@@ -303,10 +349,16 @@ class _CinemaTopBar(QWidget):
         parent_win = target_widget.window() if target_widget is not None else None
         super().__init__(parent_win)
         self.target_widget = target_widget
+        self._theme = "dark"
         self.setObjectName("CinemaTopBar")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+    def apply_theme(self, theme: str) -> None:
+        """Update top bar scrim theme and repaint."""
+        self._theme = normalize_player_theme(theme)
+        self.update()
 
     def rebind_owner(self, owner_win: QWidget | None) -> None:
         """Reattach the overlay Tool window to the active top-level owner window."""
@@ -339,12 +391,13 @@ class _CinemaTopBar(QWidget):
         self.setGeometry(top_left.x(), top_left.y(), w, h)
 
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         grad = QLinearGradient(0.0, 0.0, 0.0, float(self.height()))
-        grad.setColorAt(0.0, QColor(8, 10, 16, 215))
-        grad.setColorAt(0.55, QColor(8, 10, 16, 118))
-        grad.setColorAt(1.0, QColor(8, 10, 16, 0))
+        grad.setColorAt(0.0, pal["top_scrim_0"])
+        grad.setColorAt(0.55, pal["top_scrim_1"])
+        grad.setColorAt(1.0, pal["top_scrim_2"])
         painter.fillRect(self.rect(), grad)
         painter.end()
 
@@ -356,37 +409,45 @@ class _CinemaBottomCapsule(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._theme = "dark"
         self.setObjectName("CinemaBottomCapsule")
         self.setStyleSheet("#CinemaBottomCapsule { background: transparent; border: none; }")
 
+    def apply_theme(self, theme: str) -> None:
+        """Update frosted capsule theme and repaint."""
+        self._theme = normalize_player_theme(theme)
+        self.update()
+
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         pad = float(self._SHADOW_PAD)
         card = QRectF(pad, pad - 2.0, max(1.0, self.width() - 2.0 * pad), max(1.0, self.height() - 2.0 * pad))
         radius = 18.0
 
+        sr, sg, sb = pal["capsule_shadow_rgb"]
         # Layered soft ambient elevation shadow
         painter.setPen(Qt.PenStyle.NoPen)
         for spread, dy, alpha in ((6.0, 4.0, 26), (3.5, 2.5, 42), (1.5, 1.0, 62)):
             shadow_rect = card.adjusted(-spread, -spread + dy, spread, spread + dy)
-            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.setBrush(QColor(sr, sg, sb, alpha if pal["is_dark"] else max(12, alpha // 2)))
             painter.drawRoundedRect(shadow_rect, radius + spread * 0.5, radius + spread * 0.5)
 
-        # Frosted obsidian-slate glass fill with subtle vertical luminance shift
+        # Frosted glass fill with subtle vertical luminance shift
         bg_grad = QLinearGradient(card.left(), card.top(), card.left(), card.bottom())
-        bg_grad.setColorAt(0.0, QColor(34, 40, 54, 228))
-        bg_grad.setColorAt(0.5, QColor(22, 26, 36, 236))
-        bg_grad.setColorAt(1.0, QColor(15, 18, 26, 242))
+        bg_grad.setColorAt(0.0, pal["capsule_bg_0"])
+        bg_grad.setColorAt(0.5, pal["capsule_bg_1"])
+        bg_grad.setColorAt(1.0, pal["capsule_bg_2"])
         painter.setBrush(bg_grad)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(card, radius, radius)
 
-        # Delicate top-lit specular border gradient (macOS vibrancy rim)
+        # Delicate top-lit specular border gradient
         rim_grad = QLinearGradient(card.left(), card.top(), card.left(), card.bottom())
-        rim_grad.setColorAt(0.0, QColor(255, 255, 255, 44))
-        rim_grad.setColorAt(0.45, QColor(255, 255, 255, 18))
-        rim_grad.setColorAt(1.0, QColor(255, 255, 255, 10))
+        rim_grad.setColorAt(0.0, pal["capsule_rim_0"])
+        rim_grad.setColorAt(0.45, pal["capsule_rim_1"])
+        rim_grad.setColorAt(1.0, pal["capsule_rim_2"])
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(rim_grad, 1.0))
         painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
@@ -444,15 +505,23 @@ class _TimePreviewOverlay(QLabel):
         parent_win = target_widget.window() if target_widget is not None else None
         super().__init__(parent_win)
         self.target_widget = target_widget
+        self._theme = "dark"
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.apply_theme("dark")
+
+    def apply_theme(self, theme: str) -> None:
+        """Update seek preview pill colors for the active theme."""
+        pal = get_video_player_palette(theme)
+        self._theme = pal["name"]
         self.setStyleSheet(
-            "QLabel { background: transparent; border: none; color: #C6CDD8; "
+            f"QLabel {{ background: transparent; border: none; color: {pal['time_pill_fg']}; "
             "font-family: 'Segoe UI Variable', 'Microsoft JhengHei UI', 'Segoe UI', sans-serif; "
             "font-size: 12px; font-weight: 600; padding: 4px 9px; }"
         )
+        self.update()
 
     def rebind_owner(self, owner_win: QWidget | None) -> None:
         """Reattach the overlay Tool window to the active top-level owner window."""
@@ -466,14 +535,15 @@ class _TimePreviewOverlay(QLabel):
             self.show()
 
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(18, 22, 32, 238))
+        painter.setBrush(pal["time_pill_bg"])
         painter.drawRoundedRect(rect, 6.0, 6.0)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+        painter.setPen(QPen(pal["time_pill_border"], 1.0))
         painter.drawRoundedRect(rect, 6.0, 6.0)
         painter.end()
         super().paintEvent(event)
@@ -486,8 +556,14 @@ class _PlayPauseGlyph(QWidget):
         super().__init__(parent)
         self._kind = "play"
         self._glyph_size = 48
+        self._theme = "dark"
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFixedSize(82, 82)
+
+    def apply_theme(self, theme: str) -> None:
+        """Update glyph tint theme and repaint."""
+        self._theme = normalize_player_theme(theme)
+        self.update()
 
     def set_kind(self, kind: str) -> None:
         """Switch between 'play' and 'pause' glyph geometry."""
@@ -503,10 +579,11 @@ class _PlayPauseGlyph(QWidget):
             self.update()
 
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(230, 236, 245))
+        painter.setBrush(pal["overlay_glyph"])
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         half = float(self._glyph_size) / 2.0
@@ -534,28 +611,35 @@ class LoadingSpinner(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.angle = 0
+        self._theme = "dark"
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.rotate)
         self.timer.setInterval(16)
         self.setFixedSize(52, 52)
-        
+
+    def apply_theme(self, theme: str) -> None:
+        """Update spinner palette theme and repaint."""
+        self._theme = normalize_player_theme(theme)
+        self.update()
+
     def rotate(self):
         self.angle = (self.angle + 6) % 360
         self.update()
-        
+
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         rect = QRectF(5.5, 5.5, 41.0, 41.0)
-        pen_bg = QPen(QColor(255, 255, 255, 28), 3.4)
+        pen_bg = QPen(pal["spinner_track"], 3.4)
         painter.setPen(pen_bg)
         painter.drawEllipse(rect)
 
         grad = QConicalGradient(rect.center(), float(-self.angle))
-        grad.setColorAt(0.0, QColor("#8BC2FF"))
-        grad.setColorAt(0.32, QColor("#4A85EE"))
-        grad.setColorAt(1.0, QColor(74, 133, 238, 0))
+        grad.setColorAt(0.0, pal["spinner_head"])
+        grad.setColorAt(0.32, pal["spinner_mid"])
+        grad.setColorAt(1.0, pal["spinner_tail"])
         pen_fg = QPen(grad, 3.4)
         pen_fg.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen_fg)
@@ -567,6 +651,7 @@ class LoadingOverlay(QWidget):
         parent_win = target_widget.window() if target_widget is not None else None
         super().__init__(parent_win)
         self.target_widget = target_widget
+        self._theme = "dark"
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -582,26 +667,35 @@ class LoadingOverlay(QWidget):
         layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.label = QLabel(get_localized_text("main.loading", "Loading..."))
+        layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.apply_theme("dark")
+
+    def apply_theme(self, theme: str) -> None:
+        """Apply theme palette to the loading overlay and spinner."""
+        pal = get_video_player_palette(theme)
+        self._theme = pal["name"]
+        self.spinner.apply_theme(self._theme)
         self.label.setStyleSheet(
-            "color: #DCE4F0; font-family: 'Segoe UI Variable', 'Microsoft JhengHei UI', 'Segoe UI', sans-serif; "
+            f"color: {pal['loading_fg']}; font-family: 'Segoe UI Variable', 'Microsoft JhengHei UI', 'Segoe UI', sans-serif; "
             "font-weight: 600; font-size: 12.5px; letter-spacing: 0.3px; background: transparent; border: none;"
         )
-        layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.update()
 
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
         bg_grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
-        bg_grad.setColorAt(0.0, QColor(30, 36, 48, 232))
-        bg_grad.setColorAt(1.0, QColor(16, 19, 27, 240))
+        bg_grad.setColorAt(0.0, pal["overlay_bg_0"])
+        bg_grad.setColorAt(1.0, pal["overlay_bg_1"])
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(bg_grad)
         painter.drawRoundedRect(rect, 18.0, 18.0)
 
         rim = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
-        rim.setColorAt(0.0, QColor(255, 255, 255, 42))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 14))
+        rim.setColorAt(0.0, pal["overlay_rim_0"])
+        rim.setColorAt(1.0, pal["overlay_rim_1"])
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(rim, 1.0))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 18.0, 18.0)
@@ -632,6 +726,7 @@ class StateOverlay(QWidget):
         parent_win = target_widget.window() if target_widget is not None else None
         super().__init__(parent_win)
         self.target_widget = target_widget
+        self._theme = "dark"
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -666,18 +761,25 @@ class StateOverlay(QWidget):
         self.animation_group.addAnimation(self.font_anim)
         self.animation_group.finished.connect(self.hide)
 
+    def apply_theme(self, theme: str) -> None:
+        """Apply active theme palette to the state pulse overlay."""
+        self._theme = normalize_player_theme(theme)
+        self.glyph.apply_theme(self._theme)
+        self.update()
+
     def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
         bg_grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
-        bg_grad.setColorAt(0.0, QColor(30, 36, 48, 218))
-        bg_grad.setColorAt(1.0, QColor(15, 18, 26, 228))
+        bg_grad.setColorAt(0.0, pal["overlay_bg_0"])
+        bg_grad.setColorAt(1.0, pal["overlay_bg_1"])
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(bg_grad)
         painter.drawEllipse(rect)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
+        painter.setPen(QPen(pal["overlay_rim_0"], 1.0))
         painter.drawEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
         painter.end()
 
@@ -711,13 +813,228 @@ class StateOverlay(QWidget):
         self.animation_group.stop()
         self.animation_group.start()
 
+
+class _CollapseHandleOverlay(QWidget):
+    """Floating bottom-center pill shown on hover while controls are manually lock-hidden."""
+
+    def __init__(self, target_widget: QWidget | None = None, on_expand=None):
+        parent_win = target_widget.window() if target_widget is not None else None
+        super().__init__(parent_win)
+        self.target_widget = target_widget
+        self._theme = "dark"
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 10, 4)
+        layout.setSpacing(4)
+
+        self.expand_button = QPushButton(
+            get_localized_text("native.video_expand_controls", "Expand Controls")
+        )
+        self.expand_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expand_button.setIconSize(QSize(13, 13))
+        if callable(on_expand):
+            self.expand_button.clicked.connect(lambda _checked=False: on_expand())
+        layout.addWidget(self.expand_button)
+        self.apply_theme("dark")
+
+    def rebind_owner(self, owner_win: QWidget | None) -> None:
+        """Reattach the overlay Tool window to the active top-level owner window."""
+        if owner_win is None or self.parentWidget() is owner_win:
+            return
+        was_visible = self.isVisible()
+        self.setParent(owner_win, self.windowFlags())
+        if was_visible:
+            self.show()
+
+    def apply_theme(self, theme: str) -> None:
+        """Style the expand handle pill to match the active theme."""
+        pal = get_video_player_palette(theme)
+        self._theme = pal["name"]
+        styles = build_player_button_styles(self._theme)
+        self.expand_button.setStyleSheet(styles["collapse_handle_btn"])
+        self.expand_button.setIcon(_render_player_icon("chevron_up", 13, pal["icon_color"]))
+        self.adjustSize()
+        self.update()
+
+    def retranslate_ui(self) -> None:
+        """Refresh localized expand handle text."""
+        self.expand_button.setText(
+            get_localized_text("native.video_expand_controls", "Expand Controls")
+        )
+        self.expand_button.setToolTip(
+            get_localized_text("native.video_expand_controls_tip", "Expand Controls (H)")
+        )
+        self.adjustSize()
+        self.update_position()
+
+    def update_position(self) -> None:
+        """Anchor the pill centered near the bottom edge of target_widget."""
+        if self.target_widget is None:
+            return
+        win = self.target_widget.window()
+        if (
+            not self.target_widget.isVisible()
+            or win is None
+            or not win.isVisible()
+            or win.isMinimized()
+        ):
+            if not self.isHidden():
+                self.hide()
+            return
+        self.adjustSize()
+        origin = self.target_widget.mapToGlobal(QPoint(0, 0))
+        x = origin.x() + max(0, (self.target_widget.width() - self.width()) // 2)
+        y = origin.y() + max(0, self.target_widget.height() - self.height() - 16)
+        self.move(x, y)
+
+    def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
+        radius = rect.height() / 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(pal["handle_bg"])
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(pal["handle_border"], 1.0))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.end()
+
+
+class _PlayerOsdOverlay(QLabel):
+    """Non-interactive floating top-center OSD pill for brief player status feedback."""
+
+    def __init__(self, target_widget: QWidget | None = None):
+        parent_win = target_widget.window() if target_widget is not None else None
+        super().__init__(parent_win)
+        self.target_widget = target_widget
+        self._theme = "dark"
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._start_fade_out)
+
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(240)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim.finished.connect(self._on_fade_finished)
+        self._fading_out = False
+        self.apply_theme("dark")
+
+    def rebind_owner(self, owner_win: QWidget | None) -> None:
+        """Reattach the overlay Tool window to the active top-level owner window."""
+        if owner_win is None or self.parentWidget() is owner_win:
+            return
+        was_visible = self.isVisible()
+        opacity = self.windowOpacity()
+        self.setParent(owner_win, self.windowFlags())
+        self.setWindowOpacity(opacity)
+        if was_visible:
+            self.show()
+
+    def apply_theme(self, theme: str) -> None:
+        """Apply theme colors to the OSD pill."""
+        pal = get_video_player_palette(theme)
+        self._theme = pal["name"]
+        self.setStyleSheet(
+            f"QLabel {{ background: transparent; border: none; color: {pal['osd_fg']}; "
+            "font-family: 'Segoe UI Variable', 'Microsoft JhengHei UI', 'Segoe UI', sans-serif; "
+            "font-size: 12.5px; font-weight: 600; padding: 7px 15px; }"
+        )
+        self.update()
+
+    def update_position(self) -> None:
+        """Position the OSD pill near the top center of target_widget."""
+        if self.target_widget is None:
+            return
+        win = self.target_widget.window()
+        if (
+            not self.target_widget.isVisible()
+            or win is None
+            or not win.isVisible()
+            or win.isMinimized()
+        ):
+            if not self.isHidden():
+                self.hide()
+            return
+        self.adjustSize()
+        origin = self.target_widget.mapToGlobal(QPoint(0, 0))
+        x = origin.x() + max(0, (self.target_widget.width() - self.width()) // 2)
+        y = origin.y() + 62
+        self.move(x, y)
+
+    def show_message(self, text: str, duration_ms: int = 2200) -> None:
+        """Display a brief OSD message if the target surface is visible and active."""
+        if not text or self.target_widget is None:
+            return
+        win = self.target_widget.window()
+        if (
+            not self.target_widget.isVisible()
+            or win is None
+            or not win.isVisible()
+            or win.isMinimized()
+        ):
+            return
+        self._fading_out = False
+        self._fade_anim.stop()
+        self.setText(str(text))
+        self.adjustSize()
+        self.update_position()
+        self.setWindowOpacity(1.0)
+        self.show()
+        self.raise_()
+        self._hide_timer.start(max(400, int(duration_ms)))
+
+    def _start_fade_out(self) -> None:
+        if not self.isVisible():
+            return
+        self._fading_out = True
+        self._fade_anim.stop()
+        self._fade_anim.setStartValue(float(self.windowOpacity()))
+        self._fade_anim.setEndValue(0.0)
+        self._fade_anim.start()
+
+    def _on_fade_finished(self) -> None:
+        if self._fading_out:
+            self._fading_out = False
+            self.hide()
+
+    def paintEvent(self, event):
+        pal = get_video_player_palette(getattr(self, "_theme", "dark"))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(pal["osd_bg"])
+        painter.drawRoundedRect(rect, 14.0, 14.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(pal["osd_border"], 1.0))
+        painter.drawRoundedRect(rect, 14.0, 14.0)
+        painter.end()
+        super().paintEvent(event)
+
 class VideoPlayerWidget(QWidget):
     closed = Signal()
     fullscreen_toggled = Signal(bool)
     _saved_volume: int = 100
     _saved_muted: bool = False
 
-    def __init__(self, stream_url: str = "", file_name: str = "Video", auto_start: bool = True):
+    def __init__(
+        self,
+        stream_url: str = "",
+        file_name: str = "Video",
+        auto_start: bool = True,
+        theme: str = "dark",
+    ):
         super().__init__()
         self._is_closed = False
         self._is_standby = False
@@ -735,6 +1052,14 @@ class VideoPlayerWidget(QWidget):
         self._playback_rate = 1.0
         self._is_fullscreen = False
         self._track_menu_open = False
+        self._controls_collapsed = False
+        self._theme = normalize_player_theme(theme)
+        self._media_generation = 0
+        self._subtitle_temp_dir: str | None = None
+        self._cloud_subtitle_list_cb = None
+        self._cloud_subtitle_fetch_cb = None
+        self._current_stream_url = str(stream_url or "")
+        self._current_file_name = str(file_name or "Video")
         self._bar_animations = {}
         self._bar_fade_direction = {}
         self._controls_visible = True
@@ -743,30 +1068,105 @@ class VideoPlayerWidget(QWidget):
         self._seek_debounce_timer.setInterval(150)
         self._seek_debounce_timer.timeout.connect(self._commit_pending_seek)
 
+        self.setAcceptDrops(True)
         self._apply_base_styles()
         self._init_video_surface()
         self._build_top_bar(file_name)
         self._build_bottom_bar()
+        self.collapse_handle = _CollapseHandleOverlay(
+            self.video_frame,
+            on_expand=lambda: self.set_controls_collapsed(False),
+        )
+        self.collapse_handle.hide()
+        self.osd_overlay = _PlayerOsdOverlay(self.video_frame)
+        self.osd_overlay.hide()
         self._setup_bar_fade_animations()
         self._install_interaction_filters()
         self._init_vlc_player(stream_url, auto_start=auto_start)
         VideoPlayerWidget._update_play_button_icon(self)
         VideoPlayerWidget._update_volume_button_icon(self)
         VideoPlayerWidget._update_fullscreen_button(self)
+        self.apply_theme(self._theme)
 
     def _apply_base_styles(self) -> None:
-        """Apply root Obsidian Slate cinema surface and glass tooltip stylesheets."""
-        self.setStyleSheet("""
-            VideoPlayerWidget { background-color: #0B0E14; }
-            QToolTip {
-                color: #E6ECF5;
-                background-color: rgba(18, 22, 30, 242);
-                border: 1px solid rgba(226, 232, 240, 40);
-                padding: 5px 9px;
-                border-radius: 6px;
-                font-family: 'Segoe UI Variable', 'Microsoft JhengHei UI', 'Segoe UI', sans-serif;
-            }
-        """)
+        """Apply root cinema surface and themed glass tooltip stylesheets."""
+        self.setStyleSheet(build_player_root_stylesheet(getattr(self, "_theme", "dark")))
+
+    def apply_theme(self, theme: str) -> None:
+        """Synchronize all player bars, icons, sliders, tooltips, and overlays with the active app theme."""
+        normalized = normalize_player_theme(theme)
+        self._theme = normalized
+        pal = get_video_player_palette(normalized)
+        styles = build_player_button_styles(normalized)
+
+        self.setStyleSheet(build_player_root_stylesheet(normalized))
+        if getattr(self, "title_label", None) is not None:
+            self.title_label.setStyleSheet(styles["title_label"])
+        if getattr(self, "error_label", None) is not None:
+            self.error_label.setStyleSheet(styles["error_label"])
+        if getattr(self, "close_button", None) is not None:
+            self.close_button.setStyleSheet(styles["close_button"])
+            self.close_button.set_icon_kind("close", pal["icon_color"])
+        if getattr(self, "play_button", None) is not None:
+            self.play_button.setStyleSheet(styles["play_button"])
+            self.play_button.set_icon_kind(self.play_button.icon_kind(), "#FFFFFF")
+        if getattr(self, "time_label", None) is not None:
+            self.time_label.setStyleSheet(styles["time_label"])
+        if getattr(self, "_transport_divider", None) is not None:
+            self._transport_divider.setStyleSheet(styles["divider"])
+        if getattr(self, "speed_button", None) is not None:
+            self.speed_button.setStyleSheet(styles["pill_btn"])
+        for btn_attr in (
+            "volume_button",
+            "audio_track_button",
+            "subtitle_track_button",
+            "collapse_button",
+            "fullscreen_button",
+        ):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                btn.setStyleSheet(styles["icon_btn"])
+                btn.set_icon_kind(btn.icon_kind(), pal["icon_color"])
+
+        for themed_attr in (
+            "position_slider",
+            "volume_slider",
+            "top_bar",
+            "bottom_capsule",
+            "time_preview_label",
+            "loading_overlay",
+            "state_overlay",
+            "collapse_handle",
+            "osd_overlay",
+        ):
+            widget = getattr(self, themed_attr, None)
+            if widget is not None and hasattr(widget, "apply_theme"):
+                try:
+                    widget.apply_theme(normalized)
+                except RuntimeError:
+                    pass
+
+    def retranslate_ui(self) -> None:
+        """Refresh localized tooltips and overlay text after a runtime language change."""
+        if getattr(self, "close_button", None) is not None:
+            self.close_button.setToolTip(get_localized_text("native.video_back", "Back"))
+        if getattr(self, "speed_button", None) is not None:
+            self.speed_button.setToolTip(get_localized_text("native.video_speed", "Playback Speed"))
+        if getattr(self, "audio_track_button", None) is not None:
+            self.audio_track_button.setToolTip(get_localized_text("native.video_audio_track", "Audio"))
+        if getattr(self, "subtitle_track_button", None) is not None:
+            self.subtitle_track_button.setToolTip(get_localized_text("native.video_subtitle_track", "Subtitles"))
+        if getattr(self, "collapse_button", None) is not None:
+            self.collapse_button.setToolTip(
+                get_localized_text("native.video_collapse_controls", "Hide Controls (H)")
+            )
+        if getattr(self, "loading_overlay", None) is not None and hasattr(self.loading_overlay, "label"):
+            self.loading_overlay.label.setText(get_localized_text("main.loading", "Loading..."))
+        if getattr(self, "collapse_handle", None) is not None and hasattr(self.collapse_handle, "retranslate_ui"):
+            self.collapse_handle.retranslate_ui()
+        VideoPlayerWidget._update_play_button_icon(self)
+        VideoPlayerWidget._update_volume_button_icon(self)
+        VideoPlayerWidget._update_fullscreen_button(self)
 
     def _init_video_surface(self) -> None:
         """Create the native video frame, loading/state overlays, and time preview."""
@@ -775,6 +1175,7 @@ class VideoPlayerWidget(QWidget):
         self.layout.setSpacing(0)
 
         self.video_frame = QFrame()
+        self.video_frame.setAcceptDrops(True)
         # Force a pure black palette so it doesn't flash white before VLC renders
         palette = self.video_frame.palette()
         palette.setColor(QPalette.ColorRole.Window, Qt.GlobalColor.black)
@@ -958,6 +1359,7 @@ class VideoPlayerWidget(QWidget):
         divider = QFrame()
         divider.setFixedSize(1, 16)
         divider.setStyleSheet("background: rgba(255, 255, 255, 0.12); border: none;")
+        self._transport_divider = divider
         transport_row.addSpacing(4)
         transport_row.addWidget(divider)
         transport_row.addSpacing(4)
@@ -997,12 +1399,18 @@ class VideoPlayerWidget(QWidget):
         transport_row.addWidget(self.audio_track_button)
 
         self.subtitle_track_button = _VectorIconButton("cc", size=17, color="#DCE4F0")
-        self.subtitle_track_button.setToolTip(get_localized_text("native.video_subtitle_track", "CC"))
+        self.subtitle_track_button.setToolTip(get_localized_text("native.video_subtitle_track", "Subtitles"))
         self.subtitle_track_button.setFixedSize(30, 30)
         self.subtitle_track_button.setStyleSheet(icon_btn_style)
         self.subtitle_track_button.clicked.connect(self._show_subtitle_track_menu)
-        self.subtitle_track_button.hide()
         transport_row.addWidget(self.subtitle_track_button)
+
+        self.collapse_button = _VectorIconButton("chevron_down", size=16, color="#DCE4F0")
+        self.collapse_button.setToolTip(get_localized_text("native.video_collapse_controls", "Hide Controls (H)"))
+        self.collapse_button.setFixedSize(30, 30)
+        self.collapse_button.setStyleSheet(icon_btn_style)
+        self.collapse_button.clicked.connect(self.toggle_controls_collapsed)
+        transport_row.addWidget(self.collapse_button)
 
         self.fullscreen_button = _VectorIconButton("fullscreen", size=16, color="#DCE4F0")
         self.fullscreen_button.setToolTip(get_localized_text("native.video_fullscreen", "Fullscreen"))
@@ -1025,8 +1433,10 @@ class VideoPlayerWidget(QWidget):
         return tracks
 
     def refresh_track_menus(self) -> None:
-        """Update Audio and Subtitle selector button visibility based on active VLC track lists."""
+        """Update Audio track button visibility; keep Subtitle button always visible for external imports."""
         player = getattr(self, "player", None)
+        if hasattr(self, "subtitle_track_button") and self.subtitle_track_button is not None:
+            self.subtitle_track_button.setVisible(True)
         if not player:
             return
         try:
@@ -1036,33 +1446,10 @@ class VideoPlayerWidget(QWidget):
         except Exception:
             self.audio_track_button.hide()
 
-        try:
-            spu_tracks = self._decode_track_descriptions(player.video_get_spu_description())
-            active_spu = [t for t in spu_tracks if t[0] >= 0]
-            self.subtitle_track_button.setVisible(len(active_spu) > 0)
-        except Exception:
-            self.subtitle_track_button.hide()
-
     def _build_track_menu(self, tracks: list[tuple[int, str]], current_id: int, on_select) -> QMenu:
         parent_host = getattr(self, "bottom_bar", None) or self
         menu = QMenu(parent_host)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #1C2029;
-                color: #C6CDD8;
-                border: 1px solid rgba(210, 220, 238, 0.18);
-                border-radius: 8px;
-                padding: 4px;
-            }
-            QMenu::item {
-                padding: 6px 14px;
-                border-radius: 5px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(79, 134, 232, 0.28);
-                color: #E6ECF5;
-            }
-        """)
+        menu.setStyleSheet(build_player_menu_stylesheet(getattr(self, "_theme", "dark")))
         for tid, label in tracks:
             act = QAction(label, menu)
             act.setCheckable(True)
@@ -1070,6 +1457,353 @@ class VideoPlayerWidget(QWidget):
             act.triggered.connect(lambda _checked=False, selected_id=tid: on_select(selected_id))
             menu.addAction(act)
         return menu
+
+    def _show_osd(self, text: str, duration_ms: int = 2200) -> None:
+        """Display a brief non-interactive OSD notification pill over the video frame."""
+        osd = getattr(self, "osd_overlay", None)
+        if osd is not None and hasattr(osd, "show_message"):
+            try:
+                osd.show_message(text, duration_ms=duration_ms)
+            except RuntimeError:
+                pass
+
+    def _ensure_subtitle_temp_dir(self) -> str:
+        """Lazily create a temporary directory for UTF-8 normalized external subtitles."""
+        temp_dir = getattr(self, "_subtitle_temp_dir", None)
+        if not temp_dir or not os.path.isdir(temp_dir):
+            temp_dir = tempfile.mkdtemp(prefix="tdrive_sub_")
+            self._subtitle_temp_dir = temp_dir
+        return temp_dir
+
+    def _cleanup_subtitle_temp_dir(self) -> None:
+        """Remove any temporary subtitle files created for the previous media session."""
+        temp_dir = getattr(self, "_subtitle_temp_dir", None)
+        self._subtitle_temp_dir = None
+        if temp_dir and os.path.isdir(temp_dir):
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception as exc:
+                logger.debug("Failed removing subtitle temp dir %s: %s", temp_dir, exc)
+
+    def set_cloud_subtitle_provider(self, list_cb, fetch_cb) -> None:
+        """Register callbacks for listing and asynchronously fetching cloud subtitle files."""
+        self._cloud_subtitle_list_cb = list_cb
+        self._cloud_subtitle_fetch_cb = fetch_cb
+
+    def attach_subtitle_file(
+        self,
+        local_path: str,
+        display_name: str | None = None,
+        *,
+        auto_loaded: bool = False,
+    ) -> bool:
+        """Attach a local UTF-8 subtitle file to the active libVLC player."""
+        player = getattr(self, "player", None)
+        if player is None or getattr(self, "_is_closed", False):
+            return False
+        label = display_name or os.path.basename(local_path)
+        attached = False
+        try:
+            vlc = _load_vlc_module()
+            slave_type = getattr(getattr(vlc, "MediaSlaveType", None), "subtitle", None)
+            if hasattr(player, "add_slave") and slave_type is not None:
+                uri = Path(local_path).resolve().as_uri()
+                res = player.add_slave(slave_type, uri, True)
+                attached = res in (0, True, None) or int(res) >= 0
+            elif hasattr(player, "video_set_subtitle_file"):
+                res = player.video_set_subtitle_file(str(local_path))
+                attached = bool(res)
+        except Exception as exc:
+            logger.warning("Failed attaching subtitle '%s': %s", label, exc)
+            attached = False
+
+        if attached:
+            self.refresh_track_menus()
+            key = "native.video_subtitle_auto_loaded_osd" if auto_loaded else "native.video_subtitle_loaded_osd"
+            default_fmt = "Auto-loaded subtitle: {name}" if auto_loaded else "Loaded subtitle: {name}"
+            self._show_osd(get_localized_text(key, default_fmt).format(name=label))
+            return True
+        self._show_osd(
+            get_localized_text("native.video_subtitle_load_failed", "Failed to load subtitle: {name}").format(name=label)
+        )
+        return False
+
+    def import_subtitle_from_path(self, file_path: str, *, auto_loaded: bool = False) -> bool:
+        """Validate, normalize to UTF-8, and attach a local subtitle file."""
+        if not file_path or not is_subtitle_file(file_path):
+            return False
+        try:
+            normalized_path = prepare_utf8_subtitle_file(file_path, self._ensure_subtitle_temp_dir())
+        except Exception as exc:
+            logger.warning("Failed preparing local subtitle '%s': %s", file_path, exc)
+            self._show_osd(
+                get_localized_text("native.video_subtitle_load_failed", "Failed to load subtitle: {name}").format(
+                    name=os.path.basename(file_path)
+                )
+            )
+            return False
+        return self.attach_subtitle_file(
+            normalized_path,
+            display_name=os.path.basename(file_path),
+            auto_loaded=auto_loaded,
+        )
+
+    def import_subtitle_from_bytes(
+        self,
+        raw_bytes: bytes,
+        file_name: str,
+        *,
+        auto_loaded: bool = False,
+    ) -> bool:
+        """Normalize raw cloud subtitle bytes to UTF-8 and attach them to the player."""
+        if not raw_bytes:
+            return False
+        try:
+            normalized_path = prepare_utf8_subtitle_bytes(
+                raw_bytes, file_name, self._ensure_subtitle_temp_dir()
+            )
+        except Exception as exc:
+            logger.warning("Failed preparing cloud subtitle '%s': %s", file_name, exc)
+            self._show_osd(
+                get_localized_text("native.video_subtitle_load_failed", "Failed to load subtitle: {name}").format(
+                    name=file_name
+                )
+            )
+            return False
+        return self.attach_subtitle_file(
+            normalized_path,
+            display_name=file_name,
+            auto_loaded=auto_loaded,
+        )
+
+    def import_local_subtitle(self) -> bool:
+        """Open a native file dialog to pick and attach a local subtitle file."""
+        self._track_menu_open = True
+        try:
+            file_path, _filter = QFileDialog.getOpenFileName(
+                self,
+                get_localized_text("native.video_import_local_sub", "Import Local Subtitle..."),
+                "",
+                SUBTITLE_FILE_DIALOG_FILTER,
+            )
+        finally:
+            self._track_menu_open = False
+        if not file_path:
+            return False
+        return self.import_subtitle_from_path(file_path)
+
+    def import_cloud_subtitle(self) -> None:
+        """Open the themed CloudSubtitlePickerDialog and asynchronously attach the chosen subtitle."""
+        list_cb = getattr(self, "_cloud_subtitle_list_cb", None)
+        fetch_cb = getattr(self, "_cloud_subtitle_fetch_cb", None)
+        if not callable(list_cb) or not callable(fetch_cb):
+            return
+        try:
+            current_folder_id, rows = list_cb(getattr(self, "_current_stream_url", ""))
+        except Exception as exc:
+            logger.warning("Failed listing cloud subtitles: %s", exc)
+            self._show_osd(
+                get_localized_text("native.video_cloud_sub_load_failed", "Failed to load cloud subtitle list.")
+            )
+            return
+
+        self._track_menu_open = True
+        try:
+            dialog = CloudSubtitlePickerDialog(
+                rows,
+                current_folder_id=current_folder_id,
+                theme=getattr(self, "_theme", "dark"),
+                parent=self,
+            )
+            accepted = dialog.exec() == int(dialog.DialogCode.Accepted)
+            selected = dialog.selected_subtitle() if accepted else None
+        finally:
+            self._track_menu_open = False
+
+        if not selected:
+            return
+        map_id = selected.get("id")
+        file_name = str(selected.get("name") or "subtitle.srt")
+        if map_id is None:
+            return
+        expected_gen = int(getattr(self, "_media_generation", 0))
+        self._show_osd(
+            get_localized_text("native.video_subtitle_downloading", "Loading subtitle: {name}...").format(
+                name=file_name
+            )
+        )
+
+        def _on_loaded(raw_bytes: bytes, loaded_name: str) -> None:
+            if (
+                getattr(self, "_is_closed", False)
+                or getattr(self, "_is_standby", False)
+                or int(getattr(self, "_media_generation", 0)) != expected_gen
+            ):
+                return
+            self.import_subtitle_from_bytes(raw_bytes, loaded_name, auto_loaded=False)
+
+        def _on_error(msg: str) -> None:
+            if (
+                getattr(self, "_is_closed", False)
+                or getattr(self, "_is_standby", False)
+                or int(getattr(self, "_media_generation", 0)) != expected_gen
+            ):
+                return
+            logger.warning("Cloud subtitle fetch failed for %s: %s", file_name, msg)
+            self._show_osd(
+                get_localized_text("native.video_subtitle_load_failed", "Failed to load subtitle: {name}").format(
+                    name=file_name
+                )
+            )
+
+        fetch_cb(int(map_id), file_name, _on_loaded, _on_error)
+
+    def _populate_subtitle_menu(self, menu: QMenu) -> None:
+        """Populate a QMenu with local/cloud subtitle import actions and active VLC SPU tracks."""
+        local_act = QAction(
+            get_localized_text("native.video_import_local_sub", "Import Local Subtitle..."),
+            menu,
+        )
+        local_act.triggered.connect(lambda _checked=False: self.import_local_subtitle())
+        menu.addAction(local_act)
+
+        if callable(getattr(self, "_cloud_subtitle_list_cb", None)):
+            cloud_act = QAction(
+                get_localized_text("native.video_import_cloud_sub", "Import Cloud Subtitle..."),
+                menu,
+            )
+            cloud_act.triggered.connect(lambda _checked=False: self.import_cloud_subtitle())
+            menu.addAction(cloud_act)
+
+        menu.addSeparator()
+        player = getattr(self, "player", None)
+        tracks: list[tuple[int, str]] = []
+        current = -1
+        if player is not None:
+            try:
+                tracks = self._decode_track_descriptions(player.video_get_spu_description())
+                current = int(player.video_get_spu()) if hasattr(player, "video_get_spu") else -1
+            except Exception:
+                tracks = []
+        if not tracks:
+            empty_act = QAction(
+                get_localized_text("native.video_no_subtitles", "No embedded subtitles"),
+                menu,
+            )
+            empty_act.setEnabled(False)
+            menu.addAction(empty_act)
+            return
+        for tid, label in tracks:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(tid == current)
+            act.triggered.connect(
+                lambda _checked=False, selected_id=tid: self.select_subtitle_track(selected_id)
+            )
+            menu.addAction(act)
+
+    def _build_context_menu(self) -> QMenu:
+        """Construct the right-click context menu for the video surface."""
+        menu = QMenu(self)
+        menu.setStyleSheet(build_player_menu_stylesheet(getattr(self, "_theme", "dark")))
+
+        is_playing = bool(getattr(self, "is_playing", False))
+        play_act = QAction(
+            get_localized_text("native.video_pause", "Pause")
+            if is_playing
+            else get_localized_text("native.video_play", "Play"),
+            menu,
+        )
+        play_act.triggered.connect(lambda _checked=False: self.toggle_play())
+        menu.addAction(play_act)
+
+        is_muted = bool(getattr(self, "is_muted", False))
+        mute_act = QAction(
+            get_localized_text("native.video_unmute", "Unmute")
+            if is_muted
+            else get_localized_text("native.video_mute", "Mute"),
+            menu,
+        )
+        mute_act.triggered.connect(lambda _checked=False: self.toggle_mute())
+        menu.addAction(mute_act)
+        menu.addSeparator()
+
+        speed_menu = menu.addMenu(get_localized_text("native.video_speed", "Playback Speed"))
+        speed_menu.setStyleSheet(menu.styleSheet())
+        current_rate = float(getattr(self, "_playback_rate", 1.0))
+        for preset in PLAYBACK_SPEED_PRESETS:
+            act = QAction(self._format_speed_label(preset), speed_menu)
+            act.setCheckable(True)
+            act.setChecked(abs(preset - current_rate) < 1e-6)
+            act.triggered.connect(lambda _checked=False, value=preset: self.set_playback_rate(value))
+            speed_menu.addAction(act)
+
+        audio_menu = menu.addMenu(get_localized_text("native.video_audio_track", "Audio Track"))
+        audio_menu.setStyleSheet(menu.styleSheet())
+        player = getattr(self, "player", None)
+        audio_tracks: list[tuple[int, str]] = []
+        current_audio = -1
+        if player is not None:
+            try:
+                audio_tracks = self._decode_track_descriptions(player.audio_get_track_description())
+                current_audio = int(player.audio_get_track()) if hasattr(player, "audio_get_track") else -1
+            except Exception:
+                audio_tracks = []
+        if not audio_tracks:
+            no_audio = QAction(get_localized_text("native.video_no_audio_tracks", "No audio tracks"), audio_menu)
+            no_audio.setEnabled(False)
+            audio_menu.addAction(no_audio)
+        else:
+            for tid, label in audio_tracks:
+                act = QAction(label, audio_menu)
+                act.setCheckable(True)
+                act.setChecked(tid == current_audio)
+                act.triggered.connect(
+                    lambda _checked=False, selected_id=tid: self.select_audio_track(selected_id)
+                )
+                audio_menu.addAction(act)
+
+        sub_menu = menu.addMenu(get_localized_text("native.video_subtitle_track", "Subtitles"))
+        sub_menu.setStyleSheet(menu.styleSheet())
+        self._populate_subtitle_menu(sub_menu)
+
+        menu.addSeparator()
+        collapsed = bool(getattr(self, "_controls_collapsed", False))
+        collapse_act = QAction(
+            get_localized_text("native.video_expand_controls_tip", "Expand Controls (H)")
+            if collapsed
+            else get_localized_text("native.video_collapse_controls", "Hide Controls (H)"),
+            menu,
+        )
+        collapse_act.triggered.connect(lambda _checked=False: self.toggle_controls_collapsed())
+        menu.addAction(collapse_act)
+
+        is_fs = bool(getattr(self, "_is_fullscreen", False))
+        fs_act = QAction(
+            get_localized_text("native.video_exit_fullscreen", "Exit Fullscreen")
+            if is_fs
+            else get_localized_text("native.video_fullscreen", "Fullscreen"),
+            menu,
+        )
+        fs_act.triggered.connect(lambda _checked=False: self.toggle_fullscreen())
+        menu.addAction(fs_act)
+
+        menu.addSeparator()
+        close_act = QAction(get_localized_text("native.video_back", "Back"), menu)
+        close_act.triggered.connect(lambda _checked=False: self._handle_user_close())
+        menu.addAction(close_act)
+        return menu
+
+    def _show_context_menu(self, global_pos: QPoint) -> None:
+        """Open the right-click context menu while pinning overlays open."""
+        if getattr(self, "_is_closed", False):
+            return
+        menu = self._build_context_menu()
+        self._track_menu_open = True
+        try:
+            menu.exec(global_pos)
+        finally:
+            self._track_menu_open = False
 
     def _show_audio_track_menu(self) -> None:
         player = getattr(self, "player", None)
@@ -1087,14 +1821,10 @@ class VideoPlayerWidget(QWidget):
             self._track_menu_open = False
 
     def _show_subtitle_track_menu(self) -> None:
-        player = getattr(self, "player", None)
-        if not player:
-            return
-        tracks = self._decode_track_descriptions(player.video_get_spu_description())
-        if not tracks:
-            return
-        current = int(player.video_get_spu()) if hasattr(player, "video_get_spu") else -1
-        menu = self._build_track_menu(tracks, current, self.select_subtitle_track)
+        parent_host = getattr(self, "bottom_bar", None) or self
+        menu = QMenu(parent_host)
+        menu.setStyleSheet(build_player_menu_stylesheet(getattr(self, "_theme", "dark")))
+        self._populate_subtitle_menu(menu)
         self._track_menu_open = True
         try:
             menu.exec(self.subtitle_track_button.mapToGlobal(self.subtitle_track_button.rect().topLeft()))
@@ -1134,23 +1864,7 @@ class VideoPlayerWidget(QWidget):
             return
         menu_parent = getattr(self, "bottom_bar", None) or self
         menu = QMenu(menu_parent)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #161B24;
-                color: #E6ECF5;
-                border: 1px solid rgba(226, 232, 240, 0.18);
-                border-radius: 10px;
-                padding: 4px;
-            }
-            QMenu::item {
-                padding: 6px 16px;
-                border-radius: 6px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(79, 134, 232, 0.30);
-                color: #FFFFFF;
-            }
-        """)
+        menu.setStyleSheet(build_player_menu_stylesheet(getattr(self, "_theme", "dark")))
         current = float(getattr(self, "_playback_rate", 1.0))
         for preset in PLAYBACK_SPEED_PRESETS:
             action = QAction(self._format_speed_label(preset), menu)
@@ -1515,7 +2229,18 @@ class VideoPlayerWidget(QWidget):
         self._playback_rate = 1.0
         self._volume_dirty = True
         self._controls_visible = True
+        self._controls_collapsed = False
         self._track_menu_open = False
+        self._media_generation = int(getattr(self, "_media_generation", 0)) + 1
+        self._current_stream_url = str(stream_url or "")
+        self._current_file_name = str(file_name or "Video")
+        self._cleanup_subtitle_temp_dir()
+        collapse_handle = getattr(self, "collapse_handle", None)
+        if collapse_handle is not None:
+            try:
+                collapse_handle.hide()
+            except RuntimeError:
+                pass
 
         title_label = getattr(self, "title_label", None)
         if title_label is not None:
@@ -1589,6 +2314,10 @@ class VideoPlayerWidget(QWidget):
                 logger.debug("Failed stopping bar animation %s during reset: %s", attr, exc)
         self.hide_overlays()
         self._detach_app_event_filter()
+        self._cleanup_subtitle_temp_dir()
+        self._cleanup_subtitle_temp_dir()
+        self._controls_collapsed = False
+        self._media_generation = int(getattr(self, "_media_generation", 0)) + 1
         player = getattr(self, "player", None)
         media = getattr(self, "media", None)
         self.media = None
@@ -1648,6 +2377,8 @@ class VideoPlayerWidget(QWidget):
             "loading_overlay",
             "state_overlay",
             "time_preview_label",
+            "collapse_handle",
+            "osd_overlay",
         ):
             overlay = getattr(self, overlay_attr, None)
             if overlay is None:
@@ -1672,14 +2403,21 @@ class VideoPlayerWidget(QWidget):
 
     def sync_overlay_positions(self) -> None:
         """Re-align floating overlays and control bars to the current video frame geometry."""
-        for overlay_attr in ("loading_overlay", "state_overlay", "top_bar", "bottom_bar"):
+        for overlay_attr in (
+            "loading_overlay",
+            "state_overlay",
+            "top_bar",
+            "bottom_bar",
+            "collapse_handle",
+            "osd_overlay",
+        ):
             overlay = getattr(self, overlay_attr, None)
             if overlay is not None and hasattr(overlay, "update_position"):
                 try:
                     overlay.update_position()
                 except RuntimeError:
                     pass
-        if not getattr(self, "_controls_visible", False):
+        if getattr(self, "_controls_collapsed", False) or not getattr(self, "_controls_visible", False):
             return
         win = self.window()
         if (
@@ -1716,6 +2454,8 @@ class VideoPlayerWidget(QWidget):
             "top_bar",
             "bottom_bar",
             "time_preview_label",
+            "collapse_handle",
+            "osd_overlay",
         ):
             overlay = getattr(self, overlay_attr, None)
             if overlay is not None:
@@ -1921,6 +2661,29 @@ class VideoPlayerWidget(QWidget):
             if event.button() == Qt.MouseButton.LeftButton:
                 self.toggle_play()
                 return True
+            if event.button() == Qt.MouseButton.RightButton:
+                global_pos = (
+                    event.globalPosition().toPoint()
+                    if hasattr(event, "globalPosition")
+                    else QCursor.pos()
+                )
+                self._show_context_menu(global_pos)
+                return True
+
+        if obj == self.video_frame and event.type() == QEvent.Type.ContextMenu:
+            global_pos = event.globalPos() if hasattr(event, "globalPos") else QCursor.pos()
+            self._show_context_menu(global_pos)
+            return True
+
+        if obj == self.video_frame and event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            if self._mime_has_subtitle(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+
+        if obj == self.video_frame and event.type() == QEvent.Type.Drop:
+            if self._handle_subtitle_drop(event.mimeData()):
+                event.acceptProposedAction()
+                return True
 
         if obj == self.video_frame and event.type() == QEvent.Type.MouseButtonDblClick:
             if event.button() == Qt.MouseButton.LeftButton:
@@ -1936,6 +2699,7 @@ class VideoPlayerWidget(QWidget):
                 getattr(self, "bottom_capsule", None),
                 getattr(self, "position_slider", None),
                 getattr(self, "volume_slider", None),
+                getattr(self, "collapse_handle", None),
             )
             belongs_to_player = False
             current = obj
@@ -1951,7 +2715,10 @@ class VideoPlayerWidget(QWidget):
                 and self.isVisible()
                 and self._is_player_window_active()
             ):
-                self.show_controls()
+                if getattr(self, "_controls_collapsed", False):
+                    self._update_collapse_handle_hover()
+                else:
+                    self.show_controls()
 
         if event.type() == QEvent.Type.ApplicationDeactivate:
             self.hide_overlays()
@@ -1989,6 +2756,9 @@ class VideoPlayerWidget(QWidget):
             elif event.key() == Qt.Key.Key_Down:
                 self.adjust_volume(-5)
                 return True
+            elif event.key() == Qt.Key.Key_H:
+                self.toggle_controls_collapsed()
+                return True
             
         return super().eventFilter(obj, event)
 
@@ -2010,7 +2780,114 @@ class VideoPlayerWidget(QWidget):
             self.position_slider.blockSignals(False)
             self.time_label.setText(f"{self.format_time(new_time)} / {self.format_time(length)}")
 
+    @staticmethod
+    def _mime_has_subtitle(mime_data) -> bool:
+        """Return True if QMimeData contains at least one local subtitle file URL."""
+        if mime_data is None or not mime_data.hasUrls():
+            return False
+        for url in mime_data.urls():
+            if url.isLocalFile() and is_subtitle_file(url.toLocalFile()):
+                return True
+        return False
+
+    def _handle_subtitle_drop(self, mime_data) -> bool:
+        """Import the first dropped local subtitle file from QMimeData."""
+        if mime_data is None or not mime_data.hasUrls():
+            return False
+        for url in mime_data.urls():
+            if url.isLocalFile():
+                local_path = url.toLocalFile()
+                if is_subtitle_file(local_path):
+                    return self.import_subtitle_from_path(local_path)
+        return False
+
+    def dragEnterEvent(self, event):
+        if self._mime_has_subtitle(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if self._handle_subtitle_drop(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
+
+    def _is_cursor_in_expand_hotzone(self) -> bool:
+        """Return True when the pointer is within the bottom-center expand handle hotzone."""
+        handle = getattr(self, "collapse_handle", None)
+        pos = QCursor.pos()
+        if handle is not None and handle.isVisible():
+            if handle.rect().adjusted(-12, -12, 12, 12).contains(handle.mapFromGlobal(pos)):
+                return True
+        frame = getattr(self, "video_frame", None)
+        if frame is None or not frame.isVisible():
+            return False
+        local = frame.mapFromGlobal(pos)
+        w = frame.width()
+        h = frame.height()
+        hot_w = min(w, 240)
+        hot_h = min(h, 68)
+        left = (w - hot_w) // 2
+        return left <= local.x() <= left + hot_w and (h - hot_h) <= local.y() <= h
+
+    def _update_collapse_handle_hover(self) -> None:
+        """Reveal or hide the floating expand pill while controls are manually lock-hidden."""
+        handle = getattr(self, "collapse_handle", None)
+        if handle is None:
+            return
+        if not getattr(self, "_controls_collapsed", False):
+            handle.hide()
+            return
+        if self._is_cursor_in_expand_hotzone():
+            handle.update_position()
+            if handle.isHidden():
+                handle.show()
+                handle.raise_()
+        elif not handle.isHidden():
+            handle.hide()
+
+    def set_controls_collapsed(self, collapsed: bool, *, show_osd: bool = True) -> None:
+        """Lock-hide or unlock the top bar and bottom control capsule."""
+        flag = bool(collapsed)
+        self._controls_collapsed = flag
+        handle = getattr(self, "collapse_handle", None)
+        if flag:
+            timer = getattr(self, "hide_timer", None)
+            if timer is not None:
+                timer.stop()
+            self._controls_visible = False
+            self._fade_bar("top_bar", False)
+            self._fade_bar("bottom_bar", False)
+            if handle is not None:
+                handle.update_position()
+                handle.hide()
+            if show_osd:
+                self._show_osd(
+                    get_localized_text(
+                        "native.video_controls_collapsed_osd",
+                        "Controls locked hidden (press H to expand)",
+                    )
+                )
+        else:
+            if handle is not None:
+                handle.hide()
+            self.show_controls()
+            if show_osd:
+                self._show_osd(
+                    get_localized_text(
+                        "native.video_controls_expanded_osd",
+                        "Controls expanded",
+                    )
+                )
+
+    def toggle_controls_collapsed(self) -> None:
+        """Toggle manual lock-hide state for player controls."""
+        self.set_controls_collapsed(not bool(getattr(self, "_controls_collapsed", False)))
+
     def show_controls(self):
+        if getattr(self, "_controls_collapsed", False):
+            return
         self._fade_bar("top_bar", True)
         self._fade_bar("bottom_bar", True)
         if getattr(self, "hide_timer", None) is not None:
@@ -2115,6 +2992,8 @@ class VideoPlayerWidget(QWidget):
             self.stuck_ticks = 0
             if getattr(self, "loading_overlay", None) is not None and not self.loading_overlay.isHidden():
                 self.loading_overlay.hide()
+            if getattr(self, "_controls_collapsed", False):
+                self.set_controls_collapsed(False, show_osd=False)
             self.show_controls()
             if getattr(self, "hide_timer", None) is not None:
                 self.hide_timer.stop()
@@ -2135,6 +3014,8 @@ class VideoPlayerWidget(QWidget):
             self.stuck_ticks = 0
             if getattr(self, "loading_overlay", None) is not None and not self.loading_overlay.isHidden():
                 self.loading_overlay.hide()
+            if getattr(self, "_controls_collapsed", False):
+                self.set_controls_collapsed(False, show_osd=False)
             self.show_controls()
             if getattr(self, "hide_timer", None) is not None:
                 self.hide_timer.stop()
@@ -2236,6 +3117,7 @@ class VideoPlayerWidget(QWidget):
         self._is_closed = True
 
         self._detach_app_event_filter()
+        self._cleanup_subtitle_temp_dir()
             
         for timer_attr in ("ui_timer", "hide_timer", "_seek_debounce_timer"):
             timer = getattr(self, timer_attr, None)
@@ -2259,6 +3141,8 @@ class VideoPlayerWidget(QWidget):
             "time_preview_label",
             "loading_overlay",
             "state_overlay",
+            "collapse_handle",
+            "osd_overlay",
         ):
             overlay = getattr(self, overlay_attr, None)
             if overlay is not None:

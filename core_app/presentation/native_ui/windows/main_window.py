@@ -734,14 +734,19 @@ class MainWindow(QMainWindow):
             logger.debug("Skipped DWM theme attribute sync: %s", exc)
 
     def apply_theme(self, theme: str) -> None:
-        """Synchronize native window frame, custom title bar, and WebEngine canvas color with active theme."""
+        """Synchronize native window frame, custom title bar, WebEngine canvas, and video player with active theme."""
         normalized = "dark" if theme == "dark" else "light"
         self._current_theme = normalized
-        if self.player_widget is None:
-            self._apply_chrome_theme(normalized)
+        self._apply_chrome_theme(normalized)
+        player_widget = getattr(self, "player_widget", None)
+        if player_widget is not None and hasattr(player_widget, "apply_theme"):
+            try:
+                player_widget.apply_theme(normalized)
+            except RuntimeError:
+                pass
 
     def _on_language_changed(self, _lang: str) -> None:
-        """Refresh localized strings across native titlebar, clipboard prompt, and browser workspace."""
+        """Refresh localized strings across native titlebar, clipboard prompt, browser workspace, and video player."""
         if getattr(self, "title_bar", None) is not None:
             self.title_bar.min_btn.setToolTip(get_localized_text("window.minimize", "Minimize"))
             self.title_bar.close_btn.setToolTip(get_localized_text("window.close", "Close"))
@@ -750,6 +755,12 @@ class MainWindow(QMainWindow):
             self._clipboard_prompt.retranslate_ui()
         if getattr(self, "browser_workspace", None) is not None:
             self.browser_workspace.retranslate_ui()
+        player_widget = getattr(self, "player_widget", None)
+        if player_widget is not None and hasattr(player_widget, "retranslate_ui"):
+            try:
+                player_widget.retranslate_ui()
+            except RuntimeError:
+                pass
 
     def _apply_chrome_theme(self, theme: str) -> None:
         is_dark = theme == "dark"
@@ -1398,6 +1409,142 @@ class MainWindow(QMainWindow):
         finally:
             self._closing_player = previous_closing
 
+    @staticmethod
+    def _extract_stream_map_id(stream_url: str) -> int | None:
+        """Extract numeric map_id from a local /stream/{map_id} URL."""
+        match = re.search(r"/stream/(\d+)", str(stream_url or ""))
+        if not match:
+            return None
+        try:
+            return int(match.group(1))
+        except (TypeError, ValueError):
+            return None
+
+    def _list_cloud_subtitles(self, stream_url: str) -> tuple[int | None, list[dict]]:
+        """Query non-trashed cloud subtitle rows and the current video's owning folder_id."""
+        from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+
+        db = getattr(self.tdrive_service, "db", None)
+        if db is None:
+            return None, []
+        repo = FileRepository(db)
+        map_id = self._extract_stream_map_id(stream_url)
+        folder_id = repo.get_file_folder_id(map_id) if map_id is not None else None
+        rows = repo.get_all_subtitle_files()
+        return folder_id, rows
+
+    def _fetch_cloud_subtitle_async(self, map_id: int, file_name: str, on_loaded, on_error) -> None:
+        """Download cloud subtitle bytes via StreamBuffer on the asyncio loop and marshal back to Qt."""
+        from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+
+        loop = getattr(self, "_loop", None)
+        video_streamer = getattr(self.tdrive_service, "video_player", None)
+        buffer = getattr(video_streamer, "buffer", None) if video_streamer is not None else None
+        db = getattr(self.tdrive_service, "db", None)
+        if loop is None or buffer is None or db is None:
+            QTimer.singleShot(0, lambda: on_error("Streaming buffer unavailable"))
+            return
+
+        max_bytes = 20 * 1024 * 1024
+
+        async def _download_subtitle() -> None:
+            try:
+                file_info = await asyncio.to_thread(
+                    lambda: FileRepository(db).get_active_stream_file_info(int(map_id))
+                )
+                if not file_info:
+                    raise RuntimeError("Subtitle file not found")
+                file_size = int(file_info.get("size") or 0)
+                if file_size <= 0:
+                    raise RuntimeError("Subtitle file is empty")
+                if file_size > max_bytes:
+                    raise RuntimeError("Subtitle file exceeds 20 MB limit")
+
+                content_id = file_info["content_id"]
+                file_hash = file_info["hash"]
+                forward_key = file_info.get("forward_key")
+                chunks: list[bytes] = []
+                offset = 0
+                remaining = file_size
+                while remaining > 0:
+                    read_size = min(remaining, 256 * 1024)
+                    if forward_key:
+                        data = await buffer.read(
+                            content_id,
+                            offset,
+                            read_size,
+                            file_size,
+                            file_hash,
+                            category="subtitle",
+                            forward_key=forward_key,
+                            readahead=False,
+                        )
+                    else:
+                        data = await buffer.read(
+                            content_id,
+                            offset,
+                            read_size,
+                            file_size,
+                            file_hash,
+                            category="subtitle",
+                            readahead=False,
+                        )
+                    if not data:
+                        break
+                    chunks.append(data)
+                    offset += len(data)
+                    remaining -= len(data)
+                raw = b"".join(chunks)
+                if not raw:
+                    raise RuntimeError("Downloaded subtitle is empty")
+                QTimer.singleShot(0, lambda payload=raw, name=file_name: on_loaded(payload, name))
+            except Exception as exc:
+                err_msg = str(exc)
+                QTimer.singleShot(0, lambda msg=err_msg: on_error(msg))
+
+        try:
+            asyncio.run_coroutine_threadsafe(_download_subtitle(), loop)
+        except Exception as exc:
+            err_msg = str(exc)
+            QTimer.singleShot(0, lambda msg=err_msg: on_error(msg))
+
+    def _schedule_auto_cloud_subtitle(self, player_widget, stream_url: str, file_name: str) -> None:
+        """Auto-load a matching same-folder cloud subtitle when starting a /stream/{map_id} video."""
+        if self._extract_stream_map_id(stream_url) is None:
+            return
+        from core_app.presentation.native_ui.widgets.video_subtitle_support import (
+            find_matching_cloud_subtitles,
+        )
+
+        try:
+            folder_id, rows = self._list_cloud_subtitles(stream_url)
+        except Exception as exc:
+            logger.debug("Auto cloud subtitle lookup skipped: %s", exc)
+            return
+        matches = find_matching_cloud_subtitles(file_name, folder_id, rows)
+        if not matches:
+            return
+        best = matches[0]
+        sub_map_id = best.get("id")
+        sub_name = str(best.get("name") or "")
+        if sub_map_id is None or not sub_name:
+            return
+        expected_gen = int(getattr(player_widget, "_media_generation", 0))
+
+        def _on_loaded(raw_bytes: bytes, loaded_name: str) -> None:
+            if (
+                getattr(player_widget, "_is_closed", False)
+                or getattr(player_widget, "_is_standby", False)
+                or int(getattr(player_widget, "_media_generation", 0)) != expected_gen
+            ):
+                return
+            player_widget.import_subtitle_from_bytes(raw_bytes, loaded_name, auto_loaded=True)
+
+        def _on_error(msg: str) -> None:
+            logger.debug("Auto cloud subtitle '%s' skipped: %s", sub_name, msg)
+
+        self._fetch_cloud_subtitle_async(int(sub_map_id), sub_name, _on_loaded, _on_error)
+
     def handle_play_video(self, stream_url: str, file_name: str):
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
         redacted_url = re.sub(r"([?&]token=)[^&]+", r"\1[REDACTED]", str(stream_url))
@@ -1405,14 +1552,23 @@ class MainWindow(QMainWindow):
 
         current = self.stacked_widget.currentWidget()
         self._return_widget = current if (current is not None and current is not self.player_widget) else self.web_view
+        active_theme = getattr(self, "_current_theme", "dark")
 
         existing = getattr(self, "player_widget", None)
         if existing is not None and not getattr(existing, "_is_closed", False):
             try:
-                self._apply_chrome_theme("dark")
+                self._apply_chrome_theme(active_theme)
+                if hasattr(existing, "apply_theme"):
+                    existing.apply_theme(active_theme)
+                if hasattr(existing, "set_cloud_subtitle_provider"):
+                    existing.set_cloud_subtitle_provider(
+                        self._list_cloud_subtitles,
+                        self._fetch_cloud_subtitle_async,
+                    )
                 existing._reusable_mode = True
                 self.stacked_widget.setCurrentWidget(existing)
                 existing.load_media(stream_url, file_name, auto_start=True)
+                self._schedule_auto_cloud_subtitle(existing, stream_url, file_name)
                 return
             except Exception as exc:
                 logger.error("Failed to reuse embedded video player: %s", exc, exc_info=True)
@@ -1422,16 +1578,27 @@ class MainWindow(QMainWindow):
                 self.set_video_fullscreen(False)
             self._destroy_video_player_widget()
 
-        self._apply_chrome_theme("dark")
+        self._apply_chrome_theme(active_theme)
         try:
-            player_widget = VideoPlayerWidget(stream_url, file_name, auto_start=False)
+            player_widget = VideoPlayerWidget(
+                stream_url,
+                file_name,
+                auto_start=False,
+                theme=active_theme,
+            )
             player_widget._reusable_mode = True
+            if hasattr(player_widget, "set_cloud_subtitle_provider"):
+                player_widget.set_cloud_subtitle_provider(
+                    self._list_cloud_subtitles,
+                    self._fetch_cloud_subtitle_async,
+                )
             player_widget.closed.connect(self.close_player)
             player_widget.fullscreen_toggled.connect(self.set_video_fullscreen)
             self.player_widget = player_widget
             self.stacked_widget.addWidget(player_widget)
             self.stacked_widget.setCurrentWidget(player_widget)
             player_widget.start_playback()
+            self._schedule_auto_cloud_subtitle(player_widget, stream_url, file_name)
         except Exception as exc:
             logger.error("Failed to initialize embedded video player: %s", exc, exc_info=True)
             self._destroy_video_player_widget()
