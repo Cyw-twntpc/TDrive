@@ -13,6 +13,7 @@ from .base_repository import BaseRepository
 logger = logging.getLogger(__name__)
 
 AUDIO_EXTENSIONS = ('.mp3', '.wav', '.flac', '.ogg', '.opus', '.m4a', '.wma', '.aac')
+SUBTITLE_EXTENSIONS = ('.srt', '.ass', '.ssa', '.vtt', '.sub', '.smi')
 VALID_CONFLICT_POLICIES = frozenset({"fail", "overwrite", "rename", "skip"})
 
 
@@ -698,6 +699,62 @@ class FileRepository(BaseRepository):
         """Return all non-trashed audio files under TDrive with resolved folder paths."""
         ext_clauses = " OR ".join("LOWER(m.name) LIKE ?" for _ in AUDIO_EXTENSIONS)
         ext_params = [f"%.{ext.lstrip('.')}" for ext in AUDIO_EXTENSIONS]
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            sql = f"""
+            WITH RECURSIVE folder_tree(id, name, path) AS (
+                SELECT id, name, name
+                FROM folders
+                WHERE parent_id IS NULL AND name = 'TDrive'
+                UNION ALL
+                SELECT f.id, f.name, ft.path || ' / ' || f.name
+                FROM folders f
+                JOIN folder_tree ft ON f.parent_id = ft.id
+                WHERE f.name != 'Recycle Bin'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trash_metadata tm
+                      WHERE tm.item_id = f.id AND tm.item_type = 'folder'
+                  )
+            )
+            SELECT
+                m.id AS map_id,
+                m.file_id AS file_id,
+                fl.hash AS file_hash,
+                m.name AS name,
+                m.folder_id AS folder_id,
+                ft.name AS folder_name,
+                ft.path AS folder_path,
+                fl.size AS size,
+                m.modif_date AS modif_date
+            FROM file_folder_map m
+            JOIN files fl ON m.file_id = fl.id
+            JOIN folder_tree ft ON m.folder_id = ft.id
+            WHERE ({ext_clauses})
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.id AND tm.item_type = 'file'
+              )
+            ORDER BY m.name COLLATE NOCASE ASC
+            """
+            cursor.execute(sql, ext_params)
+            rows = cursor.fetchall()
+        am_pm = self._get_time_period_labels()
+        return [self._format_audio_row(row, am_pm=am_pm) for row in rows]
+
+    def get_file_folder_id(self, map_id: int) -> int | None:
+        """Return the owning folder_id for a file_folder_map row, or None if missing."""
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT folder_id FROM file_folder_map WHERE id = ?", (int(map_id),))
+            row = cursor.fetchone()
+            return int(row["folder_id"]) if row is not None else None
+
+    def get_all_subtitle_files(self) -> list[dict]:
+        """Return all non-trashed subtitle files under TDrive with resolved folder paths."""
+        ext_clauses = " OR ".join("LOWER(m.name) LIKE ?" for _ in SUBTITLE_EXTENSIONS)
+        ext_params = [f"%.{ext.lstrip('.')}" for ext in SUBTITLE_EXTENSIONS]
         with self._db_lock:
             conn = self._get_conn()
             cursor = conn.cursor()
