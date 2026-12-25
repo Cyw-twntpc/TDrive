@@ -318,16 +318,37 @@ class TestStreamBufferSeekAndDeduplication:
         file_id = 88
         buffer.chunk_size = 100
         buffer._cache[(file_id, 0)] = b"x" * 100
-        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(return_value=[[1, _g(9001), "h1"]])
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[1, _g(9001), "h1"], [2, _g(9002), "h2"]]
+        )
 
-        await buffer.read(file_id=file_id, offset=0, length=10, file_size=100, file_hash="hash")
-        await buffer.read(file_id=file_id, offset=10, length=10, file_size=100, file_hash="hash")
-        assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 1
+        # Cache-first reads must not fetch the chunk map on RAM hits.
+        await buffer.read(file_id=file_id, offset=0, length=10, file_size=200, file_hash="hash")
+        await buffer.read(file_id=file_id, offset=10, length=10, file_size=200, file_hash="hash")
+        assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 0
         assert len(buffer._active_readaheads) == 0
 
+        async def fake_get_chunk(*args, **kwargs):
+            return b"y" * 100
+
+        # A cache miss fetches the map once and later cache hits reuse the cached map.
+        buffer._cache.pop((file_id, 0))
+        with patch.object(buffer, "_get_chunk", side_effect=fake_get_chunk):
+            await buffer.read(
+                file_id=file_id, offset=0, length=10, file_size=200, file_hash="hash", readahead=False
+            )
+            await buffer.read(
+                file_id=file_id, offset=10, length=10, file_size=200, file_hash="hash", readahead=False
+            )
+        assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 1
+        assert file_id in buffer._chunk_map_cache
+
         buffer.invalidate_file(file_id)
-        buffer._cache[(file_id, 0)] = b"x" * 100
-        await buffer.read(file_id=file_id, offset=20, length=10, file_size=100, file_hash="hash")
+        assert file_id not in buffer._chunk_map_cache
+        with patch.object(buffer, "_get_chunk", side_effect=fake_get_chunk):
+            await buffer.read(
+                file_id=file_id, offset=20, length=10, file_size=200, file_hash="hash", readahead=False
+            )
         assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 2
 
     @pytest.mark.asyncio
@@ -665,14 +686,15 @@ class TestStreamBufferSenderMetadataRouting:
         ]
         main_client.get_messages = AsyncMock(return_value=msgs)
         buf = StreamBuffer(shared_state=state, cache_size_mb=1)
-        chunk_map = {1: _g(9701), 2: _g(9702), 3: _g(9703)}
+        # Use a non-zero chunk so the probe/routing assertions are independent of the chunk-0 cold-start path.
+        chunk_map = {1: _g(9600), 2: _g(9701), 3: _g(9702), 4: _g(9703)}
         download_mock = AsyncMock(return_value=b"owner-bot-chunk")
 
         with patch(
             "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
             download_mock,
         ):
-            result = await buf._download_chunk_from_candidates(1, 0, "hash", chunk_map, "video_chunk")
+            result = await buf._download_chunk_from_candidates(1, 1, "hash", chunk_map, "video_chunk")
 
         assert result == b"owner-bot-chunk"
         main_client.get_messages.assert_awaited_once_with(10001, ids=[9701, 9702, 9703])
@@ -747,3 +769,175 @@ class TestStreamBufferSenderMetadataRouting:
         buf._select_stream_clients.assert_called_once()
         assert (10001, 9901) not in buf._msg_sender_cache
         download_mock.assert_awaited_once_with(bot2, 10001, [9901], "hash")
+
+    @pytest.mark.asyncio
+    async def test_chunk_zero_cold_start_reuses_main_prefetched_msg_without_second_probe(self):
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        bot1 = self._make_bot(7001, "bot1")
+        msg = SimpleNamespace(id=9701, sender_id=7001, sender=SimpleNamespace(bot=True))
+        main_client.get_messages = AsyncMock(return_value=[msg])
+        state = self._make_state(main_client, [bot1])
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        download_mock = AsyncMock(return_value=b"main-first-chunk")
+
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            download_mock,
+        ):
+            result = await buf._download_chunk_from_candidates(1, 0, "hash", {1: _g(9701)}, "video_chunk")
+
+        assert result == b"main-first-chunk"
+        # Sender probing already fetched the message; chunk 0 must reuse it via main_client.
+        main_client.get_messages.assert_awaited_once_with(10001, ids=[9701])
+        download_mock.assert_awaited_once_with(main_client, 10001, [9701], "hash")
+        assert (10001, 9701) in buf._msg_sender_cache
+
+    @pytest.mark.asyncio
+    async def test_warm_sender_hints_skip_sender_probe(self):
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        main_client.get_messages = AsyncMock(side_effect=AssertionError("probe should be skipped"))
+        bot1 = self._make_bot(7001, "bot1")
+        metadata_manager = SimpleNamespace(
+            get_file_chunks=AsyncMock(return_value=[[2, _g(9701), "hash"]]),
+            get_file_map_msg_id=MagicMock(return_value=777),
+        )
+        state = SimpleNamespace(
+            client=main_client,
+            clients_pool=[bot1],
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g_idx: 10001,
+            metadata_manager=metadata_manager,
+            api_id=12345,
+        )
+        preview_cache = MagicMock()
+        preview_cache.get_chunk_map.return_value = (
+            {2: _g(9701)},
+            {"10001:9701": [7001, True]},
+        )
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1, preview_cache=preview_cache)
+
+        chunk_map = await buf._get_chunk_map(42)
+        assert chunk_map == {2: _g(9701)}
+        assert buf._msg_sender_cache[(10001, 9701)] == (7001, True)
+
+        # Drop disk cache usage so routing relies purely on the hydrated sender hint.
+        buf._preview_cache = None
+        download_mock = AsyncMock(return_value=b"routed-by-hint")
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            download_mock,
+        ):
+            result = await buf._download_chunk_from_candidates(42, 1, "hash", chunk_map, "video_chunk")
+
+        assert result == b"routed-by-hint"
+        main_client.get_messages.assert_not_awaited()
+        download_mock.assert_awaited_once_with(bot1, 10001, [9701], "hash")
+
+
+class TestStreamBufferProgressiveAndMoovPrewarm:
+    @pytest.mark.asyncio
+    async def test_progressive_subblock_zero_returns_before_full_chunk_completes(self):
+        main_client = MagicMock()
+        main_client.is_connected.return_value = True
+        main_client._self_id = 500
+        metadata_manager = SimpleNamespace(get_file_chunks=AsyncMock(return_value=[[1, _g(9701), "h"]]))
+        state = SimpleNamespace(
+            client=main_client,
+            clients_pool=[],
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g_idx: 10001,
+            metadata_manager=metadata_manager,
+            api_id=12345,
+        )
+        preview_cache = MagicMock()
+        preview_cache.get_chunk.return_value = None
+        preview_cache.get_chunk_slice.return_value = None
+        preview_cache.put_chunk.return_value = None
+        buf = StreamBuffer(shared_state=state, cache_size_mb=16, preview_cache=preview_cache)
+        buf.chunk_size = 8 * 1024 * 1024
+        file_hash = "f" * 64
+        first_subblock = b"A" * cr.SUBBLOCK_PLAINTEXT_SIZE
+        full_plaintext = first_subblock + b"B" * (buf.chunk_size - len(first_subblock))
+        release = asyncio.Event()
+        full_completed = {"value": False}
+
+        async def fake_progressive(client, gid, raw_id, key, *, prefetched_msg=None, on_subblock=None, file_hash=None):
+            if on_subblock is not None:
+                on_subblock(0, first_subblock)
+            await release.wait()
+            full_completed["value"] = True
+            return b"encrypted-full-chunk", full_plaintext
+
+        with patch(
+            "core_app.application.preview.buffer.telegram_comms.download_chunk_progressive",
+            side_effect=fake_progressive,
+        ):
+            data = await asyncio.wait_for(
+                buf.read(
+                    file_id=5,
+                    offset=0,
+                    length=64,
+                    file_size=buf.chunk_size,
+                    file_hash=file_hash,
+                    readahead=False,
+                ),
+                timeout=2.0,
+            )
+            assert data == b"A" * 64
+            assert full_completed["value"] is False
+
+            release.set()
+            for _ in range(100):
+                if (5, 0) in buf._cache:
+                    break
+                await asyncio.sleep(0.01)
+
+        assert full_completed["value"] is True
+        assert buf._cache[(5, 0)] == full_plaintext
+        preview_cache.put_chunk.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_prewarm_stream_skips_tail_for_faststart_and_fetches_for_moov_after_mdat(self):
+        def box(box_type: str, payload: bytes) -> bytes:
+            return (8 + len(payload)).to_bytes(4, "big") + box_type.encode("ascii") + payload
+
+        faststart_bytes = box("ftyp", b"isom") + box("moov", b"m") + box("mdat", b"d" * 16)
+        moov_after_mdat_bytes = box("ftyp", b"isom") + box("mdat", b"d" * 16) + box("moov", b"m")
+        client = MagicMock()
+        client.is_connected.return_value = True
+        client.get_messages = AsyncMock(return_value=[])
+        chunks = [[i + 1, _g(9400 + i), f"h_{i}"] for i in range(4)]
+        state = SimpleNamespace(
+            client=client,
+            clients_pool=[],
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g_idx: 10001,
+            metadata_manager=SimpleNamespace(get_file_chunks=AsyncMock(return_value=chunks)),
+            api_id=12345,
+        )
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        buf.chunk_size = 100
+
+        fetched_fast: list[int] = []
+
+        async def fake_fast_chunk(file_id, chunk_idx, *args, **kwargs):
+            fetched_fast.append(chunk_idx)
+            return faststart_bytes if chunk_idx == 0 else b"T" * 100
+
+        with patch.object(buf, "_get_chunk", side_effect=fake_fast_chunk):
+            await buf.prewarm_stream(1, 350, "h_fast", file_name="fast.mp4", category="video_chunk")
+        assert fetched_fast == [0]
+
+        fetched_slow: list[int] = []
+
+        async def fake_slow_chunk(file_id, chunk_idx, *args, **kwargs):
+            fetched_slow.append(chunk_idx)
+            return moov_after_mdat_bytes if chunk_idx == 0 else b"T" * 100
+
+        with patch.object(buf, "_get_chunk", side_effect=fake_slow_chunk):
+            await buf.prewarm_stream(2, 350, "h_slow", file_name="slow.mp4", category="video_chunk")
+        assert fetched_slow == [0, 3]

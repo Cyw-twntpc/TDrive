@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, AsyncMock, patch
 from core_app.application.auth.auth_service import AuthService
 from core_app.application.auth.session_manager import SessionManager
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+from core_app.core import crypto_handler as cr
 from core_app.application.sync.sync_manager import SyncManager
 from core_app.application.transfer.transfer_controller import TransferController
 
@@ -179,6 +180,106 @@ class TestPreviewCacheManager:
         # Delete entry
         pcm.delete(1)
         assert pcm.get(1) is None
+
+    def test_chunk_lru_prioritizes_head_chunks_until_head_quota(self, tmp_path):
+        clock = {"t": 0.0}
+
+        def wall_clock():
+            clock["t"] += 1.0
+            return clock["t"]
+
+        pcm = PreviewCacheManager(
+            db_path=str(tmp_path / "previews.db"),
+            max_total_cache_bytes=10_000,
+            category_quotas={"video_chunk": 1000},
+            min_free_disk_bytes=0,
+            clock=lambda: clock["t"],
+            wall_clock=wall_clock,
+        )
+        try:
+            data = b"x" * 100
+            key = cr.generate_key("h" * 32, "h" * 32)
+            # 128-byte encrypted chunk size; 40% of 1000-byte quota is 400 bytes.
+            assert pcm.put_chunk(1, 0, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data))
+            for idx in range(2, 8):
+                assert pcm.put_chunk(
+                    idx, 1, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data)
+                )
+
+            # Adding one more non-head chunk spills quota; oldest non-head (content 2) is evicted before head (content 1).
+            assert pcm.put_chunk(8, 1, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data))
+            assert pcm.get_chunk(1, 0, "h" * 64) == data
+            assert pcm.get_chunk(2, 1, "h" * 64) is None
+            assert pcm.get_chunk(8, 1, "h" * 64) == data
+
+            # Once head chunks exceed the 40% head quota, oldest head chunks become evictable too.
+            for content_id in range(10, 18):
+                assert pcm.put_chunk(
+                    content_id, 0, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data)
+                )
+            assert pcm.get_chunk(1, 0, "h" * 64) is None
+            assert pcm.get_chunk(17, 0, "h" * 64) == data
+        finally:
+            pcm.close()
+
+    def test_get_chunk_slice_reads_only_requested_subblocks(self, tmp_path):
+        pcm = PreviewCacheManager(db_path=str(tmp_path / "previews.db"), min_free_disk_bytes=0)
+        try:
+            file_hash = "a" * 64
+            key = cr.generate_key(file_hash[:32], file_hash[-32:])
+            plaintext = b"P" * cr.SUBBLOCK_PLAINTEXT_SIZE + b"Q" * 1234
+            encrypted = cr.encrypt_subblocked(plaintext, key)
+            assert pcm.put_chunk(7, 0, encrypted, "video_chunk", file_hash, len(plaintext))
+
+            assert pcm.get_chunk_slice(7, 0, file_hash, 0, 0) == plaintext[: cr.SUBBLOCK_PLAINTEXT_SIZE]
+            assert pcm.get_chunk_slice(7, 0, file_hash, 1, 1) == plaintext[cr.SUBBLOCK_PLAINTEXT_SIZE:]
+            assert pcm.get_chunk_slice(7, 0, "b" * 64, 0, 0) is None
+
+            legacy_payload = b"legacy-chunk"
+            assert pcm.put_chunk(8, 0, cr.encrypt(legacy_payload, key), "video_chunk", file_hash, len(legacy_payload))
+            assert pcm.get_chunk_slice(8, 0, file_hash, 0, 0) is None
+            assert pcm.get_chunk(8, 0, file_hash) == legacy_payload
+        finally:
+            pcm.close()
+
+    def test_chunk_map_cache_encrypts_isolates_senders_and_clears(self, tmp_path):
+        import sqlite3
+
+        pcm = PreviewCacheManager(db_path=str(tmp_path / "previews.db"), min_free_disk_bytes=0)
+        try:
+            # JSON object keys round-trip as strings, matching cloud map wire format.
+            map_data = {"1": 1001, "2": 2002}
+            hints = {"10001:9701": (7001, True)}
+            assert pcm.put_chunk_map(55, 111, map_data, hints) is True
+
+            loaded = pcm.get_chunk_map(55, 111)
+            assert loaded is not None
+            assert loaded[0] == map_data
+            assert loaded[1] == hints
+
+            # Wrong api_id must not decrypt the entry and removes the stale row.
+            assert pcm.get_chunk_map(55, 222) is None
+            assert pcm.get_chunk_map(55, 111) is None
+
+            assert pcm.put_chunk_map(56, 111, map_data, hints) is True
+            pcm.update_chunk_map_senders(56, 111, {"10001:9801": (7002, False)})
+            merged = pcm.get_chunk_map(56, 111)
+            assert merged is not None
+            assert merged[1] == {"10001:9701": (7001, True), "10001:9801": (7002, False)}
+
+            # Corrupt ciphertext fails open and removes the row.
+            conn = sqlite3.connect(str(tmp_path / "previews.db"))
+            conn.execute("UPDATE chunk_map_cache SET payload = ? WHERE map_msg_id = ?", (sqlite3.Binary(b"bad"), 56))
+            conn.commit()
+            conn.close()
+            assert pcm.get_chunk_map(56, 111) is None
+            assert pcm.put_chunk_map(57, 111, map_data) is True
+
+            cleared = pcm.clear_all()
+            assert cleared["cleared_entries"] >= 0
+            assert pcm.get_chunk_map(57, 111) is None
+        finally:
+            pcm.close()
 
 
 class TestTransferServiceAndController:

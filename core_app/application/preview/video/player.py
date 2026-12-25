@@ -148,6 +148,19 @@ class VideoStreamer:
             return
         self._file_info_cache.pop(int(map_id), None)
 
+    def seed_file_info(self, map_id: int, file_info: dict) -> None:
+        """Seed stream file metadata cache so playback skips a redundant SQLite lookup."""
+        if not isinstance(file_info, dict):
+            return
+        cache = getattr(self, "_file_info_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._file_info_cache = cache
+        if len(cache) >= 128 and int(map_id) not in cache:
+            oldest_key = min(cache, key=lambda k: cache[k][0])
+            cache.pop(oldest_key, None)
+        cache[int(map_id)] = (time.monotonic(), file_info)
+
     def attach_file_service(self, file_service) -> None:
         """Attach FileService so local HTTP routes can serve cached thumbnails, images, and PDFs."""
         self._file_service = file_service
@@ -459,6 +472,9 @@ class VideoStreamer:
             if range_header:
                 status_code = 206
                 headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{file_size}'
+
+            if request.method == "HEAD":
+                return web.Response(status=status_code, headers=headers)
 
             response = web.StreamResponse(status=status_code, headers=headers)
             await response.prepare(request)

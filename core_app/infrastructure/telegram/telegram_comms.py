@@ -643,6 +643,193 @@ async def download_encrypted_chunk(
         return None
 
 
+async def download_chunk_progressive(
+    client,
+    group_id: int,
+    raw_msg_id: int,
+    key: bytes,
+    *,
+    prefetched_msg: Any = None,
+    on_subblock: Optional[Callable[[int, bytes], None]] = None,
+    file_hash: Optional[str] = None,
+) -> tuple[Optional[bytes], Optional[bytes]]:
+    """Stream one encrypted chunk once, emitting 512 KB sub-blocks as soon as each frame arrives."""
+    policy = _CHUNK_RETRY_POLICY.get()
+    retry_kwargs: dict[str, Any] = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
+    stream = None
+    raw_buf = bytearray()
+    try:
+        if prefetched_msg is not None:
+            msg = prefetched_msg
+        else:
+            messages = await _retry_with_backoff(
+                lambda: client.get_messages(group_id, ids=[raw_msg_id]),
+                **retry_kwargs,
+            )
+            messages = [m for m in (messages or []) if m]
+            if not messages:
+                logger.warning(
+                    "download_chunk_progressive: no message returned for raw_msg_id=%s (group_id=%s)",
+                    raw_msg_id,
+                    group_id,
+                )
+                return None, None
+            msg = messages[0]
+
+        if not callable(getattr(client, "iter_download", None)):
+            return None, None
+
+        media_file_size = (
+            getattr(getattr(msg, "file", None), "size", 0)
+            or getattr(getattr(getattr(msg, "media", None), "document", None), "size", 0)
+            or 0
+        )
+        if not isinstance(media_file_size, int) or isinstance(media_file_size, bool) or media_file_size < 0:
+            media_file_size = 0
+
+        header_checked = False
+        is_subblocked = False
+        block_size = 0
+        plaintext_total_size = 0
+        num_blocks = 0
+        expected_total_size = 0
+        frame_decrypt_failed = False
+        next_subblock_idx = 0
+        plaintext_parts: list[bytes] = []
+
+        stream = client.iter_download(msg.media, offset=0, request_size=512 * 1024)
+        async for incoming in stream:
+            if not incoming:
+                continue
+            raw_buf.extend(bytes(incoming))
+
+            if not header_checked and len(raw_buf) >= cr.SUBBLOCK_HEADER_SIZE:
+                header_checked = True
+                if cr.is_subblocked_payload(raw_buf):
+                    try:
+                        _version, block_size, plaintext_total_size = cr.parse_subblocked_header(raw_buf)
+                        is_subblocked = True
+                        num_blocks = (
+                            (plaintext_total_size + block_size - 1) // block_size
+                            if plaintext_total_size > 0
+                            else 0
+                        )
+                        expected_total_size = (
+                            cr.SUBBLOCK_HEADER_SIZE
+                            + num_blocks * cr.SUBBLOCK_OVERHEAD
+                            + plaintext_total_size
+                        )
+                    except ValueError:
+                        is_subblocked = False
+
+            if is_subblocked and not frame_decrypt_failed:
+                while next_subblock_idx < num_blocks:
+                    frame_offset = (
+                        cr.SUBBLOCK_HEADER_SIZE
+                        + next_subblock_idx * (block_size + cr.SUBBLOCK_OVERHEAD)
+                    )
+                    plain_offset = next_subblock_idx * block_size
+                    expected_plain_len = min(block_size, plaintext_total_size - plain_offset)
+                    frame_len = expected_plain_len + cr.SUBBLOCK_OVERHEAD
+                    if len(raw_buf) < frame_offset + frame_len:
+                        break
+                    try:
+                        plain_slice = cr.decrypt_subblock_at(raw_buf, key, next_subblock_idx)
+                    except ValueError:
+                        frame_decrypt_failed = True
+                        break
+                    plaintext_parts.append(plain_slice)
+                    frame_idx = next_subblock_idx
+                    next_subblock_idx += 1
+                    if on_subblock is not None:
+                        on_subblock(frame_idx, plain_slice)
+
+            if is_subblocked and expected_total_size > 0 and len(raw_buf) >= expected_total_size:
+                break
+            if (
+                not is_subblocked
+                and header_checked
+                and media_file_size > 0
+                and len(raw_buf) >= media_file_size
+            ):
+                break
+
+        if is_subblocked:
+            expected_total_size = (
+                cr.SUBBLOCK_HEADER_SIZE
+                + num_blocks * cr.SUBBLOCK_OVERHEAD
+                + plaintext_total_size
+            )
+            if len(raw_buf) != expected_total_size:
+                logger.warning(
+                    "download_chunk_progressive: sub-blocked chunk length mismatch for raw_msg_id=%s "
+                    "(expected %d, got %d)",
+                    raw_msg_id,
+                    expected_total_size,
+                    len(raw_buf),
+                )
+                return None, None
+            full_raw = bytes(raw_buf)
+            if frame_decrypt_failed:
+                if file_hash:
+                    try:
+                        full_plain = await asyncio.to_thread(
+                            decrypt_with_migrations,
+                            full_raw,
+                            key,
+                            "file_chunk",
+                            file_hash[:32],
+                            file_hash[-32:],
+                        )
+                        return full_raw, full_plain
+                    except Exception as decrypt_exc:
+                        logger.debug(
+                            "Progressive sub-block fallback decryption failed for raw_msg_id=%s: %s",
+                            raw_msg_id,
+                            decrypt_exc,
+                        )
+                return full_raw, None
+            return full_raw, b"".join(plaintext_parts)
+
+        if media_file_size > 0:
+            if len(raw_buf) != media_file_size:
+                logger.warning(
+                    "download_chunk_progressive: legacy chunk length mismatch for raw_msg_id=%s "
+                    "(expected %d, got %d)",
+                    raw_msg_id,
+                    media_file_size,
+                    len(raw_buf),
+                )
+                return None, None
+        elif not raw_buf:
+            return None, None
+        return bytes(raw_buf), None
+    except asyncio.CancelledError:
+        raise
+    except FloodWaitError as fw:
+        if policy is not None:
+            raise
+        logger.error(
+            "download_chunk_progressive hit FloodWait for msg_id=%s: %s", raw_msg_id, fw, exc_info=True
+        )
+        return None, None
+    except Exception as exc:
+        logger.error(
+            "download_chunk_progressive failed for msg_id=%s: %s", raw_msg_id, exc, exc_info=True
+        )
+        return None, None
+    finally:
+        if stream is not None:
+            close_fn = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_result = close_fn()
+                    if asyncio.iscoroutine(close_result):
+                        await close_result
+                except Exception:
+                    pass
+
+
 RELAY_CHANNEL_NAME = "TDrive_Share"
 
 

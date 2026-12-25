@@ -1,11 +1,13 @@
 import gzip
 import hashlib
+import json
 import logging
 import os
 import shutil
 import sqlite3
 import threading
 import time
+import zlib
 from typing import Callable, Mapping, Optional
 
 from core_app.core import crypto_handler
@@ -21,6 +23,9 @@ MAX_CACHE_SIZE = MAX_TOTAL_CACHE_SIZE
 MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # 512 MB disk reserve watermark
 MIN_CACHE_LIMIT_GB = 1
 MAX_CACHE_LIMIT_GB = 10
+# Reserve up to 40% of the per-category/global disk quota for head chunks (chunk 0).
+HEAD_CHUNK_QUOTA_RATIO = 0.40
+_CHUNK_MAP_CACHE_LIMIT = 512
 
 CATEGORY_QUOTAS: dict[str, int] = {
     "video_chunk": 1536 * 1024 * 1024,  # 1.5 GB
@@ -257,6 +262,22 @@ class PreviewCacheManager:
                 "CREATE INDEX IF NOT EXISTS idx_preview_cache_content "
                 "ON preview_cache(content_id)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_tier_lru "
+                "ON preview_cache(category, chunk_index, last_accessed_at ASC, access_count ASC, created_at ASC)"
+            )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS chunk_map_cache (
+                    map_msg_id INTEGER PRIMARY KEY,
+                    api_id_digest TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chunk_map_cache_lru "
+                "ON chunk_map_cache(updated_at ASC)"
+            )
             conn.commit()
 
     def _delete_row_and_blob(self, conn: sqlite3.Connection, row: Mapping[str, object] | sqlite3.Row) -> None:
@@ -275,6 +296,25 @@ class PreviewCacheManager:
         placeholders = ",".join("?" for _ in keys)
         conn.execute(f"DELETE FROM preview_cache WHERE cache_key IN ({placeholders})", keys)
 
+    @staticmethod
+    def _fetch_eviction_rows(
+        conn: sqlite3.Connection,
+        where_sql: str,
+        params: tuple,
+        *,
+        non_head_only: bool,
+    ):
+        """Select one LRU eviction batch, optionally restricting to chunk_index != 0."""
+        extra = " AND chunk_index != 0" if non_head_only else ""
+        return conn.execute(
+            f"""SELECT cache_key, rel_path, stored_size, chunk_index
+                FROM preview_cache
+                WHERE {where_sql}{extra}
+                ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
+                LIMIT 16""",
+            params,
+        ).fetchall()
+
     def _evict_for_write(
         self,
         conn: sqlite3.Connection,
@@ -282,7 +322,7 @@ class PreviewCacheManager:
         category: str,
         exclude_key: str,
     ) -> bool:
-        """Enforce per-category quota, global cap, and disk free-space watermark using LRU read order."""
+        """Enforce per-category quota, global cap, and disk free-space watermark with head-chunk priority."""
         total_cap = self._resolve_total_cap()
         base_cat_cap = self._category_quotas.get(category, total_cap)
         if total_cap > _DEFAULT_MAX_TOTAL_CACHE_SIZE:
@@ -302,57 +342,83 @@ class PreviewCacheManager:
 
         self._flush_pending_touches_locked(conn)
 
-        # Step A: Enforce per-category quota (least-recently-read first in batches)
+        # Step A: Enforce per-category quota, preferring non-head chunks while head chunks fit quota.
         cat_total = conn.execute(
             "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache WHERE category = ? AND cache_key != ?",
             (category, exclude_key),
         ).fetchone()[0]
+        cat_head_total = conn.execute(
+            "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache "
+            "WHERE category = ? AND chunk_index = 0 AND cache_key != ?",
+            (category, exclude_key),
+        ).fetchone()[0]
+        cat_head_cap = int(cat_cap * HEAD_CHUNK_QUOTA_RATIO)
         cat_target = cat_cap - incoming_size
         while cat_total > cat_target:
-            rows = conn.execute(
-                """SELECT cache_key, rel_path, stored_size
-                   FROM preview_cache
-                   WHERE category = ? AND cache_key != ?
-                   ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                   LIMIT 16""",
-                (category, exclude_key),
-            ).fetchall()
+            rows = []
+            if cat_head_total <= cat_head_cap:
+                rows = self._fetch_eviction_rows(
+                    conn,
+                    "category = ? AND cache_key != ?",
+                    (category, exclude_key),
+                    non_head_only=True,
+                )
+            if not rows:
+                rows = self._fetch_eviction_rows(
+                    conn,
+                    "category = ? AND cache_key != ?",
+                    (category, exclude_key),
+                    non_head_only=False,
+                )
             if not rows:
                 break
             to_delete = []
             for row in rows:
                 to_delete.append(row)
-                cat_total -= row["stored_size"]
+                row_size = int(row["stored_size"] or 0)
+                cat_total -= row_size
+                if int(row["chunk_index"]) == 0:
+                    cat_head_total -= row_size
                 if cat_total <= cat_target:
                     break
             self._delete_rows_and_blobs(conn, to_delete)
 
-        # Step B: Enforce global total cap across all categories
+        # Step B: Enforce global total cap across all categories with the same head preference.
         global_total = conn.execute(
             "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache WHERE cache_key != ?",
             (exclude_key,),
         ).fetchone()[0]
+        global_head_total = conn.execute(
+            "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache "
+            "WHERE chunk_index = 0 AND cache_key != ?",
+            (exclude_key,),
+        ).fetchone()[0]
+        global_head_cap = int(total_cap * HEAD_CHUNK_QUOTA_RATIO)
         global_target = total_cap - incoming_size
         while global_total > global_target:
-            rows = conn.execute(
-                """SELECT cache_key, rel_path, stored_size
-                   FROM preview_cache
-                   WHERE cache_key != ?
-                   ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                   LIMIT 16""",
-                (exclude_key,),
-            ).fetchall()
+            rows = []
+            if global_head_total <= global_head_cap:
+                rows = self._fetch_eviction_rows(
+                    conn, "cache_key != ?", (exclude_key,), non_head_only=True
+                )
+            if not rows:
+                rows = self._fetch_eviction_rows(
+                    conn, "cache_key != ?", (exclude_key,), non_head_only=False
+                )
             if not rows:
                 break
             to_delete = []
             for row in rows:
                 to_delete.append(row)
-                global_total -= row["stored_size"]
+                row_size = int(row["stored_size"] or 0)
+                global_total -= row_size
+                if int(row["chunk_index"]) == 0:
+                    global_head_total -= row_size
                 if global_total <= global_target:
                     break
             self._delete_rows_and_blobs(conn, to_delete)
 
-        # Step C: Disk free-space guard (fail-open if disk stays below reserve watermark)
+        # Step C: Disk free-space guard always wins over head retention (fail-open if still low).
         while True:
             try:
                 free_bytes = shutil.disk_usage(self._blob_dir).free
@@ -360,14 +426,13 @@ class PreviewCacheManager:
                 break
             if free_bytes - incoming_size >= self._min_free_disk_bytes:
                 break
-            rows = conn.execute(
-                """SELECT cache_key, rel_path, stored_size
-                   FROM preview_cache
-                   WHERE cache_key != ?
-                   ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                   LIMIT 16""",
-                (exclude_key,),
-            ).fetchall()
+            rows = self._fetch_eviction_rows(
+                conn, "cache_key != ?", (exclude_key,), non_head_only=True
+            )
+            if not rows:
+                rows = self._fetch_eviction_rows(
+                    conn, "cache_key != ?", (exclude_key,), non_head_only=False
+                )
             if not rows:
                 logger.warning(
                     "Low disk space (%d free bytes < %d reserve); skipping disk cache write for %s",
@@ -752,6 +817,292 @@ class PreviewCacheManager:
                 conn.commit()
         return plaintext
 
+    def get_chunk_slice(
+        self,
+        content_id: int,
+        chunk_index: int,
+        expected_hash: str,
+        subblock_start: int,
+        subblock_end: int,
+    ) -> Optional[bytes]:
+        """Decrypt only the inclusive sub-block range [subblock_start, subblock_end] of a cached video chunk."""
+        if not expected_hash or not isinstance(subblock_start, int) or not isinstance(subblock_end, int):
+            return None
+        if isinstance(subblock_start, bool) or isinstance(subblock_end, bool):
+            return None
+        cache_key = f"chunk:{content_id}:{chunk_index}"
+        expected_digest = _hash_digest(expected_hash)
+        with self._lock:
+            if self._closed:
+                return None
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT rel_path, source_hash_digest, is_encrypted FROM preview_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["source_hash_digest"] != expected_digest:
+                self._delete_row_and_blob(conn, {"cache_key": cache_key, "rel_path": row["rel_path"]})
+                conn.commit()
+                return None
+            rel_path = row["rel_path"]
+            is_encrypted = bool(row["is_encrypted"])
+            abs_path = self._abs_blob_path(rel_path)
+            if not os.path.exists(abs_path):
+                self._delete_row_and_blob(conn, {"cache_key": cache_key, "rel_path": rel_path})
+                conn.commit()
+                return None
+
+        if not is_encrypted:
+            return None
+
+        key = _derive_key(expected_hash)
+        try:
+            with open(abs_path, "rb") as f:
+                header = f.read(crypto_handler.SUBBLOCK_HEADER_SIZE)
+                if not crypto_handler.is_subblocked_payload(header):
+                    return None
+                _version, block_size, plaintext_total_size = crypto_handler.parse_subblocked_header(header)
+                num_blocks = (
+                    (plaintext_total_size + block_size - 1) // block_size
+                    if plaintext_total_size > 0
+                    else 0
+                )
+                if subblock_start < 0 or subblock_end < subblock_start or subblock_end >= num_blocks:
+                    return None
+                pieces = []
+                for subblock_idx in range(subblock_start, subblock_end + 1):
+                    plain_offset = subblock_idx * block_size
+                    expected_plain_len = min(block_size, plaintext_total_size - plain_offset)
+                    frame_len = expected_plain_len + crypto_handler.SUBBLOCK_OVERHEAD
+                    frame_offset = (
+                        crypto_handler.SUBBLOCK_HEADER_SIZE
+                        + subblock_idx * (block_size + crypto_handler.SUBBLOCK_OVERHEAD)
+                    )
+                    f.seek(frame_offset)
+                    frame = f.read(frame_len)
+                    if len(frame) != frame_len:
+                        raise ValueError("Truncated sub-block frame in cached chunk.")
+                    pieces.append(
+                        crypto_handler.decrypt_subblock_frame_bytes(
+                            frame, key, subblock_idx, expected_plain_len
+                        )
+                    )
+        except (ValueError, OSError) as exc:
+            logger.warning("Corrupt sub-block chunk cache blob removed for %s: %s", cache_key, exc)
+            with self._lock:
+                if not self._closed:
+                    conn = self._ensure_conn()
+                    cur_row = conn.execute(
+                        "SELECT cache_key, rel_path, source_hash_digest FROM preview_cache WHERE cache_key = ?",
+                        (cache_key,),
+                    ).fetchone()
+                    if cur_row and cur_row["source_hash_digest"] == expected_digest:
+                        self._delete_row_and_blob(conn, cur_row)
+                        conn.commit()
+            return None
+
+        now = self._wall_clock()
+        with self._lock:
+            if self._closed:
+                return None
+            prev_delta = self._pending_touches.get(cache_key, (0.0, 0))[1]
+            self._pending_touches[cache_key] = (now, prev_delta + 1)
+            if len(self._pending_touches) >= 32 or (self._clock() - self._last_touch_flush) >= 15.0:
+                conn = self._ensure_conn()
+                self._flush_pending_touches_locked(conn)
+                conn.commit()
+        return b"".join(pieces)
+
+    @staticmethod
+    def _normalize_sender_hints(raw_hints) -> dict[str, tuple[Optional[int], bool]]:
+        """Normalize persisted JSON sender hints into {key: (sender_id, is_bot)} tuples."""
+        if not isinstance(raw_hints, Mapping):
+            return {}
+        normalized: dict[str, tuple[Optional[int], bool]] = {}
+        for key, value in raw_hints.items():
+            if not isinstance(key, str) or not isinstance(value, (list, tuple)) or len(value) < 2:
+                continue
+            sender = value[0]
+            if isinstance(sender, bool) or not isinstance(sender, int):
+                sender = None
+            normalized[key] = (sender, bool(value[1]))
+        return normalized
+
+    @staticmethod
+    def _decode_chunk_map_payload(encrypted_payload: bytes, api_id: int | str) -> tuple[dict, dict]:
+        """Decrypt, decompress, and parse one encrypted local chunk-map cache payload."""
+        api_id_str = str(api_id)
+        decrypted = decrypt_with_migrations(
+            encrypted_payload,
+            crypto_handler.generate_key_from_api_id(api_id_str),
+            "cloud_db",
+            api_id_str,
+        )
+        decoded = json.loads(zlib.decompress(decrypted).decode("utf-8"))
+        if not isinstance(decoded, dict):
+            raise ValueError("Chunk map cache payload must be a JSON object.")
+        map_data = decoded.get("m")
+        if not isinstance(map_data, dict):
+            raise ValueError("Chunk map cache payload missing map object.")
+        sender_hints = PreviewCacheManager._normalize_sender_hints(decoded.get("s"))
+        return map_data, sender_hints
+
+    def put_chunk_map(
+        self,
+        map_msg_id: int,
+        api_id: int,
+        map_data: dict,
+        sender_hints: Optional[dict[str, tuple[Optional[int], bool]]] = None,
+    ) -> bool:
+        """Persist an encrypted local copy of one cloud map file plus sender routing hints."""
+        if not isinstance(map_data, dict):
+            return False
+        serialized_hints: dict[str, list] = {}
+        if isinstance(sender_hints, Mapping):
+            for key, value in sender_hints.items():
+                if not isinstance(value, (list, tuple)) or len(value) < 2:
+                    continue
+                sender = value[0]
+                if isinstance(sender, bool) or not isinstance(sender, int):
+                    sender = None
+                serialized_hints[str(key)] = [sender, bool(value[1])]
+        try:
+            raw_json = json.dumps({"m": map_data, "s": serialized_hints}, separators=(",", ":")).encode("utf-8")
+            compressed = zlib.compress(raw_json)
+            encrypted = crypto_handler.encrypt(
+                compressed, crypto_handler.generate_key_from_api_id(str(api_id))
+            )
+        except (TypeError, ValueError) as exc:
+            logger.debug("Chunk map cache encoding skipped for %s: %s", map_msg_id, exc)
+            return False
+
+        api_digest = _hash_digest(f"api:{api_id}")
+        now = self._wall_clock()
+        with self._lock:
+            if self._closed:
+                return False
+            conn = self._ensure_conn()
+            try:
+                conn.execute(
+                    """INSERT INTO chunk_map_cache (map_msg_id, api_id_digest, payload, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(map_msg_id) DO UPDATE SET
+                           api_id_digest = excluded.api_id_digest,
+                           payload = excluded.payload,
+                           updated_at = excluded.updated_at""",
+                    (int(map_msg_id), api_digest, sqlite3.Binary(encrypted), now),
+                )
+                count = conn.execute("SELECT COUNT(*) FROM chunk_map_cache").fetchone()[0]
+                overflow = int(count or 0) - _CHUNK_MAP_CACHE_LIMIT
+                if overflow > 0:
+                    conn.execute(
+                        """DELETE FROM chunk_map_cache WHERE map_msg_id IN (
+                               SELECT map_msg_id FROM chunk_map_cache
+                               ORDER BY updated_at ASC, map_msg_id ASC LIMIT ?
+                           )""",
+                        (overflow,),
+                    )
+                conn.commit()
+                return True
+            except sqlite3.Error as exc:
+                logger.debug("Chunk map cache write skipped for %s: %s", map_msg_id, exc)
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                return False
+
+    def get_chunk_map(
+        self, map_msg_id: int, api_id: int
+    ) -> Optional[tuple[dict, dict[str, tuple[Optional[int], bool]]]]:
+        """Return a cached decrypted map file and sender hints, or delete stale/corrupt rows."""
+        expected_digest = _hash_digest(f"api:{api_id}")
+        with self._lock:
+            if self._closed:
+                return None
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT api_id_digest, payload FROM chunk_map_cache WHERE map_msg_id = ?",
+                (int(map_msg_id),),
+            ).fetchone()
+            if not row:
+                return None
+            if row["api_id_digest"] != expected_digest:
+                conn.execute("DELETE FROM chunk_map_cache WHERE map_msg_id = ?", (int(map_msg_id),))
+                conn.commit()
+                return None
+            payload = bytes(row["payload"])
+
+        try:
+            map_data, sender_hints = self._decode_chunk_map_payload(payload, api_id)
+        except (ValueError, TypeError, zlib.error, UnicodeDecodeError) as exc:
+            logger.warning("Corrupt local chunk map cache removed for %s: %s", map_msg_id, exc)
+            with self._lock:
+                if not self._closed:
+                    conn = self._ensure_conn()
+                    conn.execute(
+                        "DELETE FROM chunk_map_cache WHERE map_msg_id = ? AND api_id_digest = ?",
+                        (int(map_msg_id), expected_digest),
+                    )
+                    conn.commit()
+            return None
+
+        now = self._wall_clock()
+        with self._lock:
+            if self._closed:
+                return None
+            conn = self._ensure_conn()
+            conn.execute(
+                "UPDATE chunk_map_cache SET updated_at = ? WHERE map_msg_id = ?",
+                (now, int(map_msg_id)),
+            )
+            conn.commit()
+        return map_data, sender_hints
+
+    def update_chunk_map_senders(
+        self,
+        map_msg_id: int,
+        api_id: int,
+        sender_hints: dict[str, tuple[Optional[int], bool]],
+    ) -> None:
+        """Merge newly discovered sender routing hints into an existing cached map entry."""
+        if not sender_hints:
+            return
+        expected_digest = _hash_digest(f"api:{api_id}")
+        with self._lock:
+            if self._closed:
+                return
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT api_id_digest, payload FROM chunk_map_cache WHERE map_msg_id = ?",
+                (int(map_msg_id),),
+            ).fetchone()
+            if not row:
+                return
+            if row["api_id_digest"] != expected_digest:
+                conn.execute("DELETE FROM chunk_map_cache WHERE map_msg_id = ?", (int(map_msg_id),))
+                conn.commit()
+                return
+            payload = bytes(row["payload"])
+        try:
+            map_data, existing_hints = self._decode_chunk_map_payload(payload, api_id)
+        except (ValueError, TypeError, zlib.error, UnicodeDecodeError) as exc:
+            logger.warning("Corrupt local chunk map cache removed for %s: %s", map_msg_id, exc)
+            with self._lock:
+                if not self._closed:
+                    conn = self._ensure_conn()
+                    conn.execute(
+                        "DELETE FROM chunk_map_cache WHERE map_msg_id = ? AND api_id_digest = ?",
+                        (int(map_msg_id), expected_digest),
+                    )
+                    conn.commit()
+            return
+        merged = dict(existing_hints)
+        merged.update(sender_hints)
+        self.put_chunk_map(map_msg_id, api_id, map_data, merged)
+
     def delete(self, content_id: int) -> None:
         """Delete whole-file and chunk cache entries associated with content_id."""
         self.delete_many([content_id])
@@ -814,6 +1165,7 @@ class PreviewCacheManager:
             freed_bytes = sum(int(row["stored_size"] or 0) for row in rows)
             for row in rows:
                 self._delete_row_and_blob(conn, row)
+            conn.execute("DELETE FROM chunk_map_cache")
             self._cleanup_orphan_blobs(conn)
             if cleared_entries > 0:
                 conn.execute("PRAGMA incremental_vacuum(64)")
@@ -844,21 +1196,31 @@ class PreviewCacheManager:
             self._flush_pending_touches_locked(conn)
             total_cap = self._resolve_total_cap()
             total = conn.execute("SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache").fetchone()[0]
+            head_total = conn.execute(
+                "SELECT COALESCE(SUM(stored_size), 0) FROM preview_cache WHERE chunk_index = 0"
+            ).fetchone()[0]
+            head_cap = int(total_cap * HEAD_CHUNK_QUOTA_RATIO)
             target = total_cap - incoming_size
             evicted = 0
             while total > target:
-                rows = conn.execute(
-                    """SELECT cache_key, rel_path, stored_size
-                       FROM preview_cache
-                       ORDER BY last_accessed_at ASC, access_count ASC, created_at ASC
-                       LIMIT 16"""
-                ).fetchall()
+                rows = []
+                if head_total <= head_cap:
+                    rows = self._fetch_eviction_rows(
+                        conn, "1 = 1", (), non_head_only=True
+                    )
+                if not rows:
+                    rows = self._fetch_eviction_rows(
+                        conn, "1 = 1", (), non_head_only=False
+                    )
                 if not rows:
                     break
                 to_delete = []
                 for row in rows:
                     to_delete.append(row)
-                    total -= row["stored_size"]
+                    row_size = int(row["stored_size"] or 0)
+                    total -= row_size
+                    if int(row["chunk_index"]) == 0:
+                        head_total -= row_size
                     evicted += 1
                     if total <= target:
                         break

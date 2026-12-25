@@ -46,6 +46,8 @@ class MetadataManager:
         self._cache_size = 20
         self._lock = asyncio.Lock()
         self._sync_pending = False
+        # Optional local encrypted map/sender cache wired after construction.
+        self._preview_cache = None
         
         # Folder-level locks for map file updates
         self._folder_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -57,6 +59,18 @@ class MetadataManager:
         # SyncManager is initialized in DatabaseConnection
         if hasattr(self.db, 'sync_manager'):
              self.db.sync_manager.set_callback(self._trigger_background_sync, self.shared_state.loop)
+
+    def attach_preview_cache(self, preview_cache) -> None:
+        """Attach a PreviewCacheManager-like instance for persistent map/sender cache lookups."""
+        self._preview_cache = preview_cache
+
+    def _get_preview_cache(self):
+        """Return the wired preview cache or fall back to the shared_state preview cache."""
+        cache = getattr(self, "_preview_cache", None)
+        if cache is None:
+            state = getattr(self, "shared_state", None)
+            cache = getattr(state, "preview_cache", None) if state is not None else None
+        return cache
 
     def reset_state(self) -> None:
         """Clear cached cloud maps and snapshot pointers (used during logout isolation)."""
@@ -505,6 +519,25 @@ class MetadataManager:
             cached = self._map_cache[map_msg_id]
             return cached
 
+        preview_cache = self._get_preview_cache()
+        if preview_cache is not None:
+            try:
+                persisted = await asyncio.to_thread(
+                    preview_cache.get_chunk_map, int(map_msg_id), api_id
+                )
+                if (
+                    isinstance(persisted, tuple)
+                    and len(persisted) == 2
+                    and isinstance(persisted[0], dict)
+                ):
+                    local_map_data = persisted[0]
+                    if len(self._map_cache) >= self._cache_size:
+                        self._map_cache.popitem(last=False)
+                    self._map_cache[map_msg_id] = local_map_data
+                    return local_map_data
+            except Exception as cache_exc:
+                logger.debug("Local chunk map cache lookup skipped for %s: %s", map_msg_id, cache_exc)
+
         try:
             g_idx, raw_map_msg_id = utils.decode_global_msg_id(map_msg_id)
             logger.debug(f"fetch_map_file: decoded global_id={map_msg_id} -> group={g_idx}, raw={raw_map_msg_id}")
@@ -522,6 +555,14 @@ class MetadataManager:
             if len(self._map_cache) >= self._cache_size:
                 self._map_cache.popitem(last=False)
             self._map_cache[map_msg_id] = json_data
+
+            if preview_cache is not None:
+                try:
+                    await asyncio.to_thread(
+                        preview_cache.put_chunk_map, int(map_msg_id), api_id, json_data
+                    )
+                except Exception as cache_exc:
+                    logger.debug("Local chunk map cache write skipped for %s: %s", map_msg_id, cache_exc)
 
             return json_data
         except Exception as e:
@@ -699,11 +740,35 @@ class MetadataManager:
             if len(self._map_cache) >= self._cache_size:
                 self._map_cache.popitem(last=False)
             self._map_cache[global_msg_id] = map_data
+
+            preview_cache = self._get_preview_cache()
+            if preview_cache is not None:
+                try:
+                    await asyncio.to_thread(
+                        preview_cache.put_chunk_map, int(global_msg_id), api_id, map_data
+                    )
+                except Exception as cache_exc:
+                    logger.debug(
+                        "Local chunk map cache write skipped for %s: %s", global_msg_id, cache_exc
+                    )
             
             return global_msg_id
         except Exception as e:
             logger.error(f"Failed to save map file: {e}")
             raise
+
+    def get_file_map_msg_id(self, file_id: int) -> Optional[int]:
+        """Return the cloud map message ID stored for a file ID, or None when unavailable."""
+        try:
+            with self.db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT map_msg_id FROM files WHERE id = ?", (int(file_id),)
+                ).fetchone()
+            if row and row["map_msg_id"]:
+                return int(row["map_msg_id"])
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            logger.debug("get_file_map_msg_id lookup failed for file_id=%s: %s", file_id, exc)
+        return None
 
     async def get_file_chunks(self, client, api_id: int, file_id: int) -> List[List[Any]]:
         """

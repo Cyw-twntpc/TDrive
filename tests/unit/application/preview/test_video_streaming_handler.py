@@ -589,3 +589,40 @@ async def test_stop_bounded_cleanup_cancels_tasks_and_futures():
     assert len(streamer._tg_thumb_neg_cache) == 0
     assert streamer._active_stream_tasks == {}
     await asyncio.gather(request_task, stream_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_head_stream_returns_headers_without_calling_buffer_read():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(return_value=b"should-not-be-read")
+    req = _make_request(file_id=42, headers={"Range": "bytes=100-200"})
+    req.method = "HEAD"
+
+    resp = await streamer.handle_stream(req)
+
+    assert resp.status == 206
+    assert resp.headers["Accept-Ranges"] == "bytes"
+    assert resp.headers["Content-Length"] == "101"
+    assert resp.headers["Content-Range"] == "bytes 100-200/1024"
+    buffer.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_seed_file_info_serves_head_without_db_query():
+    streamer = VideoStreamer.__new__(VideoStreamer)
+    streamer.buffer = AsyncMock()
+    streamer.db = MagicMock()
+    streamer.session_token = "test_token_123"
+    streamer.seed_file_info(42, FILE_INFO)
+    req = _make_request(file_id=42)
+    req.method = "HEAD"
+
+    with patch(
+        "core_app.application.preview.video.player.FileRepository"
+    ) as mock_repo:
+        resp = await streamer.handle_stream(req)
+
+    assert resp.status == 200
+    assert resp.headers["Content-Length"] == "1024"
+    mock_repo.assert_not_called()
+    streamer.buffer.read.assert_not_awaited()

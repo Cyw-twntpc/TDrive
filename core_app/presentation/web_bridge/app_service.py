@@ -82,6 +82,7 @@ class TDriveService(
 
         self.thumb_manager = ThumbnailManager()
         self._preview_cache = PreviewCacheManager()
+        self.metadata_manager.attach_preview_cache(self._preview_cache)
         self.buffer = StreamBuffer(self._shared_state, preview_cache=self._preview_cache)
 
         self.video_player = VideoStreamer(self.buffer, self.db_handler)
