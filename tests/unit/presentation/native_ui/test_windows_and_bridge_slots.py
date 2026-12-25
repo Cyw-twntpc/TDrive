@@ -1018,7 +1018,6 @@ class TestNativeWindows:
             srv.server_close()
 
     def test_vlc_runtime_shared_video_instance_reuse_and_release(self, qapp):
-        import time
         from core_app.application.preview import vlc_runtime
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
 
@@ -1032,6 +1031,7 @@ class TestNativeWindows:
 
         orig_mod = vlc_runtime._vlc_module
         orig_shared = vlc_runtime._shared_video_instance
+        widget = None
         try:
             vlc_runtime._vlc_module = mock_vlc
             vlc_runtime._shared_video_instance = None
@@ -1048,8 +1048,21 @@ class TestNativeWindows:
                 "--avcodec-hw=any",
                 "--no-video-title-show",
                 "--http-reconnect",
+                "--no-sub-autodetect-file",
+                "--no-metadata-network-access",
+                "--no-auto-preparse",
+                "--no-media-library",
+                "--no-stats",
                 "--quiet",
             )
+            from core_app.application.preview.vlc_runtime import VLC_VIDEO_INSTANCE_ARGS
+
+            for flag in (
+                "--no-sub-autodetect-file",
+                "--no-metadata-network-access",
+                "--no-auto-preparse",
+            ):
+                assert flag in VLC_VIDEO_INSTANCE_ARGS
             assert vlc_runtime.is_shared_video_instance(inst1) is True
 
             # VideoPlayerWidget.close_player must not release the shared instance
@@ -1059,7 +1072,7 @@ class TestNativeWindows:
                 widget = VideoPlayerWidget("http://127.0.0.1:9999/stream/1?token=t", "demo.mp4")
                 assert widget.instance is mock_instance
                 widget.close_player()
-                time.sleep(0.05)
+                vlc_runtime.wait_for_video_cleanup_threads()
 
             mock_player.stop.assert_called_once()
             mock_player.release.assert_called_once()
@@ -1071,6 +1084,10 @@ class TestNativeWindows:
             mock_instance.release.assert_called_once()
             assert vlc_runtime._shared_video_instance is None
         finally:
+            if widget is not None:
+                from PySide6.QtCore import QCoreApplication
+                widget.deleteLater()
+                QCoreApplication.processEvents()
             vlc_runtime._vlc_module = orig_mod
             vlc_runtime._shared_video_instance = orig_shared
 
@@ -1244,6 +1261,7 @@ class TestNativeWindows:
 
         orig_mod = vlc_runtime._vlc_module
         orig_shared = vlc_runtime._shared_video_instance
+        widget = None
         try:
             vlc_runtime._vlc_module = mock_vlc
             vlc_runtime._shared_video_instance = None
@@ -1263,6 +1281,10 @@ class TestNativeWindows:
             assert order == ["player_release", "instance_release"]
         finally:
             player_gate.set()
+            if widget is not None:
+                from PySide6.QtCore import QCoreApplication
+                widget.deleteLater()
+                QCoreApplication.processEvents()
             vlc_runtime._vlc_module = orig_mod
             vlc_runtime._shared_video_instance = orig_shared
 
@@ -1963,10 +1985,147 @@ class TestMainWindowVideoFullscreen:
         assert win.window_calls == ["fullscreen", "maximized"]
         win.tdrive_service.stop_video_stream.assert_called_once()
         win.stacked_widget.setCurrentWidget.assert_called_once_with(win.web_view)
+        win.stacked_widget.removeWidget.assert_not_called()
+        player_widget.deleteLater.assert_not_called()
+        player_widget.reset_for_reuse.assert_called_once()
+        assert win.player_widget is player_widget
+        win._apply_chrome_theme.assert_called_once_with("dark")
+
+    def test_handle_play_video_reuses_widget_and_player_then_close_resets(self, qapp):
+        from types import SimpleNamespace
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtWidgets import QStackedWidget, QWidget
+        from core_app.presentation.native_ui.windows.main_window import MainWindow
+        from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
+
+        fake_vlc = SimpleNamespace(
+            State=SimpleNamespace(Opening=1, Buffering=2, Playing=3, Paused=4, Stopped=5, Ended=6, Error=7)
+        )
+        fake_player = MagicMock()
+        fake_player.get_state.return_value = fake_vlc.State.Playing
+        fake_player.get_time.return_value = 1000
+        fake_player.get_length.return_value = 60000
+        fake_player.get_position.return_value = 0.1
+        fake_instance = MagicMock()
+        fake_instance.media_player_new.return_value = fake_player
+        fake_instance.media_new.side_effect = lambda _url: MagicMock()
+
+        class _StubWindow(MainWindow):
+            def __init__(self):
+                self.stacked_widget = QStackedWidget()
+                self.web_view = QWidget()
+                self.stacked_widget.addWidget(self.web_view)
+                self.player_widget = None
+                self._return_widget = None
+                self._current_theme = "dark"
+                self._apply_chrome_theme = MagicMock()
+                self._video_fullscreen_active = False
+                self._pre_video_fs_maximized = False
+                self.tdrive_service = MagicMock()
+
+        VideoPlayerWidget._saved_volume = 100
+        VideoPlayerWidget._saved_muted = False
+        win = _StubWindow()
+        widget = None
+        try:
+            with (
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget._load_vlc_module",
+                    return_value=fake_vlc,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.get_shared_video_instance",
+                    return_value=fake_instance,
+                ),
+                patch(
+                    "core_app.presentation.native_ui.widgets.video_player_widget.vlc_runtime.is_shared_video_instance",
+                    return_value=True,
+                ),
+            ):
+                win.handle_play_video("http://127.0.0.1:9999/stream/1?token=t", "first.mp4")
+                widget = win.player_widget
+                assert widget is not None
+                assert widget.instance is fake_instance
+                assert widget.player is fake_player
+                assert fake_instance.media_player_new.call_count == 1
+                assert win.stacked_widget.currentWidget() is widget
+
+                win.handle_play_video("http://127.0.0.1:9999/stream/2?token=t", "second.mp4")
+                assert win.player_widget is widget
+                assert widget.player is fake_player
+                assert fake_instance.media_player_new.call_count == 1
+                assert widget.title_label.text() == "second.mp4"
+                assert win.stacked_widget.count() == 2
+                media_urls = [call.args[0] for call in fake_instance.media_new.call_args_list]
+                assert media_urls == [
+                    "http://127.0.0.1:9999/stream/1?token=t",
+                    "http://127.0.0.1:9999/stream/2?token=t",
+                ]
+
+                # Normal close hides/resets to standby without destroying widget or player.
+                win.close_player()
+                assert win.player_widget is widget
+                assert widget._is_standby is True
+                assert widget._is_closed is False
+                assert win.stacked_widget.currentWidget() is win.web_view
+                assert win.stacked_widget.indexOf(widget) >= 0
+                assert widget.player is fake_player
+                assert win.tdrive_service.stop_video_stream.call_count == 1
+                if widget._stop_thread is not None:
+                    widget._stop_thread.join(timeout=1.0)
+                fake_player.release.assert_not_called()
+                fake_instance.release.assert_not_called()
+
+                # Reopening after standby reuses the same widget and MediaPlayer instance.
+                win.handle_play_video("http://127.0.0.1:9999/stream/3?token=t", "third.mp4")
+                assert win.player_widget is widget
+                assert widget._is_standby is False
+                assert widget.player is fake_player
+                assert fake_instance.media_player_new.call_count == 1
+                assert widget.title_label.text() == "third.mp4"
+        finally:
+            try:
+                if widget is not None:
+                    widget.close_player(destroy=True)
+                    if getattr(widget, "_stop_thread", None) is not None:
+                        widget._stop_thread.join(timeout=1.0)
+                    win.stacked_widget.removeWidget(widget)
+                    widget.deleteLater()
+                win.web_view.deleteLater()
+                QCoreApplication.processEvents()
+            finally:
+                VideoPlayerWidget._saved_volume = 100
+                VideoPlayerWidget._saved_muted = False
+
+    def test_close_event_destroys_video_player_widget_cleanly(self):
+        from PySide6.QtGui import QCloseEvent
+        from core_app.presentation.native_ui.windows.main_window import MainWindow
+
+        class _StubWindow(MainWindow):
+            def __init__(self):
+                self.player_widget = MagicMock()
+                self.stacked_widget = MagicMock()
+                self._is_logging_out = True
+                self._cancel_workspace_transition = MagicMock()
+                self._dispose_browser_workspace = MagicMock()
+                self._detach_request_interceptor = MagicMock()
+                self._detach_web_channel = MagicMock()
+
+        win = _StubWindow()
+        player_widget = win.player_widget
+        ev = QCloseEvent()
+
+        win.closeEvent(ev)
+
+        assert ev.isAccepted() is True
+        win._cancel_workspace_transition.assert_called_once_with(dispose=True)
+        win._dispose_browser_workspace.assert_called_once()
+        win._detach_request_interceptor.assert_called_once()
+        win._detach_web_channel.assert_called_once()
+        player_widget.close_player.assert_called_once_with(destroy=True)
         win.stacked_widget.removeWidget.assert_called_once_with(player_widget)
         player_widget.deleteLater.assert_called_once()
         assert win.player_widget is None
-        win._apply_chrome_theme.assert_called_once_with("dark")
 
 
 class TestVideoPreviewRefreshBridgeAndService:

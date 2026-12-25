@@ -96,6 +96,11 @@ class FilesBridgeMixin:
         """Trigger non-blocking background preload of the next queued audio track."""
         self._fire_and_forget(self._service.preload_audio(file_id))
 
+    @Slot(int)
+    def prewarm_video(self, file_id: int):
+        """Trigger non-blocking hover-intent prewarm of the video head chunk."""
+        self._fire_and_forget(self._service.prewarm_video(int(file_id)))
+
     @Slot(result=dict)
     def get_all_audio_files(self):
         """Return all active audio files stored across cloud folders."""

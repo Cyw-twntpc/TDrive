@@ -717,9 +717,14 @@ class VideoPlayerWidget(QWidget):
     _saved_volume: int = 100
     _saved_muted: bool = False
 
-    def __init__(self, stream_url: str, file_name: str = "Video", auto_start: bool = True):
+    def __init__(self, stream_url: str = "", file_name: str = "Video", auto_start: bool = True):
         super().__init__()
         self._is_closed = False
+        self._is_standby = False
+        self._reusable_mode = False
+        self._app_filter_installed = False
+        self._player_lock = threading.Lock()
+        self._stop_thread: threading.Thread | None = None
         self._has_ended = False
         self._has_error = False
         self._volume_dirty = True
@@ -832,7 +837,7 @@ class VideoPlayerWidget(QWidget):
                 border-color: rgba(251, 113, 133, 0.55);
             }
         """)
-        self.close_button.clicked.connect(self.close_player)
+        self.close_button.clicked.connect(lambda _checked=False: self._handle_user_close())
         self.top_layout.addWidget(self.title_label, 1)
         self.top_layout.addWidget(self.error_label)
         self.top_layout.addWidget(self.close_button)
@@ -1363,6 +1368,7 @@ class VideoPlayerWidget(QWidget):
         self.volume_slider.installEventFilter(self)
         if QApplication.instance():
             QApplication.instance().installEventFilter(self)
+            self._app_filter_installed = True
 
         self.hide_timer = QTimer(self)
         self.hide_timer.setInterval(3000)
@@ -1379,21 +1385,232 @@ class VideoPlayerWidget(QWidget):
         self.player.video_set_mouse_input(False)
         self.player.video_set_key_input(False)
 
-        self.media = self.instance.media_new(stream_url)
-        self.player.set_media(self.media)
-
         self.ui_timer = QTimer(self)
         self.ui_timer.setInterval(200)
         self.ui_timer.timeout.connect(self.update_ui)
 
         self.is_playing = False
+        self.media = None
+        if stream_url:
+            self.media = self._create_media(stream_url)
+            self.player.set_media(self.media)
+        if auto_start and stream_url:
+            self.start_playback()
+
+    def _create_media(self, stream_url: str):
+        """Create a VLC media item with lightweight per-media network probe options."""
+        media = self.instance.media_new(stream_url)
+        add_option = getattr(media, "add_option", None)
+        if callable(add_option):
+            for option in (":no-sub-autodetect-file", ":network-caching=250"):
+                try:
+                    add_option(option)
+                except Exception as exc:
+                    logger.debug("VLC media option %s skipped: %s", option, exc)
+        return media
+
+    def _attach_app_event_filter(self) -> None:
+        """Ensure the global application event filter is installed while the player is active."""
+        app = QApplication.instance()
+        if app and not getattr(self, "_app_filter_installed", False):
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+
+    def _detach_app_event_filter(self) -> None:
+        """Remove the global application event filter while the player is hidden in standby."""
+        app = QApplication.instance()
+        if app and getattr(self, "_app_filter_installed", True):
+            try:
+                app.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        self._app_filter_installed = False
+
+    def _handle_user_close(self) -> None:
+        """Close triggered by close button or Escape; reset reusable hosts instead of destroying."""
+        if getattr(self, "_reusable_mode", False):
+            self.reset_for_reuse()
+        else:
+            self.close_player(destroy=True)
+
+    def _spawn_player_stop(self, player, media=None) -> None:
+        """Stop VLC asynchronously without releasing the reusable player or shared instance."""
+        if player is None and media is None:
+            return
+
+        def _run_stop() -> None:
+            try:
+                if player is not None:
+                    player.stop()
+            except Exception as exc:
+                logger.debug("Reusable VLC player stop skipped: %s", exc)
+            finally:
+                if media is not None and hasattr(media, "release"):
+                    try:
+                        media.release()
+                    except Exception as exc:
+                        logger.debug("Reusable VLC media release skipped: %s", exc)
+
+        stop_thread = threading.Thread(target=_run_stop, daemon=True)
+        self._stop_thread = stop_thread
+        stop_thread.start()
+        vlc_runtime.register_video_cleanup_thread(stop_thread)
+
+    def _wait_or_recreate_player(self) -> None:
+        """Wait briefly for a pending stop thread, replacing the player if VLC is still blocked."""
+        thread = getattr(self, "_stop_thread", None)
+        if thread is None:
+            return
+        if thread.is_alive():
+            thread.join(timeout=0.2)
+        if not thread.is_alive():
+            self._stop_thread = None
+            return
+        old_player = self.player
+        instance = getattr(self, "instance", None)
+        if instance is None:
+            return
+        try:
+            new_player = instance.media_player_new()
+            new_player.video_set_mouse_input(False)
+            new_player.video_set_key_input(False)
+            with self._player_lock:
+                self.player = new_player
+        except Exception as exc:
+            logger.debug("Failed replacing busy VLC player: %s", exc)
+            return
+
+        def _retire_stuck_player() -> None:
+            try:
+                thread.join(timeout=2.0)
+                if old_player is not None:
+                    if sys.platform == "win32":
+                        old_player.set_hwnd(0)
+                    elif sys.platform.startswith("linux"):
+                        old_player.set_xwindow(0)
+                    elif sys.platform == "darwin":
+                        old_player.set_nsobject(0)
+                    if hasattr(old_player, "release"):
+                        old_player.release()
+            except Exception as exc:
+                logger.debug("Busy VLC player retirement skipped: %s", exc)
+
+        retire_thread = threading.Thread(target=_retire_stuck_player, daemon=True)
+        retire_thread.start()
+        vlc_runtime.register_video_cleanup_thread(retire_thread)
+
+    def load_media(self, stream_url: str, file_name: str, auto_start: bool = True) -> None:
+        """Load a new media URL into the existing VLC player for warm widget reuse."""
+        if getattr(self, "_is_closed", False) or not getattr(self, "player", None):
+            return
+        self._is_standby = False
+        self._wait_or_recreate_player()
+        self._has_ended = False
+        self._has_error = False
+        self.is_seeking = False
+        self.stuck_ticks = 0
+        self.seek_wait_ticks = 0
+        self.last_time = -1
+        self._pending_seek_pos = None
+        self._playback_rate = 1.0
+        self._volume_dirty = True
+        self._controls_visible = True
+        self._track_menu_open = False
+
+        title_label = getattr(self, "title_label", None)
+        if title_label is not None:
+            title_label.setText(file_name)
+            title_label.setToolTip(file_name)
+        error_label = getattr(self, "error_label", None)
+        if error_label is not None:
+            error_label.hide()
+        state_overlay = getattr(self, "state_overlay", None)
+        if state_overlay is not None:
+            state_overlay.hide()
+        slider = getattr(self, "position_slider", None)
+        if slider is not None:
+            slider.blockSignals(True)
+            slider.setValue(0)
+            slider.blockSignals(False)
+        time_label = getattr(self, "time_label", None)
+        if time_label is not None:
+            time_label.setText("00:00 / 00:00")
+        speed_button = getattr(self, "speed_button", None)
+        if speed_button is not None:
+            speed_button.setText(self._format_speed_label(1.0))
+        self._is_fullscreen = False
+        if hasattr(self, "fullscreen_button"):
+            VideoPlayerWidget._update_fullscreen_button(self)
+
+        old_media = getattr(self, "media", None)
+        if old_media is not None:
+            try:
+                if hasattr(old_media, "release"):
+                    old_media.release()
+            except Exception as exc:
+                logger.debug("Previous VLC media release skipped: %s", exc)
+            self.media = None
+        try:
+            new_media = self._create_media(stream_url)
+            with self._player_lock:
+                self.player.set_media(new_media)
+            self.media = new_media
+        except Exception as exc:
+            logger.error("Failed loading VLC media: %s", exc, exc_info=True)
+            return
+
+        self._attach_app_event_filter()
+        self._rebind_overlay_owners()
+        VideoPlayerWidget._update_play_button_icon(self)
+        loading_overlay = getattr(self, "loading_overlay", None)
+        if loading_overlay is not None:
+            try:
+                loading_overlay.update_position()
+                loading_overlay.show()
+            except RuntimeError:
+                pass
         if auto_start:
             self.start_playback()
+
+    def reset_for_reuse(self) -> None:
+        """Return the reusable widget to warm standby without releasing its VLC player."""
+        if getattr(self, "_is_closed", False) or getattr(self, "_is_standby", False):
+            return
+        self._is_standby = True
+        for timer_attr in ("ui_timer", "hide_timer", "_seek_debounce_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+        for attr, entry in list(getattr(self, "_bar_animations", {}).items()):
+            try:
+                anim = entry[1] if isinstance(entry, tuple) else entry
+                anim.stop()
+            except Exception as exc:
+                logger.debug("Failed stopping bar animation %s during reset: %s", attr, exc)
+        self.hide_overlays()
+        self._detach_app_event_filter()
+        player = getattr(self, "player", None)
+        media = getattr(self, "media", None)
+        self.media = None
+        self.is_playing = False
+        self.is_seeking = False
+        self.stuck_ticks = 0
+        VideoPlayerWidget._update_play_button_icon(self)
+        if player is not None:
+            self._spawn_player_stop(player, media)
+        elif media is not None and hasattr(media, "release"):
+            try:
+                media.release()
+            except Exception as exc:
+                logger.debug("Standby VLC media release skipped: %s", exc)
+        self.closed.emit()
 
     def start_playback(self) -> None:
         """Attach native window handle and start playback once parented inside MainWindow."""
         if getattr(self, "_is_closed", False) or not getattr(self, "player", None):
             return
+        self._wait_or_recreate_player()
+        self._attach_app_event_filter()
         self._rebind_overlay_owners()
         if sys.platform.startswith('linux'):
             self.player.set_xwindow(self.video_frame.winId())
@@ -1758,7 +1975,7 @@ class VideoPlayerWidget(QWidget):
                 if getattr(self, "_is_fullscreen", False):
                     self.toggle_fullscreen()
                 else:
-                    self.close_player()
+                    self._handle_user_close()
                 return True
             elif event.key() == Qt.Key.Key_F:
                 self.toggle_fullscreen()
@@ -2009,14 +2226,16 @@ class VideoPlayerWidget(QWidget):
             return f"{h:02d}:{m:02d}:{s:02d}"
         return f"{m:02d}:{s:02d}"
 
-    def close_player(self):
+    def close_player(self, *, destroy: bool = True):
+        """Destroy the video player, or reset to warm standby when destroy=False."""
+        if not destroy:
+            self.reset_for_reuse()
+            return
         if getattr(self, "_is_closed", False):
             return
         self._is_closed = True
 
-        app = QApplication.instance()
-        if app:
-            app.removeEventFilter(self)
+        self._detach_app_event_filter()
             
         for timer_attr in ("ui_timer", "hide_timer", "_seek_debounce_timer"):
             timer = getattr(self, timer_attr, None)

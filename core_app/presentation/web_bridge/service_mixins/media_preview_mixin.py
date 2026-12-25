@@ -54,6 +54,10 @@ class MediaPreviewServiceMixin:
         """Warm the initial stream chunk (and EOF trailer chunk for M4A containers) in StreamBuffer."""
         await self._media().preload_audio(file_id)
 
+    async def prewarm_video(self, file_id: int) -> None:
+        """Start a lightweight hover-intent prewarm of the video head chunk."""
+        self._media().prewarm_video(file_id)
+
     def get_all_audio_files(self) -> Dict[str, Any]:
         """Return all non-trashed cloud audio files."""
         return self._file_service.get_all_audio_files_sync()

@@ -20,6 +20,11 @@ VLC_VIDEO_INSTANCE_ARGS = (
     "--avcodec-hw=any",
     "--no-video-title-show",
     "--http-reconnect",
+    "--no-sub-autodetect-file",
+    "--no-metadata-network-access",
+    "--no-auto-preparse",
+    "--no-media-library",
+    "--no-stats",
     "--quiet",
 )
 

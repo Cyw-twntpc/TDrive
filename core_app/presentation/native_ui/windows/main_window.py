@@ -1351,6 +1351,30 @@ class MainWindow(QMainWindow):
             if hasattr(player_widget, "pause_for_background"):
                 player_widget.pause_for_background()
 
+    def _destroy_video_player_widget(self) -> None:
+        """Fully destroy the embedded video widget and release its VLC resources."""
+        player_widget = getattr(self, "player_widget", None)
+        if player_widget is None:
+            return
+        self.player_widget = None
+        previous_closing = getattr(self, "_closing_player", False)
+        self._closing_player = True
+        try:
+            try:
+                player_widget.close_player(destroy=True)
+            except Exception as exc:
+                logger.debug("Video player destroy close skipped: %s", exc)
+            try:
+                self.stacked_widget.removeWidget(player_widget)
+            except Exception as exc:
+                logger.debug("Video player removeWidget skipped: %s", exc)
+            try:
+                player_widget.deleteLater()
+            except Exception as exc:
+                logger.debug("Video player deleteLater skipped: %s", exc)
+        finally:
+            self._closing_player = previous_closing
+
     def handle_play_video(self, stream_url: str, file_name: str):
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
         redacted_url = re.sub(r"([?&]token=)[^&]+", r"\1[REDACTED]", str(stream_url))
@@ -1359,26 +1383,26 @@ class MainWindow(QMainWindow):
         current = self.stacked_widget.currentWidget()
         self._return_widget = current if (current is not None and current is not self.player_widget) else self.web_view
 
+        existing = getattr(self, "player_widget", None)
+        if existing is not None and not getattr(existing, "_is_closed", False):
+            try:
+                self._apply_chrome_theme("dark")
+                existing._reusable_mode = True
+                self.stacked_widget.setCurrentWidget(existing)
+                existing.load_media(stream_url, file_name, auto_start=True)
+                return
+            except Exception as exc:
+                logger.error("Failed to reuse embedded video player: %s", exc, exc_info=True)
+
         if self.player_widget:
-            old_player = self.player_widget
             if getattr(self, "_video_fullscreen_active", False):
                 self.set_video_fullscreen(False)
-            self.player_widget = None
-            try:
-                old_player.closed.disconnect(self.close_player)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                old_player.fullscreen_toggled.disconnect(self.set_video_fullscreen)
-            except (RuntimeError, TypeError, AttributeError):
-                pass
-            old_player.close_player()
-            self.stacked_widget.removeWidget(old_player)
-            old_player.deleteLater()
+            self._destroy_video_player_widget()
 
         self._apply_chrome_theme("dark")
         try:
             player_widget = VideoPlayerWidget(stream_url, file_name, auto_start=False)
+            player_widget._reusable_mode = True
             player_widget.closed.connect(self.close_player)
             player_widget.fullscreen_toggled.connect(self.set_video_fullscreen)
             self.player_widget = player_widget
@@ -1387,10 +1411,7 @@ class MainWindow(QMainWindow):
             player_widget.start_playback()
         except Exception as exc:
             logger.error("Failed to initialize embedded video player: %s", exc, exc_info=True)
-            if self.player_widget is not None:
-                self.stacked_widget.removeWidget(self.player_widget)
-                self.player_widget.deleteLater()
-                self.player_widget = None
+            self._destroy_video_player_widget()
             self.stacked_widget.setCurrentWidget(self.web_view)
             self._apply_chrome_theme(self._current_theme)
 
@@ -1432,21 +1453,29 @@ class MainWindow(QMainWindow):
         self._sync_player_fullscreen_state(enabled)
 
     def close_player(self):
-        logger.info("Closing embedded video player")
-        if getattr(self, "_video_fullscreen_active", False):
-            self.set_video_fullscreen(False)
-        if hasattr(self.tdrive_service, "stop_video_stream"):
-            self.tdrive_service.stop_video_stream()
-        target = getattr(self, "_return_widget", None)
-        if target is None or self.stacked_widget.indexOf(target) < 0:
-            target = self.web_view
-        self.stacked_widget.setCurrentWidget(target)
-        self._return_widget = self.web_view
-        if self.player_widget:
-            self.stacked_widget.removeWidget(self.player_widget)
-            self.player_widget.deleteLater()
-            self.player_widget = None
-        self._apply_chrome_theme(self._current_theme)
+        if getattr(self, "_closing_player", False):
+            return
+        self._closing_player = True
+        try:
+            logger.info("Closing embedded video player")
+            if getattr(self, "_video_fullscreen_active", False):
+                self.set_video_fullscreen(False)
+            if hasattr(self.tdrive_service, "stop_video_stream"):
+                self.tdrive_service.stop_video_stream()
+            target = getattr(self, "_return_widget", None)
+            if target is None or self.stacked_widget.indexOf(target) < 0:
+                target = self.web_view
+            self.stacked_widget.setCurrentWidget(target)
+            self._return_widget = self.web_view
+            player_widget = getattr(self, "player_widget", None)
+            if player_widget is not None and hasattr(player_widget, "reset_for_reuse"):
+                try:
+                    player_widget.reset_for_reuse()
+                except Exception as exc:
+                    logger.debug("Resetting reusable video player skipped: %s", exc)
+            self._apply_chrome_theme(self._current_theme)
+        finally:
+            self._closing_player = False
 
     async def _graceful_shutdown(self):
         logger.info("Performing graceful shutdown (Window hidden)...")
@@ -1483,6 +1512,7 @@ class MainWindow(QMainWindow):
             self._dispose_browser_workspace()
             self._detach_request_interceptor()
             self._detach_web_channel()
+            self._destroy_video_player_widget()
             event.accept()
             return
 
@@ -1553,8 +1583,7 @@ class MainWindow(QMainWindow):
         event.ignore() # Prevent Qt from killing the app immediately
 
         # Stop video playback immediately so it releases connections to the streaming proxy
-        if self.player_widget:
-            self.player_widget.close_player()
+        self._destroy_video_player_widget()
 
         # Start background shutdown task
         self._shutdown_task = asyncio.create_task(self._graceful_shutdown())
@@ -1581,7 +1610,7 @@ class MainWindow(QMainWindow):
             self._tray_manager.hide()
         self.hide()
         if self.player_widget:
-            self.player_widget.close_player()
+            self._destroy_video_player_widget()
         self._shutdown_task = asyncio.create_task(self._graceful_shutdown())
         self.tdrive_service._shared_state.background_tasks.add(self._shutdown_task)
         self._shutdown_task.add_done_callback(self.tdrive_service._shared_state.background_tasks.discard)

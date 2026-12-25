@@ -174,6 +174,7 @@ async def test_file_service_get_extended_details_and_play_video(web_bridge, file
     service.video_player.runner = True
     service.video_player.get_stream_url = MagicMock(return_value="http://127.0.0.1:8080/stream/1")
     service.video_player.cancel_streams = MagicMock(return_value=0)
+    service.video_player.seed_file_info = MagicMock()
 
     conn = service.db_handler._get_conn()
     conn.execute("INSERT OR REPLACE INTO folders (id, parent_id, name) VALUES (1, NULL, 'Test')")
