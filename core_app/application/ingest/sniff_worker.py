@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -25,6 +25,24 @@ _DRM_HLS_SESSION_KEY_RE = re.compile(r"#EXT-X-SESSION-KEY:", re.IGNORECASE)
 _DRM_DASH_PROTECTION_RE = re.compile(r"<ContentProtection\b", re.IGNORECASE)
 
 MAX_MANIFEST_INSPECT_BYTES = 64 * 1024
+
+
+def _sanitize_url_for_log(url: str) -> str:
+    """Strip credentials, query parameters, and fragments before emitting URLs to logs."""
+    try:
+        parsed = urlsplit(str(url or ""))
+        if not parsed.scheme or not parsed.netloc:
+            return "<redacted-url>"
+        hostname = parsed.hostname
+        if not hostname:
+            return "<redacted-url>"
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        port = parsed.port
+        safe_netloc = f"{host_display}:{port}" if port is not None else host_display
+        sanitized = urlunsplit((parsed.scheme, safe_netloc, parsed.path, "", ""))
+        return sanitized or "<redacted-url>"
+    except ValueError:
+        return "<redacted-url>"
 
 
 class SniffWorker:
@@ -76,6 +94,47 @@ class SniffWorker:
         )
         return session
 
+    @classmethod
+    def _classify_candidate_response(
+        cls,
+        url: str,
+        content_type: str,
+        content_length: int,
+        text_head: str,
+        req_headers: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """Classify an inspected HTTP response as HLS, DASH, direct media, or non-media."""
+        is_hls = ".m3u8" in url.lower() or "mpegurl" in content_type or text_head.lstrip().startswith("#EXTM3U")
+        is_dash = ".mpd" in url.lower() or "dash+xml" in content_type or "<MPD" in text_head[:512]
+        if is_hls or is_dash:
+            is_drm, drm_reason = cls.detect_manifest_drm(text_head)
+            return {
+                "valid": True,
+                "url": url,
+                "media_kind": "hls" if is_hls else "dash",
+                "content_type": content_type,
+                "content_length": content_length,
+                "is_drm": is_drm,
+                "drm_reason": drm_reason,
+                "headers": req_headers,
+            }
+
+        is_media = (
+            content_type.startswith(("video/", "audio/"))
+            or "octet-stream" in content_type
+            or bool(_CANDIDATE_MEDIA_RE.search(url))
+        )
+        return {
+            "valid": is_media,
+            "url": url,
+            "media_kind": "direct",
+            "content_type": content_type,
+            "content_length": content_length,
+            "is_drm": False,
+            "drm_reason": "",
+            "headers": req_headers,
+        }
+
     async def inspect_candidate(
         self,
         url: str,
@@ -95,51 +154,21 @@ class SniffWorker:
 
         proxy = self._proxy_getter() if self._proxy_getter else ""
         kwargs = http_proxy_kwargs(proxy)
-
         owns_session = session is None
         active = session if session is not None else self._create_session(proxy=proxy)
         try:
             async with active.get(url, headers=req_headers, allow_redirects=True, **kwargs) as resp:
                 if resp.status >= 400:
                     return {"valid": False, "url": url, "status": resp.status}
-
                 content_type = str(resp.headers.get("Content-Type") or "").lower()
                 content_length = int(resp.headers.get("Content-Length") or 0)
                 preview_chunk = await resp.content.read(MAX_MANIFEST_INSPECT_BYTES)
                 text_head = preview_chunk.decode("utf-8", errors="ignore")
-
-                is_hls = ".m3u8" in url.lower() or "mpegurl" in content_type or text_head.lstrip().startswith("#EXTM3U")
-                is_dash = ".mpd" in url.lower() or "dash+xml" in content_type or "<MPD" in text_head[:512]
-                if is_hls or is_dash:
-                    is_drm, drm_reason = self.detect_manifest_drm(text_head)
-                    return {
-                        "valid": True,
-                        "url": url,
-                        "media_kind": "hls" if is_hls else "dash",
-                        "content_type": content_type,
-                        "content_length": content_length,
-                        "is_drm": is_drm,
-                        "drm_reason": drm_reason,
-                        "headers": req_headers,
-                    }
-
-                is_media = (
-                    content_type.startswith(("video/", "audio/"))
-                    or "octet-stream" in content_type
-                    or bool(_CANDIDATE_MEDIA_RE.search(url))
+                return self._classify_candidate_response(
+                    url, content_type, content_length, text_head, req_headers
                 )
-                return {
-                    "valid": is_media,
-                    "url": url,
-                    "media_kind": "direct",
-                    "content_type": content_type,
-                    "content_length": content_length,
-                    "is_drm": False,
-                    "drm_reason": "",
-                    "headers": req_headers,
-                }
         except Exception as exc:
-            logger.debug("Secondary candidate inspection failed for %s: %s", url, exc)
+            logger.debug("Secondary candidate inspection failed for %s: %s", _sanitize_url_for_log(url), exc)
             return {"valid": False, "url": url, "error": str(exc)}
         finally:
             if owns_session:

@@ -717,6 +717,58 @@ class TestSniffWorkerAndVlcTrackMenus:
         finally:
             await runner.cleanup()
 
+    @pytest.mark.asyncio
+    async def test_sniff_worker_classify_and_log_url_redaction(self, caplog):
+        import logging
+        from core_app.application.ingest.sniff_worker import SniffWorker, _sanitize_url_for_log
+
+        clear_hls = SniffWorker._classify_candidate_response(
+            "https://cdn.example.com/v.m3u8", "application/vnd.apple.mpegurl", 100, "#EXTM3U\n", {}
+        )
+        assert clear_hls["valid"] is True and clear_hls["media_kind"] == "hls" and clear_hls["is_drm"] is False
+
+        drm_hls = SniffWorker._classify_candidate_response(
+            "https://cdn.example.com/drm.m3u8",
+            "application/vnd.apple.mpegurl",
+            100,
+            "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES\n",
+            {},
+        )
+        assert drm_hls["valid"] is True and drm_hls["media_kind"] == "hls" and drm_hls["is_drm"] is True
+
+        drm_dash = SniffWorker._classify_candidate_response(
+            "https://cdn.example.com/drm.mpd", "application/dash+xml", 100, "<MPD><ContentProtection/></MPD>", {}
+        )
+        assert drm_dash["valid"] is True and drm_dash["media_kind"] == "dash" and drm_dash["is_drm"] is True
+
+        direct = SniffWorker._classify_candidate_response(
+            "https://cdn.example.com/file", "video/mp4", 512, "", {}
+        )
+        assert direct["valid"] is True and direct["media_kind"] == "direct"
+
+        non_media = SniffWorker._classify_candidate_response(
+            "https://cdn.example.com/index.html", "text/html", 512, "<html></html>", {}
+        )
+        assert non_media["valid"] is False
+
+        assert _sanitize_url_for_log("https://alice:hunter2@cdn.example.com/live.m3u8?token=secret&sig=123#frag") == (
+            "https://cdn.example.com/live.m3u8"
+        )
+        assert _sanitize_url_for_log("https://alice:hunter2@[::1]:8080/a.m3u8?token=x") == "https://[::1]:8080/a.m3u8"
+        assert _sanitize_url_for_log("https://user:pass@host:badport/a.m3u8?sig=secret") == "<redacted-url>"
+
+        fake_session = MagicMock()
+        fake_session.get.side_effect = RuntimeError("network boom")
+        worker = SniffWorker()
+        secret_url = "https://alice:hunter2@cdn.example.com/live.m3u8?token=secret&sig=123"
+        with caplog.at_level(logging.DEBUG, logger="core_app.application.ingest.sniff_worker"):
+            res = await worker.inspect_candidate(secret_url, session=fake_session)
+        assert res["valid"] is False
+        assert "hunter2" not in caplog.text
+        assert "token=secret" not in caplog.text
+        assert "sig=123" not in caplog.text
+        assert "https://cdn.example.com/live.m3u8" in caplog.text
+
     def test_video_player_widget_audio_and_subtitle_track_menus(self, qapp):
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
 
