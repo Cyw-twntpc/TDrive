@@ -26,11 +26,15 @@ def _make_box(box_type: bytes, payload: bytes) -> bytes:
 
 
 def _make_faststart_bytes() -> bytes:
-    return _make_box(b"ftyp", b"isom\x00\x00\x00\x00isom") + _make_box(b"moov", b"m" * 32) + _make_box(b"mdat", b"d" * 64)
+    return (
+        _make_box(b"ftyp", b"isom\x00\x00\x00\x00isom") + _make_box(b"moov", b"m" * 32) + _make_box(b"mdat", b"d" * 64)
+    )
 
 
 def _make_non_faststart_bytes() -> bytes:
-    return _make_box(b"ftyp", b"isom\x00\x00\x00\x00isom") + _make_box(b"mdat", b"d" * 64) + _make_box(b"moov", b"m" * 32)
+    return (
+        _make_box(b"ftyp", b"isom\x00\x00\x00\x00isom") + _make_box(b"mdat", b"d" * 64) + _make_box(b"moov", b"m" * 32)
+    )
 
 
 def _make_shared_state(group_id: int = -100123456):
@@ -51,7 +55,9 @@ def _make_shared_state(group_id: int = -100123456):
     return state
 
 
-def _insert_file(main_db, folder_id: int, name: str, file_hash: str, map_msg_id: int, *, size: int = 1024, forward_key=None):
+def _insert_file(
+    main_db, folder_id: int, name: str, file_hash: str, map_msg_id: int, *, size: int = 1024, forward_key=None
+):
     repo = FileRepository(main_db)
     fid, mid = repo.add_file(
         folder_id,
@@ -119,9 +125,16 @@ class TestUpgradeSingleLegacyVideoSubblocks:
 
         with (
             patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", side_effect=_fake_dl),
-            patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul),
-            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del),
-            patch("core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed", new_callable=AsyncMock),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
         ):
             outcome = await upgrade_single_legacy_video_subblocks(
                 {"file_id": fid, "name": "fast.mp4", "hash": file_hash, "map_msg_id": old_map_id},
@@ -198,9 +211,16 @@ class TestUpgradeSingleLegacyVideoSubblocks:
 
         with (
             patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", side_effect=_fake_dl),
-            patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul),
-            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del),
-            patch("core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed", new_callable=AsyncMock),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
         ):
             outcome = await upgrade_single_legacy_video_subblocks(
                 {"file_id": fid, "name": "tail.mp4", "hash": file_hash, "map_msg_id": old_map_id},
@@ -241,8 +261,13 @@ class TestUpgradeSingleLegacyVideoSubblocks:
         with (
             patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", dl_mock),
             patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", ul_mock),
-            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", new_callable=AsyncMock),
-            patch("core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed", new_callable=AsyncMock),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", new_callable=AsyncMock
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
         ):
             outcome = await upgrade_single_legacy_video_subblocks(
                 {"file_id": fid, "name": "single.mp4", "hash": file_hash, "map_msg_id": old_map_id},
@@ -286,8 +311,13 @@ class TestUpgradeSingleLegacyVideoSubblocks:
         with (
             patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", dl_mock),
             patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", ul_mock),
-            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", new_callable=AsyncMock),
-            patch("core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed", new_callable=AsyncMock),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", new_callable=AsyncMock
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
         ):
             outcome = await upgrade_single_legacy_video_subblocks(
                 {"file_id": fid, "name": "movie.mkv", "hash": file_hash, "map_msg_id": old_map_id},
@@ -361,10 +391,21 @@ class TestUpgradeSingleLegacyVideoSubblocks:
             return len(gmids)
 
         with (
-            patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", AsyncMock(return_value=enc_p1)),
-            patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", AsyncMock(return_value=(new_p1, "new_h1"))),
-            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del),
-            patch("core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed", new_callable=AsyncMock),
+            patch(
+                "core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill",
+                AsyncMock(return_value=enc_p1),
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill",
+                AsyncMock(return_value=(new_p1, "new_h1")),
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
         ):
             outcome = await upgrade_single_legacy_video_subblocks(
                 {"file_id": fid, "name": "race.mp4", "hash": file_hash, "map_msg_id": old_map_id},
@@ -411,8 +452,12 @@ class TestUpgradeSingleLegacyVideoSubblocks:
 
         with (
             patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", side_effect=_fake_dl),
-            patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul),
-            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", side_effect=_fake_del
+            ),
         ):
             with pytest.raises(RuntimeError, match="boom on tail upload"):
                 await upgrade_single_legacy_video_subblocks(
@@ -466,10 +511,21 @@ class TestUpgradeSingleLegacyVideoSubblocks:
                 return ul_map[part_num]
 
             with (
-                patch("core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", side_effect=_fake_dl),
-                patch("core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill", side_effect=_fake_ul),
-                patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", new_callable=AsyncMock),
-                patch("core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed", new_callable=AsyncMock),
+                patch(
+                    "core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill", side_effect=_fake_dl
+                ),
+                patch(
+                    "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill",
+                    side_effect=_fake_ul,
+                ),
+                patch(
+                    "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort",
+                    new_callable=AsyncMock,
+                ),
+                patch(
+                    "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                    new_callable=AsyncMock,
+                ),
             ):
                 outcome = await upgrade_single_legacy_video_subblocks(
                     {"file_id": fid, "name": "cached_tail.mp4", "hash": file_hash, "map_msg_id": old_map_id},
@@ -509,7 +565,9 @@ class TestCandidateFilteringAndBackfillLoop:
         _insert_file(main_db, 1, "forwarded.mp4", "4" * 64, utils.encode_global_msg_id(1, 303), forward_key="fwd-1")
         _insert_file(main_db, shared_folder_id, "shared.mp4", "5" * 64, utils.encode_global_msg_id(1, 304))
         _insert_file(main_db, recycle_id, "bin.mp4", "6" * 64, utils.encode_global_msg_id(1, 305))
-        _fid_trashed, mid_trashed = _insert_file(main_db, 1, "trashed.mp4", "7" * 64, utils.encode_global_msg_id(1, 306))
+        _fid_trashed, mid_trashed = _insert_file(
+            main_db, 1, "trashed.mp4", "7" * 64, utils.encode_global_msg_id(1, 306)
+        )
         with main_db.transaction() as conn:
             conn.execute(
                 "INSERT INTO trash_metadata (item_id, item_type, original_parent_id, original_name, trashed_date) "
@@ -552,7 +610,10 @@ class TestCandidateFilteringAndBackfillLoop:
             raise err
 
         with (
-            patch("core_app.migrations.video_subblock_compat.upgrade_single_legacy_video_subblocks", side_effect=_fake_upgrade),
+            patch(
+                "core_app.migrations.video_subblock_compat.upgrade_single_legacy_video_subblocks",
+                side_effect=_fake_upgrade,
+            ),
             patch("core_app.migrations.video_subblock_compat.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
         ):
             stats = await backfill_legacy_video_subblocks(
@@ -589,12 +650,13 @@ class TestCandidateFilteringAndBackfillLoop:
             service._active_video_content_id = None
 
         with (
-            patch("core_app.migrations.video_subblock_compat.upgrade_single_legacy_video_subblocks", AsyncMock(return_value="upgraded")),
+            patch(
+                "core_app.migrations.video_subblock_compat.upgrade_single_legacy_video_subblocks",
+                AsyncMock(return_value="upgraded"),
+            ),
             patch("core_app.migrations.video_subblock_compat.asyncio.sleep", side_effect=_stop_on_sleep) as sleep_mock,
         ):
-            stats = await backfill_legacy_video_subblocks(
-                service, busy_poll_seconds=0.05, inter_item_delay_seconds=0.0
-            )
+            stats = await backfill_legacy_video_subblocks(service, busy_poll_seconds=0.05, inter_item_delay_seconds=0.0)
 
         assert stats["upgraded"] == 1
         sleep_mock.assert_awaited_once()

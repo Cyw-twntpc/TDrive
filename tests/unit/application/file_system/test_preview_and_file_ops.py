@@ -202,9 +202,7 @@ class TestPreviewCacheManager:
             # 128-byte encrypted chunk size; 40% of 1000-byte quota is 400 bytes.
             assert pcm.put_chunk(1, 0, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data))
             for idx in range(2, 8):
-                assert pcm.put_chunk(
-                    idx, 1, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data)
-                )
+                assert pcm.put_chunk(idx, 1, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data))
 
             # Adding one more non-head chunk spills quota; oldest non-head (content 2) is evicted before head (content 1).
             assert pcm.put_chunk(8, 1, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data))
@@ -214,9 +212,7 @@ class TestPreviewCacheManager:
 
             # Once head chunks exceed the 40% head quota, oldest head chunks become evictable too.
             for content_id in range(10, 18):
-                assert pcm.put_chunk(
-                    content_id, 0, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data)
-                )
+                assert pcm.put_chunk(content_id, 0, cr.encrypt(data, key), "video_chunk", "h" * 64, len(data))
             assert pcm.get_chunk(1, 0, "h" * 64) is None
             assert pcm.get_chunk(17, 0, "h" * 64) == data
         finally:
@@ -232,7 +228,7 @@ class TestPreviewCacheManager:
             assert pcm.put_chunk(7, 0, encrypted, "video_chunk", file_hash, len(plaintext))
 
             assert pcm.get_chunk_slice(7, 0, file_hash, 0, 0) == plaintext[: cr.SUBBLOCK_PLAINTEXT_SIZE]
-            assert pcm.get_chunk_slice(7, 0, file_hash, 1, 1) == plaintext[cr.SUBBLOCK_PLAINTEXT_SIZE:]
+            assert pcm.get_chunk_slice(7, 0, file_hash, 1, 1) == plaintext[cr.SUBBLOCK_PLAINTEXT_SIZE :]
             assert pcm.get_chunk_slice(7, 0, "b" * 64, 0, 0) is None
 
             legacy_payload = b"legacy-chunk"

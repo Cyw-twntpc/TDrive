@@ -617,9 +617,7 @@ async def test_seed_file_info_serves_head_without_db_query():
     req = _make_request(file_id=42)
     req.method = "HEAD"
 
-    with patch(
-        "core_app.application.preview.video.player.FileRepository"
-    ) as mock_repo:
+    with patch("core_app.application.preview.video.player.FileRepository") as mock_repo:
         resp = await streamer.handle_stream(req)
 
     assert resp.status == 200

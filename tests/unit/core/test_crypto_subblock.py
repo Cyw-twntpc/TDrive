@@ -13,7 +13,15 @@ def key() -> bytes:
 
 @pytest.mark.parametrize(
     "size",
-    [0, 1, 1024, cr.SUBBLOCK_PLAINTEXT_SIZE - 1, cr.SUBBLOCK_PLAINTEXT_SIZE, cr.SUBBLOCK_PLAINTEXT_SIZE + 1, 8 * 1024 * 1024 - 3],
+    [
+        0,
+        1,
+        1024,
+        cr.SUBBLOCK_PLAINTEXT_SIZE - 1,
+        cr.SUBBLOCK_PLAINTEXT_SIZE,
+        cr.SUBBLOCK_PLAINTEXT_SIZE + 1,
+        8 * 1024 * 1024 - 3,
+    ],
 )
 def test_subblocked_round_trip_and_random_access(key: bytes, size: int):
     plaintext = bytes((i * 31 + 7) % 251 for i in range(size))
@@ -30,7 +38,7 @@ def test_subblocked_round_trip_and_random_access(key: bytes, size: int):
     num_blocks = (size + block_size - 1) // block_size if size > 0 else 0
     for index in range(num_blocks):
         start = index * block_size
-        expected = plaintext[start:start + block_size]
+        expected = plaintext[start : start + block_size]
         assert cr.decrypt_subblock_at(encrypted, key, index) == expected
     if num_blocks:
         with pytest.raises(ValueError):
@@ -69,8 +77,8 @@ def test_subblock_frame_order_is_authenticated(key: bytes):
     first_start = cr.SUBBLOCK_HEADER_SIZE
     second_start = first_start + frame_len
     swapped = bytearray(encrypted)
-    swapped[first_start:second_start], swapped[second_start:second_start + frame_len] = (
-        encrypted[second_start:second_start + frame_len],
+    swapped[first_start:second_start], swapped[second_start : second_start + frame_len] = (
+        encrypted[second_start : second_start + frame_len],
         encrypted[first_start:second_start],
     )
 

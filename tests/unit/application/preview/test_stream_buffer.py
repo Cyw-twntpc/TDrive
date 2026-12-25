@@ -334,21 +334,15 @@ class TestStreamBufferSeekAndDeduplication:
         # A cache miss fetches the map once and later cache hits reuse the cached map.
         buffer._cache.pop((file_id, 0))
         with patch.object(buffer, "_get_chunk", side_effect=fake_get_chunk):
-            await buffer.read(
-                file_id=file_id, offset=0, length=10, file_size=200, file_hash="hash", readahead=False
-            )
-            await buffer.read(
-                file_id=file_id, offset=10, length=10, file_size=200, file_hash="hash", readahead=False
-            )
+            await buffer.read(file_id=file_id, offset=0, length=10, file_size=200, file_hash="hash", readahead=False)
+            await buffer.read(file_id=file_id, offset=10, length=10, file_size=200, file_hash="hash", readahead=False)
         assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 1
         assert file_id in buffer._chunk_map_cache
 
         buffer.invalidate_file(file_id)
         assert file_id not in buffer._chunk_map_cache
         with patch.object(buffer, "_get_chunk", side_effect=fake_get_chunk):
-            await buffer.read(
-                file_id=file_id, offset=20, length=10, file_size=200, file_hash="hash", readahead=False
-            )
+            await buffer.read(file_id=file_id, offset=20, length=10, file_size=200, file_hash="hash", readahead=False)
         assert mock_shared_state.metadata_manager.get_file_chunks.await_count == 2
 
     @pytest.mark.asyncio

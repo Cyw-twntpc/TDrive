@@ -1935,7 +1935,13 @@ class TestTransferAuditRegressions:
         hashed_paths = []
 
         async def fake_dispatch(
-            shared_state, group_id, file_path, file_hash, progress_callback=None, resume_context=None, chunk_callback=None
+            shared_state,
+            group_id,
+            file_path,
+            file_hash,
+            progress_callback=None,
+            resume_context=None,
+            chunk_callback=None,
         ):
             seen_paths.append(file_path)
             return [[1, 4294967301, "ph"]]

@@ -80,11 +80,7 @@ class TestStreamSplitAndPrepareDownloadBoundaries:
         key = cr.generate_key("pw", "salt")
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(fp, "CHUNK_SIZE", 10)
-            yielded = list(
-                fp.stream_split_and_encrypt(
-                    str(data_file), key, subblock_part_nums={1, 3}
-                )
-            )
+            yielded = list(fp.stream_split_and_encrypt(str(data_file), key, subblock_part_nums={1, 3}))
         assert [p for p, _ in yielded] == [1, 2, 3]
         by_part = dict(yielded)
         assert cr.is_subblocked_payload(by_part[1]) is True

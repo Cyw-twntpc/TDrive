@@ -1086,6 +1086,7 @@ class TestNativeWindows:
         finally:
             if widget is not None:
                 from PySide6.QtCore import QCoreApplication
+
                 widget.deleteLater()
                 QCoreApplication.processEvents()
             vlc_runtime._vlc_module = orig_mod
@@ -1283,6 +1284,7 @@ class TestNativeWindows:
             player_gate.set()
             if widget is not None:
                 from PySide6.QtCore import QCoreApplication
+
                 widget.deleteLater()
                 QCoreApplication.processEvents()
             vlc_runtime._vlc_module = orig_mod
