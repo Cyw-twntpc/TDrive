@@ -88,6 +88,18 @@ class FilesTransferServiceMixin:
             self._invalidate_media_proxy_caches([item_id] if item_type == "file" else None)
         return res
 
+    async def batch_rename_files(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        res = await self._file_service.batch_rename_files(items)
+        if isinstance(res, dict) and res.get("success"):
+            renamed_ids = [
+                int(entry["id"])
+                for entry in (res.get("renamed") or [])
+                if isinstance(entry, dict) and entry.get("id") is not None
+            ]
+            if renamed_ids:
+                self._invalidate_media_proxy_caches(renamed_ids)
+        return res
+
     async def delete_items(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         res = await self._file_service.delete_items(items)
         if isinstance(res, dict) and res.get("success"):

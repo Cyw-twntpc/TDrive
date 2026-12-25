@@ -130,10 +130,11 @@ class TestGoldenDatabaseRegressions:
             conn.close()
 
         assert "forward_key" in cols
+        assert "preview_ver" in cols
         assert "idx_files_forward_key" in indexes
         assert file_row == (10, 4096, "abc123")
-        assert applied_first == ["main_add_files_forward_key"]
-        assert applied_second == ["main_add_files_forward_key"]
+        assert applied_first == ["main_add_files_forward_key", "main_add_files_preview_ver"]
+        assert applied_second == ["main_add_files_forward_key", "main_add_files_preview_ver"]
 
     @pytest.mark.asyncio
     async def test_v230_transfer_db_repairs_stalled_queue_and_recovers_thumbnail(self, tmp_path):

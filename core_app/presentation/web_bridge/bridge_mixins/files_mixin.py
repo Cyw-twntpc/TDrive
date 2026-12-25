@@ -245,6 +245,13 @@ class FilesBridgeMixin:
     def rename_item(self, item_id, new_name, item_type):
         return self._async_call(self._service.rename_item(item_id, new_name, item_type))
 
+    @Slot(str, result=dict)
+    def batch_rename_files(self, items_json: str):
+        items = self._parse_json_list(items_json)
+        if not items:
+            return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+        return self._async_call(self._service.batch_rename_files(items))
+
     @Slot(list, result=dict)
     def delete_items(self, items):
         return self._async_call(self._service.delete_items(items))
@@ -277,6 +284,18 @@ class FilesBridgeMixin:
     def rename_item_async(self, item_id: int, new_name: str, item_type: str, request_id: str):
         self._run_background_task(
             self._service.rename_item(item_id, new_name, item_type), self.queryResultReady, request_id
+        )
+
+    @Slot(str, str)
+    def batch_rename_files_async(self, items_json: str, request_id: str):
+        items = self._parse_json_list(items_json)
+        if not items:
+            self.queryResultReady.emit(
+                request_id, json.dumps({"success": False, "error_code": ErrorCode.INVALID_OPERATION})
+            )
+            return
+        self._run_background_task(
+            self._service.batch_rename_files(items), self.queryResultReady, request_id
         )
 
     @Slot(list, str)

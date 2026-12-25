@@ -88,6 +88,7 @@ class DatabaseConnection(InMemorySqliteMixin):
             size REAL NOT NULL,
             preview_msg_id INTEGER,
             preview_hash TEXT,
+            preview_ver INTEGER DEFAULT NULL,
             map_msg_id INTEGER,
             thumb_src_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
             has_thumb BOOLEAN DEFAULT 0

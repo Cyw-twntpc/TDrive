@@ -3,6 +3,7 @@ import sqlite3
 import logging
 import threading
 import time
+import uuid
 from typing import Callable, Optional
 from core_app.core import errors
 from core_app.core.settings_manager import get_localized_text
@@ -25,6 +26,7 @@ class FileRepository(BaseRepository):
         map_msg_id: int | None = None,
         has_thumb: bool = False,
         forward_key: str | None = None,
+        preview_ver: int | None = None,
     ) -> int:
         """Create a standalone content record in files table and return its file_id."""
         with self.db.batch_write():
@@ -32,9 +34,9 @@ class FileRepository(BaseRepository):
                 cursor = conn.cursor()
                 self._execute_write(
                     cursor,
-                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key),
+                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver),
                     score=1,
                 )
                 return cursor.lastrowid
@@ -138,7 +140,8 @@ class FileRepository(BaseRepository):
                  file_id: int | None = None, file_hash: str | None = None, size: float | None = None,
                  preview_msg_id: int | None = None, preview_hash: str | None = None,
                  map_msg_id: int | None = None, has_thumb: bool = False,
-                 forward_key: str | None = None, conflict_policy: str = "fail"):
+                 forward_key: str | None = None, conflict_policy: str = "fail",
+                 preview_ver: int | None = None):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
@@ -177,9 +180,9 @@ class FileRepository(BaseRepository):
                         raise ValueError("file_hash and size are required when creating new file content.")
                     
                     self._execute_write(cursor,
-                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key), score=1
+                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver), score=1
                     )
                     target_file_id = cursor.lastrowid
                 else:
@@ -303,6 +306,137 @@ class FileRepository(BaseRepository):
                     )
                 self._check_name_collision(cursor, info['folder_id'], new_name, 'file', exclude_id=map_id)
                 self._execute_write(cursor, "UPDATE file_folder_map SET name = ?, modif_date = ? WHERE id = ?", (new_name, time.time(), map_id), score=1)
+
+    def _is_folder_in_shared_zone(self, cursor: sqlite3.Cursor, folder_id: int | None) -> bool:
+        """Return True if folder_id is inside the read-only Shared Zone subtree."""
+        from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
+
+        current_id = folder_id
+        visited: set[int] = set()
+        while current_id is not None and current_id not in visited:
+            visited.add(int(current_id))
+            cursor.execute("SELECT parent_id, folder_type FROM folders WHERE id = ?", (current_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            if row["folder_type"] == FOLDER_TYPE_SHARED_ROOT:
+                return True
+            current_id = row["parent_id"]
+        return False
+
+    def batch_rename_files(self, renames: list[tuple[int, str]]) -> list[dict]:
+        """Atomically rename multiple files using a two-phase temp-name step for swaps/shifts."""
+        if not renames:
+            raise errors.InvalidOperationError("Batch rename list cannot be empty.")
+
+        seen_ids: set[int] = set()
+        validated_pairs: list[tuple[int, str]] = []
+        for map_id, new_name in renames:
+            map_id_int = int(map_id)
+            if map_id_int in seen_ids:
+                raise errors.InvalidOperationError(f"Duplicate file id {map_id_int} in batch rename.")
+            seen_ids.add(map_id_int)
+            if (
+                not isinstance(new_name, str)
+                or not self._is_valid_item_name(new_name)
+                or new_name.endswith((".", " "))
+                or len(new_name) > 255
+            ):
+                raise errors.InvalidNameError(f"Invalid name '{new_name}'")
+            validated_pairs.append((map_id_int, new_name))
+
+        with self.db.batch_write():
+            with self.db.transaction() as conn:
+                cursor = conn.cursor()
+                changing_by_folder: dict[int, list[tuple[int, str, str]]] = {}
+                shared_zone_cache: dict[int, bool] = {}
+
+                for map_id_int, new_name in validated_pairs:
+                    cursor.execute(
+                        "SELECT id, folder_id, name FROM file_folder_map WHERE id = ?",
+                        (map_id_int,),
+                    )
+                    row = cursor.fetchone()
+                    if not row:
+                        raise errors.PathNotFoundError(f"File {map_id_int} not found")
+                    folder_id = int(row["folder_id"])
+                    old_name = str(row["name"])
+                    if self._is_item_in_trash(cursor, map_id_int, 'file', folder_id=folder_id):
+                        raise errors.InvalidOperationError(
+                            get_localized_text("errors.CANNOT_MODIFY_TRASHED_ITEM", "Cannot modify items inside Recycle Bin.")
+                        )
+                    if folder_id not in shared_zone_cache:
+                        shared_zone_cache[folder_id] = self._is_folder_in_shared_zone(cursor, folder_id)
+                    if shared_zone_cache[folder_id]:
+                        raise errors.InvalidOperationError(
+                            get_localized_text("errors.SHARED_ZONE_READ_ONLY", "Cannot modify files inside Shared Zone.")
+                        )
+                    if old_name != new_name:
+                        changing_by_folder.setdefault(folder_id, []).append((map_id_int, old_name, new_name))
+
+                if not changing_by_folder:
+                    return []
+
+                now_ts = time.time()
+                results: list[dict] = []
+
+                for folder_id, entries in changing_by_folder.items():
+                    target_names: set[str] = set()
+                    old_names = {old_name for _, old_name, _ in entries}
+                    batch_ids = [mid for mid, _, _ in entries]
+                    for _, _, new_name in entries:
+                        if new_name in target_names:
+                            raise errors.ItemAlreadyExistsError(
+                                get_localized_text(
+                                    "errors.FILE_ALREADY_EXISTS_NAMED",
+                                    "A file named '{name}' already exists in this location.",
+                                ).format(name=new_name)
+                            )
+                        target_names.add(new_name)
+
+                    name_placeholders = ",".join("?" for _ in target_names)
+                    id_placeholders = ",".join("?" for _ in batch_ids)
+                    cursor.execute(
+                        f"SELECT name FROM file_folder_map "
+                        f"WHERE folder_id = ? AND name IN ({name_placeholders}) AND id NOT IN ({id_placeholders}) "
+                        f"LIMIT 1",
+                        [folder_id, *target_names, *batch_ids],
+                    )
+                    collision = cursor.fetchone()
+                    if collision is not None:
+                        raise errors.ItemAlreadyExistsError(
+                            get_localized_text(
+                                "errors.FILE_ALREADY_EXISTS_NAMED",
+                                "A file named '{name}' already exists in this location.",
+                            ).format(name=collision["name"])
+                        )
+
+                    needs_temp_phase = bool(target_names & old_names)
+                    if needs_temp_phase:
+                        for map_id_int, _, _ in entries:
+                            temp_name = f"__tdrive_batch_tmp_{uuid.uuid4().hex}_{map_id_int}"
+                            self._execute_write(
+                                cursor,
+                                "UPDATE file_folder_map SET name = ? WHERE id = ?",
+                                (temp_name, map_id_int),
+                                score=0,
+                            )
+
+                    for map_id_int, old_name, new_name in entries:
+                        self._execute_write(
+                            cursor,
+                            "UPDATE file_folder_map SET name = ?, modif_date = ? WHERE id = ?",
+                            (new_name, now_ts, map_id_int),
+                            score=1,
+                        )
+                        results.append({
+                            "id": map_id_int,
+                            "old_name": old_name,
+                            "new_name": new_name,
+                            "folder_id": folder_id,
+                        })
+
+                return results
 
     def move_file(self, map_id: int, new_parent_id: int, conflict_policy: str = "fail") -> str:
         policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "fail"

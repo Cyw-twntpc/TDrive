@@ -352,6 +352,46 @@ class FileService:
             logger.error(f"Unknown error renaming item {item_id}.", exc_info=True)
             return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
 
+    async def batch_rename_files(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Atomically rename multiple file entries inside one SQLite batch transaction."""
+        try:
+            if not isinstance(items, list) or not items:
+                return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
+
+            pairs: List[tuple[int, str]] = []
+            for entry in items:
+                if not isinstance(entry, dict):
+                    return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
+                entry_type = entry.get("type")
+                if entry_type is not None and entry_type != "file":
+                    return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
+                raw_id = entry.get("id")
+                raw_new_name = entry.get("new_name")
+                if raw_id is None or isinstance(raw_id, bool) or not isinstance(raw_new_name, str):
+                    return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
+                pairs.append((int(raw_id), raw_new_name))
+
+            def _sync_batch_rename() -> List[Dict[str, Any]]:
+                db = DatabaseConnection()
+                TrashRepository(db)
+                return FileRepository(db).batch_rename_files(pairs)
+
+            renamed_entries = await asyncio.shield(asyncio.to_thread(_sync_batch_rename))
+            logger.info("Successfully batch-renamed %d file(s).", len(renamed_entries))
+            return {"success": True, "renamed": renamed_entries, "count": len(renamed_entries)}
+        except errors.PathNotFoundError as e:
+            logger.warning(f"Item not found for batch rename: {e}")
+            return {"success": False, "error_code": errors.ErrorCode.PATH_NOT_FOUND}
+        except errors.ItemAlreadyExistsError as e:
+            logger.warning(f"Name collision during batch rename: {e}")
+            return {"success": False, "error_code": errors.ErrorCode.ITEM_ALREADY_EXISTS}
+        except (errors.InvalidNameError, errors.InvalidOperationError, ValueError, TypeError) as e:
+            logger.warning(f"Invalid batch rename operation: {e}")
+            return {"success": False, "error_code": errors.ErrorCode.INVALID_OPERATION}
+        except Exception:
+            logger.error("Unknown error during batch rename.", exc_info=True)
+            return {"success": False, "error_code": errors.ErrorCode.INTERNAL_ERROR}
+
     async def check_name_conflicts(
         self, target_folder_id: int, candidates: List[Dict[str, Any]]
     ) -> Dict[str, Any]:

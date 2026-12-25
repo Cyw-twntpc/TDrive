@@ -18,6 +18,13 @@ def _migrate_main_add_files_forward_key(cursor: sqlite3.Cursor) -> None:
     )
 
 
+def _migrate_main_add_files_preview_ver(cursor: sqlite3.Cursor) -> None:
+    """Idempotently add files.preview_ver INTEGER DEFAULT NULL to track video preview spec versions."""
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
+    if "preview_ver" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN preview_ver INTEGER DEFAULT NULL")
+
+
 # Clean v2 baseline: all pre-v2 (v1) column additions have been retired.
 # Future v3+ schema migrations must be appended here as idempotent SchemaMigration steps.
 MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
@@ -25,6 +32,11 @@ MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
         version=3,
         name="main_add_files_forward_key",
         apply=_migrate_main_add_files_forward_key,
+    ),
+    SchemaMigration(
+        version=4,
+        name="main_add_files_preview_ver",
+        apply=_migrate_main_add_files_preview_ver,
     ),
 )
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()
