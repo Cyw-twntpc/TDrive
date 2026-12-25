@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sys
+from typing import Optional
 
 from PySide6.QtCore import QUrl, Slot
 
@@ -93,158 +94,38 @@ class SystemBridgeMixin:
         coro = asyncio.to_thread(self._settings_manager.get_all)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
-    @Slot(str, str)
-    def save_setting(self, key: str, value: str):
-        try:
-            val = json.loads(value)
-        except json.JSONDecodeError:
-            val = value
-
-        if key == "maxConcurrentTransfers":
-            from core_app.application.transfer.transfer_service import _clamp_concurrency_limit
-
-            val = _clamp_concurrency_limit(val)
-            self._settings_manager.set(key, val)
-            self._service.set_transfer_concurrency_limit(val)
-            return
-
-        if key == "theme":
-            val = "dark" if val == "dark" else "light"
-            self._settings_manager.set(key, val)
-            self.theme_changed.emit(val)
-            return
-
-        if key == "autoDetectClipboardShare":
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            self.clipboard_monitor_toggled.emit(enabled)
-            return
-
-        if key == "clipboardWatchMediaUrls":
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            self.clipboard_media_watch_toggled.emit(enabled)
-            return
-
-        if key in (
-            "minimizeToTrayOnClose",
-            "showTrayMinimizeNotification",
-            "autoPauseVideoInBackground",
-            "autoPauseAudioInBackground",
-            "confirmExitOnActiveTransfer",
-            "startMinimizedOnBoot",
-            "ytdlpAutoUpdate",
+    def _get_settings_coordinator(self):
+        """Return a SettingsCoordinator bound to the current settings manager and service."""
+        coordinator = getattr(self, "_settings_coordinator", None)
+        if (
+            coordinator is None
+            or coordinator._settings_manager is not self._settings_manager
+            or coordinator._service is not self._service
         ):
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            return
+            from core_app.application.system.settings_coordinator import SettingsCoordinator
 
-        if key == "transferSpeedLimitEnabled":
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            self._service.apply_transfer_speed_limits(enabled=enabled)
-            return
+            coordinator = SettingsCoordinator(self._settings_manager, self._service)
+            self._settings_coordinator = coordinator
+        return coordinator
 
-        if key in ("uploadSpeedLimitMbps", "downloadSpeedLimitMbps"):
-            from core_app.application.transfer.rate_limiter import clamp_speed_limit_mbps
-
-            clamped = clamp_speed_limit_mbps(val)
-            self._settings_manager.set(key, clamped)
-            if key == "uploadSpeedLimitMbps":
-                self._service.apply_transfer_speed_limits(upload_mbps=clamped)
-            else:
-                self._service.apply_transfer_speed_limits(download_mbps=clamped)
-            return
-
-        if key == "realtimeDemandThrottleEnabled":
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            self._service.apply_realtime_throttle_settings(enabled=enabled)
-            return
-
-        if key == "realtimeDemandThrottleMbps":
-            from core_app.application.transfer.rate_limiter import clamp_realtime_throttle_mbps
-
-            clamped = clamp_realtime_throttle_mbps(val)
-            self._settings_manager.set(key, clamped)
-            self._service.apply_realtime_throttle_settings(throttle_mbps=clamped)
-            return
-
-        if key == "realtimeDemandIdleSeconds":
-            from core_app.application.transfer.rate_limiter import clamp_realtime_idle_seconds
-
-            clamped = clamp_realtime_idle_seconds(val)
-            self._settings_manager.set(key, clamped)
-            self._service.apply_realtime_throttle_settings(idle_seconds=clamped)
-            return
-
-        if key == "preventSleepDuringTransfer":
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            self._service.set_transfer_prevent_sleep(enabled)
-            return
-
-        if key == "previewCacheLimitGb":
-            try:
-                parsed_gb = int(val)
-            except (TypeError, ValueError):
-                parsed_gb = 3
-            clamped_gb = max(1, min(10, parsed_gb))
-            self._settings_manager.set(key, clamped_gb)
-            self._service.set_preview_cache_limit_gb(clamped_gb)
-            return
-
-        if key == "autoStartOnBoot":
-            from core_app.application.system import autostart_manager
-
-            enabled = (val is True) or (isinstance(val, str) and val.lower() == "true")
-            self._settings_manager.set(key, enabled)
-            autostart_manager.set_autostart_enabled(enabled)
-            return
-
-        if key == "language":
-            lang_code = str(val or "zh-TW")
-            self._settings_manager.set(key, lang_code)
-            self.language_changed.emit(lang_code)
-            return
-
-        if key == "ingestProxy":
+    def _dispatch_settings_ui_effects(self, ui_signals: dict, ingest_proxy: Optional[str]) -> None:
+        """Apply presentation-layer proxy updates before emitting Qt setting signals."""
+        if ingest_proxy is not None:
             from core_app.presentation.native_ui.workspace.isolated_profile import apply_ingest_proxy
 
-            proxy_str = str(val or "").strip()
-            self._settings_manager.set(key, proxy_str)
-            apply_ingest_proxy(proxy_str)
-            self.ingest_proxy_changed.emit(proxy_str)
-            return
+            apply_ingest_proxy(ingest_proxy)
+        for signal_name, payload in ui_signals.items():
+            getattr(self, signal_name).emit(payload)
 
-        self._settings_manager.set(key, val)
+    @Slot(str, str)
+    def save_setting(self, key: str, value: str):
+        result = self._get_settings_coordinator().save_setting(key, value)
+        self._dispatch_settings_ui_effects(result.ui_signals, result.ingest_proxy)
 
     @Slot()
     def restore_default_settings(self):
-        from core_app.application.system import autostart_manager
-
-        self._settings_manager.restore_defaults()
-        self.theme_changed.emit(self._settings_manager.get("theme", "light"))
-        self.language_changed.emit(self._settings_manager.get("language", "zh-TW"))
-        self.clipboard_monitor_toggled.emit(bool(self._settings_manager.get("autoDetectClipboardShare", True)))
-        self.clipboard_media_watch_toggled.emit(bool(self._settings_manager.get("clipboardWatchMediaUrls", False)))
-        autostart_manager.set_autostart_enabled(bool(self._settings_manager.get("autoStartOnBoot", True)))
-        from core_app.presentation.native_ui.workspace.isolated_profile import apply_ingest_proxy
-
-        proxy_str = str(self._settings_manager.get("ingestProxy", "") or "").strip()
-        apply_ingest_proxy(proxy_str)
-        self.ingest_proxy_changed.emit(proxy_str)
-        self._service.apply_default_runtime_settings(
-            preview_cache_limit_gb=int(self._settings_manager.get("previewCacheLimitGb", 3) or 3),
-            max_concurrent_transfers=self._settings_manager.get("maxConcurrentTransfers", 3),
-            speed_limit_enabled=bool(self._settings_manager.get("transferSpeedLimitEnabled", False)),
-            upload_speed_limit_mbps=self._settings_manager.get("uploadSpeedLimitMbps", 0.0),
-            download_speed_limit_mbps=self._settings_manager.get("downloadSpeedLimitMbps", 0.0),
-            prevent_sleep_during_transfer=bool(self._settings_manager.get("preventSleepDuringTransfer", True)),
-            realtime_demand_throttle_enabled=bool(self._settings_manager.get("realtimeDemandThrottleEnabled", True)),
-            realtime_demand_throttle_mbps=self._settings_manager.get("realtimeDemandThrottleMbps", 1.0),
-            realtime_demand_idle_seconds=self._settings_manager.get("realtimeDemandIdleSeconds", 3.0),
-        )
+        result = self._get_settings_coordinator().restore_defaults()
+        self._dispatch_settings_ui_effects(result.ui_signals, result.ingest_proxy)
 
     @Slot(str, result=bool)
     def copy_to_clipboard(self, text: str) -> bool:
@@ -305,7 +186,7 @@ class SystemBridgeMixin:
         from core_app.presentation.web_bridge import api_bridge as _ab
 
         try:
-            target_log_dir = _ab.LOG_DIR if _ab.LOG_DIR != "./file/log" else _lc.LOG_DIR
+            target_log_dir = _ab.LOG_DIR if _ab.LOG_DIR is not None else _lc.resolve_log_dir()
             if not target_log_dir:
                 logger.warning("Failed to open logs folder: empty LOG_DIR")
                 return False

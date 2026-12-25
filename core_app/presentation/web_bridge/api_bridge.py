@@ -117,9 +117,11 @@ class Bridge(
         self._detached = False
         self._attached_runtime_callbacks = bool(attach_runtime_callbacks)
 
+        from core_app.application.system.settings_coordinator import SettingsCoordinator
         from core_app.core.settings_manager import SettingsManager
 
         self._settings_manager = SettingsManager()
+        self._settings_coordinator = SettingsCoordinator(self._settings_manager, self._service)
 
         self._active_sync_tasks = set()
         self._active_share_tasks: dict[str, asyncio.Task] = {}
