@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-26
+
+### New Features
+- **512 KB Sub-Block Framed AES-GCM & MP4 Faststart**: Added 512 KB sub-block framed AES-GCM encryption and automatic MP4 faststart remuxing during upload, controlled by a new upload setting (`autoFaststart`).
+- **Legacy Video Sub-Block Backfill**: Added a post-login background compatibility backfill (`core_app/migrations/video_subblock_compat.py`) to upgrade legacy video uploads to 512 KB sub-block framing.
+- **Hover Video Prewarming**: Added video hover prewarming in the web UI to reduce playback startup latency.
+
+### Performance
+- **Progressive Streaming & Persistent Chunk-Map Cache**: Added progressive video streaming, a persistent chunk-map cache, and a tiered head LRU cache in the preview layer.
+- **Video Player Reuse**: Reused `VideoPlayerWidget` and `MediaPlayer` instances and trimmed redundant libVLC probing overhead.
+- **Deduplicated ffprobe Pass**: Eliminated duplicate `ffprobe` passes during video thumbnail generation.
+
+### Bug Fixes & Stability
+- **Backfill Stream Contention & Cleanup**: Prevented stream contention during legacy backfill and ensured active streams are properly cleaned up.
+- **Background Stream Cancellation**: Added background stream flags and aborted in-flight stream fetches when clients disconnect.
+- **Upload Retry Resilience**: Added retries for transient `FilePartMissingError` failures during Telegram chunk uploads.
+- **Log Redaction**: Redacted sensitive stream tokens in thumbnail logs and logged URLs in ingest modules.
+- **Settings Normalization & Trash Cleanup**: Normalized setting types with unified JSON serialization, cleaned up `TrashService`, and propagated child iframe DRM aborts to the top frame.
+- **Frontend Localization & Collators**: Refreshed ingest tools on language changes and updated five frontend collators to rebuild with locale-aware sorting.
+
+### Build & Documentation
+- **Architectural Decoupling**: Removed blocking sync auth bridge slots, extracted `service_factory.py`, extracted the declarative `settings_coordinator.py`, decoupled the preview layer with ports/Pillow/paginator helpers, extracted the pure WAL frame parser, extracted ingest candidate classification, and switched log/preview cache paths to lazy resolution.
+- **Packaging & Documentation Sync**: Hardened `TDrive-Update.iss` contract tests, aligned vendor/`cryptg` comments, and synced FFmpeg engine, `VideoStreamer` routes, and test inventory counts across docs.
+
 ## [2.5.0] - 2026-12-25
 
 ### New Features
