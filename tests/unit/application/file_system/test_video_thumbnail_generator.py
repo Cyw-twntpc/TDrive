@@ -416,3 +416,55 @@ class TestGenerateWithPreview:
         assert thumb and thumb.startswith(b"\xff\xd8")
         assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
         mock_gen_thumb.assert_not_called()
+
+    def test_generate_preview_strip_ffmpeg_probes_duration_only_once(self, tmp_path):
+        exe = tmp_path / "ffmpeg.exe"
+        exe.write_bytes(b"")
+        source = "http://127.0.0.1:55757/stream/113?token=SECRET_TOK&readahead=0&background=1"
+        jpeg_frames = [_jpeg_bytes(color=(i * 25, 100, 200 - i * 20)) for i in range(9)]
+
+        with (
+            patch.object(vg, "_probe_duration_ffmpeg", return_value=20.0) as mock_probe,
+            patch.object(vg, "_capture_ffmpeg_frame", side_effect=jpeg_frames),
+        ):
+            thumb, webp = vg._generate_preview_strip_ffmpeg(source, exe=str(exe))
+
+        assert thumb == jpeg_frames[0]
+        assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        assert mock_probe.call_count == 1
+
+        # When duration probe returns None, preview strip generation must not re-probe.
+        with (
+            patch.object(vg, "_probe_duration_ffmpeg", return_value=None) as mock_probe_none,
+            patch.object(vg, "_capture_ffmpeg_frame", return_value=jpeg_frames[0]),
+        ):
+            thumb_none, webp_none = vg._generate_preview_strip_ffmpeg(source, exe=str(exe))
+
+        assert thumb_none == jpeg_frames[0]
+        assert webp_none is None
+        assert mock_probe_none.call_count == 1
+
+    def test_ffmpeg_timeout_and_probe_logs_redact_session_token(self, tmp_path, caplog):
+        import logging
+        import subprocess
+
+        exe = tmp_path / "ffmpeg.exe"
+        exe.write_bytes(b"")
+        source = "http://127.0.0.1:55757/stream/113?token=SECRET_TOK&readahead=0"
+
+        with (
+            caplog.at_level(logging.DEBUG, logger=vg.__name__),
+            patch.object(vg.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="ffmpeg", timeout=1)),
+            patch.object(vg, "_resolve_managed_ffprobe_exe", return_value=str(exe)),
+        ):
+            assert vg._capture_ffmpeg_frame(source, str(exe), "1", 400, 1) is None
+            assert vg._probe_duration_ffmpeg(source, str(exe)) is None
+
+        expected_redacted = "http://127.0.0.1:55757/stream/113?token=***&readahead=0"
+        assert any(expected_redacted in r.getMessage() for r in caplog.records)
+        assert all("SECRET_TOK" not in r.getMessage() for r in caplog.records)
+        assert vg._redact_source_for_log(r"C:\videos\sample.mp4") == r"C:\videos\sample.mp4"
+        assert (
+            vg._redact_source_for_log("http://127.0.0.1:9/stream/1?TOKEN=UP&background=1")
+            == "http://127.0.0.1:9/stream/1?TOKEN=***&background=1"
+        )

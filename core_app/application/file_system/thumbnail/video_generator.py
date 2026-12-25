@@ -23,12 +23,18 @@ PREVIEW_STRIP_FRAME_MS: int = 500
 HTTP_CAPTURE_TIMEOUT_SEC: float = 35.0
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_TOKEN_QUERY_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
 
 
 def _is_http_source(source: str) -> bool:
     """Return True when the media source is a localhost HTTP stream URL."""
     lowered = str(source or "").lower()
     return lowered.startswith("http://") or lowered.startswith("https://")
+
+
+def _redact_source_for_log(source: str) -> str:
+    """Mask session token query parameters before emitting media sources in logs."""
+    return _TOKEN_QUERY_RE.sub(r"\1***", str(source or ""))
 
 
 def _resolve_managed_ffmpeg_exe() -> Optional[str]:
@@ -186,9 +192,17 @@ def _capture_ffmpeg_frame(source: str, exe: str, seek_sec: str, max_dim: int, ti
         if proc.returncode == 0 and proc.stdout and proc.stdout.startswith(b"\xff\xd8"):
             return proc.stdout
     except subprocess.TimeoutExpired:
-        logger.warning("FFmpeg thumbnail extraction timed out for %s (ss=%s)", source, seek_sec)
+        logger.warning(
+            "FFmpeg thumbnail extraction timed out for %s (ss=%s)",
+            _redact_source_for_log(source),
+            seek_sec,
+        )
     except Exception as exc:
-        logger.warning("FFmpeg thumbnail extraction failed for %s: %s", source, exc)
+        logger.warning(
+            "FFmpeg thumbnail extraction failed for %s: %s",
+            _redact_source_for_log(source),
+            exc,
+        )
     return None
 
 
@@ -233,9 +247,13 @@ def _probe_duration_ffmpeg(source: str, exe: str, deadline: Optional[float] = No
                     if duration > 0:
                         return duration
         except subprocess.TimeoutExpired:
-            logger.debug("FFprobe duration probe timed out for %s", source)
+            logger.debug("FFprobe duration probe timed out for %s", _redact_source_for_log(source))
         except Exception as exc:
-            logger.debug("FFprobe duration probe failed for %s: %s", source, exc)
+            logger.debug(
+                "FFprobe duration probe failed for %s: %s",
+                _redact_source_for_log(source),
+                exc,
+            )
 
     if deadline is not None:
         remaining = deadline - time.monotonic()
@@ -261,9 +279,13 @@ def _probe_duration_ffmpeg(source: str, exe: str, deadline: Optional[float] = No
             if duration > 0:
                 return duration
     except subprocess.TimeoutExpired:
-        logger.debug("FFmpeg duration probe timed out for %s", source)
+        logger.debug("FFmpeg duration probe timed out for %s", _redact_source_for_log(source))
     except Exception as exc:
-        logger.debug("FFmpeg duration probe failed for %s: %s", source, exc)
+        logger.debug(
+            "FFmpeg duration probe failed for %s: %s",
+            _redact_source_for_log(source),
+            exc,
+        )
     return None
 
 
@@ -272,6 +294,7 @@ def _generate_with_ffmpeg(
     ffmpeg_path: Optional[str] = None,
     ratio: Optional[float] = None,
     deadline: Optional[float] = None,
+    _probed_duration_out: Optional[list[Optional[float]]] = None,
 ) -> Optional[bytes]:
     """Extract a 400px JPEG thumbnail using managed FFmpeg when OpenCV cannot decode the video."""
     exe = ffmpeg_path or _resolve_managed_ffmpeg_exe()
@@ -283,6 +306,8 @@ def _generate_with_ffmpeg(
         if ratio is not None:
             clamped_ratio = max(0.0, min(0.99, float(ratio)))
             duration = _probe_duration_ffmpeg(file_path, exe, deadline=deadline)
+            if _probed_duration_out is not None:
+                _probed_duration_out.append(duration)
             if duration and duration > 0:
                 seeks = [f"{duration * clamped_ratio:.2f}", "1"]
         for seek_sec in seeks:
@@ -299,6 +324,8 @@ def _generate_with_ffmpeg(
     if ratio is not None:
         clamped_ratio = max(0.0, min(0.99, float(ratio)))
         duration = _probe_duration_ffmpeg(file_path, exe, deadline=deadline)
+        if _probed_duration_out is not None:
+            _probed_duration_out.append(duration)
         if duration and duration > 0:
             seeks = [f"{duration * clamped_ratio:.2f}", "3", "1", "0"]
         else:
@@ -319,15 +346,25 @@ def _generate_preview_strip_ffmpeg(
 ) -> tuple[Optional[bytes], Optional[bytes]]:
     """Extract a 25% cover thumbnail (when missing) and an Animated WebP strip via managed FFmpeg."""
     ffmpeg_exe = exe if exe is not None else _resolve_managed_ffmpeg_exe()
+    probed_duration: list[Optional[float]] = []
     thumb_bytes = existing_thumb
     if thumb_bytes is None:
-        thumb_bytes = _generate_with_ffmpeg(file_path, ffmpeg_path=ffmpeg_exe, ratio=DEFAULT_THUMB_RATIO)
+        thumb_bytes = _generate_with_ffmpeg(
+            file_path,
+            ffmpeg_path=ffmpeg_exe,
+            ratio=DEFAULT_THUMB_RATIO,
+            _probed_duration_out=probed_duration,
+        )
     if not thumb_bytes or not ffmpeg_exe or not os.path.isfile(ffmpeg_exe):
         return thumb_bytes, None
 
     preview_webp = None
     try:
-        duration = _probe_duration_ffmpeg(file_path, ffmpeg_exe)
+        duration = (
+            probed_duration[0]
+            if probed_duration
+            else _probe_duration_ffmpeg(file_path, ffmpeg_exe)
+        )
         if duration and duration > 0:
             frames: list = []
             seen_digests = set()
@@ -350,7 +387,11 @@ def _generate_preview_strip_ffmpeg(
             if len(frames) >= 2:
                 preview_webp = _encode_animated_webp(frames, PREVIEW_STRIP_MAX_WIDTH, PREVIEW_STRIP_FRAME_MS)
     except Exception as exc:
-        logger.warning("FFmpeg Animated WebP preview generation failed for %s: %s", file_path, exc)
+        logger.warning(
+            "FFmpeg Animated WebP preview generation failed for %s: %s",
+            _redact_source_for_log(file_path),
+            exc,
+        )
         preview_webp = None
     return thumb_bytes, preview_webp
 
@@ -404,19 +445,25 @@ class VideoThumbnailGenerator:
                 thumb_bytes = _encode_rgb_thumbnail(rgb_frame)
                 if thumb_bytes:
                     return thumb_bytes
-                logger.warning("QImage thumbnail encode returned empty for %s; trying Pillow fallback.", file_path)
+                logger.warning(
+                    "QImage thumbnail encode returned empty for %s; trying Pillow fallback.",
+                    _redact_source_for_log(file_path),
+                )
                 cv2_reason = "Failed to encode captured frame"
 
         except ImportError:
             cv2_reason = "OpenCV (cv2) not installed"
         except Exception as e:
             cv2_reason = f"OpenCV error: {e}"
-            logger.error(f"Error generating video thumbnail for {file_path}: {e}", exc_info=True)
+            logger.error(
+                f"Error generating video thumbnail for {_redact_source_for_log(file_path)}: {e}",
+                exc_info=True,
+            )
 
         if cv2_reason:
             logger.warning(
                 "Video thumbnail OpenCV path failed for %s (%s); trying managed FFmpeg fallback.",
-                file_path,
+                _redact_source_for_log(file_path),
                 cv2_reason,
             )
             return _generate_with_ffmpeg(file_path, ratio=clamped_ratio)
@@ -466,12 +513,16 @@ class VideoThumbnailGenerator:
             cv2_reason = "OpenCV (cv2) not installed"
         except Exception as e:
             cv2_reason = f"OpenCV error: {e}"
-            logger.debug("Error capturing video thumbnail at ratio for %s: %s", source, e)
+            logger.debug(
+                "Error capturing video thumbnail at ratio for %s: %s",
+                _redact_source_for_log(source),
+                e,
+            )
 
         if cv2_reason:
             logger.warning(
                 "Video thumbnail OpenCV capture at ratio failed for %s (%s); trying managed FFmpeg fallback.",
-                source,
+                _redact_source_for_log(source),
                 cv2_reason,
             )
         return _generate_with_ffmpeg(source, ratio=clamped_ratio, deadline=deadline)
@@ -534,17 +585,30 @@ class VideoThumbnailGenerator:
                                 seen_digests.add(digest)
                                 preview_frames.append(pil_img)
                         else:
-                            logger.debug("OpenCV could not extract a primary frame from %s.", file_path)
+                            logger.debug(
+                                "OpenCV could not extract a primary frame from %s.",
+                                _redact_source_for_log(file_path),
+                            )
                     else:
-                        logger.debug("OpenCV frame count unavailable for %s.", file_path)
+                        logger.debug(
+                            "OpenCV frame count unavailable for %s.",
+                            _redact_source_for_log(file_path),
+                        )
                 else:
-                    logger.debug("OpenCV could not open %s for preview generation.", file_path)
+                    logger.debug(
+                        "OpenCV could not open %s for preview generation.",
+                        _redact_source_for_log(file_path),
+                    )
             finally:
                 cap.release()
         except ImportError:
             logger.debug("OpenCV unavailable for generate_with_preview; trying managed FFmpeg fallback.")
         except Exception as exc:
-            logger.warning("OpenCV preview generation failed for %s: %s", file_path, exc)
+            logger.warning(
+                "OpenCV preview generation failed for %s: %s",
+                _redact_source_for_log(file_path),
+                exc,
+            )
 
         if thumb_bytes:
             if len(preview_frames) >= 2:
