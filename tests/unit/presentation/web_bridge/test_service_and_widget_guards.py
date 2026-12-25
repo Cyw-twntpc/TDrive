@@ -253,6 +253,7 @@ class TestTDriveServiceFacadeCoverage:
             cancel_download=MagicMock(return_value=True),
             skip_version=MagicMock(return_value={"success": True}),
             validate_installer=MagicMock(return_value={"success": True, "installer_path": "setup.exe"}),
+            launch_prepared_installer=MagicMock(return_value={"success": True}),
             launch_installer=MagicMock(return_value={"success": True}),
         )
         svc.audio_player = MagicMock(cleanup=MagicMock())
