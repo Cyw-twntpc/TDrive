@@ -286,9 +286,9 @@ class TestFileRepositorySubtitleQueries:
             )
             movies_id = int(cursor.lastrowid)
 
-        _fid1, video_map_id = repo.add_file(movies_id, "film.mp4", file_hash="h1", size=1000)
-        _fid2, sub_map_id = repo.add_file(movies_id, "film.zh-TW.srt", file_hash="h2", size=200)
-        _fid3, _txt_map_id = repo.add_file(movies_id, "notes.txt", file_hash="h3", size=50)
+        _fid1, video_map_id = repo.add_file(movies_id, "film.mp4", modif_date_ts=1.0, file_hash="h1", size=1000)
+        _fid2, sub_map_id = repo.add_file(movies_id, "film.zh-TW.srt", modif_date_ts=1.0, file_hash="h2", size=200)
+        _fid3, _txt_map_id = repo.add_file(movies_id, "notes.txt", modif_date_ts=1.0, file_hash="h3", size=50)
 
         assert repo.get_file_folder_id(video_map_id) == movies_id
         assert repo.get_file_folder_id(999999) is None
