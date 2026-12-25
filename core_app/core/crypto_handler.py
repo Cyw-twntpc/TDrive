@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import secrets
+import struct
 import sys
 import threading
 import machineid
@@ -23,6 +24,15 @@ _KEYRING_KEY = 'crypto_pepper'
 _KEYRING_FALLBACK_HWID_KEY = 'crypto_fallback_hwid'
 _HASH_BUFFER_SIZE = 1024 * 1024  # 1 MB streaming hash buffer
 PBKDF2_ITERATIONS = 600_000
+
+# Framed 512 KB sub-block AES-256-GCM format for video head/tail streaming chunks.
+SUBBLOCK_MAGIC: bytes = b"TD512\x01"
+SUBBLOCK_HEADER_SIZE: int = 16
+SUBBLOCK_PLAINTEXT_SIZE: int = 512 * 1024
+SUBBLOCK_OVERHEAD: int = 28  # 12-byte IV + 16-byte GCM tag per sub-block
+_SUBBLOCK_HEADER_STRUCT = struct.Struct("!6sHII")
+_SUBBLOCK_MIN_BLOCK_SIZE: int = 4096
+_SUBBLOCK_MAX_BLOCK_SIZE: int = 8 * 1024 * 1024
 
 _REAL_KEYRING_GET_PASSWORD = keyring.get_password
 _REAL_KEYRING_SET_PASSWORD = keyring.set_password
@@ -202,6 +212,157 @@ def generate_key(password: str, salt: str) -> bytes:
         hashlib.sha256,
     ).digest()
 
+def encrypt_subblocked(plaintext: bytes, key: bytes, block_size: int = SUBBLOCK_PLAINTEXT_SIZE) -> bytes:
+    """Encrypt plaintext into a 512 KB sub-block framed AES-256-GCM payload for progressive streaming."""
+    if not isinstance(plaintext, (bytes, bytearray, memoryview)):
+        raise TypeError("plaintext must be bytes-like")
+    if not isinstance(block_size, int) or isinstance(block_size, bool) or not (
+        _SUBBLOCK_MIN_BLOCK_SIZE <= block_size <= _SUBBLOCK_MAX_BLOCK_SIZE
+    ):
+        raise ValueError(f"block_size must be between {_SUBBLOCK_MIN_BLOCK_SIZE} and {_SUBBLOCK_MAX_BLOCK_SIZE} bytes")
+    mv_plain = memoryview(plaintext)
+    plaintext_total = len(mv_plain)
+    num_blocks = (plaintext_total + block_size - 1) // block_size if plaintext_total > 0 else 0
+    out = bytearray(SUBBLOCK_HEADER_SIZE + num_blocks * SUBBLOCK_OVERHEAD + plaintext_total)
+    _SUBBLOCK_HEADER_STRUCT.pack_into(out, 0, SUBBLOCK_MAGIC, 1, block_size, plaintext_total)
+
+    write_offset = SUBBLOCK_HEADER_SIZE
+    for index in range(num_blocks):
+        start = index * block_size
+        end = min(start + block_size, plaintext_total)
+        plain_slice = mv_plain[start:end]
+        plain_len = end - start
+        iv = os.urandom(12)
+        aad = struct.pack("!6sII", SUBBLOCK_MAGIC, index, plain_len)
+        cipher = Cipher(algorithms.AES(key), modes.GCM(iv), backend=default_backend())
+        encryptor = cipher.encryptor()
+        encryptor.authenticate_additional_data(aad)
+        ciphertext = encryptor.update(plain_slice) + encryptor.finalize()
+        tag = encryptor.tag
+        out[write_offset:write_offset + 12] = iv
+        out[write_offset + 12:write_offset + 12 + plain_len] = ciphertext
+        out[write_offset + 12 + plain_len:write_offset + 12 + plain_len + 16] = tag
+        write_offset += plain_len + SUBBLOCK_OVERHEAD
+    return bytes(out)
+
+
+def is_subblocked_payload(data: bytes | bytearray | memoryview) -> bool:
+    """Return True when payload starts with the TD512 sub-block framing magic."""
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < SUBBLOCK_HEADER_SIZE:
+        return False
+    return bytes(memoryview(data)[:6]) == SUBBLOCK_MAGIC
+
+
+def parse_subblocked_header(data: bytes | bytearray | memoryview) -> tuple[int, int, int]:
+    """Validate and unpack the 16-byte sub-block payload header into (version, block_size, plaintext_total_size)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < SUBBLOCK_HEADER_SIZE:
+        raise ValueError("Sub-blocked payload is shorter than its header.")
+    magic, version, block_size, plaintext_total_size = _SUBBLOCK_HEADER_STRUCT.unpack_from(
+        memoryview(data), 0
+    )
+    if magic != SUBBLOCK_MAGIC:
+        raise ValueError("Invalid sub-blocked payload magic.")
+    if version != 1:
+        raise ValueError(f"Unsupported sub-blocked payload version: {version}")
+    if not (_SUBBLOCK_MIN_BLOCK_SIZE <= block_size <= _SUBBLOCK_MAX_BLOCK_SIZE):
+        raise ValueError(f"Invalid sub-blocked block size: {block_size}")
+    return version, block_size, plaintext_total_size
+
+
+def _decrypt_subblock_frame_raw(
+    frame: bytes | bytearray | memoryview,
+    key: bytes,
+    subblock_index: int,
+    expected_plain_len: int,
+) -> bytes:
+    """Decrypt a standalone sub-block frame (12B IV + ciphertext + 16B tag) with AAD binding."""
+    frame_len = expected_plain_len + SUBBLOCK_OVERHEAD
+    if len(frame) != frame_len:
+        raise ValueError("Sub-block frame length mismatch.")
+    mv = memoryview(frame)
+    iv = bytes(mv[:12])
+    ciphertext = mv[12:12 + expected_plain_len]
+    tag = bytes(mv[12 + expected_plain_len:frame_len])
+    aad = struct.pack("!6sII", SUBBLOCK_MAGIC, subblock_index, expected_plain_len)
+    try:
+        cipher = Cipher(algorithms.AES(key), modes.GCM(iv, tag), backend=default_backend())
+        decryptor = cipher.decryptor()
+        decryptor.authenticate_additional_data(aad)
+        return decryptor.update(ciphertext) + decryptor.finalize()
+    except InvalidTag as exc:
+        raise ValueError("Decryption failed: invalid sub-block ciphertext or key.") from exc
+
+
+def decrypt_subblock_frame_bytes(
+    frame: bytes | bytearray | memoryview,
+    key: bytes,
+    subblock_index: int,
+    expected_plain_len: int,
+) -> bytes:
+    """Decrypt one standalone sub-block frame read directly from disk without padding earlier bytes."""
+    if not isinstance(subblock_index, int) or isinstance(subblock_index, bool) or subblock_index < 0:
+        raise ValueError("Invalid sub-block index.")
+    if not isinstance(expected_plain_len, int) or isinstance(expected_plain_len, bool) or expected_plain_len < 0:
+        raise ValueError("Invalid sub-block plaintext length.")
+    return _decrypt_subblock_frame_raw(frame, key, subblock_index, expected_plain_len)
+
+
+def _decrypt_subblock_frame(
+    encrypted_data: bytes | bytearray | memoryview,
+    key: bytes,
+    block_size: int,
+    plaintext_total_size: int,
+    subblock_index: int,
+) -> bytes:
+    """Decrypt exactly one validated sub-block frame and return its plaintext slice."""
+    if not isinstance(subblock_index, int) or isinstance(subblock_index, bool) or subblock_index < 0:
+        raise ValueError("Invalid sub-block index.")
+    num_blocks = (plaintext_total_size + block_size - 1) // block_size if plaintext_total_size > 0 else 0
+    if subblock_index >= num_blocks:
+        raise ValueError(f"Sub-block index {subblock_index} out of range for {num_blocks} sub-blocks.")
+    plain_offset = subblock_index * block_size
+    expected_plain_len = min(block_size, plaintext_total_size - plain_offset)
+    frame_offset = SUBBLOCK_HEADER_SIZE + subblock_index * (block_size + SUBBLOCK_OVERHEAD)
+    frame_len = expected_plain_len + SUBBLOCK_OVERHEAD
+    total_len = len(encrypted_data)
+    if frame_offset + frame_len > total_len:
+        raise ValueError("Sub-block frame extends past payload end.")
+    mv = memoryview(encrypted_data)
+    return _decrypt_subblock_frame_raw(
+        mv[frame_offset:frame_offset + frame_len], key, subblock_index, expected_plain_len
+    )
+
+
+def decrypt_subblocked(encrypted_data: bytes, key: bytes) -> bytes:
+    """Validate and decrypt a full sub-block framed payload sequentially into plaintext bytes."""
+    _version, block_size, plaintext_total_size = parse_subblocked_header(encrypted_data)
+    num_blocks = (plaintext_total_size + block_size - 1) // block_size if plaintext_total_size > 0 else 0
+    expected_len = SUBBLOCK_HEADER_SIZE + num_blocks * SUBBLOCK_OVERHEAD + plaintext_total_size
+    if len(encrypted_data) != expected_len:
+        raise ValueError(
+            f"Sub-blocked payload length mismatch: expected {expected_len}, got {len(encrypted_data)}."
+        )
+    if num_blocks == 0:
+        return b""
+    plaintext = bytearray(plaintext_total_size)
+    write_offset = 0
+    for index in range(num_blocks):
+        plain_slice = _decrypt_subblock_frame(
+            encrypted_data, key, block_size, plaintext_total_size, index
+        )
+        plaintext[write_offset:write_offset + len(plain_slice)] = plain_slice
+        write_offset += len(plain_slice)
+    return bytes(plaintext)
+
+
+def decrypt_subblock_at(encrypted_data: bytes, key: bytes, subblock_index: int) -> bytes:
+    """Decrypt a single sub-block frame at subblock_index using O(1) frame offset math."""
+    _version, block_size, plaintext_total_size = parse_subblocked_header(encrypted_data)
+    return _decrypt_subblock_frame(
+        encrypted_data, key, block_size, plaintext_total_size, subblock_index
+    )
+
+
 def encrypt(plaintext: bytes, key: bytes) -> bytes:
     iv = os.urandom(12)
     cipher = Cipher(algorithms.AES(key), modes.GCM(iv), backend=default_backend())
@@ -215,6 +376,12 @@ def encrypt(plaintext: bytes, key: bytes) -> bytes:
     return bytes(out)
 
 def decrypt(encrypted_data: bytes, key: bytes) -> bytes:
+    if is_subblocked_payload(encrypted_data):
+        try:
+            return decrypt_subblocked(encrypted_data, key)
+        except ValueError:
+            # The 6-byte magic may theoretically collide with a legacy single-blob random IV.
+            pass
     if not isinstance(encrypted_data, (bytes, bytearray, memoryview)) or len(encrypted_data) < 28:
         raise ValueError("Decryption failed: Encrypted payload is shorter than minimum AES-GCM overhead (28 bytes).")
     try:

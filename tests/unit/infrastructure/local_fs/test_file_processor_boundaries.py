@@ -73,6 +73,25 @@ class TestStreamSplitAndPrepareDownloadBoundaries:
         assert yielded[0][0] == 1
         assert cr.decrypt(yielded[0][1], key) == b""
 
+    def test_stream_split_subblock_encrypts_selected_parts_only(self, tmp_path: Path):
+        data_file = tmp_path / "clip.mp4"
+        data = b"0123456789abcdefghijKLMNO"
+        data_file.write_bytes(data)
+        key = cr.generate_key("pw", "salt")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(fp, "CHUNK_SIZE", 10)
+            yielded = list(
+                fp.stream_split_and_encrypt(
+                    str(data_file), key, subblock_part_nums={1, 3}
+                )
+            )
+        assert [p for p, _ in yielded] == [1, 2, 3]
+        by_part = dict(yielded)
+        assert cr.is_subblocked_payload(by_part[1]) is True
+        assert cr.is_subblocked_payload(by_part[2]) is False
+        assert cr.is_subblocked_payload(by_part[3]) is True
+        assert cr.decrypt(by_part[1], key) + cr.decrypt(by_part[2], key) + cr.decrypt(by_part[3], key) == data
+
     def test_prepare_download_file_sizes_and_mismatch_reset(self, tmp_path: Path):
         # size=1 must allocate exactly 1 byte (catches expected_size > 1 mutation)
         single_byte = tmp_path / "one.bin"
@@ -95,6 +114,23 @@ class TestStreamSplitAndPrepareDownloadBoundaries:
         larger_file.write_bytes(b"X" * 100)
         fp.prepare_download_file(str(larger_file), 20)
         assert larger_file.stat().st_size == 20
+
+
+class TestVideoSubblockPartSelection:
+    """Verify which chunks of uploaded video files use 512 KB sub-block framing."""
+
+    def test_resolve_video_subblock_parts_multi_chunk_video(self):
+        assert fp.resolve_video_subblock_parts("clip.MP4", fp.CHUNK_SIZE * 3 + 17) == {1, 4}
+        assert fp.resolve_video_subblock_parts("clip.mov", fp.CHUNK_SIZE * 2) == {1, 2}
+
+    def test_resolve_video_subblock_parts_single_chunk_video(self):
+        assert fp.resolve_video_subblock_parts("clip.m4v", 1024) == {1}
+        assert fp.resolve_video_subblock_parts("clip.mkv", fp.CHUNK_SIZE) == {1}
+
+    def test_resolve_video_subblock_parts_skips_empty_and_non_video(self):
+        assert fp.resolve_video_subblock_parts("clip.mp4", 0) == set()
+        assert fp.resolve_video_subblock_parts("clip.m4a", fp.CHUNK_SIZE * 2) == set()
+        assert fp.resolve_video_subblock_parts("song.mp3", fp.CHUNK_SIZE * 2) == set()
 
 
 class TestSanitizeAndPathSafetyBoundaries:

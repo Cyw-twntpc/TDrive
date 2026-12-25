@@ -549,9 +549,12 @@ class TransferDispatcher:
         """Stream-encrypt a file and upload parts concurrently with bot failover and bounded RAM."""
         loop = asyncio.get_running_loop()
         total_size = await loop.run_in_executor(None, os.path.getsize, file_path)
+        subblock_parts = fp.resolve_video_subblock_parts(file_path, total_size)
 
         async def producer_factory(cur_loop, key, completed_parts, chunk_buf_sem, queue, max_workers):
-            generator = fp.stream_split_and_encrypt(file_path, key, completed_parts)
+            generator = fp.stream_split_and_encrypt(
+                file_path, key, completed_parts, subblock_part_nums=subblock_parts
+            )
             pending_gen_fut = None
             try:
                 while True:

@@ -31,6 +31,7 @@ class SettingsManager:
         "realtimeDemandThrottleMbps": 1.0,
         "realtimeDemandIdleSeconds": 3.0,
         "preventSleepDuringTransfer": True,
+        "autoFaststartOnUpload": True,
         "autoDetectClipboardShare": True,
         "autoCheckUpdates": True,
         "minimizeToTrayOnClose": True,

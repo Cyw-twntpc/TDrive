@@ -18,6 +18,26 @@ _FSCTL_SET_SPARSE = 0x000900C4
 # The size of each file chunk in bytes.
 CHUNK_SIZE = int(1024 * 1024 * 8)
 
+# Video container extensions whose head and tail chunks use progressive 512 KB sub-block framing.
+VIDEO_SUBBLOCK_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".wmv", ".flv", ".ts", ".mts", ".m2ts",
+})
+
+
+def resolve_video_subblock_parts(
+    file_path: str, total_size: int, chunk_size: int = CHUNK_SIZE
+) -> Set[int]:
+    """Return 1-based head/tail part numbers that should use sub-block framing for videos."""
+    if not file_path or total_size <= 0 or chunk_size <= 0:
+        return set()
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in VIDEO_SUBBLOCK_EXTENSIONS:
+        return set()
+    total_parts = (int(total_size) + int(chunk_size) - 1) // int(chunk_size)
+    if total_parts <= 0:
+        return set()
+    return {1, total_parts}
+
 
 def compute_completed_parts_bytes(
     completed_parts,
@@ -69,7 +89,13 @@ def compute_completed_parts_bytes(
     return min(total_size, total)
 
 
-def stream_split_and_encrypt(file_path: str, key: bytes, completed_parts: Optional[Set[int]] = None) -> Generator[tuple[int, bytes], Any, None]:
+def stream_split_and_encrypt(
+    file_path: str,
+    key: bytes,
+    completed_parts: Optional[Set[int]] = None,
+    *,
+    subblock_part_nums: Optional[Set[int]] = None,
+) -> Generator[tuple[int, bytes], Any, None]:
     """Reads file stream, encrypts chunks, yields (part_num, bytes). Skips completed parts."""
     if completed_parts is None:
         completed_parts = set()
@@ -90,7 +116,10 @@ def stream_split_and_encrypt(file_path: str, key: bytes, completed_parts: Option
                 break
             
             produced_any_chunk = True
-            yield i, cr.encrypt(chunk, key)
+            if subblock_part_nums and i in subblock_part_nums:
+                yield i, cr.encrypt_subblocked(chunk, key)
+            else:
+                yield i, cr.encrypt(chunk, key)
             i += 1
 
         if not produced_any_chunk and not completed_parts:
