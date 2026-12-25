@@ -49,40 +49,89 @@ class ThumbnailManager:
     def _now_julianday() -> float:
         return (time.time() / 86400.0) + 2440587.5
 
+    @staticmethod
+    def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+        """Return True when a sqlite3.DatabaseError indicates a corrupt or non-SQLite cache file."""
+        msg = str(exc).lower()
+        return any(token in msg for token in ("malformed", "not a database", "corrupt"))
+
+    def _quarantine_corrupt_db_locked(self) -> None:
+        """Close the broken connection and move the corrupt cache DB (and WAL/SHM sidecars) aside."""
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except sqlite3.Error as close_exc:
+                logger.debug("Ignored error closing corrupt thumbnail DB: %s", close_exc)
+            self.conn = None
+
+        if self.db_path == ":memory:":
+            return
+
+        timestamp = int(time.time())
+        for suffix in ("", "-wal", "-shm"):
+            src = f"{self.db_path}{suffix}"
+            if not os.path.exists(src):
+                continue
+            dst = f"{self.db_path}.corrupt.{timestamp}{suffix}"
+            try:
+                os.replace(src, dst)
+                logger.warning("Quarantined corrupt thumbnail cache file: %s -> %s", src, dst)
+            except OSError as move_exc:
+                logger.warning("Failed to quarantine %s (%s); removing instead.", src, move_exc)
+                try:
+                    os.remove(src)
+                except OSError as remove_exc:
+                    logger.error("Failed to remove corrupt thumbnail cache file %s: %s", src, remove_exc)
+
+    def _open_and_init_db_locked(self) -> None:
+        """Open SQLite connection, ensure schema/indexes exist, and compute cached byte total."""
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA busy_timeout=10000")
+        self.conn.execute('''
+            CREATE TABLE IF NOT EXISTS local_thumbs (
+                file_id INTEGER PRIMARY KEY,
+                thumb_data BLOB,
+                last_accessed_at REAL DEFAULT (julianday('now'))
+            )
+        ''')
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(local_thumbs)").fetchall()}
+        if "last_accessed_at" not in cols:
+            self.conn.execute("ALTER TABLE local_thumbs ADD COLUMN last_accessed_at REAL")
+            self.conn.execute("UPDATE local_thumbs SET last_accessed_at = julianday('now') WHERE last_accessed_at IS NULL")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_local_thumbs_last_accessed ON local_thumbs(last_accessed_at)"
+        )
+        self.conn.execute('''
+            CREATE TABLE IF NOT EXISTS folder_thumbs_sync (
+                folder_id INTEGER PRIMARY KEY,
+                thumbs_db_msg_id INTEGER NOT NULL
+            )
+        ''')
+        self._cached_total_bytes = int(
+            self.conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
+        )
+        self._pending_access_updates.clear()
+        self._last_access_flush = time.monotonic()
+        self.conn.commit()
+
     def _init_local_db(self):
         with self._lock:
-            os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
-            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self.conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.execute("PRAGMA busy_timeout=10000")
-            self.conn.execute('''
-                CREATE TABLE IF NOT EXISTS local_thumbs (
-                    file_id INTEGER PRIMARY KEY,
-                    thumb_data BLOB,
-                    last_accessed_at REAL DEFAULT (julianday('now'))
+            try:
+                self._open_and_init_db_locked()
+            except sqlite3.DatabaseError as exc:
+                if not self._is_corruption_error(exc):
+                    raise
+                logger.warning(
+                    "Thumbnail cache DB '%s' is corrupted (%s); quarantining and rebuilding.",
+                    self.db_path,
+                    exc,
                 )
-            ''')
-            cols = {row[1] for row in self.conn.execute("PRAGMA table_info(local_thumbs)").fetchall()}
-            if "last_accessed_at" not in cols:
-                self.conn.execute("ALTER TABLE local_thumbs ADD COLUMN last_accessed_at REAL")
-                self.conn.execute("UPDATE local_thumbs SET last_accessed_at = julianday('now') WHERE last_accessed_at IS NULL")
-            self.conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_local_thumbs_last_accessed ON local_thumbs(last_accessed_at)"
-            )
-            self.conn.execute('''
-                CREATE TABLE IF NOT EXISTS folder_thumbs_sync (
-                    folder_id INTEGER PRIMARY KEY,
-                    thumbs_db_msg_id INTEGER NOT NULL
-                )
-            ''')
-            self._cached_total_bytes = int(
-                self.conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
-            )
-            self._pending_access_updates.clear()
-            self._last_access_flush = time.monotonic()
-            self.conn.commit()
+                self._quarantine_corrupt_db_locked()
+                self._open_and_init_db_locked()
 
     def _flush_access_updates_locked(self, commit: bool = False) -> None:
         """Persist debounced thumbnail access timestamps into SQLite (caller holds _lock)."""

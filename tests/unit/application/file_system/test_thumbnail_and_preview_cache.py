@@ -487,3 +487,63 @@ def test_folder_thumbs_sync_version_roundtrip(tmp_path):
         assert reopened.get_folder_thumbs_versions([1000, 1904]) == {1000: 10000, 1904: 19040}
     finally:
         reopened.close()
+
+
+def test_thumbnail_manager_recovers_from_corrupt_db(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "local_thumbs.db"
+    wal_path = tmp_path / "local_thumbs.db-wal"
+    shm_path = tmp_path / "local_thumbs.db-shm"
+    db_path.write_bytes(b"corrupt non-sqlite payload" * 16)
+    wal_path.write_bytes(b"stale wal")
+    shm_path.write_bytes(b"stale shm")
+
+    tm = ThumbnailManager(db_path=str(db_path))
+    try:
+        # Corrupt file was quarantined and replaced with a healthy DB.
+        corrupt_files = sorted(p.name for p in tmp_path.glob("local_thumbs.db.corrupt.*"))
+        assert len(corrupt_files) >= 1
+        tm.save_thumbnails({1: b"ok"})
+        assert "1" in tm.get_thumbnails([1])
+    finally:
+        tm.close()
+
+    # Simulated mid-init 'database disk image is malformed' error quarantines DB + WAL/SHM sidecars.
+    db_path2 = tmp_path / "malformed_thumbs.db"
+    wal_path2 = tmp_path / "malformed_thumbs.db-wal"
+    shm_path2 = tmp_path / "malformed_thumbs.db-shm"
+    calls = {"count": 0}
+    orig_open = ThumbnailManager._open_and_init_db_locked
+
+    def flaky_open(self):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            wal_path2.write_bytes(b"stale wal")
+            shm_path2.write_bytes(b"stale shm")
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        return orig_open(self)
+
+    with patch.object(ThumbnailManager, "_open_and_init_db_locked", flaky_open):
+        tm2 = ThumbnailManager(db_path=str(db_path2))
+        try:
+            assert calls["count"] == 2
+            quarantined2 = sorted(p.name for p in tmp_path.glob("malformed_thumbs.db.corrupt.*"))
+            assert len(quarantined2) == 3
+            assert any(name.endswith("-wal") for name in quarantined2)
+            assert any(name.endswith("-shm") for name in quarantined2)
+            tm2.save_thumbnails({2: b"rebuilt"})
+            assert "2" in tm2.get_thumbnails([2])
+        finally:
+            tm2.close()
+
+    # Non-corruption sqlite3.DatabaseError must still propagate instead of wiping data.
+    db_path3 = tmp_path / "other_error.db"
+    with patch.object(
+        ThumbnailManager,
+        "_open_and_init_db_locked",
+        side_effect=sqlite3.DatabaseError("disk I/O error"),
+    ):
+        with pytest.raises(sqlite3.DatabaseError, match="disk I/O error"):
+            ThumbnailManager(db_path=str(db_path3))
