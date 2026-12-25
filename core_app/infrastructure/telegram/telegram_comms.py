@@ -9,6 +9,7 @@ from telethon.tl.functions.messages import (
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.types import ChatInviteAlready, InputNotifyPeer, InputPeerNotifySettings, InputUserSelf
 from telethon.errors import (
+    FilePartMissingError,
     FloodWaitError,
     InviteHashExpiredError,
     InviteHashInvalidError,
@@ -41,6 +42,7 @@ RETRIABLE_EXCEPTIONS = (
     ServerError,
     RpcCallFailError,
     TimedOutError,
+    FilePartMissingError,
 )
 
 _rotation_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}

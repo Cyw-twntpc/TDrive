@@ -281,6 +281,56 @@ class TestTelegramCommsBackoffAndRetries:
         assert calls == 2
 
     @pytest.mark.asyncio
+    async def test_retry_with_backoff_retries_file_part_missing_error(self, caplog):
+        import logging
+        from telethon.errors import BadRequestError, FilePartMissingError
+
+        assert FilePartMissingError in telegram_comms.RETRIABLE_EXCEPTIONS
+        assert BadRequestError not in telegram_comms.RETRIABLE_EXCEPTIONS
+
+        # Recovery path logs WARNING, not ERROR.
+        calls = 0
+
+        async def transient_part_missing():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise FilePartMissingError(request=None, capture=35)
+            return "part_ok"
+
+        with caplog.at_level(logging.WARNING, logger=telegram_comms.__name__):
+            res = await telegram_comms._retry_with_backoff(transient_part_missing, max_retries=2, base_delay=0.01)
+
+        assert res == "part_ok"
+        assert calls == 2
+        assert any(r.levelno == logging.WARNING and "Part 35" in r.message for r in caplog.records)
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+        # Exhaustion path raises after max_retries.
+        exhaust_calls = 0
+
+        async def persistent_part_missing():
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            raise FilePartMissingError(request=None, capture=35)
+
+        with pytest.raises(FilePartMissingError):
+            await telegram_comms._retry_with_backoff(persistent_part_missing, max_retries=2, base_delay=0.01)
+        assert exhaust_calls == 3
+
+        # Unrelated BadRequestError stays non-retriable.
+        bad_calls = 0
+
+        async def non_retriable_bad_request():
+            nonlocal bad_calls
+            bad_calls += 1
+            raise BadRequestError(request=None, message="SOME_OTHER_BAD_REQUEST")
+
+        with pytest.raises(BadRequestError):
+            await telegram_comms._retry_with_backoff(non_retriable_bad_request, max_retries=2, base_delay=0.01)
+        assert bad_calls == 1
+
+    @pytest.mark.asyncio
     async def test_upload_data_as_file_progress_monotonic_across_chunks(self):
         from core_app.infrastructure.local_fs import file_processor as fp
 
