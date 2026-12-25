@@ -137,8 +137,14 @@ class SystemIngestServiceMixin:
 
     def install_downloaded_update(self, installer_path: str = "") -> Dict[str, Any]:
         """Launch the downloaded installer so TDrive can shut down and upgrade cleanly."""
-        target = installer_path or getattr(self, "_pending_update_installer_path", "") or None
+        prepared_path = str(getattr(self, "_pending_update_installer_path", "") or "").strip()
+        requested_path = str(installer_path or "").strip()
+        target = requested_path or prepared_path or None
         self._pending_update_installer_path = ""
+        # Skip redundant SHA-256 hashing when prepare_update_install already verified this exact path.
+        if prepared_path and (not requested_path or requested_path == prepared_path):
+            if hasattr(self.update_manager, "launch_prepared_installer"):
+                return self.update_manager.launch_prepared_installer(prepared_path)
         return self.update_manager.launch_installer(target)
 
     def get_session_logs(self, level: str = "ALL", limit: int = 500) -> Dict[str, Any]:

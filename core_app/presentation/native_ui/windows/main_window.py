@@ -1324,6 +1324,29 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             pass
 
+    def _dispose_web_view(self) -> None:
+        """Stop and release the main QWebEngineView so QtWebEngineProcess children exit promptly."""
+        web_view = getattr(self, "web_view", None)
+        if web_view is None:
+            return
+        try:
+            web_view.stop()
+        except RuntimeError:
+            pass
+        try:
+            if hasattr(self, "stacked_widget") and self.stacked_widget is not None:
+                self.stacked_widget.removeWidget(web_view)
+        except RuntimeError:
+            pass
+        try:
+            web_view.setParent(None)
+            web_view.deleteLater()
+        except RuntimeError:
+            pass
+        self.web_view = None
+        if getattr(self, "_return_widget", None) is web_view:
+            self._return_widget = None
+
     def on_logout_complete(self):
         """Handle logout completion by shutting down active player and notifying AppController."""
         logger.info("Logout complete signal received. Returning to login window.")
@@ -1486,15 +1509,6 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logger.error(f"Error during shutdown: {e}", exc_info=True)
         finally:
-            if getattr(self, "_launch_update_on_exit", False):
-                self._launch_update_on_exit = False
-                pending_path = getattr(self.tdrive_service, "_pending_update_installer_path", "")
-                if hasattr(self.tdrive_service, "install_downloaded_update"):
-                    launch_res = await asyncio.to_thread(
-                        self.tdrive_service.install_downloaded_update, pending_path
-                    )
-                    if not isinstance(launch_res, dict) or not launch_res.get("success"):
-                        logger.error("Deferred update installer launch failed: %s", launch_res)
             logger.info("Shutdown complete. Quitting application.")
             app = QApplication.instance()
             if app is not None:
@@ -1599,6 +1613,7 @@ class MainWindow(QMainWindow):
             return
         logger.info("Update installation confirmed; shutting down gracefully before launching installer...")
         self._launch_update_on_exit = True
+        self.tdrive_service._launch_update_after_exit = True
         self._force_quit = True
         self._force_quit_no_prompt = True
         self._cancel_workspace_transition(dispose=True)
@@ -1606,6 +1621,7 @@ class MainWindow(QMainWindow):
         self._dispose_browser_workspace()
         self._detach_request_interceptor()
         self._detach_web_channel()
+        self._dispose_web_view()
         if self._tray_manager is not None:
             self._tray_manager.hide()
         self.hide()

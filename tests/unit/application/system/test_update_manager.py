@@ -514,3 +514,36 @@ class TestDeltaUpdateAssetSelection:
         res_nodig = await mgr_nodig.check_for_updates(force=True)
         assert res_nodig["update_package_type"] == "full"
         assert res_nodig["asset_name"] == "TDrive-Setup-2.4.3.exe"
+
+    def test_launch_prepared_installer_skips_rehash_and_enforces_path_guard(self, tmp_path, monkeypatch):
+        updates_dir = tmp_path / "updates"
+        updates_dir.mkdir()
+        installer = updates_dir / "TDrive-Setup-2.6.0.exe"
+        installer.write_bytes(b"fake-exe")
+        outside = tmp_path / "evil.exe"
+        outside.write_bytes(b"nope")
+
+        mgr = UpdateManager(current_version="2.5.0", updates_dir=updates_dir)
+
+        called_exec = []
+        monkeypatch.setattr(
+            mgr, "_execute_installer", lambda p: called_exec.append(p) or {"success": True, "installer_path": str(p)}
+        )
+        monkeypatch.setattr(
+            mgr, "validate_installer", lambda *a, **kw: pytest.fail("validate_installer should not be called")
+        )
+
+        # Outside updates_dir must be rejected.
+        bad = mgr.launch_prepared_installer(str(outside))
+        assert bad["success"] is False
+        assert bad["error_code"] == ErrorCode.INVALID_OPERATION
+
+        # Missing file must be rejected.
+        missing = mgr.launch_prepared_installer(str(updates_dir / "missing.exe"))
+        assert missing["success"] is False
+        assert missing["error_code"] == ErrorCode.UPDATE_LAUNCH_FAILED
+
+        # Valid file inside updates_dir launches without re-hashing.
+        ok = mgr.launch_prepared_installer(str(installer))
+        assert ok["success"] is True
+        assert called_exec == [installer.resolve()]

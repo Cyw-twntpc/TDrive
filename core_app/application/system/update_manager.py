@@ -563,13 +563,8 @@ class UpdateManager:
 
         return {"success": True, "installer_path": str(target)}
 
-    def launch_installer(self, installer_path: Optional[str] = None) -> Dict[str, Any]:
-        """Launch the verified downloaded Inno Setup installer to upgrade and restart TDrive."""
-        validation = self.validate_installer(installer_path)
-        if not validation.get("success"):
-            return validation
-        target = Path(validation["installer_path"])
-
+    def _execute_installer(self, target: Path) -> Dict[str, Any]:
+        """Execute a validated Inno Setup installer on Windows with silent upgrade flags."""
         args = "/SILENT /CLOSEAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER"
         if sys.platform != "win32":
             return {
@@ -609,3 +604,35 @@ class UpdateManager:
                 "error_code": ErrorCode.UPDATE_LAUNCH_FAILED,
                 "error_message": str(exc),
             }
+
+    def launch_prepared_installer(self, installer_path: Optional[str] = None) -> Dict[str, Any]:
+        """Launch an installer already SHA-256 verified by prepare_update_install without re-hashing."""
+        raw_path = str(installer_path or self._downloaded_installer_path or "").strip()
+        if not raw_path:
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_LAUNCH_FAILED,
+                "error_message": "Installer path is missing.",
+            }
+        target = Path(raw_path).resolve()
+        updates_root = self.updates_dir.resolve()
+        if target != updates_root and updates_root not in target.parents:
+            return {
+                "success": False,
+                "error_code": ErrorCode.INVALID_OPERATION,
+                "error_message": "Refusing to execute installer outside the updates directory.",
+            }
+        if not target.is_file() or target.suffix.lower() != ".exe":
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_LAUNCH_FAILED,
+                "error_message": "Downloaded installer executable not found.",
+            }
+        return self._execute_installer(target)
+
+    def launch_installer(self, installer_path: Optional[str] = None) -> Dict[str, Any]:
+        """Launch the verified downloaded Inno Setup installer to upgrade and restart TDrive."""
+        validation = self.validate_installer(installer_path)
+        if not validation.get("success"):
+            return validation
+        return self._execute_installer(Path(validation["installer_path"]))

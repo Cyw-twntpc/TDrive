@@ -634,6 +634,16 @@ def main():
                 single_instance.close()
                 _drain_stale_proactor_handles(loop, max_wait_sec=2.0)
 
+    # Launch the verified update installer only after Qt, WebEngine, and the event loop are torn down.
+    service = getattr(controller, "tdrive_service", None)
+    if service is not None and getattr(service, "_launch_update_after_exit", False):
+        service._launch_update_after_exit = False
+        pending_path = getattr(service, "_pending_update_installer_path", "")
+        if pending_path and hasattr(service, "install_downloaded_update"):
+            launch_res = service.install_downloaded_update(pending_path)
+            if not isinstance(launch_res, dict) or not launch_res.get("success"):
+                logger.error("Post-shutdown update installer launch failed: %s", launch_res)
+
 
 if __name__ == "__main__":
     main()
