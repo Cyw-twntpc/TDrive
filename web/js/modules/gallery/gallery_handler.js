@@ -1,7 +1,24 @@
 /**
  * @fileoverview Manages the full-screen image gallery with filmstrip and preloading.
  */
-const _GALLERY_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+const _createGalleryCollator = (locale) => {
+    const activeLocale = (typeof locale === 'string' && locale)
+        || (typeof window !== 'undefined' && window.i18n && window.i18n.locale)
+        || 'zh-TW';
+    try {
+        return new Intl.Collator(activeLocale, { numeric: true, sensitivity: 'base' });
+    } catch (_e) {
+        return new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    }
+};
+let _GALLERY_NAME_COLLATOR = _createGalleryCollator();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const _refreshGalleryCollator = (ev) => {
+        _GALLERY_NAME_COLLATOR = _createGalleryCollator(ev?.detail?.locale);
+    };
+    document.addEventListener('i18nInitialized', _refreshGalleryCollator);
+    document.addEventListener('i18nChanged', _refreshGalleryCollator);
+}
 
 const GalleryHandler = {
     _initialized: false,

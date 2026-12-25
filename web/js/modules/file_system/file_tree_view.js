@@ -1,4 +1,21 @@
-const _TREE_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin');
+const _createFileTreeCollator = (locale) => {
+    const activeLocale = (typeof locale === 'string' && locale)
+        || (typeof window !== 'undefined' && window.i18n && window.i18n.locale)
+        || 'zh-TW';
+    try {
+        return new Intl.Collator(activeLocale, { numeric: true, sensitivity: 'base' });
+    } catch (_e) {
+        return new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    }
+};
+let _TREE_NAME_COLLATOR = _createFileTreeCollator();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const _refreshFileTreeCollator = (ev) => {
+        _TREE_NAME_COLLATOR = _createFileTreeCollator(ev?.detail?.locale);
+    };
+    document.addEventListener('i18nInitialized', _refreshFileTreeCollator);
+    document.addEventListener('i18nChanged', _refreshFileTreeCollator);
+}
 
 const FileTreeView = {
     fileTreeEl: document.getElementById('file-tree'),

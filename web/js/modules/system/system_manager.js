@@ -112,6 +112,9 @@ const SystemManager = {
 
     refreshOnLanguageChange() {
         SystemManager.renderSettingsComponents();
+        if (typeof SystemManager._renderIngestTools === 'function') {
+            SystemManager._renderIngestTools(SystemManager._ingestTools);
+        }
         if (SystemManager._latestUpdateInfo) {
             SystemManager._updateSettingsUpdateUI(SystemManager._latestUpdateInfo);
         }

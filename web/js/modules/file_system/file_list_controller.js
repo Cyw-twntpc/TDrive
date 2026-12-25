@@ -1,4 +1,21 @@
-const _FILE_NAME_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+const _createFileListCollator = (locale) => {
+    const activeLocale = (typeof locale === 'string' && locale)
+        || (typeof window !== 'undefined' && window.i18n && window.i18n.locale)
+        || 'zh-TW';
+    try {
+        return new Intl.Collator(activeLocale, { numeric: true, sensitivity: 'base' });
+    } catch (_e) {
+        return new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    }
+};
+let _FILE_NAME_COLLATOR = _createFileListCollator();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const _refreshFileListCollator = (ev) => {
+        _FILE_NAME_COLLATOR = _createFileListCollator(ev?.detail?.locale);
+    };
+    document.addEventListener('i18nInitialized', _refreshFileListCollator);
+    document.addEventListener('i18nChanged', _refreshFileListCollator);
+}
 
 const FileListHandler = {
     _thumbLoadGen: 0,

@@ -1,4 +1,21 @@
-const _MOVE_TREE_COLLATOR = new Intl.Collator('zh-Hans-CN-u-co-pinyin');
+const _createActionViewCollator = (locale) => {
+    const activeLocale = (typeof locale === 'string' && locale)
+        || (typeof window !== 'undefined' && window.i18n && window.i18n.locale)
+        || 'zh-TW';
+    try {
+        return new Intl.Collator(activeLocale, { numeric: true, sensitivity: 'base' });
+    } catch (_e) {
+        return new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    }
+};
+let _MOVE_TREE_COLLATOR = _createActionViewCollator();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const _refreshActionViewCollator = (ev) => {
+        _MOVE_TREE_COLLATOR = _createActionViewCollator(ev?.detail?.locale);
+    };
+    document.addEventListener('i18nInitialized', _refreshActionViewCollator);
+    document.addEventListener('i18nChanged', _refreshActionViewCollator);
+}
 
 const ActionView = {
     showMoveModal(appState, uiManager, uiModals, onConfirmCb) {
