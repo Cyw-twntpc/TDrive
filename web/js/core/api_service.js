@@ -392,6 +392,7 @@ const ApiService = {
     getThumbnails: (folderId) => ApiService._callBridgeSignal('get_thumbnails', 'queryResultReady', folderId),
     getPreview: (fileId) => ApiService._callBridgeSignal('get_preview', 'queryResultReady', fileId),
     playVideo: (fileId) => ApiService._callBridgeSignal('play_video', 'queryResultReady', fileId),
+    prewarmVideo: (fileId) => ApiService._fireAndForget('prewarm_video', Number(fileId)),
 
     // --- Preview API ---
     getPreviewFile: (fileId) =>

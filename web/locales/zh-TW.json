@@ -440,6 +440,8 @@
         "settings_concurrency_desc": "建議設為 3–6；搭配輔助機器人池可提升大量傳輸效率",
         "settings_prevent_sleep": "傳輸時阻止電腦休眠",
         "settings_prevent_sleep_desc": "上傳或下載進行期間保持系統清醒（螢幕仍可依電源設定關閉）",
+        "settings_auto_faststart": "上傳影片時自動最佳化快速播放",
+        "settings_auto_faststart_desc": "上傳 MP4/MOV/M4V/M4A 時自動將索引移至檔頭，加快雲端影片首次播放（不改動原始檔案）",
         "settings_speed_limits": "傳輸速率限制",
         "settings_speed_limit_enable": "啟用傳輸速度限制",
         "settings_speed_limit_enable_desc": "開啟後依下方設定分別限制全域上傳與下載速率（0 表示不限速）",

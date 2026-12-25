@@ -15,6 +15,7 @@ const FileListView = {
     _delegatedBound: false,
     _hoverPreviewTimer: null,
     _hoverPreviewActiveEl: null,
+    _prewarmedVideoAt: new Map(),
     GRID_PREVIEW_HOVER_DELAY_MS: 180,
     _virtualScroll: {
         active: false,
@@ -185,6 +186,19 @@ const FileListView = {
             }
             const api = typeof ApiService !== 'undefined' ? ApiService : null;
             if (!api || typeof api.getVideoPreviewUrl !== 'function') return;
+            if (typeof api.prewarmVideo === 'function' && item.id !== undefined && item.id !== null) {
+                const prewarmNow = Date.now();
+                const prewarmedMap = FileListView._prewarmedVideoAt;
+                const lastPrewarmAt = prewarmedMap.get(item.id) || 0;
+                if (prewarmNow - lastPrewarmAt >= 5000) {
+                    prewarmedMap.set(item.id, prewarmNow);
+                    try {
+                        api.prewarmVideo(item.id);
+                    } catch (e) {
+                        // Ignore prewarm trigger failures; hover preview still works.
+                    }
+                }
+            }
             let needsMediaInfo = false;
             try {
                 needsMediaInfo = !api.getVideoPreviewUrl(item.id)

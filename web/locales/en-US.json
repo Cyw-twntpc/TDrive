@@ -440,6 +440,8 @@
         "settings_concurrency_desc": "3–6 recommended; pair with Worker Bots for faster parallel transfers",
         "settings_prevent_sleep": "Prevent computer sleep while transferring",
         "settings_prevent_sleep_desc": "Keep the system awake during active uploads or downloads (display can still turn off)",
+        "settings_auto_faststart": "Optimize uploaded videos for instant playback",
+        "settings_auto_faststart_desc": "Move the index to the front of MP4/MOV/M4V/M4A files on upload for faster first cloud playback (original file is unchanged)",
         "settings_speed_limits": "Transfer Speed Limits",
         "settings_speed_limit_enable": "Enable transfer speed limit",
         "settings_speed_limit_enable_desc": "Throttle global upload and download throughput using the limits below (0 = unlimited)",

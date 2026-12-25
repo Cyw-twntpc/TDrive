@@ -500,6 +500,7 @@ const SettingsHandler = {
             const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
             const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
             const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
+            const autoFaststartToggle = document.getElementById('auto-faststart-upload-toggle');
             const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
             const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
             const downloadSpeedInput = document.getElementById('download-speed-limit-input');
@@ -563,6 +564,9 @@ const SettingsHandler = {
             }
             if (preventSleepToggle) {
                 preventSleepToggle.checked = SettingsHandler._boolVal(settings.preventSleepDuringTransfer, true);
+            }
+            if (autoFaststartToggle) {
+                autoFaststartToggle.checked = SettingsHandler._boolVal(settings.autoFaststartOnUpload, true);
             }
             if (speedLimitEnabledToggle) {
                 speedLimitEnabledToggle.checked = SettingsHandler._boolVal(settings.transferSpeedLimitEnabled, false);
@@ -685,6 +689,7 @@ const SettingsHandler = {
         const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
         const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
         const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
+        const autoFaststartToggle = document.getElementById('auto-faststart-upload-toggle');
         const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
         const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
         const downloadSpeedInput = document.getElementById('download-speed-limit-input');
@@ -749,6 +754,9 @@ const SettingsHandler = {
             }
             if (preventSleepToggle) {
                 window.tdrive_bridge.save_setting('preventSleepDuringTransfer', JSON.stringify(Boolean(preventSleepToggle.checked)));
+            }
+            if (autoFaststartToggle) {
+                window.tdrive_bridge.save_setting('autoFaststartOnUpload', JSON.stringify(Boolean(autoFaststartToggle.checked)));
             }
             if (speedLimitEnabledToggle) {
                 window.tdrive_bridge.save_setting('transferSpeedLimitEnabled', JSON.stringify(Boolean(speedLimitEnabledToggle.checked)));
@@ -968,6 +976,7 @@ const SettingsHandler = {
         });
         SettingsHandler._bindSwitchSetting('start-minimized-boot-toggle', 'startMinimizedOnBoot');
         SettingsHandler._bindSwitchSetting('prevent-sleep-transfer-toggle', 'preventSleepDuringTransfer');
+        SettingsHandler._bindSwitchSetting('auto-faststart-upload-toggle', 'autoFaststartOnUpload');
         SettingsHandler._bindSwitchSetting('speed-limit-enabled-toggle', 'transferSpeedLimitEnabled', () => {
             SettingsHandler._syncDependentToggleStates();
         });

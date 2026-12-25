@@ -2688,3 +2688,92 @@ class TestTransferAuditFrontendRegressions:
         assert val["shareResAfterReset"] == {"success": False, "error_code": "CANCELLED"}
         assert val["listenersAfterReset"] == 0
         assert val["mediaInfoAfterReset"] is None
+
+    def test_auto_faststart_toggle_and_hover_prewarm_video(self, js_env):
+        res = js_env.eval_promise("""
+            const origBridge = window.tdrive_bridge;
+            const origModals = window.UIModals;
+            const origI18n = window.i18n;
+            const origPrewarmVideo = ApiService.prewarmVideo;
+            const origGetVideoPreviewUrl = ApiService.getVideoPreviewUrl;
+            const origPrewarmedMap = FileListView._prewarmedVideoAt;
+
+            let popover = document.getElementById('settings-popover');
+            const createdPopover = !popover;
+            if (!popover) {
+                document.body.insertAdjacentHTML('beforeend', `
+                    <div id="settings-popover" class="hidden">
+                        <div id="default-download-path-display"></div>
+                        <button id="set-default-download-path-btn"></button>
+                        <input type="checkbox" id="use-default-download-path-toggle" />
+                        <select id="language-select"><option value="zh-TW">zh-TW</option></select>
+                        <button id="save-settings-btn"></button>
+                        <button id="restore-settings-btn"></button>
+                    </div>
+                `);
+                popover = document.getElementById('settings-popover');
+            }
+            const createdToggle = !document.getElementById('auto-faststart-upload-toggle');
+            if (createdToggle) {
+                popover.insertAdjacentHTML('beforeend', '<input type="checkbox" id="auto-faststart-upload-toggle" />');
+            }
+            const toggle = document.getElementById('auto-faststart-upload-toggle');
+            const itemEl = document.createElement('div');
+            itemEl.className = 'file-grid-item';
+            const imgEl = document.createElement('img');
+            imgEl.className = 'grid-video-preview-img';
+            itemEl.appendChild(imgEl);
+            document.body.appendChild(itemEl);
+
+            try {
+                const savedCalls = [];
+                window.UIModals = { showAlert: function() {} };
+                window.i18n = { t: (k) => k, changeLanguage: () => Promise.resolve(), init: () => Promise.resolve(), locale: 'zh-TW' };
+                window.tdrive_bridge = {
+                    get_settings: (cb) => cb(JSON.stringify({
+                        language: 'zh-TW',
+                        autoFaststartOnUpload: false,
+                    })),
+                    save_setting: (k, v) => savedCalls.push({ k, v }),
+                    restore_default_settings: () => {},
+                };
+
+                await SettingsHandler.loadAndApply();
+                const loadedChecked = Boolean(toggle.checked);
+                toggle.checked = true;
+                SettingsHandler.save();
+
+                const prewarmCalls = [];
+                FileListView._prewarmedVideoAt = new Map();
+                ApiService.prewarmVideo = (id) => prewarmCalls.push(id);
+                ApiService.getVideoPreviewUrl = (id) => `http://127.0.0.1:9999/preview/${id}?token=t`;
+
+                const item = { id: 777, type: 'file', name: 'movie.mp4', preview_msg_id: 99 };
+                FileListView._startGridVideoPreview(itemEl, item);
+                await new Promise((r) => setTimeout(r, FileListView.GRID_PREVIEW_HOVER_DELAY_MS + 40));
+                FileListView._stopGridVideoPreview(itemEl);
+
+                // Re-hover within 5s cooldown must be deduplicated.
+                FileListView._startGridVideoPreview(itemEl, item);
+                await new Promise((r) => setTimeout(r, FileListView.GRID_PREVIEW_HOVER_DELAY_MS + 40));
+                FileListView._stopGridVideoPreview(itemEl);
+
+                return { loadedChecked, savedCalls, prewarmCalls };
+            } finally {
+                FileListView._stopGridVideoPreview(itemEl);
+                itemEl.remove();
+                ApiService.prewarmVideo = origPrewarmVideo;
+                ApiService.getVideoPreviewUrl = origGetVideoPreviewUrl;
+                FileListView._prewarmedVideoAt = origPrewarmedMap;
+                window.tdrive_bridge = origBridge;
+                window.UIModals = origModals;
+                window.i18n = origI18n;
+                if (createdToggle && toggle) toggle.remove();
+                if (createdPopover && popover) popover.remove();
+            }
+        """)
+        assert res["success"] is True, res
+        val = res["value"]
+        assert val["loadedChecked"] is False
+        assert {"k": "autoFaststartOnUpload", "v": "true"} in val["savedCalls"]
+        assert val["prewarmCalls"] == [777]
