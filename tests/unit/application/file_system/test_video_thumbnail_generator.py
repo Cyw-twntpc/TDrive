@@ -240,12 +240,20 @@ class TestAnimatedWebpEncoding:
             np.full((120, 400, 3), (255, 0, 0), dtype=np.uint8),
             np.full((120, 400, 3), (0, 255, 0), dtype=np.uint8),
         ]
-        webp = vg._encode_animated_webp(frames, 280, 500)
+        webp = vg._encode_animated_webp(frames, vg.PREVIEW_STRIP_MAX_WIDTH, 500)
+        assert vg.PREVIEW_STRIP_MAX_WIDTH == 480
+        assert vg.VIDEO_PREVIEW_SPEC_VERSION == 2
         assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
         with Image.open(io.BytesIO(webp)) as img:
             assert img.format == "WEBP"
             assert img.n_frames == 2
-            assert img.width <= 280
+            assert img.width <= 480
+
+        # Narrow frames (< 480px) must not be upscaled.
+        narrow = [np.full((120, 320, 3), (10, 20, 30), dtype=np.uint8)]
+        narrow_webp = vg._encode_animated_webp(narrow, vg.PREVIEW_STRIP_MAX_WIDTH, 500)
+        with Image.open(io.BytesIO(narrow_webp)) as img:
+            assert img.width == 320
 
         single = vg._encode_animated_webp([frames[0]])
         assert single[:4] == b"RIFF" and single[8:12] == b"WEBP"
@@ -294,7 +302,7 @@ class TestGenerateWithPreview:
         with Image.open(io.BytesIO(webp)) as img:
             assert img.format == "WEBP"
             assert img.n_frames == 8
-            assert img.width <= 280
+            assert img.width <= 480
 
     def test_real_mp4_identical_frames_returns_thumb_and_none_webp(self, qapp, tmp_path):
         mp4 = _create_mp4(tmp_path, "static_frames.mp4", frames=12, distinct=False)
@@ -321,9 +329,9 @@ class TestGenerateWithPreview:
         assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
         with Image.open(io.BytesIO(webp)) as img:
             assert img.n_frames == 8
-            assert img.width <= 280
+            assert img.width <= 480
         assert mock_capture.call_count == 8
-        assert mock_capture.call_args.kwargs["max_dim"] == 280
+        assert mock_capture.call_args.kwargs["max_dim"] == 480
         assert mock_capture.call_args.kwargs["timeout"] == 15
         assert mock_capture.call_args_list[0].args[2] == "1.60"
 

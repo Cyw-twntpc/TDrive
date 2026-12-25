@@ -814,6 +814,14 @@ class TestV240VideoPreviewBackfillCompat:
         fid_done, _ = _insert_file_row(
             main_db, 1, "done.mp4", size=4096, has_thumb=1, preview_msg_id=encode_global_msg_id(1, 5)
         )
+        from core_app.application.file_system.thumbnail.video_generator import VIDEO_PREVIEW_SPEC_VERSION
+
+        with main_db.locked_connection() as conn:
+            conn.execute(
+                "UPDATE files SET preview_ver = ? WHERE id = ?",
+                (VIDEO_PREVIEW_SPEC_VERSION, fid_done),
+            )
+            conn.commit()
         fid_trashed, _ = _insert_file_row(main_db, 1, "trash.mp4", size=4096)
         _mark_trash(main_db, fid_trashed, "file", "trash.mp4")
 
@@ -1783,3 +1791,135 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
         files = [f for b in batches for f in b.get("files", [])]
         assert len(files) == 1
         assert files[0]["preview_msg_id"] == (1 << 32) | 777
+
+    def test_main_add_files_preview_ver_migration_is_idempotent(self):
+        import sqlite3
+
+        from core_app.migrations.schema_migrations import _migrate_main_add_files_preview_ver
+
+        conn = sqlite3.connect(":memory:")
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, hash TEXT, size REAL)")
+        _migrate_main_add_files_preview_ver(cur)
+        _migrate_main_add_files_preview_ver(cur)
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(files)").fetchall()}
+        assert "preview_ver" in cols
+        conn.close()
+
+    @pytest.mark.asyncio
+    async def test_legacy_backfill_upgrades_280px_preview_replaces_cache_and_deletes_old_msg_safely(
+        self, in_memory_db, tmp_path
+    ):
+        from core_app.application.file_system.thumbnail.video_generator import VIDEO_PREVIEW_SPEC_VERSION
+        from core_app.core import utils
+
+        main_db = in_memory_db.main_db
+        old_msg_unshared = utils.encode_global_msg_id(1, 501)
+        old_msg_shared = utils.encode_global_msg_id(1, 502)
+        new_msg_1 = utils.encode_global_msg_id(1, 901)
+        new_msg_2 = utils.encode_global_msg_id(1, 902)
+
+        fid_upgrade, _ = _insert_file_row(
+            main_db, 1, "old280.mp4", size=4096, preview_msg_id=old_msg_unshared, has_thumb=True
+        )
+        fid_shared_ref, _ = _insert_file_row(
+            main_db, 1, "shared_ref_a.mp4", size=4096, preview_msg_id=old_msg_shared, has_thumb=True
+        )
+        # Second row shares old_msg_shared -> must NOT delete old_msg_shared on Telegram.
+        with main_db.locked_connection() as conn:
+            conn.execute(
+                "INSERT INTO files (hash, size, preview_msg_id, preview_hash, preview_ver, has_thumb) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("h_other_ref", 2048.0, old_msg_shared, "ph", VIDEO_PREVIEW_SPEC_VERSION, 1),
+            )
+            # Single-frame video with existing preview_msg_id -> stamped preview_ver=2 to stop infinite retries.
+            conn.execute(
+                "INSERT INTO files (hash, size, preview_msg_id, preview_hash, preview_ver, has_thumb) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("h_single_frame", 2048.0, utils.encode_global_msg_id(1, 503), "ph_sf", None, 1),
+            )
+            sf_fid = conn.execute("SELECT id FROM files WHERE hash = 'h_single_frame'").fetchone()[0]
+            conn.execute(
+                "INSERT INTO file_folder_map (folder_id, file_id, name, modif_date) VALUES (1, ?, 'single.mp4', 1.0)",
+                (sf_fid,),
+            )
+            # Already on spec version 2 -> must NOT be scanned again.
+            conn.execute(
+                "INSERT INTO files (hash, size, preview_msg_id, preview_hash, preview_ver, has_thumb) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("h_already_v2", 2048.0, utils.encode_global_msg_id(1, 504), "ph_v2", VIDEO_PREVIEW_SPEC_VERSION, 1),
+            )
+            v2_fid = conn.execute("SELECT id FROM files WHERE hash = 'h_already_v2'").fetchone()[0]
+            conn.execute(
+                "INSERT INTO file_folder_map (folder_id, file_id, name, modif_date) VALUES (1, ?, 'v2ok.mp4', 1.0)",
+                (v2_fid,),
+            )
+            conn.commit()
+
+        state = _make_legacy_video_state()
+        state.client.delete_messages = AsyncMock()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "upgrade_thumbs.db"))
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock()
+        mm.sync_db_to_cloud = AsyncMock()
+        stream_buf = MagicMock()
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+        vp.get_stream_url.side_effect = lambda mid: f"http://127.0.0.1:12345/stream/{mid}?token=t"
+        preview_cache = MagicMock()
+        fake_webp = b"RIFF\x10\x00\x00\x00WEBP\x00\x00\x00\x00\x00\x00\x00\x00"
+        thumb_jpg = _make_jpeg_bytes((12, 34, 56))
+
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    side_effect=[
+                        (thumb_jpg, fake_webp),
+                        (thumb_jpg, fake_webp),
+                        (thumb_jpg, None),
+                    ],
+                ),
+                patch("core_app.core.crypto_handler.hash_bytes", return_value="new_phash"),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                    new=AsyncMock(side_effect=[[(1, 901)], [(1, 902)]]),
+                ),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+                    new=AsyncMock(),
+                ),
+            ):
+                stats = await backfill_legacy_video_thumbs_and_previews(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    stream_buf,
+                    vp,
+                    state,
+                    preview_cache=preview_cache,
+                )
+
+            assert stats == {"scanned": 3, "upgraded": 3, "failed": 0}
+            # Existing has_thumb=1 upgrades skip redundant folder thumbnail package uploads.
+            mm.update_folder_thumbnails.assert_not_awaited()
+            assert preview_cache.put.call_count == 2
+            # Only unreferenced old_msg_unshared (raw 501) is deleted; shared 502 is preserved.
+            state.client.delete_messages.assert_awaited_once_with(state.group_id, [501])
+
+            with main_db.locked_connection() as conn:
+                r1 = conn.execute(
+                    "SELECT preview_msg_id, preview_ver FROM files WHERE id = ?", (fid_upgrade,)
+                ).fetchone()
+                r2 = conn.execute(
+                    "SELECT preview_msg_id, preview_ver FROM files WHERE id = ?", (fid_shared_ref,)
+                ).fetchone()
+                r_sf = conn.execute("SELECT preview_msg_id, preview_ver FROM files WHERE id = ?", (sf_fid,)).fetchone()
+            assert tuple(r1) == (new_msg_1, VIDEO_PREVIEW_SPEC_VERSION)
+            assert tuple(r2) == (new_msg_2, VIDEO_PREVIEW_SPEC_VERSION)
+            assert r_sf[0] == utils.encode_global_msg_id(1, 503)
+            assert r_sf[1] == VIDEO_PREVIEW_SPEC_VERSION
+        finally:
+            thumb_mgr.close()

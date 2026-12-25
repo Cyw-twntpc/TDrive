@@ -242,6 +242,7 @@ class UploadDedupMixin:
         preview_hash,
         has_thumb: bool,
         conflict_policy: str = "fail",
+        preview_ver: int | None = None,
     ):
         """Insert file record into main_db, reusing existing file_id on concurrent hash collision."""
         try:
@@ -251,6 +252,7 @@ class UploadDedupMixin:
                     file_hash=file_hash, size=total_size,
                     preview_msg_id=preview_msg_id, preview_hash=preview_hash,
                     map_msg_id=None, has_thumb=has_thumb,
+                    preview_ver=preview_ver,
                 )
             else:
                 fid, ui_id = self.context.file_repo.add_file(
@@ -259,6 +261,7 @@ class UploadDedupMixin:
                     preview_msg_id=preview_msg_id, preview_hash=preview_hash,
                     map_msg_id=None, has_thumb=has_thumb,
                     conflict_policy=conflict_policy,
+                    preview_ver=preview_ver,
                 )
             return fid, ui_id, False
         except sqlite3.IntegrityError:

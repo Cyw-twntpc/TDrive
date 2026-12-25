@@ -6,6 +6,7 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
+from core_app.application.file_system.thumbnail.video_generator import VIDEO_PREVIEW_SPEC_VERSION
 from core_app.core import errors
 from core_app.core.errors import ErrorCode
 from core_app.core.settings_manager import SettingsManager
@@ -15,6 +16,7 @@ from core_app.infrastructure.local_fs.mp4_faststart import (
     inspect_mp4_moov_layout,
     prepare_faststart_upload_file,
 )
+from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
 from core_app.migrations.video_subblock_compat import SUBBLOCK_BACKFILL_VERSION
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,7 @@ class UploadFileBatchMixin:
             preview_hash: Any,
             has_thumb: bool,
             conflict_policy: str = "fail",
+            preview_ver: int | None = None,
         ) -> Any: ...
 
         async def _cleanup_orphan_uploaded_messages(
@@ -488,12 +491,18 @@ class UploadFileBatchMixin:
                     if preview_msg_id and preview_msg_id != prev_preview_id:
                         newly_uploaded_preview_msg_id = preview_msg_id
 
+                    preview_ver = (
+                        VIDEO_PREVIEW_SPEC_VERSION
+                        if preview_msg_id and os.path.splitext(file_name)[1].lower() in VIDEO_THUMBNAIL_EXTENSIONS
+                        else None
+                    )
                     fid, ui_id, reused_existing = await loop.run_in_executor(
                         None,
                         self._insert_or_dedup_uploaded_file,
                         parent_id, file_name, original_file_hash, total_size,
                         preview_msg_id, preview_hash, bool(thumb_bytes),
                         policy,
+                        preview_ver,
                     )
                     await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
                     if policy == "overwrite":

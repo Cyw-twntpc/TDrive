@@ -17,8 +17,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_THUMB_RATIO: float = 0.25
 # Sampling ratios for the 8-frame Animated WebP grid hover preview strip.
 PREVIEW_STRIP_RATIOS: tuple[float, ...] = (0.10, 0.22, 0.34, 0.46, 0.58, 0.70, 0.82, 0.94)
-PREVIEW_STRIP_MAX_WIDTH: int = 280
+PREVIEW_STRIP_MAX_WIDTH: int = 480
 PREVIEW_STRIP_FRAME_MS: int = 500
+# Spec version stored in files.preview_ver for 480px Animated WebP video previews.
+VIDEO_PREVIEW_SPEC_VERSION: int = 2
 # Hard wall-clock budget for manually refreshing an HTTP stream thumbnail.
 HTTP_CAPTURE_TIMEOUT_SEC: float = 35.0
 
@@ -154,11 +156,11 @@ def _encode_animated_webp(rgb_frames: list, max_width: int = PREVIEW_STRIP_MAX_W
                 append_images=rest,
                 duration=frame_duration_ms,
                 loop=0,
-                quality=72,
+                quality=75,
                 method=4,
             )
         else:
-            first.save(out, format="WEBP", quality=72, method=4)
+            first.save(out, format="WEBP", quality=75, method=4)
         data = out.getvalue()
         return data if data else None
     except Exception as exc:

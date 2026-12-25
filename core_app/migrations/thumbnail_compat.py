@@ -751,7 +751,8 @@ async def backfill_missing_media_thumbnails(
 
 
 def _query_legacy_video_preview_candidates(main_db: Any) -> List[Dict[str, Any]]:
-    """Query active non-shared-zone legacy videos that still lack an Animated WebP preview."""
+    """Query active non-shared-zone videos lacking an Animated WebP or on an older preview spec."""
+    from core_app.application.file_system.thumbnail.video_generator import VIDEO_PREVIEW_SPEC_VERSION
     from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
 
     with main_db.locked_connection() as conn:
@@ -768,11 +769,12 @@ def _query_legacy_video_preview_candidates(main_db: Any) -> List[Dict[str, Any]]
             )
             SELECT m.id AS map_id, m.folder_id, m.file_id, m.name, f.size, f.hash,
                    COALESCE(f.has_thumb, 0) AS has_thumb,
+                   f.preview_msg_id, f.preview_hash, f.preview_ver,
                    f.thumb_src_folder_id, f.forward_key
             FROM file_folder_map m
             JOIN files f ON m.file_id = f.id
             JOIN folders fd ON m.folder_id = fd.id
-            WHERE f.preview_msg_id IS NULL
+            WHERE (f.preview_msg_id IS NULL OR COALESCE(f.preview_ver, 0) < ?)
               AND f.size > 0
               AND fd.name != 'Recycle Bin'
               AND NOT EXISTS (
@@ -790,7 +792,7 @@ def _query_legacy_video_preview_candidates(main_db: Any) -> List[Dict[str, Any]]
               )
             ORDER BY m.file_id ASC, m.folder_id ASC
             """,
-            (FOLDER_TYPE_SHARED_ROOT,),
+            (VIDEO_PREVIEW_SPEC_VERSION, FOLDER_TYPE_SHARED_ROOT),
         )
         rows = [dict(row) for row in cur.fetchall()]
     candidates: List[Dict[str, Any]] = []
@@ -800,6 +802,39 @@ def _query_legacy_video_preview_candidates(main_db: Any) -> List[Dict[str, Any]]
             row["ext"] = ext
             candidates.append(row)
     return candidates
+
+
+async def _delete_replaced_preview_msg_best_effort(
+    client: Any,
+    shared_state: Any,
+    main_db: Any,
+    old_preview_msg_id: Optional[int],
+) -> None:
+    """Best-effort delete a replaced Telegram preview message if no files row references it."""
+    if not old_preview_msg_id or not _is_client_connected(client) or shared_state is None or main_db is None:
+        return
+    try:
+        def _count_refs() -> int:
+            with main_db.locked_connection() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(1) FROM files WHERE preview_msg_id = ?",
+                    (int(old_preview_msg_id),),
+                ).fetchone()
+                return int(row[0]) if row else 0
+
+        if await asyncio.to_thread(_count_refs) > 0:
+            return
+
+        from core_app.core import utils
+
+        g_idx, raw_msg_id = utils.decode_global_msg_id(int(old_preview_msg_id))
+        target_gid = shared_state.get_telegram_group_id(g_idx)
+        if target_gid and raw_msg_id:
+            await client.delete_messages(target_gid, [raw_msg_id])
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("Best-effort deletion of replaced preview_msg_id=%s skipped: %s", old_preview_msg_id, exc)
 
 
 async def backfill_legacy_video_thumbs_and_previews(
@@ -814,10 +849,12 @@ async def backfill_legacy_video_thumbs_and_previews(
     *,
     attempted_file_ids: Optional[Set[int]] = None,
     busy_poll_seconds: float = 2.0,
+    preview_cache: Any = None,
 ) -> Dict[str, int]:
-    """Idempotently upgrade legacy v2 videos with a 25% cover thumbnail and 8-frame Animated WebP.
+    """Idempotently upgrade legacy v2 videos with a 25% cover thumbnail and 480px Animated WebP.
 
-    Legacy rows are identified by ``files.preview_msg_id IS NULL``. Already-upgraded, trashed,
+    Candidates are rows where ``files.preview_msg_id IS NULL`` or
+    ``COALESCE(files.preview_ver, 0) < VIDEO_PREVIEW_SPEC_VERSION``. Already-upgraded, trashed,
     and Shared Zone videos are skipped. Cancellation propagates without partial DB commits.
     """
     zero_stats = {"scanned": 0, "upgraded": 0, "failed": 0}
@@ -863,7 +900,10 @@ async def backfill_legacy_video_thumbs_and_previews(
     group_id = getattr(shared_state, "group_id", None)
     api_id = getattr(shared_state, "api_id", None)
 
-    from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
+    from core_app.application.file_system.thumbnail.video_generator import (
+        VIDEO_PREVIEW_SPEC_VERSION,
+        VideoThumbnailGenerator,
+    )
     from core_app.core import crypto_handler, utils
     from core_app.infrastructure.telegram import telegram_comms
 
@@ -878,6 +918,8 @@ async def backfill_legacy_video_thumbs_and_previews(
         attempted.add(fid)
         try:
             map_id = int(info["map_id"])
+            old_preview_msg_id = info.get("preview_msg_id")
+            had_thumb = int(info.get("has_thumb") or 0) == 1
             stream_url = _build_backfill_stream_url(video_player.get_stream_url(map_id))
             if not stream_url:
                 failed += 1
@@ -923,30 +965,68 @@ async def backfill_legacy_video_thumbs_and_previews(
                         fid,
                     )
 
-            def _update_video_row(preview_msg_id, preview_hash, file_id):
+            def _update_video_row(preview_msg_id, preview_hash, file_id, mark_spec_only: bool):
                 with main_db.batch_write():
                     with main_db.transaction() as conn:
                         cur = conn.cursor()
-                        params = (preview_msg_id, preview_hash, file_id)
-                        sql = "UPDATE files SET preview_msg_id = ?, preview_hash = ?, has_thumb = 1 WHERE id = ?"
+                        params: tuple[Any, ...]
+                        if preview_msg_id is not None:
+                            params = (preview_msg_id, preview_hash, VIDEO_PREVIEW_SPEC_VERSION, file_id)
+                            sql = (
+                                "UPDATE files SET preview_msg_id = ?, preview_hash = ?, preview_ver = ?, has_thumb = 1 "
+                                "WHERE id = ?"
+                            )
+                        elif mark_spec_only:
+                            params = (VIDEO_PREVIEW_SPEC_VERSION, file_id)
+                            sql = "UPDATE files SET preview_ver = ?, has_thumb = 1 WHERE id = ?"
+                        else:
+                            params = (preview_msg_id, preview_hash, file_id)
+                            sql = "UPDATE files SET preview_msg_id = ?, preview_hash = ?, has_thumb = 1 WHERE id = ?"
                         if hasattr(main_db, "_execute_write"):
                             main_db._execute_write(cur, sql, params, score=2)
                         else:
                             cur.execute(sql, params)
                         return int(cur.rowcount or 0)
 
+            mark_spec_only = (
+                new_preview_msg_id is None
+                and preview_webp_bytes is None
+                and bool(thumb_bytes)
+                and old_preview_msg_id is not None
+            )
             db_changed = await asyncio.to_thread(
-                _update_video_row, new_preview_msg_id, new_preview_hash, fid
+                _update_video_row, new_preview_msg_id, new_preview_hash, fid, mark_spec_only
             )
             if db_changed:
                 updated_any_db = True
 
-            if thumb_bytes:
+            if new_preview_msg_id is not None and preview_webp_bytes:
+                if preview_cache is not None and callable(getattr(preview_cache, "put", None)):
+                    try:
+                        await asyncio.to_thread(
+                            preview_cache.put,
+                            fid,
+                            preview_webp_bytes,
+                            "video_preview",
+                            info.get("hash") or "",
+                            len(preview_webp_bytes),
+                            None,
+                            False,
+                        )
+                    except Exception as cache_exc:
+                        logger.debug("Preview cache update failed for file_id=%s: %s", fid, cache_exc)
+                if old_preview_msg_id is not None and int(old_preview_msg_id) != int(new_preview_msg_id):
+                    await _delete_replaced_preview_msg_best_effort(
+                        client, shared_state, main_db, old_preview_msg_id
+                    )
+
+            should_refresh_static_thumb = bool(thumb_bytes) and not (old_preview_msg_id is not None and had_thumb)
+            if should_refresh_static_thumb:
                 await asyncio.to_thread(thumb_manager.save_thumbnails, {fid: thumb_bytes})
 
             target_folders = sorted(folders_by_fid[fid])
             if (
-                thumb_bytes
+                should_refresh_static_thumb
                 and metadata_manager is not None
                 and _is_client_connected(client)
                 and group_id is not None
@@ -1023,12 +1103,18 @@ async def backfill_dedup_video_preview_if_missing(
     if not file_path or main_db is None or thumb_manager is None:
         return False
 
+    from core_app.application.file_system.thumbnail.video_generator import (
+        VIDEO_PREVIEW_SPEC_VERSION,
+        VideoThumbnailGenerator,
+    )
+
     def _load_row_state() -> Optional[Dict[str, Any]]:
         if not hasattr(main_db, "locked_connection"):
             return None
         with main_db.locked_connection() as conn:
             row = conn.execute(
-                "SELECT COALESCE(has_thumb, 0) AS has_thumb, preview_msg_id, preview_hash FROM files WHERE id = ?",
+                "SELECT COALESCE(has_thumb, 0) AS has_thumb, preview_msg_id, preview_hash, "
+                "COALESCE(preview_ver, 0) AS preview_ver FROM files WHERE id = ?",
                 (existing_file_id,),
             ).fetchone()
             if row is None:
@@ -1037,6 +1123,7 @@ async def backfill_dedup_video_preview_if_missing(
                 "has_thumb": int(row[0] or 0),
                 "preview_msg_id": row[1],
                 "preview_hash": row[2],
+                "preview_ver": int(row[3] or 0),
             }
 
     try:
@@ -1044,11 +1131,9 @@ async def backfill_dedup_video_preview_if_missing(
         if state is None:
             return False
         needs_thumb = state["has_thumb"] == 0
-        needs_preview = state["preview_msg_id"] is None
+        needs_preview = state["preview_msg_id"] is None or state["preview_ver"] < VIDEO_PREVIEW_SPEC_VERSION
         if not needs_thumb and not needs_preview:
             return False
-
-        from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 
         thumb_bytes, preview_webp_bytes = await asyncio.to_thread(
             VideoThumbnailGenerator.generate_with_preview, file_path
@@ -1056,8 +1141,10 @@ async def backfill_dedup_video_preview_if_missing(
         if not thumb_bytes and not preview_webp_bytes:
             return False
 
-        new_preview_msg_id = state["preview_msg_id"]
+        old_preview_msg_id = state["preview_msg_id"]
+        new_preview_msg_id = old_preview_msg_id
         new_preview_hash = state["preview_hash"]
+        uploaded_new_preview = False
         if needs_preview and preview_webp_bytes and _is_client_connected(client) and shared_state is not None:
             from core_app.core import crypto_handler, utils
             from core_app.infrastructure.telegram import telegram_comms
@@ -1074,6 +1161,7 @@ async def backfill_dedup_video_preview_if_missing(
                     raw_preview_msg_id = upload_info[0][1]
                     new_preview_msg_id = utils.encode_global_msg_id(upload_group_index, raw_preview_msg_id)
                     new_preview_hash = preview_hash
+                    uploaded_new_preview = True
                     shared_state.current_group_msg_count += len(upload_info)
                     await telegram_comms.check_and_rotate_group_if_needed(shared_state)
 
@@ -1088,22 +1176,40 @@ async def backfill_dedup_video_preview_if_missing(
                     thumb_bytes,
                 )
 
+        mark_spec_ver = uploaded_new_preview or (
+            needs_preview and not preview_webp_bytes and bool(thumb_bytes) and old_preview_msg_id is not None
+        )
+
         def _update_row():
             with main_db.batch_write():
                 with main_db.transaction() as conn:
                     cur = conn.cursor()
-                    sql = (
-                        "UPDATE files SET has_thumb = 1, "
-                        "preview_msg_id = COALESCE(?, preview_msg_id), "
-                        "preview_hash = COALESCE(?, preview_hash) WHERE id = ?"
-                    )
-                    params = (new_preview_msg_id, new_preview_hash, existing_file_id)
+                    params: tuple[Any, ...]
+                    if mark_spec_ver:
+                        sql = (
+                            "UPDATE files SET has_thumb = 1, "
+                            "preview_msg_id = COALESCE(?, preview_msg_id), "
+                            "preview_hash = COALESCE(?, preview_hash), "
+                            "preview_ver = ? WHERE id = ?"
+                        )
+                        params = (new_preview_msg_id, new_preview_hash, VIDEO_PREVIEW_SPEC_VERSION, existing_file_id)
+                    else:
+                        sql = (
+                            "UPDATE files SET has_thumb = 1, "
+                            "preview_msg_id = COALESCE(?, preview_msg_id), "
+                            "preview_hash = COALESCE(?, preview_hash) WHERE id = ?"
+                        )
+                        params = (new_preview_msg_id, new_preview_hash, existing_file_id)
                     if hasattr(main_db, "_execute_write"):
                         main_db._execute_write(cur, sql, params, score=2)
                     else:
                         cur.execute(sql, params)
 
         await asyncio.to_thread(_update_row)
+        if uploaded_new_preview and old_preview_msg_id is not None and int(old_preview_msg_id) != int(new_preview_msg_id):
+            await _delete_replaced_preview_msg_best_effort(
+                client, shared_state, main_db, old_preview_msg_id
+            )
         return True
     except asyncio.CancelledError:
         raise
@@ -1183,6 +1289,7 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
             transfer_service=transfer_service,
             refresh_callback=refresh_cb,
             attempted_file_ids=video_preview_attempted,
+            preview_cache=getattr(service, "preview_cache", None),
         )
 
     if getattr(service, "_closed", False):
