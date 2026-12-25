@@ -8,6 +8,7 @@ import sqlite3
 import struct
 import threading
 import time
+from typing import BinaryIO, Callable, Iterator, Optional
 import zlib
 from typing import Tuple, Any
 
@@ -55,6 +56,65 @@ def _decode_record(data: bytes) -> Tuple[str, Tuple[Any, ...]]:
     sql = payload[0]
     params = tuple(_decode_param(v) for v in payload[1])
     return sql, params
+
+def _iter_valid_wal_frames(
+    stream: BinaryIO,
+    file_size: int,
+    *,
+    on_corruption: Optional[Callable[[str], None]] = None,
+    path_label: str = "<stream>",
+) -> Iterator[bytes]:
+    """Yield CRC32-verified WAL frame payloads from a binary stream, stopping on first corruption."""
+    while True:
+        header = stream.read(4)
+        if not header:
+            break  # EOF reached safely
+        if len(header) < 4:
+            msg = f"Incomplete length header found in {path_label}. Safe truncation applied."
+            logger.warning(msg)
+            if on_corruption is not None:
+                on_corruption(msg)
+            break
+
+        data_len = struct.unpack('<I', header)[0]
+        remaining = max(0, file_size - stream.tell())
+        if data_len == 0 or data_len > MAX_WAL_RECORD_BYTES or (data_len + 4) > remaining:
+            msg = (
+                f"Invalid/corrupted WAL record length {data_len} in {path_label} "
+                f"(remaining={remaining}). Stopping replay."
+            )
+            logger.error(msg)
+            if on_corruption is not None:
+                on_corruption(msg)
+            break
+
+        data = stream.read(data_len)
+        if len(data) < data_len:
+            msg = f"Incomplete payload in {path_label}: expected {data_len}, got {len(data)}."
+            logger.warning(msg)
+            if on_corruption is not None:
+                on_corruption(msg)
+            break
+
+        footer = stream.read(4)
+        if len(footer) < 4:
+            msg = f"Incomplete CRC32 footer found in {path_label}. Safe truncation applied."
+            logger.warning(msg)
+            if on_corruption is not None:
+                on_corruption(msg)
+            break
+
+        expected_crc = struct.unpack('<I', footer)[0]
+        actual_crc = zlib.crc32(data) & 0xFFFFFFFF
+        if expected_crc != actual_crc:
+            msg = f"CRC32 mismatch detected in {path_label}! Dropping corrupted record and stopping replay."
+            logger.error(msg)
+            if on_corruption is not None:
+                on_corruption(msg)
+            break
+
+        yield data
+
 
 class TransactionLogger:
     def __init__(self, log_path: str = './file/user_data/pending_ops.bin'):
@@ -221,64 +281,33 @@ class TransactionLogger:
                             logger.warning("Failed to remove corrupt WAL file '%s': %s", candidate, rm_err)
 
     def _replay_file(self, conn: sqlite3.Connection, path: str):
-        if not os.path.exists(path): return
-        
+        if not os.path.exists(path):
+            return
+
         logger.info(f"Replaying transactions from {path}...")
         count = 0
+
+        def _mark_corrupt(_reason: str) -> None:
+            self.last_replay_had_corruption = True
+
         try:
             file_size = os.path.getsize(path)
-            with open(path, 'rb') as f:
-                with conn:
-                    while True:
-                        header = f.read(4)
-                        if not header:
-                            break # EOF reached safely
-                        if len(header) < 4:
-                            self.last_replay_had_corruption = True
-                            logger.warning(f"Incomplete length header found in {path}. Safe truncation applied.")
-                            break
-                        
-                        data_len = struct.unpack('<I', header)[0]
-                        remaining = max(0, file_size - f.tell())
-                        if data_len == 0 or data_len > MAX_WAL_RECORD_BYTES or (data_len + 4) > remaining:
-                            self.last_replay_had_corruption = True
-                            logger.error(
-                                f"Invalid/corrupted WAL record length {data_len} in {path} (remaining={remaining}). Stopping replay."
-                            )
-                            break
-                        
-                        data = f.read(data_len)
-                        if len(data) < data_len:
-                            self.last_replay_had_corruption = True
-                            logger.warning(f"Incomplete payload in {path}: expected {data_len}, got {len(data)}.")
-                            break
-                            
-                        footer = f.read(4)
-                        if len(footer) < 4:
-                            self.last_replay_had_corruption = True
-                            logger.warning(f"Incomplete CRC32 footer found in {path}. Safe truncation applied.")
-                            break
-                            
-                        expected_crc = struct.unpack('<I', footer)[0]
-                        actual_crc = zlib.crc32(data) & 0xFFFFFFFF
-                        
-                        if expected_crc != actual_crc:
-                            self.last_replay_had_corruption = True
-                            logger.error(f"CRC32 mismatch detected in {path}! Dropping corrupted record and stopping replay.")
-                            break
-                        
-                        try:
-                            sql, params = _decode_record(data)
-                            conn.execute(sql, params)
-                            count += 1
-                        except sqlite3.IntegrityError as integrity_err:
-                            # Skip already-present/conflicting rows cleanly so later un-synced mutations still replay.
-                            logger.warning(f"Skipping conflicting/already-applied WAL record in {path}: {integrity_err}")
-                            continue
-                        except Exception as parse_err:
-                            self.last_replay_had_corruption = True
-                            logger.error(f"Failed to parse or execute healthy record: {parse_err}")
-                            break
+            with open(path, 'rb') as f, conn:
+                for data in _iter_valid_wal_frames(
+                    f, file_size, on_corruption=_mark_corrupt, path_label=path
+                ):
+                    try:
+                        sql, params = _decode_record(data)
+                        conn.execute(sql, params)
+                        count += 1
+                    except sqlite3.IntegrityError as integrity_err:
+                        # Skip already-present/conflicting rows cleanly so later un-synced mutations still replay.
+                        logger.warning(f"Skipping conflicting/already-applied WAL record in {path}: {integrity_err}")
+                        continue
+                    except Exception as parse_err:
+                        self.last_replay_had_corruption = True
+                        logger.error(f"Failed to parse or execute healthy record: {parse_err}")
+                        break
 
             self.last_replay_count += count
             logger.info(f"Successfully replayed {count} healthy transactions from {path}.")
