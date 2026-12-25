@@ -391,11 +391,11 @@ def test_login_country_picker_prefix_stripping_and_ip_match(js_env):
     // 6. submitPhoneNumber applies normalization before sending while keeping display untouched
     setSelectedCountry('TW', false);
     phoneInput.value = '0912-345-678';
-    const origSendCode = window.tdrive_bridge.send_code_request;
+    const origSendCode = window.tdrive_bridge.send_code_request_async;
     let capturedPhone = null;
-    window.tdrive_bridge.send_code_request = function(fullPhone, cb) {
+    window.tdrive_bridge.send_code_request_async = function(fullPhone, reqId) {
         capturedPhone = fullPhone;
-        cb({ success: true });
+        onQueryResultReady({ request_id: reqId, data: { success: true } });
     };
     try {
         submitPhoneNumber();
@@ -416,7 +416,7 @@ def test_login_country_picker_prefix_stripping_and_ip_match(js_env):
             throw new Error('submitPhoneNumber mutated displayed country or input');
         }
     } finally {
-        window.tdrive_bridge.send_code_request = origSendCode;
+        window.tdrive_bridge.send_code_request_async = origSendCode;
     }
     return true;
     """
@@ -426,20 +426,20 @@ def test_login_country_picker_prefix_stripping_and_ip_match(js_env):
 def test_login_qr_back_and_reenter_waits_for_reset_and_ignores_stale_events(js_env):
     login = js_env["login"]
     script = """
-    const origReset = window.tdrive_bridge.reset_client_for_new_login_method;
-    const origStartQr = window.tdrive_bridge.start_qr_login;
+    const origReset = window.tdrive_bridge.reset_client_for_new_login_method_async;
+    const origStartQr = window.tdrive_bridge.start_qr_login_async;
     let resetCalls = 0;
     let startQrCalls = 0;
     let resolveReset = null;
     let resolveStartQr = null;
 
-    window.tdrive_bridge.reset_client_for_new_login_method = function(cb) {
+    window.tdrive_bridge.reset_client_for_new_login_method_async = function(reqId) {
         resetCalls += 1;
-        resolveReset = cb;
+        resolveReset = (data) => onQueryResultReady({ request_id: reqId, data });
     };
-    window.tdrive_bridge.start_qr_login = function(cb) {
+    window.tdrive_bridge.start_qr_login_async = function(reqId) {
         startQrCalls += 1;
-        resolveStartQr = cb;
+        resolveStartQr = (data) => onQueryResultReady({ request_id: reqId, data });
     };
 
     try {
@@ -508,8 +508,8 @@ def test_login_qr_back_and_reenter_waits_for_reset_and_ignores_stale_events(js_e
         }
         return true;
     } finally {
-        window.tdrive_bridge.reset_client_for_new_login_method = origReset;
-        window.tdrive_bridge.start_qr_login = origStartQr;
+        window.tdrive_bridge.reset_client_for_new_login_method_async = origReset;
+        window.tdrive_bridge.start_qr_login_async = origStartQr;
         pendingClientResetPromise = null;
         showScreen('apiScreen');
     }

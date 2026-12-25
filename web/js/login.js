@@ -9,13 +9,11 @@ let pendingClientResetPromise = null;
 
 function triggerClientResetForMethodScreen() {
     if (!window.tdrive_bridge) return;
-    const hasResetSlot = typeof window.tdrive_bridge.reset_client_for_new_login_method_async === 'function'
-        || typeof window.tdrive_bridge.reset_client_for_new_login_method === 'function';
-    if (!hasResetSlot) return;
+    if (typeof window.tdrive_bridge.reset_client_for_new_login_method_async !== 'function') return;
 
     let isResetSettled = false;
     const resetPromise = new Promise(resolve => {
-        callLoginBridge('reset_client_for_new_login_method_async', 'reset_client_for_new_login_method', [], result => {
+        callLoginBridge('reset_client_for_new_login_method_async', [], result => {
             if (!result || !result.success) console.error("Failed to reset client on backend.");
             isResetSettled = true;
             resolve(result);
@@ -287,13 +285,11 @@ function requestIpCountryDetection() {
 }
 
 const pendingLoginRequests = new Map();
-const _origLoginSyncSlots = new Map();
 
-function callLoginBridge(asyncSlot, syncSlot, args, callback) {
+function callLoginBridge(asyncSlot, args, callback) {
     const bridge = window.tdrive_bridge;
     if (!bridge) return;
-    const syncOverridden = _origLoginSyncSlots.has(syncSlot) && bridge[syncSlot] !== _origLoginSyncSlots.get(syncSlot);
-    if (!syncOverridden && typeof bridge[asyncSlot] === 'function' && bridge.queryResultReady) {
+    if (typeof bridge[asyncSlot] === 'function' && bridge.queryResultReady) {
         const requestId = `login_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
         const timer = setTimeout(() => {
             if (pendingLoginRequests.has(requestId)) {
@@ -307,8 +303,8 @@ function callLoginBridge(asyncSlot, syncSlot, args, callback) {
         bridge[asyncSlot](...args, requestId);
         return;
     }
-    if (typeof bridge[syncSlot] === 'function') {
-        bridge[syncSlot](...args, callback);
+    if (typeof callback === 'function') {
+        callback({ success: false, error_code: 'BRIDGE_UNAVAILABLE' });
     }
 }
 
@@ -376,22 +372,7 @@ function initWebChannel() {
     if (typeof qt !== 'undefined' && qt.webChannelTransport) {
         new QWebChannel(qt.webChannelTransport, function(channel) {
             window.tdrive_bridge = channel.objects.tdrive_bridge;
-            if (window.tdrive_bridge) {
-                [
-                    'reset_client_for_new_login_method',
-                    'verify_api_credentials',
-                    'start_qr_login',
-                    'send_code_request',
-                    'submit_verification_code',
-                    'submit_password',
-                    'perform_post_login_initialization',
-                ].forEach((slotName) => {
-                    if (typeof window.tdrive_bridge[slotName] === 'function') {
-                        _origLoginSyncSlots.set(slotName, window.tdrive_bridge[slotName]);
-                    }
-                });
-            }
-            
+
             if (window.tdrive_bridge && window.tdrive_bridge.login_event) {
                 window.tdrive_bridge.login_event.connect(on_login_event);
             }
@@ -770,7 +751,7 @@ function submitApiCredentials() {
 
     setLoading('submitApiBtn', true);
     if(window.tdrive_bridge) {
-        callLoginBridge('verify_api_credentials_async', 'verify_api_credentials', [Number(apiId), apiHash], function(result) {
+        callLoginBridge('verify_api_credentials_async', [Number(apiId), apiHash], function(result) {
             setLoading('submitApiBtn', false);
             if (result && result.success) {
                 pendingClientResetPromise = null;
@@ -805,7 +786,7 @@ function startQrLogin() {
 
     const dispatchQrLogin = () => {
         if (isStaleQrRequest() || !window.tdrive_bridge) return;
-        callLoginBridge('start_qr_login_async', 'start_qr_login', [], function(result) {
+        callLoginBridge('start_qr_login_async', [], function(result) {
             if (isStaleQrRequest()) return;
             if (result && result.success) {
                 hasQrBeenGeneratedSuccessfullyOnce = true;
@@ -880,7 +861,7 @@ function submitPhoneNumber() {
     setLoading('submitPhoneBtn', true);
     if(window.tdrive_bridge) {
         const dispatchSendCode = () => {
-            callLoginBridge('send_code_request_async', 'send_code_request', [fullPhone], function(result) {
+            callLoginBridge('send_code_request_async', [fullPhone], function(result) {
                 setLoading('submitPhoneBtn', false);
                 if (result && result.success) {
                     document.getElementById('verificationMessage').textContent = window.t('validation.code_sent_to') + displayPhone;
@@ -905,7 +886,7 @@ function submitVerificationCode() {
 
     setLoading('submitCodeBtn', true);
     if(window.tdrive_bridge) {
-        callLoginBridge('submit_verification_code_async', 'submit_verification_code', [code], function(result) {
+        callLoginBridge('submit_verification_code_async', [code], function(result) {
             setLoading('submitCodeBtn', false);
             if (result && result.success) {
                 result.password_needed ? showScreen('passwordScreen') : loginSuccess();
@@ -923,7 +904,7 @@ function submitPassword() {
     
     setLoading('submitPasswordBtn', true);
     if(window.tdrive_bridge) {
-        callLoginBridge('submit_password_async', 'submit_password', [password], function(result) {
+        callLoginBridge('submit_password_async', [password], function(result) {
             setLoading('submitPasswordBtn', false);
             if (result && result.success) {
                 loginSuccess();
@@ -938,7 +919,7 @@ function loginSuccess() {
     showScreen('successScreen');
     setTimeout(() => {
         if(window.tdrive_bridge) {
-            callLoginBridge('perform_post_login_initialization_async', 'perform_post_login_initialization', [], function(result) {
+            callLoginBridge('perform_post_login_initialization_async', [], function(result) {
                 if (result && result.success) {
                     window.tdrive_bridge.notify_login_complete();
                 } else {

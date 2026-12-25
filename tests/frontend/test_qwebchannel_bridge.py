@@ -31,8 +31,8 @@ def test_bridge_is_busy_mutex_blocking(web_bridge):
     res_busy = bridge._async_call(sample_coro())
     assert res_busy == {"success": False, "error_code": ErrorCode.BUSY}
 
-    # 4. Slot calls like verify_api_credentials return ErrorCode.BUSY
-    res_slot_busy = bridge.verify_api_credentials(12345, "test_hash")
+    # 4. Sync slot calls like create_folder return ErrorCode.BUSY
+    res_slot_busy = bridge.create_folder(1, "busy_test")
     assert res_slot_busy == {"success": False, "error_code": ErrorCode.BUSY}
 
     # 5. Release lock and verify normal operation resumes
@@ -100,13 +100,45 @@ def test_native_dialog_slots(web_bridge):
 
 
 def test_auth_service_slots(web_bridge):
+    import asyncio
+    from PySide6.QtCore import QEventLoop, QTimer
+
     bridge = web_bridge.bridge
+    results = {}
 
-    res_user = bridge.get_user_info()
-    assert isinstance(res_user, dict)
+    def _capture(payload):
+        if isinstance(payload, dict) and payload.get("request_id"):
+            results[payload["request_id"]] = payload.get("data")
 
-    res_avatar = bridge.get_user_avatar()
-    assert isinstance(res_avatar, dict)
+    bridge.queryResultReady.connect(_capture)
+    try:
+        bridge.get_user_info_async("u1")
+        bridge.get_user_avatar_async("u2")
+        async_loop = getattr(bridge, "_loop", None) or getattr(web_bridge.shared_state, "loop", None)
+        if async_loop is not None and not async_loop.is_running():
+            async def _drain():
+                deadline = async_loop.time() + 5.0
+                while not {"u1", "u2"}.issubset(results.keys()) and async_loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+
+            async_loop.run_until_complete(_drain())
+        elif not {"u1", "u2"}.issubset(results.keys()):
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            poll = QTimer()
+            poll.timeout.connect(lambda: loop.quit() if {"u1", "u2"}.issubset(results.keys()) else None)
+            poll.start(20)
+            timer.start(5000)
+            loop.exec()
+            poll.stop()
+            timer.stop()
+    finally:
+        bridge.queryResultReady.disconnect(_capture)
+
+    assert isinstance(results.get("u1"), dict)
+    assert isinstance(results.get("u2"), dict)
 
     login_complete_emitted = []
     bridge.login_and_initialization_complete.connect(lambda: login_complete_emitted.append(True))

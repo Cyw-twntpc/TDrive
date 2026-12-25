@@ -128,19 +128,10 @@ const ApiService = {
         });
     },
 
-    getUserInfo: () => ApiService._callBridgePreferSignal('get_user_info_async', 'get_user_info'),
-    getUserAvatar: () => ApiService._callBridgePreferSignal('get_user_avatar_async', 'get_user_avatar'),
-    logout: () => {
-        // Logout drains background tasks and syncs both DBs (up to ~35s), so use a 60s timeout.
-        if (
-            window.tdrive_bridge &&
-            typeof window.tdrive_bridge.logout_async === 'function' &&
-            window.tdrive_bridge.queryResultReady
-        ) {
-            return ApiService._callBridgeSignalWithTimeout('logout_async', 'queryResultReady', 60000);
-        }
-        return ApiService._callBridge('logout');
-    },
+    getUserInfo: () => ApiService._callBridgeSignal('get_user_info_async', 'queryResultReady'),
+    getUserAvatar: () => ApiService._callBridgeSignal('get_user_avatar_async', 'queryResultReady'),
+    // Logout drains background tasks and syncs both DBs (up to ~35s), so use a 60s timeout.
+    logout: () => ApiService._callBridgeSignalWithTimeout('logout_async', 'queryResultReady', 60000),
     getSettings: async () => {
         const raw = await ApiService._callBridgePreferSignal('get_settings_async', 'get_settings');
         if (typeof raw === 'string') {

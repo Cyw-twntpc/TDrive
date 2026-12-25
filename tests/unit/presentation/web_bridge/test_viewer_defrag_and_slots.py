@@ -480,48 +480,113 @@ class TestDefragWorkerEdgeCases:
 class TestApiBridgeUntestedSlots:
     """Edge cases for api_bridge @Slot methods not covered by existing tests."""
 
+    @staticmethod
+    def _await_query_result(web_bridge, request_id: str, trigger, timeout_ms: int = 5000):
+        import asyncio
+        from PySide6.QtCore import QEventLoop, QTimer
+
+        bridge = web_bridge.bridge
+        captured = {}
+
+        def _on_result(payload):
+            if isinstance(payload, dict) and payload.get("request_id") == request_id:
+                captured["data"] = payload.get("data")
+                if qt_loop.isRunning():
+                    qt_loop.quit()
+
+        qt_loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(qt_loop.quit)
+        bridge.queryResultReady.connect(_on_result)
+        try:
+            trigger()
+            if "data" not in captured:
+                async_loop = getattr(bridge, "_loop", None) or getattr(web_bridge.shared_state, "loop", None)
+                if async_loop is not None and not async_loop.is_running():
+                    async def _drain():
+                        deadline = async_loop.time() + (timeout_ms / 1000.0)
+                        while "data" not in captured and async_loop.time() < deadline:
+                            await asyncio.sleep(0.01)
+
+                    async_loop.run_until_complete(_drain())
+                else:
+                    timer.start(timeout_ms)
+                    qt_loop.exec()
+                    timer.stop()
+        finally:
+            bridge.queryResultReady.disconnect(_on_result)
+        assert "data" in captured, f"Timed out waiting for queryResultReady({request_id})"
+        return captured["data"]
+
     def test_verify_api_credentials_no_client(self, web_bridge):
-        """verify_api_credentials with no client must return error."""
+        """verify_api_credentials_async with no client must return error."""
         bridge = web_bridge.bridge
         service = web_bridge.service
         service._shared_state.client = None
-        result = bridge._async_call(bridge.verify_api_credentials("123", "abc"))
+        result = self._await_query_result(
+            web_bridge, "v1", lambda: bridge.verify_api_credentials_async(123, "abc", "v1")
+        )
         assert isinstance(result, dict)
-        assert result.get("success") is False or "error" in result
+        assert (
+            result.get("success") is False
+            or result.get("authorized") is False
+            or "error" in result
+        )
 
     def test_send_code_request_no_client(self, web_bridge):
-        """send_code_request with no client must return error."""
+        """send_code_request_async with no client must return error."""
         bridge = web_bridge.bridge
         service = web_bridge.service
         service._shared_state.client = None
-        result = bridge._async_call(bridge.send_code_request("+1234567890"))
+        result = self._await_query_result(
+            web_bridge, "s1", lambda: bridge.send_code_request_async("+1234567890", "s1")
+        )
         assert isinstance(result, dict)
-        assert result.get("success") is False or "error" in result
+        assert (
+            result.get("success") is False
+            or result.get("authorized") is False
+            or "error" in result
+        )
 
     def test_submit_verification_code_no_client(self, web_bridge):
-        """submit_verification_code with no client must return error."""
+        """submit_verification_code_async with no client must return error."""
         bridge = web_bridge.bridge
         service = web_bridge.service
         service._shared_state.client = None
-        result = bridge._async_call(bridge.submit_verification_code("12345"))
+        result = self._await_query_result(
+            web_bridge, "c1", lambda: bridge.submit_verification_code_async("12345", "c1")
+        )
         assert isinstance(result, dict)
-        assert result.get("success") is False or "error" in result
+        assert (
+            result.get("success") is False
+            or result.get("authorized") is False
+            or "error" in result
+        )
 
     def test_submit_password_no_client(self, web_bridge):
-        """submit_password with no client must return error."""
+        """submit_password_async with no client must return error."""
         bridge = web_bridge.bridge
         service = web_bridge.service
         service._shared_state.client = None
-        result = bridge._async_call(bridge.submit_password("pass123"))
+        result = self._await_query_result(
+            web_bridge, "p1", lambda: bridge.submit_password_async("pass123", "p1")
+        )
         assert isinstance(result, dict)
-        assert result.get("success") is False or "error" in result
+        assert (
+            result.get("success") is False
+            or result.get("authorized") is False
+            or "error" in result
+        )
 
     def test_logout_no_client(self, web_bridge):
-        """logout with no client must handle gracefully."""
+        """logout_async with no client must handle gracefully."""
         bridge = web_bridge.bridge
         service = web_bridge.service
         service._shared_state.client = None
-        result = bridge._async_call(bridge.logout())
+        result = self._await_query_result(
+            web_bridge, "l1", lambda: bridge.logout_async("l1")
+        )
         assert isinstance(result, dict)
 
     def test_search_db_items_empty_term(self, web_bridge):

@@ -4,47 +4,7 @@ from PySide6.QtCore import Slot
 
 
 class AuthBridgeMixin:
-    """Provides sync and async authentication, user profile, and session slots."""
-
-    @Slot(int, str, result=dict)
-    def verify_api_credentials(self, api_id, api_hash):
-        return self._async_call(self._service.verify_api_credentials(api_id, api_hash))
-
-    @Slot(result=dict)
-    def start_qr_login(self):
-        return self._async_call(self._service.start_qr_login(self.login_event.emit))
-
-    @Slot(str, result=dict)
-    def send_code_request(self, phone_number):
-        return self._async_call(self._service.send_code_request(phone_number))
-
-    @Slot(str, result=dict)
-    def submit_verification_code(self, code):
-        return self._async_call(self._service.submit_verification_code(code))
-
-    @Slot(str, result=dict)
-    def submit_password(self, password):
-        return self._async_call(self._service.submit_password(password))
-
-    @Slot(result=dict)
-    def perform_post_login_initialization(self):
-        return self._async_call(self._service.perform_post_login_initialization())
-
-    @Slot(result=dict)
-    def get_user_info(self):
-        return self._async_call(self._service.get_user_info())
-
-    @Slot(result=dict)
-    def get_user_avatar(self):
-        return self._async_call(self._service.get_user_avatar())
-
-    @Slot(result=dict)
-    def reset_client_for_new_login_method(self):
-        return self._async_call(self._service.reset_client_for_new_login_method())
-
-    @Slot(result=dict)
-    def logout(self):
-        return self._async_call(self._service.logout())
+    """Provides non-blocking async authentication, user profile, and session slots."""
 
     @Slot()
     def notify_login_complete(self):

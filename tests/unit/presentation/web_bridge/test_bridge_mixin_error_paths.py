@@ -263,16 +263,20 @@ class TestAuthAndIngestMixins:
             ):
                 setattr(svc, name, AsyncMock(side_effect=RuntimeError(f"{name} fail")))
 
-            assert bridge.verify_api_credentials(1, "h")["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.start_qr_login()["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.send_code_request("+1")["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.submit_verification_code("123")["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.submit_password("pw")["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.perform_post_login_initialization()["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.get_user_info()["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.get_user_avatar()["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.reset_client_for_new_login_method()["error_code"] == ErrorCode.ASYNC_CALL_FAILED
-            assert bridge.logout()["error_code"] == ErrorCode.ASYNC_CALL_FAILED
+            removed_sync_slots = (
+                "verify_api_credentials",
+                "start_qr_login",
+                "send_code_request",
+                "submit_verification_code",
+                "submit_password",
+                "perform_post_login_initialization",
+                "get_user_info",
+                "get_user_avatar",
+                "reset_client_for_new_login_method",
+                "logout",
+            )
+            for name in removed_sync_slots:
+                assert not hasattr(bridge, name), f"Removed sync auth slot still present: {name}"
 
             login_emits, logout_emits = [], []
             bridge.login_and_initialization_complete.connect(lambda: login_emits.append(1))
