@@ -6,9 +6,23 @@ import json
 import threading
 from typing import Optional
 
-LOG_DIR = './file/log'
+from core_app.core.utils import get_logs_dir
+
+LOG_DIR: Optional[str] = None
 MAX_LOG_FILES = 5
 _ACTIVE_DEBUG_LOG_PATH: Optional[str] = None
+
+
+def get_default_log_dir() -> str:
+    """Return the default writable log directory resolved lazily from runtime paths."""
+    return str(get_logs_dir())
+
+
+def resolve_log_dir() -> str:
+    """Return LOG_DIR when explicitly overridden, otherwise resolve the default log directory."""
+    if LOG_DIR is not None:
+        return str(LOG_DIR)
+    return get_default_log_dir()
 
 
 def get_active_log_path() -> Optional[str]:
@@ -16,11 +30,12 @@ def get_active_log_path() -> Optional[str]:
     if _ACTIVE_DEBUG_LOG_PATH and os.path.isfile(_ACTIVE_DEBUG_LOG_PATH):
         return _ACTIVE_DEBUG_LOG_PATH
 
-    if not LOG_DIR or not os.path.isdir(LOG_DIR):
+    log_dir = resolve_log_dir()
+    if not log_dir or not os.path.isdir(log_dir):
         return None
 
     candidates = []
-    for path in glob.glob(os.path.join(LOG_DIR, "tdrive_*.json.log")):
+    for path in glob.glob(os.path.join(log_dir, "tdrive_*.json.log")):
         if path.endswith("_info.json.log"):
             continue
         try:
@@ -70,10 +85,11 @@ class OneTimeFilter(logging.Filter):
 
 
 def setup_logging():
-    os.makedirs(LOG_DIR, exist_ok=True)
+    log_dir = resolve_log_dir()
+    os.makedirs(log_dir, exist_ok=True)
 
     try:
-        existing_logs = sorted(glob.glob(os.path.join(LOG_DIR, 'tdrive_*.log')))
+        existing_logs = sorted(glob.glob(os.path.join(log_dir, 'tdrive_*.log')))
         if len(existing_logs) >= MAX_LOG_FILES:
             logs_to_delete = existing_logs[:len(existing_logs) - MAX_LOG_FILES + 1]
             for old_log in logs_to_delete:
@@ -94,14 +110,14 @@ def setup_logging():
 
     # Handler 1: Debug full log (captures all DEBUG+)
     global _ACTIVE_DEBUG_LOG_PATH
-    debug_filename = os.path.join(LOG_DIR, f'tdrive_{timestamp}.json.log')
+    debug_filename = os.path.join(log_dir, f'tdrive_{timestamp}.json.log')
     _ACTIVE_DEBUG_LOG_PATH = debug_filename
     file_handler = logging.FileHandler(debug_filename, encoding='utf-8')
     file_handler.setFormatter(json_formatter)
     root_logger.addHandler(file_handler)
 
     # Handler 2: Info-only log (captures INFO+)
-    info_filename = os.path.join(LOG_DIR, f'tdrive_{timestamp}_info.json.log')
+    info_filename = os.path.join(log_dir, f'tdrive_{timestamp}_info.json.log')
     info_file_handler = logging.FileHandler(info_filename, encoding='utf-8')
     info_file_handler.setFormatter(json_formatter)
     info_file_handler.setLevel(logging.INFO)

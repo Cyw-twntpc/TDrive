@@ -146,6 +146,7 @@ def isolated_user_data_paths():
     from core_app.infrastructure.database.main_db.database import DatabaseConnection
 
     mp.setattr(core_utils, "get_user_data_dir", lambda: Path(temp_user_data_dir))
+    mp.setattr(core_utils, "get_logs_dir", lambda: Path(temp_log_dir))
     os.makedirs(os.path.join(temp_user_data_dir, "browser_profile"), exist_ok=True)
     os.makedirs(os.path.join(temp_user_data_dir, "ingest_temp"), exist_ok=True)
 
@@ -210,8 +211,8 @@ def isolated_user_data_paths():
 
     orig_preview_init = PreviewCacheManager.__init__
 
-    def patched_preview_init(self, db_path=preview_mod.DB_PATH, *args, **kwargs):
-        if db_path in (
+    def patched_preview_init(self, db_path=None, *args, **kwargs):
+        if db_path is None or db_path in (
             "./file/user_data/local_previews.db",
             "file/user_data/local_previews.db",
             os.path.abspath("./file/user_data/local_previews.db"),

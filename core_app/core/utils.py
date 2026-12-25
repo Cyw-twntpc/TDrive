@@ -375,6 +375,13 @@ def get_user_data_dir() -> Path:
     return get_app_data_dir() / "file" / "user_data"
 
 
+def get_logs_dir() -> Path:
+    """Return the writable logs directory (%LOCALAPPDATA%\\TDrive\\logs when frozen, else file/log)."""
+    if getattr(sys, "frozen", False):
+        return get_app_data_dir() / "logs"
+    return get_app_data_dir() / "file" / "log"
+
+
 def _compute_default_vendor_dir() -> Path:
     """Compute the default writable directory where runtime vendor components live."""
     if getattr(sys, "frozen", False):

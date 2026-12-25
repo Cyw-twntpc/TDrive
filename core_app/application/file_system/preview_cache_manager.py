@@ -12,11 +12,19 @@ from typing import Callable, Mapping, Optional
 
 from core_app.core import crypto_handler
 from core_app.core.settings_manager import SettingsManager
+from core_app.core.utils import get_user_data_dir
 from core_app.migrations import decrypt_with_migrations
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = "./file/user_data/local_previews.db"
+DB_PATH: Optional[str] = None
+
+
+def get_default_db_path() -> str:
+    """Return the default preview cache database path resolved lazily from runtime user_data."""
+    return str(get_user_data_dir() / "local_previews.db")
+
+
 _DEFAULT_MAX_TOTAL_CACHE_SIZE = 3 * 1024 * 1024 * 1024  # 3 GB global cap
 MAX_TOTAL_CACHE_SIZE = _DEFAULT_MAX_TOTAL_CACHE_SIZE
 MAX_CACHE_SIZE = MAX_TOTAL_CACHE_SIZE
@@ -65,7 +73,7 @@ class PreviewCacheManager:
 
     def __init__(
         self,
-        db_path: str = DB_PATH,
+        db_path: Optional[str] = None,
         *,
         max_total_cache_bytes: Optional[int] = None,
         category_quotas: Optional[dict[str, int]] = None,
@@ -73,14 +81,17 @@ class PreviewCacheManager:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
     ):
-        if db_path in (
+        if db_path is None or db_path in (
             "./file/user_data/local_previews.db",
             "file/user_data/local_previews.db",
             os.path.abspath("./file/user_data/local_previews.db"),
             os.path.abspath("file/user_data/local_previews.db"),
         ):
-            db_path = os.path.join(SettingsManager().settings_dir, "local_previews.db")
-        self._db_path = db_path
+            if DB_PATH:
+                db_path = DB_PATH
+            else:
+                db_path = get_default_db_path()
+        self._db_path = str(db_path)
         self._blob_dir = os.path.join(
             os.path.dirname(os.path.abspath(self._db_path)), "preview_cache_blobs"
         )
