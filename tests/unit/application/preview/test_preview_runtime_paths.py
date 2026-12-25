@@ -14,8 +14,6 @@ from core_app.application.file_system.thumbnail.manager import ThumbnailManager
 import fitz
 from PIL import Image
 import pytest
-from PySide6.QtCore import QSize
-from PySide6.QtGui import QImage, QImageReader
 
 from core_app.application.file_system.preview_service import PreviewService
 from core_app.application.preview import vlc_runtime
@@ -147,18 +145,22 @@ class TestImagePreviewerAndLRUCache:
         assert prev_l and prev_l.startswith(b"\xff\xd8\xff")
         assert thumb_l and thumb_l.startswith(b"\xff\xd8\xff")
 
-        # Invalid orig_size branch exercises _generate_preview and fallback scaling
-        with patch.object(QImageReader, "size", return_value=QSize()):
-            assert previewer.generate(large_path).startswith(b"\xff\xd8\xff")
-            assert previewer.generate(small_path) is None
-            p_inv, t_inv = ImagePreviewer.generate_preview_and_thumbnail(large_path)
-            assert p_inv and t_inv
+        # Exception paths & corrupt bytes branch (pure Pillow)
+        corrupt_path = tmp_path / "corrupt.png"
+        corrupt_path.write_bytes(b"not-a-valid-image")
+        assert previewer.generate(str(corrupt_path)) is None
+        assert ImagePreviewer.generate_preview_and_thumbnail(str(corrupt_path)) == (None, None)
 
-        # Exception paths & null QImage branch
-        with patch.object(QImageReader, "read", return_value=QImage()):
-            assert previewer.generate(large_path) is None
-            assert ImagePreviewer.generate_preview_and_thumbnail(large_path) == (None, None)
-        with patch("core_app.application.preview.image.viewer.QImageReader", side_effect=RuntimeError("boom")):
+        alpha_path = tmp_path / "alpha.png"
+        Image.new("RGBA", (800, 600), (10, 20, 30, 0)).save(alpha_path)
+        p_alpha, t_alpha = ImagePreviewer.generate_preview_and_thumbnail(str(alpha_path))
+        assert p_alpha is None and t_alpha and t_alpha.startswith(b"\xff\xd8\xff")
+        import io
+        with Image.open(io.BytesIO(t_alpha)) as im_alpha:
+            r, g, b = im_alpha.getpixel((5, 5))
+            assert r >= 250 and g >= 250 and b >= 250
+
+        with patch("core_app.application.preview.image.viewer.Image.open", side_effect=RuntimeError("boom")):
             assert previewer.generate(large_path) is None
             assert ImagePreviewer.generate_preview_and_thumbnail(large_path) == (None, None)
 
@@ -475,11 +477,11 @@ class TestPreviewService:
 
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=MagicMock()),
             ),
             patch(
-                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                 AsyncMock(return_value=b"sqlite"),
             ),
         ):
@@ -537,7 +539,7 @@ class TestPreviewService:
 
         # Disconnected client -> None
         with patch(
-            "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+            "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
             AsyncMock(return_value=None),
         ):
             assert await svc.get_preview_bytes(mid_ok) is None
@@ -548,11 +550,11 @@ class TestPreviewService:
         # Remote preview download populates memory & disk cache, then hits memory LRU
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=MagicMock()),
             ),
             patch(
-                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                 AsyncMock(return_value=b"IMG"),
             ),
         ):
@@ -574,7 +576,7 @@ class TestPreviewService:
                 return_value=[(1, encode_global_msg_id(1, 1)), (2, encode_global_msg_id(2, 2))]
             )
             with patch(
-                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                 AsyncMock(side_effect=[b"AA", b"BB"]),
             ):
                 assert await svc.download_full_file(cid_ok, 4, "h_ok") == b"AABB"
@@ -622,11 +624,11 @@ class TestVideoPreviewBytesAndRefresh:
         # Missing map_id and legacy rows without preview metadata never download or touch cache.
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(),
             ) as mock_ensure,
             patch(
-                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                 AsyncMock(),
             ) as mock_dl,
         ):
@@ -646,7 +648,7 @@ class TestVideoPreviewBytesAndRefresh:
         pc.reset_mock()
         pc.get.return_value = {"data": b"CACHED_WEBP"}
         with patch(
-            "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+            "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
             AsyncMock(),
         ) as mock_ensure:
             assert await svc.get_video_preview_bytes(map_id) == b"CACHED_WEBP"
@@ -667,11 +669,11 @@ class TestVideoPreviewBytesAndRefresh:
 
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=fake_client),
             ),
             patch(
-                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                 side_effect=_fake_download,
             ) as mock_dl,
         ):
@@ -686,7 +688,7 @@ class TestVideoPreviewBytesAndRefresh:
         pc.reset_mock()
         pc.put.reset_mock()
         with patch(
-            "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+            "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
             AsyncMock(return_value=None),
         ):
             assert await svc.get_video_preview_bytes(map_id) is None
@@ -695,11 +697,11 @@ class TestVideoPreviewBytesAndRefresh:
 
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=fake_client),
             ),
             patch(
-                "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                 AsyncMock(return_value=None),
             ),
         ):
@@ -743,7 +745,7 @@ class TestVideoPreviewBytesAndRefresh:
                 "core_app.application.file_system.preview_service.VideoThumbnailGenerator.generate_at_ratio"
             ) as mock_gen,
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(),
             ) as mock_ensure,
         ):
@@ -789,7 +791,7 @@ class TestVideoPreviewBytesAndRefresh:
         ss.metadata_manager = None
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ) as mock_ensure,
             patch(
@@ -807,7 +809,7 @@ class TestVideoPreviewBytesAndRefresh:
         # Offline check happens before capture and local writes.
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=None),
             ) as mock_ensure,
             patch(
@@ -826,7 +828,7 @@ class TestVideoPreviewBytesAndRefresh:
         with (
             patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.6) as mock_uniform,
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -849,7 +851,7 @@ class TestVideoPreviewBytesAndRefresh:
         with (
             patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.42),
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -883,7 +885,7 @@ class TestVideoPreviewBytesAndRefresh:
         thumb_cloud_fail = b"thumb_cloud_fail"
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -904,7 +906,7 @@ class TestVideoPreviewBytesAndRefresh:
         thumb_cancel = b"thumb_cancel"
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -940,7 +942,7 @@ class TestVideoPreviewBytesAndRefresh:
         with (
             patch("core_app.application.file_system.preview_service.random.uniform", return_value=0.37) as mock_uniform,
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -970,7 +972,7 @@ class TestVideoPreviewBytesAndRefresh:
         # Unexpected exception -> TASK_FAILED; cancellation propagates.
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -984,7 +986,7 @@ class TestVideoPreviewBytesAndRefresh:
             }
         with (
             patch(
-                "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                 AsyncMock(return_value=client),
             ),
             patch(
@@ -1031,11 +1033,11 @@ class TestVideoPreviewBytesAndRefresh:
             first_pkg = _build_package(b"first_new_thumb", "pkg300")
             with (
                 patch(
-                    "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                    "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                     AsyncMock(return_value=client),
                 ),
                 patch(
-                    "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                    "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                     AsyncMock(return_value=first_pkg),
                 ) as mock_download,
             ):
@@ -1059,11 +1061,11 @@ class TestVideoPreviewBytesAndRefresh:
             second_pkg = _build_package(b"second_new_thumb", "pkg400")
             with (
                 patch(
-                    "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                    "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                     AsyncMock(return_value=client),
                 ),
                 patch(
-                    "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                    "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                     AsyncMock(return_value=second_pkg),
                 ) as mock_download,
             ):
@@ -1090,11 +1092,11 @@ class TestVideoPreviewBytesAndRefresh:
                 conn.commit()
             with (
                 patch(
-                    "core_app.application.file_system.preview_service.utils.ensure_client_connected",
+                    "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
                     AsyncMock(return_value=client),
                 ),
                 patch(
-                    "core_app.application.file_system.preview_service.telegram_comms.download_data_as_bytes",
+                    "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
                     AsyncMock(return_value=None),
                 ) as mock_download,
             ):
@@ -1147,3 +1149,31 @@ class TestVideoPreviewRoute:
         assert streamer.get_video_preview_url(1) == ""
         streamer.port = 54321
         assert streamer.get_video_preview_url(7) == "http://127.0.0.1:54321/preview/video/7?token=tok_ok"
+
+
+@pytest.mark.asyncio
+async def test_preview_service_uses_injected_metadata_port_only():
+    fake_port = MagicMock()
+    fake_port.get_active_file_info.return_value = {
+        "content_id": 77,
+        "size": 123,
+        "file_hash": "h77",
+        "name": "doc.txt",
+        "forward_key": None,
+    }
+    fake_port.get_file_forward_key.return_value = None
+    fake_port.ensure_client_connected = AsyncMock(return_value=MagicMock())
+    fake_port.download_data_as_bytes = AsyncMock(return_value=b"hello-port")
+
+    state = SharedState()
+    state.metadata_manager = MagicMock()
+    state.metadata_manager.get_file_chunks = AsyncMock(return_value=[(1, encode_global_msg_id(1, 55), "ch")])
+    state.get_telegram_group_id = lambda _idx: -100999
+
+    svc = PreviewService(state, MagicMock(), preview_cache=None, metadata_port=fake_port)
+    info = await svc.get_file_info(9)
+    assert info["content_id"] == 77
+    data = await svc.download_full_file(77, 123, "h77")
+    assert data == b"hello-port"
+    fake_port.get_active_file_info.assert_called_once_with(9)
+    fake_port.download_data_as_bytes.assert_awaited_once()

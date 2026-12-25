@@ -1,11 +1,11 @@
+import io
 import logging
 import base64
 import os
 import time
 from typing import Optional
 from collections import OrderedDict
-from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -75,33 +75,16 @@ class ImagePreviewer:
         self._preview_cache = LRUCache(capacity_mb=100)
 
     @staticmethod
-    def _prepare_for_jpeg(image: QImage) -> QImage:
-        """Flatten alpha channels onto white and normalize to an RGB format suitable for JPEG."""
-        if image.hasAlphaChannel():
-            canvas = QImage(image.size(), QImage.Format.Format_RGB32)
-            canvas.fill(QColor(255, 255, 255))
-            painter = QPainter(canvas)
-            try:
-                painter.drawImage(0, 0, image)
-            finally:
-                painter.end()
-            return canvas
-        if image.format() not in (QImage.Format.Format_RGB32, QImage.Format.Format_RGB888):
-            return image.convertToFormat(QImage.Format.Format_RGB888)
-        return image
-
-    @staticmethod
-    def _generate_with_pillow(
+    def _encode_with_pillow(
         file_path: str,
         *,
         include_preview: bool = True,
         include_thumbnail: bool = True,
     ) -> tuple[Optional[bytes], Optional[bytes]]:
-        """Fallback preview/thumbnail encoder via Pillow (EXIF transpose + white alpha composite)."""
+        """Encode 1080p JPEG preview and/or 400px JPEG thumbnail with Pillow."""
+        if not file_path or not os.path.isfile(file_path):
+            return None, None
         try:
-            import io
-            from PIL import Image, ImageOps
-
             with Image.open(file_path) as raw_img:
                 img = ImageOps.exif_transpose(raw_img)
                 if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
@@ -135,148 +118,36 @@ class ImagePreviewer:
 
                 return preview_bytes, thumb_bytes
         except Exception as exc:
-            logger.warning("Pillow image preview/thumbnail fallback failed for %s: %s", file_path, exc)
+            logger.warning("Pillow image preview/thumbnail generation failed for %s: %s", file_path, exc)
             return None, None
 
+    @staticmethod
+    def _generate_with_pillow(
+        file_path: str,
+        *,
+        include_preview: bool = True,
+        include_thumbnail: bool = True,
+    ) -> tuple[Optional[bytes], Optional[bytes]]:
+        """Compatibility wrapper delegating to _encode_with_pillow."""
+        return ImagePreviewer._encode_with_pillow(
+            file_path,
+            include_preview=include_preview,
+            include_thumbnail=include_thumbnail,
+        )
+
     def generate(self, file_path: str) -> Optional[bytes]:
-        """
-        Reads an image file and returns a 1080p JPG preview.
-        Returns None if the original image is already <= 1080p.
-        """
-        needs_pillow_fallback = False
-        try:
-            reader = QImageReader(file_path)
-            reader.setAutoTransform(True)
-            try:
-                if not reader.canRead():
-                    logger.warning(f"Cannot read image: {file_path}")
-                    needs_pillow_fallback = os.path.isfile(file_path)
-                else:
-                    orig_size = reader.size()
-                    if orig_size.isValid():
-                        if orig_size.width() <= 1920 and orig_size.height() <= 1080:
-                            return None
-                        reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.AspectRatioMode.KeepAspectRatio))
-
-                    image = reader.read()
-                    err = reader.error()
-                    if image.isNull():
-                        logger.warning(f"Failed to load image: {file_path}")
-                        needs_pillow_fallback = (err != QImageReader.ImageReaderError.UnknownError)
-                    else:
-                        if orig_size.isValid():
-                            result = self._qimage_to_bytes(image, "JPG", quality=85)
-                        else:
-                            result = self._generate_preview(image)
-                        if result is not None or (not orig_size.isValid() and image.width() <= 1920 and image.height() <= 1080):
-                            return result
-                        needs_pillow_fallback = True
-            finally:
-                del reader
-        except Exception as e:
-            logger.error(f"Error generating preview for {file_path}: {e}", exc_info=True)
-            return None
-
-        if needs_pillow_fallback:
-            preview_bytes, _ = self._generate_with_pillow(
-                file_path, include_preview=True, include_thumbnail=False
-            )
-            return preview_bytes
-        return None
+        """Read an image file and return a 1080p JPEG preview, or None if already <= 1080p."""
+        preview_bytes, _ = self._generate_with_pillow(
+            file_path, include_preview=True, include_thumbnail=False
+        )
+        return preview_bytes
 
     @staticmethod
     def generate_preview_and_thumbnail(file_path: str) -> tuple[Optional[bytes], Optional[bytes]]:
-        """Decode image once (capped at 1080p) and return (preview_bytes_or_None, thumb_bytes_or_None)."""
-        needs_pillow_fallback = False
-        try:
-            reader = QImageReader(file_path)
-            reader.setAutoTransform(True)
-            try:
-                if not reader.canRead():
-                    logger.warning(f"Cannot read image: {file_path}")
-                    needs_pillow_fallback = os.path.isfile(file_path)
-                else:
-                    orig_size = reader.size()
-                    needs_preview = True
-                    if orig_size.isValid():
-                        needs_preview = orig_size.width() > 1920 or orig_size.height() > 1080
-                        if needs_preview:
-                            reader.setScaledSize(orig_size.scaled(1920, 1080, Qt.AspectRatioMode.KeepAspectRatio))
-
-                    image = reader.read()
-                    err = reader.error()
-                    if image.isNull():
-                        logger.warning(f"Failed to load image: {file_path}")
-                        needs_pillow_fallback = (err != QImageReader.ImageReaderError.UnknownError)
-                    else:
-                        preview_bytes: Optional[bytes] = None
-                        if orig_size.isValid():
-                            if needs_preview:
-                                preview_bytes = ImagePreviewer._qimage_to_bytes(image, "JPG", quality=85)
-                        else:
-                            needs_preview = image.width() > 1920 or image.height() > 1080
-                            if needs_preview:
-                                preview_img = image.scaled(
-                                    1920, 1080,
-                                    Qt.AspectRatioMode.KeepAspectRatio,
-                                    Qt.TransformationMode.SmoothTransformation,
-                                )
-                                preview_bytes = ImagePreviewer._qimage_to_bytes(preview_img, "JPG", quality=85)
-
-                        if image.width() > 400 or image.height() > 400:
-                            thumb_img = image.scaled(
-                                400, 400,
-                                Qt.AspectRatioMode.KeepAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation,
-                            )
-                        else:
-                            thumb_img = image
-                        thumb_bytes = ImagePreviewer._qimage_to_bytes(thumb_img, "JPG", quality=80)
-                        if thumb_bytes is not None and (not needs_preview or preview_bytes is not None):
-                            return preview_bytes, thumb_bytes
-                        needs_pillow_fallback = True
-            finally:
-                del reader
-        except Exception as e:
-            logger.error(f"Error generating preview/thumbnail for {file_path}: {e}", exc_info=True)
-            return None, None
-
-        if needs_pillow_fallback:
-            return ImagePreviewer._generate_with_pillow(
-                file_path, include_preview=True, include_thumbnail=True
-            )
-        return None, None
-
-    def _generate_preview(self, image: QImage) -> Optional[bytes]:
-        try:
-            if image.width() <= 1920 and image.height() <= 1080:
-                return None
-
-            preview_img = image.scaled(
-                1920, 1080,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            return self._qimage_to_bytes(preview_img, "JPG", quality=85)
-        except Exception as e:
-            logger.error(f"Preview generation failed: {e}")
-            return None
-
-    @staticmethod
-    def _qimage_to_bytes(image: QImage, format_str: str, quality: int = -1) -> Optional[bytes]:
-        if format_str.upper() in ("JPG", "JPEG"):
-            image = ImagePreviewer._prepare_for_jpeg(image)
-        byte_array = QByteArray()
-        buffer = QBuffer(byte_array)
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-        try:
-            # PySide6 stubs type format as bytes, but runtime requires str.
-            saved = image.save(buffer, format_str, quality)  # type: ignore[call-overload]
-        finally:
-            buffer.close()
-        if not saved or byte_array.isEmpty():
-            return None
-        return bytes(byte_array.data())
+        """Decode image once via Pillow and return (preview_bytes_or_None, thumb_bytes_or_None)."""
+        return ImagePreviewer._generate_with_pillow(
+            file_path, include_preview=True, include_thumbnail=True
+        )
 
     def cache_preview(self, content_id: int, image_bytes: bytes):
         self._preview_cache.put(content_id, image_bytes)

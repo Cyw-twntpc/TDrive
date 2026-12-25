@@ -87,7 +87,7 @@ class TestGetChunk:
     @pytest.mark.asyncio
     async def test_download_and_cache(self, buffer, mock_shared_state):
         decrypted = b"fresh_downloaded"
-        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+        with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms") as mock_comms:
             mock_comms.download_data_as_bytes = AsyncMock(return_value=decrypted)
             result = await buffer._get_chunk(10, 0, "hash", {1: _g(9001)})
         assert result == decrypted
@@ -100,7 +100,7 @@ class TestGetChunk:
 
     @pytest.mark.asyncio
     async def test_download_failure_propagates(self, buffer, mock_shared_state):
-        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+        with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms") as mock_comms:
             mock_comms.download_data_as_bytes = AsyncMock(return_value=None)
             with pytest.raises(IOError):
                 await buffer._get_chunk(10, 0, "hash", {1: _g(9001)})
@@ -176,7 +176,7 @@ class TestAddToCache:
             raw_ciphertext = cr.encrypt(plaintext, key)
             chunk_map = {1: _g(9100)}
 
-            with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+            with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms") as mock_comms:
                 mock_comms.download_encrypted_chunk = AsyncMock(return_value=raw_ciphertext)
                 res1 = await buf._get_chunk(42, 0, file_hash, chunk_map, category="audio_chunk")
                 assert res1 == plaintext
@@ -287,7 +287,7 @@ class TestStreamBufferSeekAndDeduplication:
             await asyncio.sleep(0.05)
             return expected_data
 
-        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+        with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms") as mock_comms:
             mock_comms.download_data_as_bytes = AsyncMock(side_effect=delayed_download)
 
             task1 = asyncio.create_task(buffer._get_chunk(file_id, chunk_idx, "hash", chunk_map))
@@ -304,7 +304,7 @@ class TestStreamBufferSeekAndDeduplication:
         chunk_idx = 0
         chunk_map = {1: _g(9999)}
 
-        with patch("core_app.application.preview.buffer.telegram_comms") as mock_comms:
+        with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms") as mock_comms:
             mock_comms.download_data_as_bytes = AsyncMock(side_effect=RuntimeError("Network error"))
 
             with pytest.raises(RuntimeError):
@@ -360,7 +360,7 @@ class TestStreamBufferSeekAndDeduplication:
                 raise OSError("bot1 failed")
             return b"main_fallback_bytes"
 
-        with patch("core_app.application.preview.buffer.telegram_comms.download_data_as_bytes", side_effect=fake_dl):
+        with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes", side_effect=fake_dl):
             res = await buffer._get_chunk(12, 0, "hash", {1: _g(9123)})
 
         assert res == b"main_fallback_bytes"
@@ -460,7 +460,7 @@ class TestStreamBufferSeekAndDeduplication:
                 return ciphertext
 
             with patch(
-                "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk", side_effect=fake_enc_dl
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_encrypted_chunk", side_effect=fake_enc_dl
             ):
                 res = await buf._get_chunk(50, 0, file_hash, {1: _g(9500)})
 
@@ -540,7 +540,7 @@ class TestStreamBufferPrewarmPrefetchAndChunkConsume:
             return cipher_by_raw[raw_id]
 
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_encrypted_chunk",
             side_effect=fake_download,
         ):
             await buf.prewarm_stream(1, 350, file_hash, file_name="clip.mp4", category="video_chunk")
@@ -581,7 +581,7 @@ class TestStreamBufferPrewarmPrefetchAndChunkConsume:
             return cipher
 
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_encrypted_chunk",
             side_effect=fake_download,
         ):
             data = await buf._get_chunk(2, 0, file_hash, {1: _g(9500)})
@@ -685,7 +685,7 @@ class TestStreamBufferSenderMetadataRouting:
         download_mock = AsyncMock(return_value=b"owner-bot-chunk")
 
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
             download_mock,
         ):
             result = await buf._download_chunk_from_candidates(1, 1, "hash", chunk_map, "video_chunk")
@@ -717,11 +717,11 @@ class TestStreamBufferSenderMetadataRouting:
 
         with (
             patch(
-                "core_app.application.preview.buffer.telegram_comms.download_encrypted_chunk",
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_encrypted_chunk",
                 download_mock,
             ),
             patch(
-                "core_app.application.preview.buffer.decrypt_with_migrations",
+                "core_app.infrastructure.media_metadata_adapter.decrypt_with_migrations",
                 decrypt_mock,
             ),
         ):
@@ -754,7 +754,7 @@ class TestStreamBufferSenderMetadataRouting:
         download_mock = AsyncMock(return_value=b"fallback-chunk")
 
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
             download_mock,
         ):
             result = await buf._download_chunk_from_candidates(3, 0, "hash", {1: _g(9901)}, "video_chunk")
@@ -777,7 +777,7 @@ class TestStreamBufferSenderMetadataRouting:
         download_mock = AsyncMock(return_value=b"main-first-chunk")
 
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
             download_mock,
         ):
             result = await buf._download_chunk_from_candidates(1, 0, "hash", {1: _g(9701)}, "video_chunk")
@@ -822,7 +822,7 @@ class TestStreamBufferSenderMetadataRouting:
         buf._preview_cache = None
         download_mock = AsyncMock(return_value=b"routed-by-hint")
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_data_as_bytes",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes",
             download_mock,
         ):
             result = await buf._download_chunk_from_candidates(42, 1, "hash", chunk_map, "video_chunk")
@@ -867,7 +867,7 @@ class TestStreamBufferProgressiveAndMoovPrewarm:
             return b"encrypted-full-chunk", full_plaintext
 
         with patch(
-            "core_app.application.preview.buffer.telegram_comms.download_chunk_progressive",
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_chunk_progressive",
             side_effect=fake_progressive,
         ):
             data = await asyncio.wait_for(
@@ -935,3 +935,48 @@ class TestStreamBufferProgressiveAndMoovPrewarm:
         with patch.object(buf, "_get_chunk", side_effect=fake_slow_chunk):
             await buf.prewarm_stream(2, 350, "h_slow", file_name="slow.mp4", category="video_chunk")
         assert fetched_slow == [0, 3]
+
+
+@pytest.mark.asyncio
+async def test_stream_buffer_uses_injected_metadata_port_for_read_and_read_forwarded():
+    fake_port = MagicMock()
+    client = MagicMock()
+    client.is_connected.return_value = True
+    client.get_messages = AsyncMock(return_value=SimpleNamespace(media=object()))
+
+    async def _fake_iter_download(*_args, **_kwargs):
+        yield b"abcdef"
+
+    client.iter_download = _fake_iter_download
+
+    fake_port.ensure_client_connected = AsyncMock(return_value=client)
+    fake_port.set_chunk_retry_policy.return_value = "tok"
+    fake_port.reset_chunk_retry_policy.return_value = None
+    fake_port.supports_progressive_download.return_value = False
+    fake_port.download_data_as_bytes = AsyncMock(return_value=b"0123456789")
+    fake_port.get_forwarded_media_by_key.return_value = {
+        "telegram_channel_id": -100123,
+        "forward_msg_id": 42,
+    }
+
+    state = SimpleNamespace(
+        client=client,
+        clients_pool=[],
+        bot_cooldown_until={},
+        get_telegram_group_id=lambda _g_idx: 10001,
+        metadata_manager=SimpleNamespace(get_file_chunks=AsyncMock(return_value=[[1, _g(500), "h0"]])),
+        api_id=12345,
+    )
+    buf = StreamBuffer(shared_state=state, cache_size_mb=1, metadata_port=fake_port)
+    buf.chunk_size = 10
+
+    data = await buf.read(99, 0, 5, 10, "h0")
+    assert data == b"01234"
+    fake_port.ensure_client_connected.assert_awaited_once()
+    fake_port.download_data_as_bytes.assert_awaited_once()
+    fake_port.set_chunk_retry_policy.assert_called_once()
+    fake_port.reset_chunk_retry_policy.assert_called_once_with("tok")
+
+    fwd = await buf.read_forwarded("fwd_key_1", 0, 4, 6)
+    assert fwd == b"abcd"
+    fake_port.get_forwarded_media_by_key.assert_called_once_with("fwd_key_1")

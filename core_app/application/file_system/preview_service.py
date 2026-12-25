@@ -10,15 +10,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
+from core_app.application.preview.ports import MediaChunkMetadataPort
 from core_app.application.preview.text.viewer import TextPreviewer
 from core_app.core import utils
 from core_app.core.errors import ErrorCode
 from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
-from core_app.infrastructure.database.main_db.database import DatabaseConnection, FOLDER_TYPE_SHARED_ROOT
-from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
-from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
-from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
-from core_app.infrastructure.telegram import telegram_comms
 
 if TYPE_CHECKING:
     from core_app.core.shared_state import SharedState
@@ -36,33 +32,38 @@ class PreviewService:
         thumb_manager: 'ThumbnailManager',
         buffer=None,
         preview_cache=None,
+        metadata_port: Optional[MediaChunkMetadataPort] = None,
     ):
         self.shared_state = shared_state
         self.thumb_manager = thumb_manager
         self.buffer = buffer
         self.preview_cache = preview_cache or PreviewCacheManager()
+        if metadata_port is None:
+            from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+
+            metadata_port = DefaultMediaChunkMetadataAdapter()
+        self._metadata_port: MediaChunkMetadataPort = metadata_port
         self.previewer = ImagePreviewer()
         self._active_preview_downloads: Dict[int, asyncio.Future] = {}
         self._active_doc_downloads: Dict[tuple, asyncio.Future] = {}
         self._active_video_preview_downloads: Dict[int, asyncio.Future] = {}
         self.text_previewer = TextPreviewer(self.preview_cache, self.download_full_file)
 
+    def _get_metadata_port(self) -> MediaChunkMetadataPort:
+        """Return the injected metadata port, lazily creating the default for __new__ stubs."""
+        port = getattr(self, "_metadata_port", None)
+        if port is None:
+            from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+
+            port = DefaultMediaChunkMetadataAdapter()
+            self._metadata_port = port
+        return port
+
     async def get_thumbnails(self, folder_id: int, return_file_id_keys: bool = False) -> Dict[str, Any]:
         """Return base64 thumbnails for a folder, pulling remote thumb packages when missing."""
         try:
-            def _get_folder_files_info():
-                db = DatabaseConnection()
-                with db.locked_connection() as conn:
-                    cur = conn.cursor()
-                    cur.execute('''
-                        SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb
-                        FROM file_folder_map m
-                        JOIN files f ON m.file_id = f.id 
-                        WHERE m.folder_id = ?
-                    ''', (folder_id,))
-                    return cur.fetchall()
-
-            files_info = await asyncio.to_thread(_get_folder_files_info)
+            port = self._get_metadata_port()
+            files_info = await asyncio.to_thread(port.get_folder_files_for_thumbnails, folder_id)
             if not files_info:
                 return {"success": True, "thumbnails": {}}
 
@@ -104,19 +105,10 @@ class PreviewService:
 
     async def prepare_folder_thumbnail_map_ids(self, folder_id: int) -> Dict[int, int]:
         """Ensure folder thumbnails are cached on disk and return {map_id: content_id} without base64."""
-        def _get_folder_files_info():
-            db = DatabaseConnection()
-            with db.locked_connection() as conn:
-                cur = conn.cursor()
-                cur.execute('''
-                    SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb
-                    FROM file_folder_map m
-                    JOIN files f ON m.file_id = f.id
-                    WHERE m.folder_id = ? AND f.has_thumb = 1
-                ''', (folder_id,))
-                return cur.fetchall()
-
-        files_info = await asyncio.to_thread(_get_folder_files_info)
+        port = self._get_metadata_port()
+        files_info = await asyncio.to_thread(
+            port.get_folder_files_for_thumbnails, folder_id, only_with_thumb=True
+        )
         if not files_info:
             return {}
 
@@ -164,23 +156,8 @@ class PreviewService:
         if not needed_folders:
             return set()
         folder_ids = list(needed_folders)
-
-        def _get_cloud_folder_versions():
-            db = DatabaseConnection()
-            rows = []
-            with db.locked_connection() as conn:
-                cur = conn.cursor()
-                for i in range(0, len(folder_ids), 900):
-                    batch = folder_ids[i:i + 900]
-                    placeholders = ",".join("?" for _ in batch)
-                    cur.execute(
-                        f"SELECT id, thumbs_db_msg_id FROM folders WHERE id IN ({placeholders})",
-                        batch,
-                    )
-                    rows.extend(cur.fetchall())
-            return rows
-
-        rows = await asyncio.to_thread(_get_cloud_folder_versions)
+        port = self._get_metadata_port()
+        rows = await asyncio.to_thread(port.get_folder_thumbs_versions, folder_ids)
         local_versions = await asyncio.to_thread(getter, folder_ids)
         if not isinstance(local_versions, dict):
             return set()
@@ -208,24 +185,9 @@ class PreviewService:
         if not needed_folders:
             return
 
-        def _get_package_cloud_info(f_ids):
-            db = DatabaseConnection()
-            rows = []
-            folder_ids = list(f_ids)
-            with db.locked_connection() as conn:
-                cur = conn.cursor()
-                for i in range(0, len(folder_ids), 900):
-                    batch = folder_ids[i:i + 900]
-                    placeholders = ",".join("?" for _ in batch)
-                    cur.execute(
-                        f"SELECT id, thumbs_db_msg_id, thumbs_db_hash FROM folders WHERE id IN ({placeholders})",
-                        batch,
-                    )
-                    rows.extend(cur.fetchall())
-            return rows
-
-        cloud_packages = await asyncio.to_thread(_get_package_cloud_info, needed_folders)
-        client = await utils.ensure_client_connected(self.shared_state)
+        port = self._get_metadata_port()
+        cloud_packages = await asyncio.to_thread(port.get_folder_thumb_packages, list(needed_folders))
+        client = await port.ensure_client_connected(self.shared_state)
         if not client:
             return
 
@@ -236,7 +198,7 @@ class PreviewService:
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
             async with sem:
                 logger.debug(f"Downloading thumbs package for folder {pkg['id']} (msg_id: {pkg['thumbs_db_msg_id']})...")
-                db_bytes = await telegram_comms.download_data_as_bytes(
+                db_bytes = await port.download_data_as_bytes(
                     client, target_gid, [raw_id], pkg['thumbs_db_hash']
                 )
             if db_bytes:
@@ -279,48 +241,12 @@ class PreviewService:
         return mapped_thumbs
 
     def _get_file_preview_info_sync(self, map_id: int):
-        """Read active (non-trashed) file preview coordinates, content hash, and forward_key from main_db."""
-        db = DatabaseConnection()
-        FileRepository(db)
-        FolderRepository(db)
-        TrashRepository(db)
-        with db.locked_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("""
-                WITH RECURSIVE ancestors(id, parent_id, name) AS (
-                    SELECT fd.id, fd.parent_id, fd.name
-                    FROM file_folder_map m
-                    JOIN folders fd ON m.folder_id = fd.id
-                    WHERE m.id = ?
-                    UNION ALL
-                    SELECT p.id, p.parent_id, p.name
-                    FROM folders p
-                    JOIN ancestors a ON a.parent_id = p.id
-                )
-                SELECT f.preview_msg_id, f.preview_hash, f.id as content_id, f.hash as file_hash, f.size, f.forward_key
-                FROM file_folder_map m
-                JOIN files f ON m.file_id = f.id
-                WHERE m.id = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM trash_metadata tm
-                      WHERE tm.item_id = m.id AND tm.item_type = 'file'
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM ancestors a
-                      WHERE a.name = 'Recycle Bin'
-                         OR EXISTS (
-                             SELECT 1 FROM trash_metadata tm
-                             WHERE tm.item_id = a.id AND tm.item_type = 'folder'
-                         )
-                  )
-            """, (map_id, map_id))
-            return cur.fetchone()
+        """Read active (non-trashed) file preview coordinates, content hash, and forward_key via port."""
+        return self._get_metadata_port().get_active_file_preview_info(map_id)
 
     async def _get_forwarded_message(self, client, forward_key: str):
-        """Resolve a forward_key in forward_db and fetch its Telegram message."""
-        from core_app.infrastructure.database.forward_db import ForwardRepository
-
-        media_rec = await asyncio.to_thread(ForwardRepository().get_media_by_key, str(forward_key))
+        """Resolve a forward_key via metadata port and fetch its Telegram message."""
+        media_rec = await asyncio.to_thread(self._get_metadata_port().get_forwarded_media_by_key, str(forward_key))
         if not media_rec:
             return None
         msgs = await client.get_messages(
@@ -370,12 +296,13 @@ class PreviewService:
     async def _download_preview_payload(self, client, map_id: int, info) -> Optional[bytes]:
         """Download image preview blob or fall back to forwarded media or small original download."""
         content_id = info['content_id']
+        port = self._get_metadata_port()
         if info['preview_msg_id']:
             logger.debug(f"Downloading preview for file map {map_id} (content {content_id})...")
             g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
             async with self._realtime_demand("image_preview"):
-                return await telegram_comms.download_data_as_bytes(
+                return await port.download_data_as_bytes(
                     client, target_gid, [raw_id], info['preview_hash']
                 )
 
@@ -401,7 +328,7 @@ class PreviewService:
                 g_idx, raw_id = utils.decode_global_msg_id(chunks[0][1])
                 target_gid = self.shared_state.get_telegram_group_id(g_idx)
                 async with self._realtime_demand("image_preview_fallback"):
-                    return await telegram_comms.download_data_as_bytes(
+                    return await port.download_data_as_bytes(
                         client, target_gid, [raw_id], info['file_hash']
                     )
             if chunks and len(chunks) > 1 and (info['size'] or 0) <= 32 * 1024 * 1024:
@@ -463,7 +390,7 @@ class PreviewService:
             self._active_preview_downloads[content_id] = download_future
 
             try:
-                client = await utils.ensure_client_connected(self.shared_state)
+                client = await self._get_metadata_port().ensure_client_connected(self.shared_state)
                 if not client:
                     logger.error("Client not connected")
                     if not download_future.done():
@@ -539,7 +466,8 @@ class PreviewService:
             self._active_video_preview_downloads[content_id] = download_future
 
             try:
-                client = await utils.ensure_client_connected(self.shared_state)
+                port = self._get_metadata_port()
+                client = await port.ensure_client_connected(self.shared_state)
                 if not client:
                     if not download_future.done():
                         download_future.set_result(None)
@@ -548,7 +476,7 @@ class PreviewService:
                 g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
                 target_gid = self.shared_state.get_telegram_group_id(g_idx)
                 async with self._realtime_demand("video_preview"):
-                    data = await telegram_comms.download_data_as_bytes(
+                    data = await port.download_data_as_bytes(
                         client, target_gid, [raw_id], info['preview_hash']
                     )
                 if data:
@@ -590,62 +518,13 @@ class PreviewService:
             return None
 
     def _get_refresh_video_info_sync(self, map_id: int) -> Optional[Dict[str, Any]]:
-        """Read active (non-trashed) video coordinates plus Shared Zone membership for refresh."""
-        db = DatabaseConnection()
-        with db.locked_connection() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                WITH RECURSIVE ancestors(id, parent_id, name, folder_type) AS (
-                    SELECT fd.id, fd.parent_id, fd.name, fd.folder_type
-                    FROM file_folder_map m
-                    JOIN folders fd ON m.folder_id = fd.id
-                    WHERE m.id = ?
-                    UNION ALL
-                    SELECT p.id, p.parent_id, p.name, p.folder_type
-                    FROM folders p
-                    JOIN ancestors a ON a.parent_id = p.id
-                )
-                SELECT f.id as content_id, m.folder_id, m.name, f.size,
-                       f.thumb_src_folder_id, COALESCE(f.has_thumb, 0) as has_thumb,
-                       EXISTS (
-                           SELECT 1 FROM ancestors a
-                           WHERE a.folder_type = ?
-                       ) as in_shared_zone
-                FROM file_folder_map m
-                JOIN files f ON m.file_id = f.id
-                WHERE m.id = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM trash_metadata tm
-                      WHERE tm.item_id = m.id AND tm.item_type = 'file'
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM ancestors a
-                      WHERE a.name = 'Recycle Bin'
-                         OR EXISTS (
-                             SELECT 1 FROM trash_metadata tm
-                             WHERE tm.item_id = a.id AND tm.item_type = 'folder'
-                         )
-                  )
-                """,
-                (map_id, FOLDER_TYPE_SHARED_ROOT, map_id),
-            )
-            row = cur.fetchone()
-            if not row:
-                return None
-            return {
-                'content_id': row['content_id'],
-                'folder_id': row['folder_id'],
-                'name': row['name'],
-                'size': row['size'],
-                'thumb_src_folder_id': row['thumb_src_folder_id'],
-                'has_thumb': row['has_thumb'],
-                'in_shared_zone': bool(row['in_shared_zone']),
-            }
+        """Read active (non-trashed) video coordinates plus Shared Zone membership via port."""
+        return self._get_metadata_port().get_refresh_video_info(map_id)
 
     async def refresh_video_thumbnail(self, map_id: int, stream_url: str) -> Dict[str, Any]:
         """Regenerate a video's static cover at a random 15%-85% timestamp and sync local/cloud thumbs."""
         try:
+            port = self._get_metadata_port()
             info = await asyncio.to_thread(self._get_refresh_video_info_sync, int(map_id))
             if not info:
                 return {"success": False, "error_code": ErrorCode.PATH_NOT_FOUND}
@@ -660,7 +539,7 @@ class PreviewService:
             if self.shared_state.metadata_manager is None:
                 return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
-            client = await utils.ensure_client_connected(self.shared_state)
+            client = await port.ensure_client_connected(self.shared_state)
             if not client:
                 return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
 
@@ -722,25 +601,7 @@ class PreviewService:
                 return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
             if int(info.get('has_thumb') or 0) == 0:
-                def _mark_has_thumb():
-                    db = DatabaseConnection()
-                    with db.batch_write():
-                        with db.transaction() as conn:
-                            cur = conn.cursor()
-                            if hasattr(db, "_execute_write"):
-                                db._execute_write(
-                                    cur,
-                                    "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
-                                    (content_id,),
-                                    score=1,
-                                )
-                            else:
-                                cur.execute(
-                                    "UPDATE files SET has_thumb = 1 WHERE id = ? AND COALESCE(has_thumb, 0) != 1",
-                                    (content_id,),
-                                )
-
-                await asyncio.to_thread(_mark_has_thumb)
+                await asyncio.to_thread(port.mark_file_has_thumb, content_id)
 
             return {
                 "success": True,
@@ -771,17 +632,12 @@ class PreviewService:
 
     async def download_full_file(self, content_id: int, file_size: int, file_hash: str) -> bytes:
         """Download and decrypt all chunks belonging to content_id (or fetch forwarded media directly)."""
-        client = await utils.ensure_client_connected(self.shared_state)
+        port = self._get_metadata_port()
+        client = await port.ensure_client_connected(self.shared_state)
         if not client:
             raise ConnectionError("Client not connected")
 
-        def _get_forward_key():
-            db = DatabaseConnection()
-            with db.locked_connection() as conn:
-                row = conn.execute("SELECT forward_key FROM files WHERE id = ?", (int(content_id),)).fetchone()
-                return row[0] if row else None
-
-        forward_key = await asyncio.to_thread(_get_forward_key)
+        forward_key = await asyncio.to_thread(port.get_file_forward_key, content_id)
         if forward_key:
             async with self._realtime_demand("full_file_forwarded"):
                 fwd_bytes = await self._download_forwarded_bytes(client, str(forward_key))
@@ -816,7 +672,7 @@ class PreviewService:
         final_bytes = bytearray()
         async with self._realtime_demand("full_file_preview"):
             for target_gid, raw_ids in groups_batches:
-                data_part = await telegram_comms.download_data_as_bytes(
+                data_part = await port.download_data_as_bytes(
                     client, target_gid, raw_ids, file_hash
                 )
                 if data_part is None:
@@ -828,70 +684,20 @@ class PreviewService:
 
     async def get_file_info(self, map_id: int) -> dict:
         """Resolve content_id, size, hash, and filename for an active (non-trashed) file_folder_map row."""
-        def _sync_query():
-            db = DatabaseConnection()
-            with db.locked_connection() as conn:
-                cur = conn.cursor()
-                cur.execute('''
-                    WITH RECURSIVE ancestors(id, parent_id, name) AS (
-                        SELECT fd.id, fd.parent_id, fd.name
-                        FROM file_folder_map m
-                        JOIN folders fd ON m.folder_id = fd.id
-                        WHERE m.id = ?
-                        UNION ALL
-                        SELECT p.id, p.parent_id, p.name
-                        FROM folders p
-                        JOIN ancestors a ON a.parent_id = p.id
-                    )
-                    SELECT f.id as content_id, f.size, f.hash, m.name, f.forward_key
-                    FROM file_folder_map m
-                    JOIN files f ON m.file_id = f.id
-                    WHERE m.id = ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM trash_metadata tm
-                          WHERE tm.item_id = m.id AND tm.item_type = 'file'
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM ancestors a
-                          WHERE a.name = 'Recycle Bin'
-                             OR EXISTS (
-                                 SELECT 1 FROM trash_metadata tm
-                                 WHERE tm.item_id = a.id AND tm.item_type = 'folder'
-                             )
-                      )
-                ''', (map_id, map_id))
-                row = cur.fetchone()
-                if not row:
-                    raise FileNotFoundError(f"File map_id={map_id} not found")
-                return {
-                    'content_id': row[0],
-                    'size': row[1],
-                    'file_hash': row[2],
-                    'name': row[3],
-                    'forward_key': row[4],
-                }
-        return await asyncio.to_thread(_sync_query)
+        info = await asyncio.to_thread(self._get_metadata_port().get_active_file_info, map_id)
+        if not info:
+            raise FileNotFoundError(f"File map_id={map_id} not found")
+        return info
 
     async def get_file_extended_details(self, map_id: int) -> Dict[str, Any]:
         """Fetch extra media/document metadata stored inside the Telegram map JSON."""
         try:
-            def _get_db_info():
-                db = DatabaseConnection()
-                with db.locked_connection() as conn:
-                    cur = conn.cursor()
-                    cur.execute("""
-                        SELECT f.map_msg_id, f.id as real_file_id 
-                        FROM file_folder_map m 
-                        JOIN files f ON m.file_id = f.id 
-                        WHERE m.id = ?
-                    """, (map_id,))
-                    return cur.fetchone()
-
-            row = await asyncio.to_thread(_get_db_info)
+            port = self._get_metadata_port()
+            row = await asyncio.to_thread(port.get_file_map_msg_info, map_id)
             if not row or not row['map_msg_id']:
                 return {"success": False}
 
-            client = await utils.ensure_client_connected(self.shared_state)
+            client = await port.ensure_client_connected(self.shared_state)
             if not client:
                 return {"success": False}
 

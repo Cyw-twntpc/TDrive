@@ -272,7 +272,7 @@ class TestForwardedPreviewsAndResumableDownload:
 
         preview_svc = PreviewService(state, MagicMock(), preview_cache=None)
         with (
-            patch("core_app.application.file_system.preview_service.DatabaseConnection", return_value=main_db),
+            patch("core_app.infrastructure.media_metadata_adapter.DatabaseConnection", return_value=main_db),
             patch("core_app.infrastructure.database.forward_db.ForwardRepository", return_value=fwd_repo),
         ):
             raw_preview = await preview_svc.get_preview_bytes(map_id)

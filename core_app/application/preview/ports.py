@@ -1,0 +1,76 @@
+"""Application-layer port protocols for preview timers and media chunk metadata access."""
+
+from typing import Any, Callable, Dict, Optional, Protocol, runtime_checkable
+
+
+@runtime_checkable
+class PollingTimerPort(Protocol):
+    """Framework-agnostic polling timer contract used by AudioPlayerManager."""
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def is_active(self) -> bool: ...
+
+    def dispose(self) -> None: ...
+
+
+PollingTimerFactory = Callable[[int, Callable[[], None]], Optional[PollingTimerPort]]
+
+
+@runtime_checkable
+class MediaChunkMetadataPort(Protocol):
+    """Infrastructure abstraction for DB metadata, Telegram downloads, and chunk crypto."""
+
+    def get_folder_files_for_thumbnails(self, folder_id: int, *, only_with_thumb: bool = False) -> list[Any]: ...
+
+    def get_folder_thumbs_versions(self, folder_ids: list[int]) -> list[Any]: ...
+
+    def get_folder_thumb_packages(self, folder_ids: list[int]) -> list[Any]: ...
+
+    def get_active_file_preview_info(self, map_id: int) -> Any: ...
+
+    def get_refresh_video_info(self, map_id: int) -> Optional[Dict[str, Any]]: ...
+
+    def mark_file_has_thumb(self, content_id: int) -> None: ...
+
+    def get_file_forward_key(self, content_id: int) -> Optional[str]: ...
+
+    def get_active_file_info(self, map_id: int) -> Optional[Dict[str, Any]]: ...
+
+    def get_file_map_msg_info(self, map_id: int) -> Any: ...
+
+    def get_forwarded_media_by_key(self, forward_key: str) -> Optional[Dict[str, Any]]: ...
+
+    async def ensure_client_connected(self, shared_state: Any) -> Any: ...
+
+    async def download_data_as_bytes(
+        self, client: Any, group_id: Any, msg_ids: list[int], expected_hash: str
+    ) -> Optional[bytes]: ...
+
+    async def download_encrypted_chunk(
+        self, client: Any, group_id: Any, msg_id: int, *, prefetched_msg: Any = None
+    ) -> Optional[bytes]: ...
+
+    async def download_chunk_progressive(
+        self,
+        client: Any,
+        group_id: Any,
+        msg_id: int,
+        key: bytes,
+        *,
+        prefetched_msg: Any = None,
+        on_subblock: Any = None,
+        file_hash: str = "",
+    ) -> tuple[Optional[bytes], Optional[bytes]]: ...
+
+    def supports_progressive_download(self) -> bool: ...
+
+    def decrypt_chunk(self, encrypted_data: bytes, file_hash: str) -> bytes: ...
+
+    def derive_chunk_key(self, file_hash: str) -> bytes: ...
+
+    def set_chunk_retry_policy(self, policy: tuple[int, float]) -> Any: ...
+
+    def reset_chunk_retry_policy(self, token: Any) -> None: ...

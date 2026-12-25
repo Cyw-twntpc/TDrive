@@ -502,9 +502,11 @@ def test_audio_player_startup_grace_and_timer_release(qapp):
     mock_vlc = MagicMock(State=fake_state_enum)
     mock_vlc.Instance.return_value = mock_instance
 
+    from core_app.presentation.native_ui.qt_polling_timer import create_qt_polling_timer
+
     emitted = []
     with patch("core_app.application.preview.audio.player._load_vlc_module", return_value=mock_vlc):
-        mgr = AudioPlayerManager(state_callback=emitted.append)
+        mgr = AudioPlayerManager(state_callback=emitted.append, timer_factory=create_qt_polling_timer)
         assert mgr._timer is not None
         mgr.play_url(10, "http://127.0.0.1:8888/stream/10?token=t", file_name="cold.mp3")
         assert mgr._timer.isActive() is True
@@ -529,6 +531,68 @@ def test_audio_player_startup_grace_and_timer_release(qapp):
         mgr.cleanup(release_timer=True)
         assert mgr._timer is None
         assert mgr._state_callback is None
+
+
+def test_audio_player_headless_with_fake_polling_timer_port():
+    class _FakeTimer:
+        def __init__(self, interval_ms, callback):
+            self.interval_ms = interval_ms
+            self.callback = callback
+            self.active = False
+            self.disposed = False
+
+        def start(self):
+            self.active = True
+
+        def stop(self):
+            self.active = False
+
+        def is_active(self):
+            return self.active
+
+        def dispose(self):
+            self.disposed = True
+            self.active = False
+
+    created = []
+
+    def _factory(interval_ms, callback):
+        timer = _FakeTimer(interval_ms, callback)
+        created.append(timer)
+        return timer
+
+    fake_state_enum = SimpleNamespace(
+        Playing=3,
+        Paused=4,
+        Buffering=2,
+        Opening=1,
+        Ended=6,
+        Error=7,
+        Stopped=5,
+        NothingSpecial=0,
+    )
+    mock_player = MagicMock()
+    mock_player.get_state.return_value = fake_state_enum.Stopped
+    mock_player.get_time.return_value = 0
+    mock_player.get_length.return_value = 0
+    mock_instance = MagicMock()
+    mock_instance.media_player_new.return_value = mock_player
+    mock_vlc = MagicMock(State=fake_state_enum)
+    mock_vlc.Instance.return_value = mock_instance
+
+    with patch("core_app.application.preview.audio.player._load_vlc_module", return_value=mock_vlc):
+        mgr = AudioPlayerManager(state_callback=lambda _s: None, timer_factory=_factory)
+        assert len(created) == 1
+        timer = created[0]
+        assert timer.interval_ms == 250
+        mgr.play_url(11, "http://127.0.0.1:8888/stream/11?token=t", file_name="headless.mp3")
+        assert timer.is_active() is True
+        mgr.cleanup(release_timer=False)
+        assert timer.is_active() is False
+        assert timer.disposed is False
+        mgr.cleanup(release_timer=True)
+        assert timer.disposed is True
+        assert mgr._timer is None
 
 
 def test_audio_player_error_restart_and_deferred_seek_from_ended():

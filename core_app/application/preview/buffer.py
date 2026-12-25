@@ -10,15 +10,10 @@ from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple, cast
 from telethon.errors import FloodWaitError
 
-from core_app.infrastructure.telegram import telegram_comms
+from core_app.application.preview.ports import MediaChunkMetadataPort
 from core_app.infrastructure.local_fs import file_processor as fp
 from core_app.infrastructure.local_fs.mp4_faststart import inspect_mp4_moov_layout
-from core_app.infrastructure.database.main_db.database import DatabaseConnection
-from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
-from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
-from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
 from core_app.core import crypto_handler as cr, utils
-from core_app.migrations import decrypt_with_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +73,23 @@ class StreamBuffer:
     Manages buffering and on-demand downloading of encrypted file chunks for streaming.
     Implements Tier 1 memory LRU + Tier 2 encrypted disk cache and thread-safe decryption.
     """
-    def __init__(self, shared_state, cache_size_mb: int = 128, preview_cache=None):
+    def __init__(
+        self,
+        shared_state,
+        cache_size_mb: int = 128,
+        preview_cache=None,
+        metadata_port: Optional[MediaChunkMetadataPort] = None,
+    ):
         self.shared_state = shared_state
         self.chunk_size = fp.CHUNK_SIZE # 8MB
         self.cache_capacity = cache_size_mb * 1024 * 1024
         self.current_cache_size = 0
         self._preview_cache = preview_cache
+        if metadata_port is None:
+            from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+
+            metadata_port = DefaultMediaChunkMetadataAdapter()
+        self._metadata_port: MediaChunkMetadataPort = metadata_port
 
         # Cache: (file_id, chunk_index) -> decrypted_bytes
         self._cache: OrderedDict[Tuple[int, int], bytes] = OrderedDict()
@@ -91,10 +97,6 @@ class StreamBuffer:
         self._chunk_map_cache: OrderedDict[int, Dict[int, int]] = OrderedDict()
         self._chunk_map_cache_limit = 64
         self._client_rr_counter = itertools.count()
-        self._db = DatabaseConnection()
-        FileRepository(self._db)
-        FolderRepository(self._db)
-        TrashRepository(self._db)
 
         # Track active downloads to prevent duplicate requests and memory leaks
         self._active_downloads: Dict[str, asyncio.Future] = {}
@@ -125,6 +127,16 @@ class StreamBuffer:
         self._msg_sender_cache_max = 2048
         self._sender_probe_batch_size = 16
 
+    def _get_metadata_port(self) -> MediaChunkMetadataPort:
+        """Return the injected metadata port, lazily creating the default for __new__ stubs."""
+        port = getattr(self, "_metadata_port", None)
+        if port is None:
+            from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+
+            port = DefaultMediaChunkMetadataAdapter()
+            self._metadata_port = port
+        return port
+
     def _realtime_demand(self, reason: str):
         """Return a realtime demand throttling context when configured on shared_state."""
         ctrl = getattr(self.shared_state, "realtime_demand_controller", None)
@@ -140,8 +152,6 @@ class StreamBuffer:
         file_size: int,
     ) -> bytes:
         """Stream a byte range directly from a forwarded Telegram channel message."""
-        from core_app.infrastructure.database.forward_db import ForwardRepository
-
         file_size = int(file_size or 0)
         offset = int(offset)
         length = int(length)
@@ -165,7 +175,7 @@ class StreamBuffer:
             if msg is not None:
                 self._forwarded_msg_cache.move_to_end(key_str)
             else:
-                media_rec = await asyncio.to_thread(ForwardRepository().get_media_by_key, key_str)
+                media_rec = await asyncio.to_thread(self._get_metadata_port().get_forwarded_media_by_key, key_str)
                 if not media_rec:
                     raise KeyError(f"Forwarded media record {key_str} not found")
                 msgs = await client.get_messages(
@@ -846,14 +856,14 @@ class StreamBuffer:
 
         decrypted_data = None
         last_exc: Exception | None = None
+        port = self._get_metadata_port()
         progressive_state = self._get_progressive_state(file_id, chunk_idx)
         async with self._realtime_demand("stream_chunk"):
             for attempt_idx, client in enumerate(candidates):
                 client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
                 has_fallback = attempt_idx < len(candidates) - 1
                 policy = (1, 0.0) if has_fallback else (2, 15.0)
-                policy_var = getattr(telegram_comms, "_CHUNK_RETRY_POLICY", None)
-                token = policy_var.set(policy) if policy_var is not None else None
+                token = port.set_chunk_retry_policy(policy)
                 try:
                     if self._preview_cache is not None:
                         prefetched_msg = None
@@ -870,7 +880,7 @@ class StreamBuffer:
                             category == "video_chunk"
                             and bool(chunk_map)
                             and (chunk_idx == 0 or chunk_idx == max(chunk_map) - 1)
-                            and callable(getattr(telegram_comms, "download_chunk_progressive", None))
+                            and port.supports_progressive_download()
                         )
                         if use_progressive:
                             def _on_subblock(sub_idx: int, plain_slice: bytes) -> None:
@@ -878,11 +888,11 @@ class StreamBuffer:
                                     progressive_state.add_subblock(sub_idx, plain_slice)
 
                             try:
-                                encrypted_data, progressive_plain = await telegram_comms.download_chunk_progressive(
+                                encrypted_data, progressive_plain = await port.download_chunk_progressive(
                                     client,
                                     target_gid,
                                     raw_id,
-                                    cr.generate_key(file_hash[:32], file_hash[-32:]),
+                                    port.derive_chunk_key(file_hash),
                                     prefetched_msg=prefetched_msg,
                                     on_subblock=_on_subblock if progressive_state is not None else None,
                                     file_hash=file_hash,
@@ -898,21 +908,17 @@ class StreamBuffer:
                                 )
                                 encrypted_data, progressive_plain = None, None
                         if encrypted_data is None:
-                            if prefetched_msg is not None:
-                                encrypted_data = await telegram_comms.download_encrypted_chunk(
-                                    client, target_gid, raw_id, prefetched_msg=prefetched_msg
-                                )
-                            else:
-                                encrypted_data = await telegram_comms.download_encrypted_chunk(client, target_gid, raw_id)
+                            encrypted_data = await port.download_encrypted_chunk(
+                                client, target_gid, raw_id, prefetched_msg=prefetched_msg
+                            )
                         if not encrypted_data:
                             last_exc = None
                             raise IOError(f"Empty encrypted chunk from {client_name}")
                         if progressive_plain is not None:
                             decrypted_data = progressive_plain
                         else:
-                            key = cr.generate_key(file_hash[:32], file_hash[-32:])
                             decrypted_data = await asyncio.to_thread(
-                                decrypt_with_migrations, encrypted_data, key, "file_chunk", file_hash[:32], file_hash[-32:]
+                                port.decrypt_chunk, encrypted_data, file_hash
                             )
                         # Store raw Telegram ciphertext directly on disk asynchronously (zero re-encryption)
                         cache_ref = self._preview_cache
@@ -936,7 +942,7 @@ class StreamBuffer:
                         else:
                             await _persist_chunk_bg()
                     else:
-                        decrypted_data = await telegram_comms.download_data_as_bytes(
+                        decrypted_data = await port.download_data_as_bytes(
                             client, target_gid, [raw_id], file_hash
                         )
                         if not decrypted_data:
@@ -961,8 +967,7 @@ class StreamBuffer:
                         f"(attempt {attempt_idx + 1}/{len(candidates)}): {dl_err}"
                     )
                 finally:
-                    if token is not None and policy_var is not None:
-                        policy_var.reset(token)
+                    port.reset_chunk_retry_policy(token)
 
         if not decrypted_data:
             if progressive_state is not None and last_exc is not None:
@@ -1484,7 +1489,7 @@ class StreamBuffer:
         fetch_epoch = (self._clear_epoch, self._file_epochs.get(file_id, 0))
 
         try:
-            client = await utils.ensure_client_connected(self.shared_state)
+            client = await self._get_metadata_port().ensure_client_connected(self.shared_state)
             if not client:
                 logger.warning(f"_get_chunk_map: client not connected for file_id={file_id}")
                 if not fetch_future.done():

@@ -461,7 +461,6 @@ class TestUploadAndImageThumbnailAuditFixes:
             assert ext in IMAGE_THUMBNAIL_EXTENSIONS
 
     def test_transparent_rgba_png_flattens_onto_white_not_black(self, qapp, tmp_path):
-        from PySide6.QtGui import QImage
         from core_app.application.file_system.thumbnail.image_generator import ImageThumbnailGenerator
         from core_app.application.preview.image.viewer import ImagePreviewer
 
@@ -480,22 +479,17 @@ class TestUploadAndImageThumbnailAuditFixes:
         r2, g2, b2 = im2.getpixel((10, 10))
         assert r2 >= 250 and g2 >= 250 and b2 >= 250
 
-        # _qimage_to_bytes returns None on save failure instead of empty b""
-        with patch.object(QImage, "save", return_value=False):
-            assert ImagePreviewer._qimage_to_bytes(QImage(10, 10, QImage.Format_RGB888), "JPG", 80) is None
+        # Pillow save failure returns (None, None) instead of empty b""
+        with patch("PIL.Image.Image.save", side_effect=OSError("disk full")):
+            assert ImagePreviewer.generate_preview_and_thumbnail(str(p)) == (None, None)
 
-    def test_image_previewer_pillow_fallback_on_allocation_error(self, qapp, tmp_path):
-        from PySide6.QtGui import QImage, QImageReader
+    def test_image_previewer_pillow_fallback_on_allocation_error(self, tmp_path):
         from core_app.application.preview.image.viewer import ImagePreviewer
 
         p = tmp_path / "big_alpha.png"
         Image.new("RGBA", (2400, 1200), (20, 120, 220, 0)).save(p)
 
-        with (
-            patch.object(QImageReader, "read", return_value=QImage()),
-            patch.object(QImageReader, "error", return_value=QImageReader.ImageReaderError.InvalidDataError),
-        ):
-            prev, thumb = ImagePreviewer.generate_preview_and_thumbnail(str(p))
+        prev, thumb = ImagePreviewer.generate_preview_and_thumbnail(str(p))
         assert prev is not None and prev.startswith(b"\xff\xd8")
         assert thumb is not None and thumb.startswith(b"\xff\xd8")
         im = Image.open(io.BytesIO(thumb))

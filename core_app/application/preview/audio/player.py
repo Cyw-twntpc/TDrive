@@ -4,8 +4,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import QCoreApplication, QMetaObject, Qt, QThread, QTimer
-
+from core_app.application.preview.ports import PollingTimerFactory, PollingTimerPort
 from core_app.application.preview.vlc_runtime import VLC_NETWORK_CACHING_MS, load_vlc_module
 
 logger = logging.getLogger(__name__)
@@ -23,15 +22,20 @@ class AudioPlayerManager:
     # Delay before treating VLC NothingSpecial/Stopped as stopped during cold stream startup.
     STARTUP_GRACE_SECONDS: float = 2.5
 
-    def __init__(self, state_callback: Optional[Callable[[dict[str, Any]], None]] = None):
+    def __init__(
+        self,
+        state_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        timer_factory: Optional[PollingTimerFactory] = None,
+    ):
         self._lock = threading.RLock()
         self._vlc_lock = threading.Lock()
         self._vlc_executor: Optional[ThreadPoolExecutor] = None
         self._state_callback = state_callback
+        self._timer_factory = timer_factory
         self._vlc_mod: Any = None
         self._vlc_instance: Any = None
         self._player: Any = None
-        self._timer: Optional[QTimer] = None
+        self._timer: Optional[PollingTimerPort] = None
 
         self._current_file_id: Optional[int] = None
         self._current_name: str = ""
@@ -61,21 +65,13 @@ class AudioPlayerManager:
             return self._vlc_executor
 
     def _init_timer(self) -> None:
-        app = QCoreApplication.instance()
-        if app is not None and QThread.currentThread() == app.thread():
-            self._timer = QTimer(app)
-            self._timer.setInterval(250)
-            self._timer.timeout.connect(self.poll_state)
+        if callable(self._timer_factory):
+            self._timer = self._timer_factory(250, self.poll_state)
 
     def _control_timer(self, start: bool) -> None:
         if self._timer is None:
             return
-        app = QCoreApplication.instance()
-        slot_name = "start" if start else "stop"
-        if app is not None and QThread.currentThread() != self._timer.thread():
-            # PySide6 stubs type member as bytes, but runtime requires str.
-            QMetaObject.invokeMethod(self._timer, slot_name, Qt.ConnectionType.QueuedConnection)  # type: ignore[call-overload]
-        elif start:
+        if start:
             self._timer.start()
         else:
             self._timer.stop()
@@ -434,16 +430,7 @@ class AudioPlayerManager:
                 self._timer = None
                 self._state_callback = None
             if timer is not None:
-                try:
-                    timer.timeout.disconnect(self.poll_state)
-                except (RuntimeError, TypeError):
-                    pass
-                app = QCoreApplication.instance()
-                if app is not None and QThread.currentThread() != timer.thread():
-                    # PySide6 stubs type member as bytes, but runtime requires str.
-                    QMetaObject.invokeMethod(timer, "deleteLater", Qt.ConnectionType.QueuedConnection)  # type: ignore[call-overload]
-                else:
-                    timer.deleteLater()
+                timer.dispose()
 
         with self._lock:
             executor = self._vlc_executor

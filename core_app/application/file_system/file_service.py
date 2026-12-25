@@ -4,9 +4,10 @@ import os
 import sqlite3
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, List
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 if TYPE_CHECKING:
+    from core_app.application.preview.ports import MediaChunkMetadataPort
     from core_app.core.shared_state import SharedState
     from ..thumbnail.manager import ThumbnailManager
 
@@ -26,9 +27,22 @@ logger = logging.getLogger(__name__)
 class FileService:
     """Facade for folder/file browsing, search, item mutations, trash, and previews."""
 
-    def __init__(self, shared_state: 'SharedState', thumb_manager: 'ThumbnailManager', buffer=None, preview_cache=None):
+    def __init__(
+        self,
+        shared_state: 'SharedState',
+        thumb_manager: 'ThumbnailManager',
+        buffer=None,
+        preview_cache=None,
+        metadata_port: Optional['MediaChunkMetadataPort'] = None,
+    ):
         self.shared_state = shared_state
-        self.preview_service = PreviewService(shared_state, thumb_manager, buffer=buffer, preview_cache=preview_cache)
+        self.preview_service = PreviewService(
+            shared_state,
+            thumb_manager,
+            buffer=buffer,
+            preview_cache=preview_cache,
+            metadata_port=metadata_port,
+        )
         self.defrag_worker = DefragWorker(shared_state, self)
         self.defrag_worker.start()
         self.trash_service = TrashService(shared_state, self.defrag_worker, self._invalidate_deleted_caches)
