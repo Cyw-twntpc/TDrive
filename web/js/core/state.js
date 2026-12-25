@@ -18,6 +18,10 @@ const AppState = {
     userAvatar: null,
     currentPage: 'files',
     viewMode: 'list', // 'list' or 'grid'
+    viewModeScope: 'per_path', // 'per_path' or 'global'
+    globalViewMode: 'list',
+    folderViewModes: {},
+    accountScope: 'default',
     currentThumbnails: {}, // Cache for current folder thumbnails
     currentThumbnailsFolderId: null,
     

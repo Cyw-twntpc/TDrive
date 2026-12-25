@@ -100,9 +100,9 @@ const SettingsHandler = {
             themeSelect.value = activeTheme;
         }
         if (typeof AppState === 'undefined') return;
-        const defaultViewSelect = document.getElementById('default-view-mode-select');
-        if (defaultViewSelect) {
-            defaultViewSelect.value = AppState.viewMode === 'grid' ? 'grid' : 'list';
+        const viewScopeSelect = document.getElementById('view-mode-scope-select');
+        if (viewScopeSelect) {
+            viewScopeSelect.value = AppState.viewModeScope === 'global' ? 'global' : 'per_path';
         }
         const defaultSortKeySelect = document.getElementById('default-sort-key-select');
         const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
@@ -386,6 +386,106 @@ const SettingsHandler = {
         }
     },
 
+    _normalizeViewModeScope(value) {
+        return value === 'global' ? 'global' : 'per_path';
+    },
+
+    _normalizeFolderViewModes(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+        const clean = {};
+        for (const [accountKey, folderMap] of Object.entries(raw)) {
+            if (!accountKey || !folderMap || typeof folderMap !== 'object' || Array.isArray(folderMap)) continue;
+            const inner = {};
+            for (const [folderId, mode] of Object.entries(folderMap)) {
+                if (mode === 'grid' || mode === 'list') {
+                    inner[String(folderId)] = mode;
+                }
+            }
+            if (Object.keys(inner).length > 0) {
+                clean[String(accountKey)] = inner;
+            }
+        }
+        return clean;
+    },
+
+    isMediaOnlyFolderContents(contents) {
+        const files = contents && Array.isArray(contents.files) ? contents.files : [];
+        if (files.length === 0) return false;
+        const flv = typeof FileListView !== 'undefined' ? FileListView : null;
+        if (!flv || typeof flv.isVideoFile !== 'function') return false;
+        const isImg = typeof flv.isImageFile === 'function'
+            ? (name) => flv.isImageFile(name)
+            : (name) => {
+                if (!name || !name.includes('.')) return false;
+                const ext = name.split('.').pop().toLowerCase();
+                return Array.isArray(flv.PREVIEW_EXTENSIONS?.image) && flv.PREVIEW_EXTENSIONS.image.includes(ext);
+            };
+        return files.every((f) => f && typeof f.name === 'string' && (isImg(f.name) || flv.isVideoFile(f.name)));
+    },
+
+    resolveViewModeForFolder(folderId, contents, appState = (typeof AppState !== 'undefined' ? AppState : null)) {
+        if (!appState) return 'list';
+        if (appState.viewModeScope === 'global') {
+            return appState.globalViewMode === 'grid' ? 'grid' : 'list';
+        }
+        const scope = appState.accountScope || 'default';
+        if (folderId !== null && folderId !== undefined) {
+            const remembered = appState.folderViewModes?.[scope]?.[String(folderId)];
+            if (remembered === 'grid' || remembered === 'list') {
+                return remembered;
+            }
+        }
+        if (SettingsHandler.isMediaOnlyFolderContents(contents)) {
+            return 'grid';
+        }
+        return 'list';
+    },
+
+    pruneFolderViewModes(validFolderMap, appState = (typeof AppState !== 'undefined' ? AppState : null)) {
+        if (!appState || !(validFolderMap instanceof Map) || validFolderMap.size === 0) return;
+        const scope = appState.accountScope || 'default';
+        const scoped = appState.folderViewModes?.[scope];
+        if (!scoped || typeof scoped !== 'object') return;
+        let removed = false;
+        for (const key of Object.keys(scoped)) {
+            const numericKey = Number(key);
+            const exists = validFolderMap.has(key) || (Number.isFinite(numericKey) && validFolderMap.has(numericKey));
+            if (!exists) {
+                delete scoped[key];
+                removed = true;
+            }
+        }
+        if (removed) {
+            SettingsHandler.savePreference('folderViewModes', appState.folderViewModes);
+        }
+    },
+
+    toggleActiveViewMode(appState = (typeof AppState !== 'undefined' ? AppState : null)) {
+        if (!appState) return;
+        const nextMode = appState.viewMode === 'grid' ? 'list' : 'grid';
+        appState.viewMode = nextMode;
+        SettingsHandler._applyViewToggleButton(nextMode);
+        if (appState.viewModeScope === 'global') {
+            appState.globalViewMode = nextMode;
+            SettingsHandler.savePreference('viewMode', nextMode);
+        } else if (!appState.isSearching && appState.currentFolderId !== null && appState.currentFolderId !== undefined) {
+            const scope = appState.accountScope || 'default';
+            if (!appState.folderViewModes || typeof appState.folderViewModes !== 'object') {
+                appState.folderViewModes = {};
+            }
+            if (!appState.folderViewModes[scope] || typeof appState.folderViewModes[scope] !== 'object') {
+                appState.folderViewModes[scope] = {};
+            }
+            appState.folderViewModes[scope][String(appState.currentFolderId)] = nextMode;
+            SettingsHandler.savePreference('folderViewModes', appState.folderViewModes);
+        }
+        if (typeof FileListHandler !== 'undefined' && typeof FileListHandler.sortAndRender === 'function') {
+            FileListHandler.sortAndRender(appState);
+        } else {
+            SettingsHandler._rerenderActiveFileList();
+        }
+    },
+
     _applyViewToggleButton(viewMode) {
         const viewToggleBtn = document.getElementById('view-toggle-btn');
         const viewIcon = viewToggleBtn?.querySelector('i');
@@ -477,6 +577,11 @@ const SettingsHandler = {
         try {
             const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
             const settings = JSON.parse(settingsStr);
+            const accountScope = (typeof ApiService !== 'undefined' && typeof ApiService.getAccountScope === 'function')
+                ? await ApiService.getAccountScope()
+                : (typeof window.tdrive_bridge.get_account_scope === 'function'
+                    ? String((await new Promise(resolve => window.tdrive_bridge.get_account_scope(resolve))) || 'default')
+                    : 'default');
 
             SettingsHandler.applyTheme(settings.theme || 'light');
 
@@ -485,7 +590,7 @@ const SettingsHandler = {
             const useDefaultToggle = document.getElementById('use-default-download-path-toggle');
             const langSelect = document.getElementById('language-select');
             const themeSelect = document.getElementById('theme-select');
-            const defaultViewSelect = document.getElementById('default-view-mode-select');
+            const viewScopeSelect = document.getElementById('view-mode-scope-select');
             const defaultSortKeySelect = document.getElementById('default-sort-key-select');
             const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
             const concurrencySelect = document.getElementById('concurrency-select');
@@ -516,11 +621,13 @@ const SettingsHandler = {
             }
 
             const viewMode = settings.viewMode === 'grid' ? 'grid' : 'list';
+            const viewModeScope = SettingsHandler._normalizeViewModeScope(settings.viewModeScope);
+            const folderViewModes = SettingsHandler._normalizeFolderViewModes(settings.folderViewModes);
             const validSortKeys = ['name', 'date', 'type', 'size'];
             const sortKey = validSortKeys.includes(settings.sortKey) ? settings.sortKey : 'name';
             const sortOrder = settings.sortOrder === 'desc' ? 'desc' : 'asc';
 
-            if (defaultViewSelect) defaultViewSelect.value = viewMode;
+            if (viewScopeSelect) viewScopeSelect.value = viewModeScope;
             if (defaultSortKeySelect) defaultSortKeySelect.value = sortKey;
             if (defaultSortOrderSelect) defaultSortOrderSelect.value = sortOrder;
 
@@ -648,11 +755,18 @@ const SettingsHandler = {
             if (typeof AppState !== 'undefined') {
                 const sidebarCollapsed = SettingsHandler._boolVal(settings.sidebarCollapsed, false);
                 AppState.onboardingCompleted = SettingsHandler._boolVal(settings.onboardingCompleted, false);
-                AppState.viewMode = viewMode;
+                AppState.accountScope = accountScope || 'default';
+                AppState.viewModeScope = viewModeScope;
+                AppState.globalViewMode = viewMode;
+                AppState.folderViewModes = folderViewModes;
+                const resolvedViewMode = AppState.currentFolderId !== null && AppState.currentFolderId !== undefined
+                    ? SettingsHandler.resolveViewModeForFolder(AppState.currentFolderId, AppState.currentFolderContents, AppState)
+                    : (viewModeScope === 'global' ? viewMode : 'list');
+                AppState.viewMode = resolvedViewMode;
                 AppState.currentSort = { key: sortKey, order: sortOrder };
                 AppState.sidebarCollapsed = sidebarCollapsed;
 
-                SettingsHandler._applyViewToggleButton(viewMode);
+                SettingsHandler._applyViewToggleButton(resolvedViewMode);
 
                 const contextSidebar = document.getElementById('context-sidebar');
                 const sidebarExpandBtn = document.getElementById('sidebar-expand-btn');
@@ -674,7 +788,7 @@ const SettingsHandler = {
     save() {
         const useDefaultToggle = document.getElementById('use-default-download-path-toggle');
         const themeSelect = document.getElementById('theme-select');
-        const defaultViewSelect = document.getElementById('default-view-mode-select');
+        const viewScopeSelect = document.getElementById('view-mode-scope-select');
         const defaultSortKeySelect = document.getElementById('default-sort-key-select');
         const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
         const concurrencySelect = document.getElementById('concurrency-select');
@@ -709,8 +823,8 @@ const SettingsHandler = {
             if (themeSelect) {
                 window.tdrive_bridge.save_setting('theme', JSON.stringify(selectedTheme));
             }
-            if (defaultViewSelect) {
-                window.tdrive_bridge.save_setting('viewMode', JSON.stringify(defaultViewSelect.value === 'grid' ? 'grid' : 'list'));
+            if (viewScopeSelect) {
+                window.tdrive_bridge.save_setting('viewModeScope', JSON.stringify(SettingsHandler._normalizeViewModeScope(viewScopeSelect.value)));
             }
             if (defaultSortKeySelect) {
                 window.tdrive_bridge.save_setting('sortKey', JSON.stringify(defaultSortKeySelect.value));
@@ -907,13 +1021,21 @@ const SettingsHandler = {
             SettingsHandler._syncSelectVisuals();
         });
 
-        document.getElementById('default-view-mode-select')?.addEventListener('change', (e) => {
-            const mode = e.target.value === 'grid' ? 'grid' : 'list';
+        document.getElementById('view-mode-scope-select')?.addEventListener('change', (e) => {
+            const scopeMode = SettingsHandler._normalizeViewModeScope(e.target.value);
             if (window.tdrive_bridge) {
-                window.tdrive_bridge.save_setting('viewMode', JSON.stringify(mode));
+                window.tdrive_bridge.save_setting('viewModeScope', JSON.stringify(scopeMode));
             }
-            if (typeof AppState !== 'undefined') AppState.viewMode = mode;
-            SettingsHandler._applyViewToggleButton(mode);
+            if (typeof AppState !== 'undefined') {
+                AppState.viewModeScope = scopeMode;
+                const resolvedMode = SettingsHandler.resolveViewModeForFolder(
+                    AppState.currentFolderId,
+                    AppState.currentFolderContents,
+                    AppState
+                );
+                AppState.viewMode = resolvedMode;
+                SettingsHandler._applyViewToggleButton(resolvedMode);
+            }
             SettingsHandler._rerenderActiveFileList();
             SettingsHandler._notifyAutosaved();
         });

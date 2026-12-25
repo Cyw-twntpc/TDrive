@@ -40,7 +40,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         _navSkeletonTimer = setTimeout(() => {
             if (AppState.currentViewRequestId === requestId && FileListView.fileListBodyEl) {
-                FileListView.renderLoadingSkeleton(AppState.viewMode === 'grid');
+                let skeletonGrid = AppState.viewMode === 'grid';
+                if (AppState.viewModeScope !== 'global' && AppState.folderViewModes) {
+                    const saved = AppState.folderViewModes?.[AppState.accountScope || 'default']?.[String(folderId)];
+                    if (saved === 'grid' || saved === 'list') {
+                        skeletonGrid = saved === 'grid';
+                    }
+                }
+                FileListView.renderLoadingSkeleton(skeletonGrid);
             }
         }, 120);
 
@@ -124,6 +131,11 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             AppState.currentFolderContents = response;
+            if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.resolveViewModeForFolder === 'function') {
+                const resolvedMode = SettingsHandler.resolveViewModeForFolder(folderId, response, AppState);
+                AppState.viewMode = resolvedMode;
+                SettingsHandler._applyViewToggleButton?.(resolvedMode);
+            }
             FileListHandler.sortAndRender(AppState);
             UIManager.stopProgress();
         }).catch(err => {
@@ -150,6 +162,9 @@ document.addEventListener('DOMContentLoaded', () => {
         AppState.folderTreeData = rawFolderTree;
         AppState.folderMap.clear();
         AppState.folderTreeData.forEach(f => AppState.folderMap.set(f.id, f));
+        if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.pruneFolderViewModes === 'function') {
+            SettingsHandler.pruneFolderViewModes(AppState.folderMap, AppState);
+        }
 
         if (AppState.currentFolderId === null || !AppState.folderMap.has(AppState.currentFolderId)) {
             const rootFolder = AppState.folderTreeData.find(f => f.parent_id === null && f.name === 'TDrive')

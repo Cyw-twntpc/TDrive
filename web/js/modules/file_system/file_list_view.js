@@ -15,8 +15,10 @@ const FileListView = {
     _delegatedBound: false,
     _hoverPreviewTimer: null,
     _hoverPreviewActiveEl: null,
+    _hoverPreviewGen: 0,
     _prewarmedVideoAt: new Map(),
-    GRID_PREVIEW_HOVER_DELAY_MS: 180,
+    _overlayDismissBound: false,
+    GRID_PREVIEW_HOVER_DELAY_MS: 450,
     _virtualScroll: {
         active: false,
         bound: false,
@@ -50,6 +52,12 @@ const FileListView = {
                'txt', 'log', 'cfg', 'conf', 'env', 'gitignore', 'dockerfile']
     },
 
+    isImageFile(fileName) {
+        if (!fileName || !fileName.includes('.')) return false;
+        const ext = fileName.split('.').pop().toLowerCase();
+        return FileListView.PREVIEW_EXTENSIONS.image.includes(ext);
+    },
+
     isAudioFile(fileName) {
         if (!fileName || !fileName.includes('.')) return false;
         const ext = fileName.split('.').pop().toLowerCase();
@@ -62,136 +70,185 @@ const FileListView = {
         return FileListView.PREVIEW_EXTENSIONS.video.includes(ext);
     },
 
-    /** Hide and detach the animated WebP preview image for a single grid card. */
-    _resetGridPreviewImage(itemEl) {
-        const previewImg = itemEl && typeof itemEl.querySelector === 'function'
-            ? itemEl.querySelector('.grid-video-preview-img')
-            : null;
-        if (!previewImg) return;
-        previewImg.classList.remove('is-playing');
-        previewImg.classList.add('hidden');
-        previewImg.onload = null;
-        previewImg.onerror = null;
-        if (typeof previewImg.removeAttribute === 'function') {
-            previewImg.removeAttribute('src');
+    _getCenterHoverOverlayEls() {
+        const overlay = document.getElementById('grid-hover-preview-overlay');
+        if (!overlay) return null;
+        return {
+            overlay,
+            thumbImg: document.getElementById('grid-hover-preview-thumb'),
+            mediaImg: document.getElementById('grid-hover-preview-media'),
+            captionEl: document.getElementById('grid-hover-preview-caption'),
+        };
+    },
+
+    _clearImgElement(imgEl) {
+        if (!imgEl) return;
+        imgEl.onload = null;
+        imgEl.onerror = null;
+        imgEl.classList.add('hidden');
+        imgEl.classList.remove('is-loaded');
+        if (typeof imgEl.removeAttribute === 'function') {
+            imgEl.removeAttribute('src');
         } else {
-            previewImg.src = '';
+            imgEl.src = '';
         }
     },
 
-    /** Stop the active grid hover preview and clear any pending debounce timer. */
-    _stopGridVideoPreview(itemEl) {
-        if (FileListView._hoverPreviewActiveEl === itemEl) {
-            FileListView._hoverPreviewActiveEl = null;
-            if (FileListView._hoverPreviewTimer) {
-                clearTimeout(FileListView._hoverPreviewTimer);
-                FileListView._hoverPreviewTimer = null;
-            }
-        }
-        FileListView._resetGridPreviewImage(itemEl);
-    },
-
-    /** Stop all grid hover previews before re-rendering or virtual-scroll recycling. */
-    _stopAllGridVideoPreviews() {
+    /** Hide and clear the centered enlarged hover preview overlay. */
+    _hideCenterHoverPreview() {
+        FileListView._hoverPreviewGen++;
         if (FileListView._hoverPreviewTimer) {
             clearTimeout(FileListView._hoverPreviewTimer);
             FileListView._hoverPreviewTimer = null;
         }
-        const activeEl = FileListView._hoverPreviewActiveEl;
         FileListView._hoverPreviewActiveEl = null;
-        if (activeEl) FileListView._resetGridPreviewImage(activeEl);
-        const bodyEl = FileListView.fileListBodyEl;
-        if (bodyEl && typeof bodyEl.querySelectorAll === 'function') {
-            bodyEl.querySelectorAll('.grid-video-preview-img').forEach((img) => {
-                img.classList.remove('is-playing');
-                img.classList.add('hidden');
-                img.onload = null;
-                img.onerror = null;
-                if (typeof img.removeAttribute === 'function') {
-                    img.removeAttribute('src');
-                } else {
-                    img.src = '';
-                }
-            });
-        }
+        const els = FileListView._getCenterHoverOverlayEls();
+        if (!els) return;
+        els.overlay.classList.add('hidden');
+        els.overlay.classList.remove('is-visible');
+        FileListView._clearImgElement(els.thumbImg);
+        FileListView._clearImgElement(els.mediaImg);
+        if (els.captionEl) els.captionEl.textContent = '';
     },
 
-    /** Start the 180ms hover-intent debounce before requesting an animated WebP preview. */
-    _startGridVideoPreview(itemEl, item) {
-        if (!itemEl || !item || item.id === undefined || item.id === null) return;
-        const previewImg = typeof itemEl.querySelector === 'function'
-            ? itemEl.querySelector('.grid-video-preview-img')
+    /** Resolve the static thumbnail URL for a grid card from AppState cache or card DOM. */
+    _resolveCardThumbUrl(itemEl, item) {
+        const appState = FileListView._renderState?.appState || (typeof AppState !== 'undefined' ? AppState : null);
+        if (appState && appState.currentThumbnails && item && item.id !== undefined) {
+            const cached = appState.currentThumbnails[item.id];
+            if (cached) return cached;
+        }
+        const cardThumb = itemEl && typeof itemEl.querySelector === 'function'
+            ? itemEl.querySelector('.grid-thumb-img')
             : null;
-        if (!previewImg) return;
+        if (cardThumb && !cardThumb.classList.contains('hidden')) {
+            const src = (typeof cardThumb.getAttribute === 'function' ? cardThumb.getAttribute('src') : null) || cardThumb.src;
+            if (src) return src;
+        }
+        return null;
+    },
+
+    _hasBlockingOverlayOrDrag() {
+        const appState = FileListView._renderState?.appState || (typeof AppState !== 'undefined' ? AppState : null);
+        if (appState && appState.isDragging) return true;
+        if (typeof document.querySelector === 'function') {
+            if (document.querySelector('.modal-overlay:not(.hidden)')) return true;
+            const ctx = document.getElementById('context-menu');
+            if (ctx && !ctx.classList.contains('hidden')) return true;
+        }
+        return false;
+    },
+
+    /** Start the 450ms hover-intent timer for the centered enlarged grid preview overlay. */
+    _startGridHoverPreview(itemEl, item) {
+        if (!itemEl || !item || item.id === undefined || item.id === null) return;
+        if (itemEl.classList && itemEl.classList.contains('is-uploading')) return;
+        if (FileListView._hasBlockingOverlayOrDrag()) return;
+
         if (FileListView._hoverPreviewTimer) {
             clearTimeout(FileListView._hoverPreviewTimer);
             FileListView._hoverPreviewTimer = null;
         }
         if (FileListView._hoverPreviewActiveEl && FileListView._hoverPreviewActiveEl !== itemEl) {
-            const previousEl = FileListView._hoverPreviewActiveEl;
-            FileListView._hoverPreviewActiveEl = null;
-            FileListView._resetGridPreviewImage(previousEl);
+            FileListView._hideCenterHoverPreview();
         }
         FileListView._hoverPreviewActiveEl = itemEl;
+        const gen = ++FileListView._hoverPreviewGen;
 
-        const applyPreview = () => {
-            if (FileListView._hoverPreviewActiveEl !== itemEl) return;
-            if (itemEl.isConnected === false) {
-                FileListView._stopGridVideoPreview(itemEl);
+        const isVideo = FileListView.isVideoFile(item.name);
+        const hasVideoPreview = isVideo && Boolean(item.preview_msg_id);
+
+        const showOverlay = (staticThumbUrl, animatedVideoUrl) => {
+            if (gen !== FileListView._hoverPreviewGen || FileListView._hoverPreviewActiveEl !== itemEl) return;
+            if (itemEl.isConnected === false || FileListView._hasBlockingOverlayOrDrag()) {
+                FileListView._hideCenterHoverPreview();
                 return;
             }
-            const api = typeof ApiService !== 'undefined' ? ApiService : null;
-            if (!api || typeof api.getVideoPreviewUrl !== 'function') return;
-            let previewUrl = null;
-            try {
-                previewUrl = api.getVideoPreviewUrl(item.id);
-            } catch (e) {
-                previewUrl = null;
-            }
-            if (!previewUrl) {
-                FileListView._stopGridVideoPreview(itemEl);
-                return;
-            }
-            previewImg.onload = () => {
-                if (FileListView._hoverPreviewActiveEl !== itemEl) {
-                    FileListView._resetGridPreviewImage(itemEl);
-                    return;
+            if (!staticThumbUrl && !animatedVideoUrl) return;
+            const els = FileListView._getCenterHoverOverlayEls();
+            if (!els) return;
+
+            FileListView._clearImgElement(els.thumbImg);
+            FileListView._clearImgElement(els.mediaImg);
+            if (els.captionEl) els.captionEl.textContent = String(item.name || '');
+
+            // Anchor overlay to the visible scrolled viewport inside #file-list-container.
+            const containerEl = typeof document.getElementById === 'function'
+                ? document.getElementById('file-list-container')
+                : null;
+            if (containerEl && els.overlay.style) {
+                els.overlay.style.top = `${containerEl.scrollTop || 0}px`;
+                els.overlay.style.bottom = 'auto';
+                if (containerEl.clientHeight) {
+                    els.overlay.style.height = `${containerEl.clientHeight}px`;
                 }
-                previewImg.classList.remove('hidden');
-                previewImg.classList.add('is-playing');
-            };
-            previewImg.onerror = () => {
-                previewImg.onload = null;
-                previewImg.onerror = null;
-                previewImg.classList.remove('is-playing');
-                previewImg.classList.add('hidden');
-                if (typeof previewImg.removeAttribute === 'function') {
-                    previewImg.removeAttribute('src');
-                } else {
-                    previewImg.src = '';
+            }
+
+            if (staticThumbUrl && els.thumbImg) {
+                els.thumbImg.src = staticThumbUrl;
+                els.thumbImg.classList.remove('hidden');
+                els.thumbImg.classList.add('is-loaded');
+            }
+
+            if (animatedVideoUrl && els.mediaImg) {
+                els.mediaImg.onload = () => {
+                    if (gen !== FileListView._hoverPreviewGen || FileListView._hoverPreviewActiveEl !== itemEl) {
+                        FileListView._clearImgElement(els.mediaImg);
+                        return;
+                    }
+                    els.mediaImg.classList.remove('hidden');
+                    els.mediaImg.classList.add('is-loaded');
+                    if (els.thumbImg) {
+                        els.thumbImg.classList.add('hidden');
+                        els.thumbImg.classList.remove('is-loaded');
+                    }
+                    els.overlay.classList.remove('hidden');
+                    els.overlay.classList.add('is-visible');
+                };
+                els.mediaImg.onerror = () => {
+                    if (gen !== FileListView._hoverPreviewGen) return;
+                    FileListView._clearImgElement(els.mediaImg);
+                    if (!staticThumbUrl) {
+                        FileListView._hideCenterHoverPreview();
+                    }
+                };
+                els.mediaImg.src = animatedVideoUrl;
+                if (els.mediaImg.complete && els.mediaImg.naturalWidth > 0 && typeof els.mediaImg.onload === 'function') {
+                    els.mediaImg.onload();
                 }
-            };
-            previewImg.src = previewUrl;
-            if (previewImg.complete && previewImg.naturalWidth > 0 && typeof previewImg.onload === 'function') {
-                previewImg.onload();
+            }
+
+            if (staticThumbUrl) {
+                els.overlay.classList.remove('hidden');
+                els.overlay.classList.add('is-visible');
             }
         };
 
         FileListView._hoverPreviewTimer = setTimeout(() => {
             FileListView._hoverPreviewTimer = null;
-            if (FileListView._hoverPreviewActiveEl !== itemEl) return;
-            if (itemEl.isConnected === false) {
-                FileListView._stopGridVideoPreview(itemEl);
+            if (gen !== FileListView._hoverPreviewGen || FileListView._hoverPreviewActiveEl !== itemEl) return;
+            if (itemEl.isConnected === false || FileListView._hasBlockingOverlayOrDrag()) {
+                FileListView._hideCenterHoverPreview();
                 return;
             }
+
+            const staticThumbUrl = FileListView._resolveCardThumbUrl(itemEl, item);
+            if (!hasVideoPreview) {
+                showOverlay(staticThumbUrl, null);
+                return;
+            }
+
             const api = typeof ApiService !== 'undefined' ? ApiService : null;
-            if (!api || typeof api.getVideoPreviewUrl !== 'function') return;
-            if (typeof api.prewarmVideo === 'function' && item.id !== undefined && item.id !== null) {
+            if (!api || typeof api.getVideoPreviewUrl !== 'function') {
+                showOverlay(staticThumbUrl, null);
+                return;
+            }
+
+            if (typeof api.prewarmVideo === 'function') {
                 const prewarmNow = Date.now();
-                const prewarmedMap = FileListView._prewarmedVideoAt;
-                const lastPrewarmAt = prewarmedMap.get(item.id) || 0;
+                const lastPrewarmAt = FileListView._prewarmedVideoAt.get(item.id) || 0;
                 if (prewarmNow - lastPrewarmAt >= 5000) {
-                    prewarmedMap.set(item.id, prewarmNow);
+                    FileListView._prewarmedVideoAt.set(item.id, prewarmNow);
                     try {
                         api.prewarmVideo(item.id);
                     } catch (e) {
@@ -199,25 +256,53 @@ const FileListView = {
                     }
                 }
             }
-            let needsMediaInfo = false;
-            try {
-                needsMediaInfo = !api.getVideoPreviewUrl(item.id)
-                    && typeof api.getMediaServerInfo === 'function';
-            } catch (e) {
-                needsMediaInfo = false;
-            }
-            if (needsMediaInfo) {
+
+            const getUrl = () => {
+                try {
+                    return api.getVideoPreviewUrl(item.id, item.preview_msg_id);
+                } catch (e) {
+                    return null;
+                }
+            };
+
+            const initialUrl = getUrl();
+            if (!initialUrl && typeof api.getMediaServerInfo === 'function') {
+                if (staticThumbUrl) showOverlay(staticThumbUrl, null);
                 Promise.resolve(api.getMediaServerInfo())
                     .then(() => {
-                        if (FileListView._hoverPreviewActiveEl === itemEl) applyPreview();
+                        if (gen !== FileListView._hoverPreviewGen || FileListView._hoverPreviewActiveEl !== itemEl) return;
+                        showOverlay(staticThumbUrl, getUrl());
                     })
                     .catch(() => {
-                        if (FileListView._hoverPreviewActiveEl === itemEl) FileListView._stopGridVideoPreview(itemEl);
+                        if (gen === FileListView._hoverPreviewGen && !staticThumbUrl) {
+                            FileListView._hideCenterHoverPreview();
+                        }
                     });
             } else {
-                applyPreview();
+                showOverlay(staticThumbUrl, initialUrl);
             }
         }, FileListView.GRID_PREVIEW_HOVER_DELAY_MS);
+    },
+
+    _stopGridHoverPreview(itemEl) {
+        if (FileListView._hoverPreviewActiveEl === itemEl) {
+            FileListView._hideCenterHoverPreview();
+        }
+    },
+
+    /** Stop the active grid hover preview and clear any pending debounce timer. */
+    _stopGridVideoPreview(itemEl) {
+        FileListView._stopGridHoverPreview(itemEl);
+    },
+
+    /** Stop all grid hover previews before re-rendering or virtual-scroll recycling. */
+    _stopAllGridVideoPreviews() {
+        FileListView._hideCenterHoverPreview();
+    },
+
+    /** Back-compat wrapper delegating to the centered hover preview overlay. */
+    _startGridVideoPreview(itemEl, item) {
+        FileListView._startGridHoverPreview(itemEl, item);
     },
 
     _getItemEntry(itemEl) {
@@ -271,23 +356,38 @@ const FileListView = {
 
         bodyEl.addEventListener('mouseover', (e) => {
             const target = e.target && typeof e.target.closest === 'function' ? e.target : null;
-            const itemEl = target ? target.closest('.file-item.grid-item[data-has-video-preview="1"]') : null;
+            const itemEl = target ? target.closest('.file-item.grid-item[data-hover-previewable="1"]') : null;
             if (!itemEl) return;
             if (e.relatedTarget && typeof itemEl.contains === 'function' && itemEl.contains(e.relatedTarget)) return;
             const entry = FileListView._getItemEntry(itemEl);
             if (!entry || entry.isFolder || !entry.item) return;
-            FileListView._startGridVideoPreview(itemEl, entry.item);
+            FileListView._startGridHoverPreview(itemEl, entry.item);
         });
 
         bodyEl.addEventListener('mouseout', (e) => {
             const target = e.target && typeof e.target.closest === 'function' ? e.target : null;
-            const itemEl = target ? target.closest('.file-item.grid-item[data-has-video-preview="1"]') : null;
+            const itemEl = target ? target.closest('.file-item.grid-item[data-hover-previewable="1"]') : null;
             if (!itemEl) return;
             if (e.relatedTarget && typeof itemEl.contains === 'function' && itemEl.contains(e.relatedTarget)) return;
-            FileListView._stopGridVideoPreview(itemEl);
+            FileListView._stopGridHoverPreview(itemEl);
         });
 
+        bodyEl.addEventListener('contextmenu', () => FileListView._hideCenterHoverPreview());
+
+        if (!FileListView._overlayDismissBound) {
+            FileListView._overlayDismissBound = true;
+            const containerEl = document.getElementById('file-list-container');
+            if (containerEl && typeof containerEl.addEventListener === 'function') {
+                containerEl.addEventListener('scroll', () => FileListView._hideCenterHoverPreview(), { passive: true });
+                containerEl.addEventListener('wheel', () => FileListView._hideCenterHoverPreview(), { passive: true });
+            }
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('blur', () => FileListView._hideCenterHoverPreview());
+            }
+        }
+
         bodyEl.addEventListener('dragstart', (e) => {
+            FileListView._hideCenterHoverPreview();
             const itemEl = e.target.closest('.file-item');
             const entry = FileListView._getItemEntry(itemEl);
             const appState = FileListView._renderState.appState || (typeof AppState !== 'undefined' ? AppState : null);
@@ -751,7 +851,17 @@ const FileListView = {
 
             if (FileListView.ftDownloadBtn) FileListView.ftDownloadBtn.disabled = hasSharedRoot;
             if (FileListView.ftMoveBtn) FileListView.ftMoveBtn.disabled = hasSharedRoot;
-            if (FileListView.ftRenameBtn) FileListView.ftRenameBtn.disabled = (count !== 1) || hasSharedZoneItem;
+            if (FileListView.ftRenameBtn) {
+                const canBatch = typeof ActionController !== 'undefined'
+                    && typeof ActionController.canBatchRename === 'function'
+                    && ActionController.canBatchRename(AppState.selectedItems, AppState);
+                FileListView.ftRenameBtn.disabled = !(((count === 1) && !hasSharedZoneItem) || canBatch);
+                const tipKey = count >= 2 ? 'menu.batch_rename' : 'menu.rename';
+                FileListView.ftRenameBtn.setAttribute('data-i18n-tooltip', tipKey);
+                if (typeof window.t === 'function') {
+                    FileListView.ftRenameBtn.setAttribute('data-tooltip', window.t(tipKey));
+                }
+            }
             if (FileListView.ftShareBtn) FileListView.ftShareBtn.disabled = hasSharedZoneItem;
             if (FileListView.ftTrashBtn) FileListView.ftTrashBtn.disabled = hasSharedRoot;
             if (FileListView.ftDetailsBtn) FileListView.ftDetailsBtn.disabled = false;
@@ -974,20 +1084,23 @@ const FileListView = {
             ? `<span class="tg-forward-badge" data-i18n="files.tg_forward_badge" title="${UIManager.escapeHtml(window.t('files.tg_forward_notice_desc'))}"><i class="fab fa-telegram-plane"></i> ${UIManager.escapeHtml(window.t('files.tg_forward_badge'))}</span>`
             : '';
         const hasVideoPreview = !isFolder && Boolean(item.preview_msg_id) && FileListView.isVideoFile(item.name);
+        const isHoverPreviewable = !isFolder && (FileListView.isImageFile(item.name) || FileListView.isVideoFile(item.name));
         if (hasVideoPreview) {
             itemEl.dataset.hasVideoPreview = '1';
             if (typeof itemEl.setAttribute === 'function') {
                 itemEl.setAttribute('data-has-video-preview', '1');
             }
         }
-        const videoPreviewImgHtml = hasVideoPreview
-            ? '<img class="grid-video-preview-img hidden" draggable="false" />'
-            : '';
+        if (isHoverPreviewable) {
+            itemEl.dataset.hoverPreviewable = '1';
+            if (typeof itemEl.setAttribute === 'function') {
+                itemEl.setAttribute('data-hover-previewable', '1');
+            }
+        }
         itemEl.innerHTML = `
             <div class="grid-thumb-container">
                 ${tileHtml}
                 <img class="grid-thumb-img hidden" draggable="false" />
-                ${videoPreviewImgHtml}
                 ${fwdBadgeHtml}
             </div>
             <div class="grid-name" data-tooltip="${UIManager.escapeHtml(displayName)}" data-tooltip-truncated="true">${UIManager.escapeHtml(displayName)}</div>

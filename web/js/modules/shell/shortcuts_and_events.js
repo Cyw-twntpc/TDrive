@@ -103,25 +103,12 @@ window.ShellEvents = {
             if (AppState.isSearching) ActionController.handleSearch(AppState.searchTerm);
         });
 
-        document.getElementById('view-toggle-btn')?.addEventListener('click', (e) => {
-            const btn = e.currentTarget;
-            const icon = btn.querySelector('i');
-
-            if (AppState.viewMode === 'list') {
-                AppState.viewMode = 'grid';
-                icon.className = 'fas fa-list';
-                btn.setAttribute('data-i18n-tooltip', 'main.view_list');
-                btn.setAttribute('data-tooltip', window.t('main.view_list'));
-                btn.removeAttribute('title');
-            } else {
-                AppState.viewMode = 'list';
-                icon.className = 'fas fa-th-large';
-                btn.setAttribute('data-i18n-tooltip', 'main.view_grid');
-                btn.setAttribute('data-tooltip', window.t('main.view_grid'));
-                btn.removeAttribute('title');
+        document.getElementById('view-toggle-btn')?.addEventListener('click', () => {
+            if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.toggleActiveViewMode === 'function') {
+                SettingsHandler.toggleActiveViewMode(AppState);
+                return;
             }
-            SettingsHandler?.savePreference?.('viewMode', AppState.viewMode);
-            SettingsHandler?._syncWorkspaceSelects?.();
+            AppState.viewMode = AppState.viewMode === 'list' ? 'grid' : 'list';
             FileListHandler.sortAndRender(AppState);
         });
 
@@ -296,10 +283,17 @@ window.ShellEvents = {
                 }
                 return;
             }
-            if (e.key === 'F2' && AppState.selectedItems.length === 1) {
-                e.preventDefault();
-                ActionController.handleRename(AppState.selectedItems[0]);
-                return;
+            if (e.key === 'F2') {
+                if (AppState.selectedItems.length === 1) {
+                    e.preventDefault();
+                    ActionController.handleRename(AppState.selectedItems[0]);
+                    return;
+                }
+                if (typeof ActionController !== 'undefined' && typeof ActionController.canBatchRename === 'function' && ActionController.canBatchRename(AppState.selectedItems, AppState)) {
+                    e.preventDefault();
+                    ActionController.handleBatchRename();
+                    return;
+                }
             }
             if (e.key === 'Delete' && AppState.selectedItems.length > 0) {
                 e.preventDefault();

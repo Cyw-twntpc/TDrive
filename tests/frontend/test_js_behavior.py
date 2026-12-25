@@ -2720,10 +2720,20 @@ class TestTransferAuditFrontendRegressions:
             const toggle = document.getElementById('auto-faststart-upload-toggle');
             const itemEl = document.createElement('div');
             itemEl.className = 'file-grid-item';
-            const imgEl = document.createElement('img');
-            imgEl.className = 'grid-video-preview-img';
-            itemEl.appendChild(imgEl);
             document.body.appendChild(itemEl);
+
+            const createdOverlay = !document.getElementById('grid-hover-preview-overlay');
+            if (createdOverlay) {
+                document.body.insertAdjacentHTML(
+                    'beforeend',
+                    '<div id="grid-hover-preview-overlay" class="hidden">'
+                    + '<img id="grid-hover-preview-thumb" class="hidden" />'
+                    + '<img id="grid-hover-preview-media" class="hidden" />'
+                    + '<div id="grid-hover-preview-caption"></div>'
+                    + '</div>'
+                );
+            }
+            const overlayEl = document.getElementById('grid-hover-preview-overlay');
 
             try {
                 const savedCalls = [];
@@ -2746,22 +2756,23 @@ class TestTransferAuditFrontendRegressions:
                 const prewarmCalls = [];
                 FileListView._prewarmedVideoAt = new Map();
                 ApiService.prewarmVideo = (id) => prewarmCalls.push(id);
-                ApiService.getVideoPreviewUrl = (id) => `http://127.0.0.1:9999/preview/${id}?token=t`;
+                ApiService.getVideoPreviewUrl = (id, ver) => `http://127.0.0.1:9999/preview/${id}?token=t` + (ver ? `&v=${ver}` : '');
 
                 const item = { id: 777, type: 'file', name: 'movie.mp4', preview_msg_id: 99 };
                 FileListView._startGridVideoPreview(itemEl, item);
-                await new Promise((r) => setTimeout(r, FileListView.GRID_PREVIEW_HOVER_DELAY_MS + 40));
+                await new Promise((r) => setTimeout(r, FileListView.GRID_PREVIEW_HOVER_DELAY_MS + 60));
                 FileListView._stopGridVideoPreview(itemEl);
 
                 // Re-hover within 5s cooldown must be deduplicated.
                 FileListView._startGridVideoPreview(itemEl, item);
-                await new Promise((r) => setTimeout(r, FileListView.GRID_PREVIEW_HOVER_DELAY_MS + 40));
+                await new Promise((r) => setTimeout(r, FileListView.GRID_PREVIEW_HOVER_DELAY_MS + 60));
                 FileListView._stopGridVideoPreview(itemEl);
 
-                return { loadedChecked, savedCalls, prewarmCalls };
+                return { loadedChecked, savedCalls, prewarmCalls, delayMs: FileListView.GRID_PREVIEW_HOVER_DELAY_MS };
             } finally {
                 FileListView._stopGridVideoPreview(itemEl);
                 itemEl.remove();
+                if (createdOverlay && overlayEl) overlayEl.remove();
                 ApiService.prewarmVideo = origPrewarmVideo;
                 ApiService.getVideoPreviewUrl = origGetVideoPreviewUrl;
                 FileListView._prewarmedVideoAt = origPrewarmedMap;
@@ -2777,3 +2788,4 @@ class TestTransferAuditFrontendRegressions:
         assert val["loadedChecked"] is False
         assert {"k": "autoFaststartOnUpload", "v": "true"} in val["savedCalls"]
         assert val["prewarmCalls"] == [777]
+        assert val["delayMs"] == 450

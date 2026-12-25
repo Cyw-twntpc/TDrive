@@ -227,6 +227,114 @@ const ActionController = {
         );
     },
 
+    canBatchRename(selectedItems, appState = ActionController._appState) {
+        if (!Array.isArray(selectedItems) || selectedItems.length < 2) return false;
+        const folderMap = appState && appState.folderMap;
+        const fallbackFolderId = appState ? appState.currentFolderId : null;
+        return selectedItems.every((item) => {
+            if (!item || item.type !== 'file' || item.isUploading) return false;
+            const parentId = item.parent_id ?? fallbackFolderId;
+            if (typeof UIManager !== 'undefined' && typeof UIManager.isInsideSharedZone === 'function') {
+                if (UIManager.isInsideSharedZone(parentId, folderMap)) return false;
+            }
+            return true;
+        });
+    },
+
+    async handleBatchRename() {
+        const appState = ActionController._appState;
+        const selected = Array.isArray(appState?.selectedItems) ? [...appState.selectedItems] : [];
+        if (!ActionController.canBatchRename(selected, appState)) {
+            return await ActionController._uiModals.showAlert(
+                window.t('dialog.err_invalid_op'),
+                window.t('batch_rename.files_only_notice'),
+                'btn-primary'
+            );
+        }
+        if (typeof BatchRenameView === 'undefined' || typeof BatchRenameView.showBatchRenameModal !== 'function') {
+            return;
+        }
+
+        const existingSiblingsByFolder = new Map();
+        const currentFolderId = Number(appState.currentFolderId || 0);
+        const currentFiles = Array.isArray(appState.currentFolderContents?.files)
+            ? appState.currentFolderContents.files
+            : [];
+        if (!appState.isSearching && currentFolderId) {
+            existingSiblingsByFolder.set(
+                currentFolderId,
+                new Set(currentFiles.map((f) => String(f.name || '')).filter(Boolean))
+            );
+        }
+
+        BatchRenameView.showBatchRenameModal(
+            selected,
+            existingSiblingsByFolder,
+            appState,
+            ActionController._uiModals,
+            async (changedEntries) => {
+                const payload = changedEntries.map((entry) => ({
+                    id: entry.id,
+                    new_name: entry.new_name,
+                    type: 'file',
+                }));
+                const undoPayload = changedEntries.map((entry) => ({
+                    id: entry.id,
+                    new_name: entry.old_name,
+                    type: 'file',
+                }));
+
+                ActionController._uiManager.startProgress();
+                ActionController._uiManager.setInteractionLock(true);
+                try {
+                    const result = await ActionController._apiService.batchRenameFiles(payload);
+                    if (result && result.success) {
+                        await ActionController._refreshAllCallback();
+                        const count = Number(result.count ?? payload.length);
+                        const tpl = window.t('ux.toast_batch_renamed');
+                        const message = (tpl && tpl !== 'ux.toast_batch_renamed')
+                            ? tpl.replace('{count}', String(count))
+                            : `Renamed ${count} file(s).`;
+                        ActionController._notify('success', message, {
+                            duration: 6000,
+                            actionLabel: window.t('ux.btn_undo'),
+                            onAction: async () => {
+                                try {
+                                    const undoRes = await ActionController._apiService.batchRenameFiles(undoPayload);
+                                    if (undoRes && undoRes.success) {
+                                        await ActionController._refreshAllCallback();
+                                        const undoneTpl = window.t('ux.toast_batch_rename_undone');
+                                        ActionController._notify(
+                                            'info',
+                                            (undoneTpl && undoneTpl !== 'ux.toast_batch_rename_undone')
+                                                ? undoneTpl
+                                                : 'Batch rename undone.'
+                                        );
+                                    } else {
+                                        ActionController._uiManager.handleBackendError(undoRes);
+                                    }
+                                } catch (undoErr) {
+                                    console.error('Batch rename undo failed:', undoErr);
+                                    ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                                }
+                            },
+                        });
+                        return true;
+                    }
+                    ActionController._uiManager.handleBackendError(result);
+                    return false;
+                } catch (error) {
+                    console.error('Batch rename operation failed:', error);
+                    ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                    return false;
+                } finally {
+                    ActionController._uiManager.stopProgress();
+                    ActionController._uiManager.setInteractionLock(false);
+                }
+            }
+        );
+    },
+
     async handleDelete() {
         if (ActionController._appState.selectedItems.length === 0) {
             return await ActionController._uiModals.showAlert(window.t('dialog.alert_title'), window.t('dialog.select_del_item'), 'btn-primary');

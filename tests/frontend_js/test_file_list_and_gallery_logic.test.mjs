@@ -144,7 +144,7 @@ test('Grid video cards expose preview image only when preview_msg_id and video e
     );
     assert.equal(out.withPreview.datasetFlag, '1');
     assert.equal(out.withPreview.attr, '1');
-    assert.ok(out.withPreview.html.includes('<img class="grid-video-preview-img hidden" draggable="false" />'));
+    assert.equal(out.withPreview.html.includes('grid-video-preview-img'), false);
 
     for (const key of [
         'zeroPreview',
@@ -160,14 +160,17 @@ test('Grid video cards expose preview image only when preview_msg_id and video e
     }
 });
 
-test('Grid hover preview debounces 180ms, switches cleanly, and resets image state on stop/error', () => {
+test('Grid hover preview debounces 450ms, displays centered overlay, switches cleanly, and guards late onload', () => {
     const timers = [];
     let nextTimerId = 1;
     const apiState = { info: { port: 4321, token: 'tok' }, infoCalls: 0, rejectInfo: false };
     const ApiService = {
-        getVideoPreviewUrl(mapId) {
+        getVideoPreviewUrl(mapId, version = null) {
             if (!apiState.info) return null;
-            return `http://127.0.0.1:${apiState.info.port}/preview/video/${mapId}?token=${encodeURIComponent(apiState.info.token)}`;
+            const base = `http://127.0.0.1:${apiState.info.port}/preview/video/${mapId}?token=${encodeURIComponent(apiState.info.token)}`;
+            return version !== null && version !== undefined && version !== ''
+                ? `${base}&v=${encodeURIComponent(String(version))}`
+                : base;
         },
         async getMediaServerInfo() {
             apiState.infoCalls += 1;
@@ -188,21 +191,36 @@ test('Grid hover preview debounces 180ms, switches cleanly, and resets image sta
             if (entry) entry.cleared = true;
         },
     });
+    const overlay = ctx._makeElement('div');
+    overlay.classList.add('hidden');
+    const thumbImg = ctx._makeElement('img');
+    thumbImg.classList.add('hidden');
+    const mediaImg = ctx._makeElement('img');
+    mediaImg.classList.add('hidden');
+    const captionEl = ctx._makeElement('div');
+    for (const img of [thumbImg, mediaImg]) {
+        img.removeAttribute = (name) => {
+            if (name === 'src') delete img.src;
+        };
+    }
+    const origGetById = ctx.document.getElementById;
+    ctx.document.getElementById = (id) => {
+        if (id === 'grid-hover-preview-overlay') return overlay;
+        if (id === 'grid-hover-preview-thumb') return thumbImg;
+        if (id === 'grid-hover-preview-media') return mediaImg;
+        if (id === 'grid-hover-preview-caption') return captionEl;
+        return origGetById ? origGetById(id) : null;
+    };
+
     loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
     const fileListView = vm.runInContext('FileListView', ctx);
 
-    const makeItem = (id) => {
+    const makeItem = (id, name = `clip-${id}.mp4`, preview_msg_id = 500 + id) => {
         const itemEl = ctx._makeElement('div');
-        const previewImg = ctx._makeElement('img');
-        previewImg.classList.add('hidden');
-        const removedAttrs = [];
-        previewImg.removeAttribute = (name) => {
-            removedAttrs.push(name);
-            if (name === 'src') delete previewImg.src;
-        };
-        itemEl.querySelector = (selector) =>
-            selector === '.grid-video-preview-img' ? previewImg : null;
-        return { itemEl, previewImg, removedAttrs, item: { id, name: `clip-${id}.mp4` } };
+        const cardThumb = ctx._makeElement('img');
+        cardThumb.src = `http://127.0.0.1:4321/thumb/${id}?token=tok`;
+        itemEl.querySelector = (selector) => (selector === '.grid-thumb-img' ? cardThumb : null);
+        return { itemEl, cardThumb, item: { id, name, preview_msg_id } };
     };
     const runPendingTimers = () => {
         for (const entry of timers.filter((t) => !t.cleared && !t.ran)) {
@@ -211,71 +229,55 @@ test('Grid hover preview debounces 180ms, switches cleanly, and resets image sta
         }
     };
 
-    const first = makeItem(7);
+    const first = makeItem(7, 'clip-7.mp4', 901);
     fileListView._startGridVideoPreview(first.itemEl, first.item);
     assert.equal(timers.length, 1);
-    assert.equal(timers[0].ms, 180);
-    assert.equal(fileListView.GRID_PREVIEW_HOVER_DELAY_MS, 180);
+    assert.equal(timers[0].ms, 450);
+    assert.equal(fileListView.GRID_PREVIEW_HOVER_DELAY_MS, 450);
     assert.equal(fileListView._hoverPreviewActiveEl, first.itemEl);
-    assert.equal(first.previewImg.src, undefined);
-    assert.equal(timers[0].ran, false);
+    assert.equal(mediaImg.src, undefined);
 
     runPendingTimers();
-    assert.equal(
-        first.previewImg.src,
-        'http://127.0.0.1:4321/preview/video/7?token=tok'
-    );
-    assert.equal(typeof first.previewImg.onload, 'function');
-    assert.equal(typeof first.previewImg.onerror, 'function');
-    first.previewImg.onload();
-    assert.equal(first.previewImg.classList.contains('hidden'), false);
-    assert.equal(first.previewImg.classList.contains('is-playing'), true);
+    assert.equal(mediaImg.src, 'http://127.0.0.1:4321/preview/video/7?token=tok&v=901');
+    assert.equal(overlay.classList.contains('hidden'), false);
+    assert.equal(captionEl.textContent, 'clip-7.mp4');
+    const staleOnload = mediaImg.onload;
+    mediaImg.onload();
+    assert.equal(mediaImg.classList.contains('hidden'), false);
+    assert.equal(thumbImg.classList.contains('hidden'), true);
 
-    // Switching hover target before debounce cancels the old timer and resets old image.
-    const second = makeItem(8);
+    // Switching hover target before debounce cancels the old timer.
+    const second = makeItem(8, 'clip-8.mp4', 902);
     fileListView._startGridVideoPreview(second.itemEl, second.item);
-    assert.equal(timers.length, 2);
-    const third = makeItem(9);
+    const third = makeItem(9, 'photo-9.jpg', null);
     fileListView._startGridVideoPreview(third.itemEl, third.item);
-    assert.equal(timers.length, 3);
     assert.equal(timers[1].cleared, true);
-    assert.equal(second.previewImg.onload, null);
-    assert.ok(second.removedAttrs.includes('src'));
-    assert.equal(fileListView._hoverPreviewActiveEl, third.itemEl);
     runPendingTimers();
-    assert.equal(third.previewImg.src, 'http://127.0.0.1:4321/preview/video/9?token=tok');
-    assert.equal(second.previewImg.src, undefined);
+    // Image file displays static thumb in centered overlay without requesting video preview.
+    assert.equal(thumbImg.src, 'http://127.0.0.1:4321/thumb/9?token=tok');
+    assert.equal(mediaImg.src, undefined);
+    assert.equal(captionEl.textContent, 'photo-9.jpg');
 
-    // Stopping the active card resets handlers/classes/src; stopping before timer fires cancels timer.
+    // Late onload from old card must NOT reopen/overwrite active overlay.
+    staleOnload();
+    assert.equal(mediaImg.src, undefined);
+    assert.equal(thumbImg.src, 'http://127.0.0.1:4321/thumb/9?token=tok');
+
+    // Stopping hides overlay and clears images.
     fileListView._stopGridVideoPreview(third.itemEl);
     assert.equal(fileListView._hoverPreviewActiveEl, null);
-    assert.equal(third.previewImg.onload, null);
-    assert.equal(third.previewImg.onerror, null);
-    assert.equal(third.previewImg.classList.contains('hidden'), true);
-    assert.equal(third.previewImg.classList.contains('is-playing'), false);
-    assert.equal(third.previewImg.src, undefined);
+    assert.equal(overlay.classList.contains('hidden'), true);
+    assert.equal(thumbImg.src, undefined);
+    assert.equal(mediaImg.src, undefined);
 
-    const fourth = makeItem(10);
-    fileListView._startGridVideoPreview(fourth.itemEl, fourth.item);
-    const pendingTimer = timers[timers.length - 1];
-    assert.equal(pendingTimer.cleared, false);
-    fileListView._stopGridVideoPreview(fourth.itemEl);
-    assert.equal(pendingTimer.cleared, true);
-    assert.equal(fileListView._hoverPreviewTimer, null);
-    runPendingTimers();
-    assert.equal(fourth.previewImg.src, undefined);
-
-    // Preview image error hides the overlay and clears its handlers/src.
-    const fifth = makeItem(11);
+    // Video preview error falls back cleanly to static thumb.
+    const fifth = makeItem(11, 'clip-11.mp4', 911);
     fileListView._startGridVideoPreview(fifth.itemEl, fifth.item);
     runPendingTimers();
-    assert.equal(fifth.previewImg.src, 'http://127.0.0.1:4321/preview/video/11?token=tok');
-    fifth.previewImg.onerror();
-    assert.equal(fifth.previewImg.onload, null);
-    assert.equal(fifth.previewImg.onerror, null);
-    assert.equal(fifth.previewImg.classList.contains('hidden'), true);
-    assert.equal(fifth.previewImg.classList.contains('is-playing'), false);
-    assert.equal(fifth.previewImg.src, undefined);
+    mediaImg.onerror();
+    assert.equal(mediaImg.src, undefined);
+    assert.equal(overlay.classList.contains('hidden'), false);
+    assert.equal(thumbImg.src, 'http://127.0.0.1:4321/thumb/11?token=tok');
 });
 
 test('Grid hover preview falls back to getMediaServerInfo and stops when media info is rejected', async () => {
@@ -283,9 +285,12 @@ test('Grid hover preview falls back to getMediaServerInfo and stops when media i
     let nextTimerId = 1;
     const apiState = { info: null, infoCalls: 0, rejectInfo: false };
     const ApiService = {
-        getVideoPreviewUrl(mapId) {
+        getVideoPreviewUrl(mapId, version = null) {
             if (!apiState.info) return null;
-            return `http://127.0.0.1:${apiState.info.port}/preview/video/${mapId}?token=${encodeURIComponent(apiState.info.token)}`;
+            const base = `http://127.0.0.1:${apiState.info.port}/preview/video/${mapId}?token=${encodeURIComponent(apiState.info.token)}`;
+            return version !== null && version !== undefined && version !== ''
+                ? `${base}&v=${encodeURIComponent(String(version))}`
+                : base;
         },
         async getMediaServerInfo() {
             apiState.infoCalls += 1;
@@ -306,19 +311,33 @@ test('Grid hover preview falls back to getMediaServerInfo and stops when media i
             if (entry) entry.cleared = true;
         },
     });
+    const overlay = ctx._makeElement('div');
+    overlay.classList.add('hidden');
+    const thumbImg = ctx._makeElement('img');
+    const mediaImg = ctx._makeElement('img');
+    const captionEl = ctx._makeElement('div');
+    for (const img of [thumbImg, mediaImg]) {
+        img.classList.add('hidden');
+        img.removeAttribute = (name) => {
+            if (name === 'src') delete img.src;
+        };
+    }
+    const origGetById = ctx.document.getElementById;
+    ctx.document.getElementById = (id) => {
+        if (id === 'grid-hover-preview-overlay') return overlay;
+        if (id === 'grid-hover-preview-thumb') return thumbImg;
+        if (id === 'grid-hover-preview-media') return mediaImg;
+        if (id === 'grid-hover-preview-caption') return captionEl;
+        return origGetById ? origGetById(id) : null;
+    };
+
     loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
     const fileListView = vm.runInContext('FileListView', ctx);
 
     const makeItem = (id) => {
         const itemEl = ctx._makeElement('div');
-        const previewImg = ctx._makeElement('img');
-        previewImg.classList.add('hidden');
-        previewImg.removeAttribute = (name) => {
-            if (name === 'src') delete previewImg.src;
-        };
-        itemEl.querySelector = (selector) =>
-            selector === '.grid-video-preview-img' ? previewImg : null;
-        return { itemEl, previewImg, item: { id, name: `clip-${id}.mp4` } };
+        itemEl.querySelector = () => null;
+        return { itemEl, item: { id, name: `clip-${id}.mp4`, preview_msg_id: 700 + id } };
     };
     const runPendingTimers = () => {
         for (const entry of timers.filter((t) => !t.cleared && !t.ran)) {
@@ -335,8 +354,8 @@ test('Grid hover preview falls back to getMediaServerInfo and stops when media i
     await flushMicrotasks();
     assert.equal(apiState.infoCalls, 1);
     assert.equal(
-        first.previewImg.src,
-        'http://127.0.0.1:5555/preview/video/21?token=a%20b%2Fc'
+        mediaImg.src,
+        'http://127.0.0.1:5555/preview/video/21?token=a%20b%2Fc&v=721'
     );
     fileListView._stopGridVideoPreview(first.itemEl);
 
@@ -348,16 +367,17 @@ test('Grid hover preview falls back to getMediaServerInfo and stops when media i
     await flushMicrotasks();
     assert.equal(apiState.infoCalls, 2);
     assert.equal(fileListView._hoverPreviewActiveEl, null);
-    assert.equal(second.previewImg.src, undefined);
-    assert.equal(second.previewImg.classList.contains('hidden'), true);
+    assert.equal(mediaImg.src, undefined);
+    assert.equal(overlay.classList.contains('hidden'), true);
 });
 
-test('Grid hover preview activates immediately for cached images (complete && naturalWidth > 0)', () => {
+test('Grid hover preview activates immediately for cached Animated WebP (complete && naturalWidth > 0)', () => {
     const timers = [];
     let nextTimerId = 1;
     const ApiService = {
-        getVideoPreviewUrl(id) {
-            return `http://127.0.0.1:4321/preview/video/${id}?token=tok`;
+        getVideoPreviewUrl(id, version = null) {
+            const base = `http://127.0.0.1:4321/preview/video/${id}?token=tok`;
+            return version ? `${base}&v=${version}` : base;
         },
     };
     const ctx = createBrowserContext({
@@ -372,28 +392,86 @@ test('Grid hover preview activates immediately for cached images (complete && na
             if (entry) entry.cleared = true;
         },
     });
+    const overlay = ctx._makeElement('div');
+    overlay.classList.add('hidden');
+    const thumbImg = ctx._makeElement('img');
+    const mediaImg = ctx._makeElement('img');
+    const captionEl = ctx._makeElement('div');
+    mediaImg.complete = true;
+    mediaImg.naturalWidth = 480;
+    for (const img of [thumbImg, mediaImg]) {
+        img.classList.add('hidden');
+        img.removeAttribute = (name) => {
+            if (name === 'src') delete img.src;
+        };
+    }
+    const origGetById = ctx.document.getElementById;
+    ctx.document.getElementById = (id) => {
+        if (id === 'grid-hover-preview-overlay') return overlay;
+        if (id === 'grid-hover-preview-thumb') return thumbImg;
+        if (id === 'grid-hover-preview-media') return mediaImg;
+        if (id === 'grid-hover-preview-caption') return captionEl;
+        return origGetById ? origGetById(id) : null;
+    };
+
     loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
     const fileListView = vm.runInContext('FileListView', ctx);
 
     const itemEl = ctx._makeElement('div');
-    const previewImg = ctx._makeElement('img');
-    previewImg.classList.add('hidden');
-    previewImg.complete = true;
-    previewImg.naturalWidth = 320;
-    previewImg.removeAttribute = (name) => {
-        if (name === 'src') delete previewImg.src;
-    };
-    itemEl.querySelector = (selector) =>
-        selector === '.grid-video-preview-img' ? previewImg : null;
-
-    fileListView._startGridVideoPreview(itemEl, { id: 55, name: 'clip-55.mp4' });
+    itemEl.querySelector = () => null;
+    fileListView._startGridVideoPreview(itemEl, { id: 55, name: 'clip-55.mp4', preview_msg_id: 88 });
     for (const entry of timers.filter((t) => !t.cleared && !t.ran)) {
         entry.ran = true;
         entry.fn();
     }
-    assert.equal(previewImg.src, 'http://127.0.0.1:4321/preview/video/55?token=tok');
-    assert.equal(previewImg.classList.contains('hidden'), false);
-    assert.equal(previewImg.classList.contains('is-playing'), true);
+    assert.equal(mediaImg.src, 'http://127.0.0.1:4321/preview/video/55?token=tok&v=88');
+    assert.equal(mediaImg.classList.contains('hidden'), false);
+    assert.equal(overlay.classList.contains('hidden'), false);
+});
+
+test('SettingsHandler resolves per-path, auto-media-grid, and global view modes cleanly', () => {
+    const saved = [];
+    const AppState = {
+        viewMode: 'list',
+        viewModeScope: 'per_path',
+        globalViewMode: 'list',
+        accountScope: 'acc1',
+        currentFolderId: 10,
+        isSearching: false,
+        folderViewModes: {},
+    };
+    const ctx = createBrowserContext({
+        AppState,
+        tdrive_bridge: {
+            save_setting: (k, v) => saved.push([k, v]),
+        },
+        FileListHandler: { sortAndRender: () => {} },
+    });
+    loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
+    loadScript(ctx, 'web/js/modules/settings/settings_handler.js');
+    const SH = vm.runInContext('SettingsHandler', ctx);
+
+    assert.equal(SH.isMediaOnlyFolderContents({ files: [], folders: [{ id: 2 }] }), false);
+    assert.equal(SH.isMediaOnlyFolderContents({ files: [{ name: 'a.jpg' }, { name: 'b.mp4' }], folders: [{ id: 2 }] }), true);
+    assert.equal(SH.isMediaOnlyFolderContents({ files: [{ name: 'a.jpg' }, { name: 'notes.pdf' }], folders: [] }), false);
+
+    // Unremembered media-only folder defaults to grid in per_path mode.
+    assert.equal(SH.resolveViewModeForFolder(10, { files: [{ name: 'a.png' }], folders: [] }, AppState), 'grid');
+    // Empty or subfolder-only folder defaults to list.
+    assert.equal(SH.resolveViewModeForFolder(11, { files: [], folders: [{ id: 9 }] }, AppState), 'list');
+
+    // Manual override beats auto-media-grid.
+    AppState.viewMode = 'grid';
+    SH.toggleActiveViewMode(AppState);
+    assert.equal(AppState.folderViewModes.acc1['10'], 'list');
+    assert.equal(SH.resolveViewModeForFolder(10, { files: [{ name: 'a.png' }], folders: [] }, AppState), 'list');
+
+    // Global mode strictly ignores auto-media-grid while preserving saved folderViewModes.
+    AppState.viewModeScope = 'global';
+    AppState.globalViewMode = 'list';
+    assert.equal(SH.resolveViewModeForFolder(12, { files: [{ name: 'movie.mp4' }], folders: [] }, AppState), 'list');
+    assert.equal(AppState.folderViewModes.acc1['10'], 'list');
+    assert.ok(saved.some(([k]) => k === 'folderViewModes'));
 });
 
 test('Context menu shows refresh-video-thumb only for single non-shared video files', () => {

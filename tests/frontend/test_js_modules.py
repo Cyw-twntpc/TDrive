@@ -675,12 +675,16 @@ def test_settings_handler(js_env):
         swOff.dispatchEvent(new Event('change', { bubbles: true }));
         const restoredOff = labelOff.classList.contains('is-checked');
 
-        // Workspace select sync
-        const origView = AppState.viewMode;
-        AppState.viewMode = 'grid';
+        // Workspace select sync (viewModeScope preserves saved folderViewModes across switches)
+        const origScope = AppState.viewModeScope;
+        const origFolders = AppState.folderViewModes;
+        AppState.viewModeScope = 'global';
+        AppState.folderViewModes = { default: { '1': 'grid' } };
         SettingsHandler._syncWorkspaceSelects();
-        const syncedView = document.getElementById('default-view-mode-select').value;
-        AppState.viewMode = origView;
+        const syncedView = document.getElementById('view-mode-scope-select').value;
+        const preservedFolderModes = JSON.stringify(AppState.folderViewModes);
+        AppState.viewModeScope = origScope;
+        AppState.folderViewModes = origFolders;
         SettingsHandler._syncWorkspaceSelects();
 
         // Custom .tdrive-select enhancement and interactive menu flow
@@ -755,6 +759,7 @@ def test_settings_handler(js_env):
             afterOnToOff, afterOffToOn,
             restoredOn, restoredOff,
             syncedView,
+            preservedFolderModes,
             hasWrapper: Boolean(wrapper && trigger && labelEl),
             initLabelMatches: initLabelText === expectedInitText,
             menuOpenVisible,
@@ -777,7 +782,8 @@ def test_settings_handler(js_env):
     assert res["afterOffToOn"] is True
     assert res["restoredOn"] is res["origOn"]
     assert res["restoredOff"] is res["origOff"]
-    assert res["syncedView"] == "grid"
+    assert res["syncedView"] == "global"
+    assert res["preservedFolderModes"] == '{"default":{"1":"grid"}}'
     assert res["hasWrapper"] is True
     assert res["initLabelMatches"] is True
     assert res["menuOpenVisible"] is True

@@ -39,7 +39,11 @@ const FileListHandler = {
         FileListView.ftDownloadBtn.addEventListener('click', () => ActionController.handleDownload());
         FileListView.ftMoveBtn.addEventListener('click', () => ActionController.handleMove());
         FileListView.ftRenameBtn.addEventListener('click', () => {
-            if (AppState.selectedItems.length === 1) ActionController.handleRename(AppState.selectedItems[0]);
+            if (AppState.selectedItems.length === 1) {
+                ActionController.handleRename(AppState.selectedItems[0]);
+            } else if (typeof ActionController !== 'undefined' && typeof ActionController.canBatchRename === 'function' && ActionController.canBatchRename(AppState.selectedItems, AppState)) {
+                ActionController.handleBatchRename();
+            }
         });
         FileListView.ftShareBtn.addEventListener('click', () => {
             if (typeof ShareController !== 'undefined' && typeof ShareController.handleCreateShare === 'function') {
@@ -373,8 +377,13 @@ const FileListHandler = {
 
         menu.push({ type: 'divider' });
         menu.push({ id: 'move', label: window.t('menu.move'), icon: 'fas fa-arrow-right-to-bracket', onClick: () => ActionController.handleMove() });
+        const canBatchRename = typeof ActionController !== 'undefined'
+            && typeof ActionController.canBatchRename === 'function'
+            && ActionController.canBatchRename(selected, AppState);
         if (single && !parentShared) {
             menu.push({ id: 'rename', label: window.t('menu.rename'), icon: 'fas fa-pencil-alt', shortcut: 'F2', onClick: () => ActionController.handleRename(selected[0]) });
+        } else if (canBatchRename) {
+            menu.push({ id: 'rename', label: window.t('menu.batch_rename'), icon: 'fas fa-pencil-alt', shortcut: 'F2', onClick: () => ActionController.handleBatchRename() });
         }
         menu.push({ id: 'details', label: window.t('menu.details'), icon: 'fas fa-info-circle', onClick: () => ActionController.handleDetails() });
         menu.push({ type: 'divider' });

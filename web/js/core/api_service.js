@@ -139,6 +139,17 @@ const ApiService = {
         }
         return raw || {};
     },
+    getAccountScope: async () => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.get_account_scope === 'function') {
+            try {
+                const scope = await ApiService._callBridge('get_account_scope');
+                return scope ? String(scope) : 'default';
+            } catch (e) {
+                return 'default';
+            }
+        }
+        return 'default';
+    },
 
     getFolderTreeData: () => ApiService._callBridgePreferSignal('get_folder_tree_data_async', 'get_folder_tree_data'),
     getFolderContents: (folderId) => ApiService._callBridgeSignal('get_folder_contents', 'queryResultReady', folderId),
@@ -217,6 +228,13 @@ const ApiService = {
     renameItem: (id, newName, type) =>
         ApiService._callBridgePreferSignalWithOptions(
             'rename_item_async', 'rename_item', { timeoutMs: 120000, cancelOnTimeout: false }, id, newName, type
+        ),
+    batchRenameFiles: (items) =>
+        ApiService._callBridgePreferSignalWithOptions(
+            'batch_rename_files_async',
+            'batch_rename_files',
+            { timeoutMs: 120000, cancelOnTimeout: false },
+            JSON.stringify(items || [])
         ),
     deleteItems: (items) =>
         ApiService._callBridgePreferSignalWithOptions(
@@ -370,10 +388,14 @@ const ApiService = {
         return `http://127.0.0.1:${info.port}/preview/img/${mapId}?token=${encodeURIComponent(info.token)}`;
     },
 
-    getVideoPreviewUrl(mapId) {
+    getVideoPreviewUrl(mapId, version = null) {
         const info = ApiService._mediaServerInfo;
         if (!info || !info.port || !info.token) return null;
-        return `http://127.0.0.1:${info.port}/preview/video/${mapId}?token=${encodeURIComponent(info.token)}`;
+        const base = `http://127.0.0.1:${info.port}/preview/video/${mapId}?token=${encodeURIComponent(info.token)}`;
+        if (version !== null && version !== undefined && version !== '') {
+            return `${base}&v=${encodeURIComponent(String(version))}`;
+        }
+        return base;
     },
 
     getThumbnailUrls: (folderId) => ApiService._callBridgeSignal('get_thumbnail_urls', 'queryResultReady', folderId),

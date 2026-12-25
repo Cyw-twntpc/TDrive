@@ -26,6 +26,7 @@
 @import url('components/_help_center.css');
 @import url('components/_system_modals.css');
 @import url('components/_onboarding.css');
+@import url('components/_batch_rename.css');
 
 /* Drag and Drop Visuals */
 .drop-target {

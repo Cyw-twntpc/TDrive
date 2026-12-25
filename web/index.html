@@ -230,6 +230,13 @@
                     <div id="file-list-body" class="file-list-body">
                     </div>
                     <div id="selection-box" class="selection-box"></div>
+                    <div id="grid-hover-preview-overlay" class="grid-hover-preview-overlay hidden" aria-hidden="true">
+                        <div class="grid-hover-preview-card">
+                            <img id="grid-hover-preview-thumb" class="grid-hover-preview-img hidden" draggable="false" alt="" />
+                            <img id="grid-hover-preview-media" class="grid-hover-preview-img hidden" draggable="false" alt="" />
+                            <div id="grid-hover-preview-caption" class="grid-hover-preview-caption"></div>
+                        </div>
+                    </div>
                 </section>
 
                 <div id="file-status-bar" class="file-status-bar unselectable">
@@ -1015,12 +1022,12 @@
                         <div class="settings-card">
                             <div class="setting-item">
                                 <div class="setting-meta">
-                                    <label for="default-view-mode-select" data-i18n="dialog.settings_default_view"></label>
-                                    <span class="setting-desc" data-i18n="dialog.settings_default_view_desc"></span>
+                                    <label for="view-mode-scope-select" data-i18n="dialog.settings_view_mode_scope"></label>
+                                    <span class="setting-desc" data-i18n="dialog.settings_view_mode_scope_desc"></span>
                                 </div>
-                                <select id="default-view-mode-select">
-                                    <option value="list" data-i18n="dialog.view_list_label"></option>
-                                    <option value="grid" data-i18n="dialog.view_grid_label"></option>
+                                <select id="view-mode-scope-select">
+                                    <option value="per_path" data-i18n="dialog.view_mode_scope_per_path"></option>
+                                    <option value="global" data-i18n="dialog.view_mode_scope_global"></option>
                                 </select>
                             </div>
                             <div class="setting-item">
@@ -1556,6 +1563,152 @@
                 <button id="conflict-skip-btn" class="btn btn-secondary" data-i18n="dialog.conflict_btn_skip"></button>
                 <button id="conflict-rename-btn" class="btn btn-secondary" data-i18n="dialog.conflict_btn_rename"></button>
                 <button id="conflict-overwrite-btn" class="btn btn-danger" data-i18n="dialog.conflict_btn_overwrite"></button>
+            </div>
+        </div>
+    </div>
+
+    <div id="batch-rename-modal" class="modal-overlay hidden unselectable">
+        <div class="modal-content batch-rename-modal-content">
+            <div class="modal-header">
+                <h2 id="batch-rename-title" data-i18n="batch_rename.modal_title_generic"></h2>
+                <button id="br-close-btn" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body br-modal-body">
+                <div class="br-tabs" role="tablist">
+                    <button id="br-tab-structure" type="button" class="br-tab active" data-i18n="batch_rename.tab_structure"></button>
+                    <button id="br-tab-fixed" type="button" class="br-tab" data-i18n="batch_rename.tab_fixed"></button>
+                </div>
+
+                <div id="br-panel-structure" class="br-panel">
+                    <div class="br-section">
+                        <div class="br-section-label" data-i18n="batch_rename.chips_hint"></div>
+                        <div id="br-chips-bar" class="br-chips-bar"></div>
+                    </div>
+
+                    <div id="br-lcs-row" class="br-section br-lcs-row hidden">
+                        <span class="br-section-label" data-i18n="batch_rename.lcs_label"></span>
+                        <code id="br-lcs-token" class="br-lcs-token"></code>
+                        <span class="br-col-arrow">→</span>
+                        <input id="br-lcs-input" type="text" class="br-input br-input-grow" data-i18n-placeholder="batch_rename.lcs_placeholder" />
+                    </div>
+
+                    <div class="br-section">
+                        <div class="br-section-header">
+                            <span class="br-section-label" data-i18n="batch_rename.affix_rules_title"></span>
+                            <div class="br-section-actions">
+                                <button id="br-add-text-affix" type="button" class="btn btn-secondary btn-sm" data-i18n="batch_rename.add_text_affix"></button>
+                                <button id="br-add-seq-affix" type="button" class="btn btn-secondary btn-sm" data-i18n="batch_rename.add_seq_affix"></button>
+                            </div>
+                        </div>
+                        <div id="br-affix-list" class="br-rules-list"></div>
+                    </div>
+
+                    <div id="br-dup-guard" class="br-dup-guard hidden">
+                        <span data-i18n="batch_rename.dup_guard_msg"></span>
+                        <button id="br-dup-quick-seq" type="button" class="btn btn-secondary btn-sm" data-i18n="batch_rename.dup_quick_add_seq"></button>
+                    </div>
+
+                    <details class="br-advanced">
+                        <summary data-i18n="batch_rename.advanced_toggle"></summary>
+                        <div class="br-advanced-body">
+                            <div class="br-adv-group">
+                                <span class="br-section-label" data-i18n="batch_rename.adv_chip_replace"></span>
+                                <div id="br-adv-chip-replace" class="br-adv-chip-list"></div>
+                            </div>
+                            <div class="br-adv-group">
+                                <div class="br-section-header">
+                                    <span class="br-section-label" data-i18n="batch_rename.adv_regex_title"></span>
+                                    <button id="br-add-regex" type="button" class="btn btn-secondary btn-sm" data-i18n="batch_rename.add_regex_rule"></button>
+                                </div>
+                                <div id="br-regex-list" class="br-rules-list"></div>
+                            </div>
+                            <div class="br-adv-group br-ext-row">
+                                <label for="br-ext-mode" class="br-section-label" data-i18n="batch_rename.adv_ext_mode"></label>
+                                <select id="br-ext-mode" class="br-select">
+                                    <option value="keep" data-i18n="batch_rename.ext_keep"></option>
+                                    <option value="replace" data-i18n="batch_rename.ext_replace"></option>
+                                    <option value="include_in_stem" data-i18n="batch_rename.ext_include_stem"></option>
+                                </select>
+                                <input id="br-custom-ext" type="text" class="br-input hidden" placeholder=".ext" />
+                            </div>
+                        </div>
+                    </details>
+                </div>
+
+                <div id="br-panel-fixed" class="br-panel hidden">
+                    <div class="br-fixed-grid">
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.fixed_base_label"></span>
+                            <input id="br-fixed-base" type="text" class="br-input" data-i18n-placeholder="batch_rename.fixed_base_placeholder" />
+                        </label>
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.seq_type_label"></span>
+                            <select id="br-fixed-seq-type" class="br-select">
+                                <option value="numeric" data-i18n="batch_rename.seq_numeric"></option>
+                                <option value="alpha_upper" data-i18n="batch_rename.seq_alpha_upper"></option>
+                                <option value="alpha_lower" data-i18n="batch_rename.seq_alpha_lower"></option>
+                            </select>
+                        </label>
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.pos_label"></span>
+                            <select id="br-fixed-pos" class="br-select">
+                                <option value="suffix" data-i18n="batch_rename.pos_suffix"></option>
+                                <option value="prefix" data-i18n="batch_rename.pos_prefix"></option>
+                            </select>
+                        </label>
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.sep_label"></span>
+                            <select id="br-fixed-sep" class="br-select">
+                                <option value="_">_</option>
+                                <option value="-">-</option>
+                                <option value=" " data-i18n="batch_rename.sep_space"></option>
+                                <option value="()">( )</option>
+                                <option value="" data-i18n="batch_rename.sep_none"></option>
+                            </select>
+                        </label>
+                    </div>
+                    <div id="br-fixed-num-fields" class="br-fixed-num-row">
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.seq_start"></span>
+                            <input id="br-fixed-start" type="number" class="br-input br-input-num" value="1" />
+                        </label>
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.seq_step"></span>
+                            <input id="br-fixed-step" type="number" class="br-input br-input-num" value="1" />
+                        </label>
+                        <label class="br-field">
+                            <span data-i18n="batch_rename.seq_pad"></span>
+                            <input id="br-fixed-pad" type="number" class="br-input br-input-num" min="0" max="8" value="2" />
+                        </label>
+                    </div>
+                </div>
+
+                <div class="br-preview-toolbar">
+                    <span id="br-preview-summary" class="br-preview-summary"></span>
+                    <div class="br-section-actions">
+                        <button id="br-auto-disambig-btn" type="button" class="btn btn-secondary btn-sm hidden" data-i18n="batch_rename.btn_auto_disambig"></button>
+                        <button id="br-reverse-btn" type="button" class="btn btn-secondary btn-sm" data-i18n="batch_rename.btn_reverse"></button>
+                        <button id="br-reset-btn" type="button" class="btn btn-secondary btn-sm" data-i18n="batch_rename.btn_reset"></button>
+                    </div>
+                </div>
+                <div class="br-preview-table-wrap">
+                    <table class="br-preview-table">
+                        <thead>
+                            <tr>
+                                <th class="br-col-drag"></th>
+                                <th data-i18n="batch_rename.col_original"></th>
+                                <th class="br-col-arrow"></th>
+                                <th data-i18n="batch_rename.col_proposed"></th>
+                                <th class="br-col-status" data-i18n="batch_rename.col_status"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="br-preview-body"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button id="br-cancel-btn" type="button" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+                <button id="br-confirm-btn" type="button" class="btn btn-primary" disabled data-i18n="batch_rename.btn_apply"></button>
             </div>
         </div>
     </div>
@@ -2162,20 +2315,22 @@
     <script type="text/javascript" src="js/components/selection_manager.js?v=1"></script>
     <script type="text/javascript" src="js/components/toast_manager.js?v=1"></script>
     <script type="text/javascript" src="js/components/context_menu.js?v=1"></script>
-    <script type="text/javascript" src="js/core/state.js?v=7"></script>
-    <script type="text/javascript" src="js/core/api_service.js?v=10"></script>
+    <script type="text/javascript" src="js/core/state.js?v=8"></script>
+    <script type="text/javascript" src="js/core/api_service.js?v=11"></script>
     <script type="text/javascript" src="js/components/ui_modals.js?v=7"></script>
     <script type="text/javascript" src="js/modules/transfer/transfer_model.js?v=8"></script>
     <script type="text/javascript" src="js/modules/transfer/transfer_view.js?v=9"></script>
     <script type="text/javascript" src="js/modules/transfer/transfer_controller.js?v=10"></script>
     <script type="text/javascript" src="js/core/ui_manager.js?v=9"></script>
-    <script type="text/javascript" src="js/modules/settings/settings_handler.js?v=9"></script>
+    <script type="text/javascript" src="js/modules/settings/settings_handler.js?v=10"></script>
     <script type="text/javascript" src="js/modules/file_system/file_tree_view.js?v=8"></script>
     <script type="text/javascript" src="js/modules/file_system/file_tree_controller.js?v=7"></script>
-    <script type="text/javascript" src="js/modules/file_system/file_list_view.js?v=8"></script>
-    <script type="text/javascript" src="js/modules/file_system/file_list_controller.js?v=8"></script>
+    <script type="text/javascript" src="js/modules/file_system/file_list_view.js?v=9"></script>
+    <script type="text/javascript" src="js/modules/file_system/file_list_controller.js?v=9"></script>
+    <script type="text/javascript" src="js/modules/file_system/batch_rename_engine.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/file_system/batch_rename_view.js?v=1"></script>
     <script type="text/javascript" src="js/modules/file_system/action_view.js?v=9"></script>
-    <script type="text/javascript" src="js/modules/file_system/action_controller.js?v=9"></script>
+    <script type="text/javascript" src="js/modules/file_system/action_controller.js?v=10"></script>
     <script type="text/javascript" src="js/modules/trash/trash_view.js?v=8"></script>
     <script type="text/javascript" src="js/modules/trash/trash_controller.js?v=7"></script>
     <script type="text/javascript" src="js/modules/gallery/gallery_handler.js?v=7"></script>
