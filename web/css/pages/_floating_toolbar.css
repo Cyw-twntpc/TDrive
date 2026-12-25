@@ -1,9 +1,10 @@
 /* Floating Action Dock */
 .floating-toolbar {
-    position: fixed;
-    bottom: 26px;
-    left: var(--main-center-x, 50%);
-    max-width: calc(var(--main-avail-width, 100vw) - 32px);
+    /* Anchor to .main-content so it stays centered and 14px above the 28px status bar. */
+    position: absolute;
+    bottom: 42px;
+    left: 50%;
+    max-width: calc(100% - 32px);
     transform: translateX(-50%) translateY(24px);
     display: flex;
     align-items: center;
