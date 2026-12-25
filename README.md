@@ -108,7 +108,7 @@ Your files belong exclusively to you:
 ### 1. Install TDrive on Windows
 1. Download the latest **`TDrive-Setup-*.exe`** installer from the [**Latest Release**](https://github.com/Cyw-twntpc/TDrive/releases/latest) page.
 2. Run the installer and choose an installation mode:
-   * **Full Installation (Recommended):** Installs TDrive along with the optional **VLC Media Engine** (~51 MB) for video/audio playback and **LibreOffice Document Engine** (~178 MB) for Word/Excel/PowerPoint previews.
+   * **Full Installation (Recommended):** Installs TDrive along with the optional **VLC Media Engine** (~51 MB) for video/audio playback, **FFmpeg Media Engine** (~69 MB) for lossless audio/video container packaging, and **LibreOffice Document Engine** (~178 MB) for Word/Excel/PowerPoint previews.
    * **Compact Installation:** Installs only the lightweight core app. If you preview an Office document or play media later, TDrive will offer to download the needed engine automatically on demand (with pause/resume and SHA-256 integrity checks).
 
 ### 2. Get Your Free Telegram API Credentials
@@ -168,9 +168,9 @@ No. All files, filenames, folder maps, and database snapshots are encrypted loca
 </details>
 
 <details>
-<summary><b>What happens if I skip VLC or LibreOffice during installation?</b></summary>
+<summary><b>What happens if I skip VLC, FFmpeg, or LibreOffice during installation?</b></summary>
 
-TDrive still works normally for uploading, downloading, organizing files, viewing images, reading PDFs, and viewing text/code. Whenever you want video/audio streaming or Word/Excel/PowerPoint conversion, you can download those verified engines in one click from **Settings** or directly from the preview prompt.
+TDrive still works normally for uploading, downloading, organizing files, viewing images, reading PDFs, and viewing text/code. Whenever you want video/audio streaming, audio/video container packaging, or Word/Excel/PowerPoint conversion, you can download those verified engines in one click from **Settings** or directly from the preview prompt.
 
 </details>
 

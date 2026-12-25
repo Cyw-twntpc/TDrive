@@ -47,15 +47,15 @@ uv run --frozen pytest tests/ --ignore=tests/frontend --randomly-seed=42 -q
 
 | Category | Directory | Files | Tests | Description |
 |----------|-----------|-------|-------|-------------|
-| Unit | `tests/unit/` | 71 | 1003 | Pure-logic, contract, DI, symmetry, security, degradation, and mutation boundary tests mirroring `core_app/` |
-| Integration | `tests/integration/` | 19 | 166 | Multi-component, SQLite WAL, filesystem, loopback, and real Windows OS (`os_real`) boundary flows |
+| Unit | `tests/unit/` | 76 | 1174 | Pure-logic, contract, DI, symmetry, security, degradation, and mutation boundary tests mirroring `core_app/` |
+| Integration | `tests/integration/` | 19 | 168 | Multi-component, SQLite WAL, filesystem, loopback, and real Windows OS (`os_real`) boundary flows |
 | E2E | `tests/e2e/` | 1 | 3 | Critical offline end-to-end user flows |
-| Frontend (QtWebEngine) | `tests/frontend/` | 12 | 191 | JS/bridge behavior via `QWebEnginePage` + real bridge (`frontend_e2e` marks critical flows; NO `--cov` on Windows) |
-| Frontend (Node.js) | `tests/frontend_js/` | 4 | 16 | Zero-dependency `node:test` pure-JS unit tests for `web/js/` logic |
+| Frontend (QtWebEngine) | `tests/frontend/` | 13 | 211 | JS/bridge behavior via `QWebEnginePage` + real bridge (`frontend_e2e` marks critical flows; NO `--cov` on Windows) |
+| Frontend (Node.js) | `tests/frontend_js/` | 5 | 39 | Zero-dependency `node:test` pure-JS unit tests for `web/js/` logic |
 | Property-Based | `tests/property/` | 2 | 32 | Hypothesis property-based & 5 `RuleBasedStateMachine` stateful tests |
-| **Total** | | **109** | **1411** | |
+| **Total** | | **116** | **1627** | |
 
-*Counts refreshed via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs` (2026-12-21). Zero flat `test_*.py` files remain in `tests/`, `tests/unit/`, or `tests/integration/`, and all 15 legacy umbrella/extend/regression filenames have been renamed to mirror `core_app/`.*
+*Counts refreshed via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs` (2026-12-25). Zero flat `test_*.py` files remain in `tests/`, `tests/unit/`, or `tests/integration/`, and all 15 legacy umbrella/extend/regression filenames have been renamed to mirror `core_app/`.*
 
 ---
 
@@ -69,20 +69,20 @@ tests/
     golden/                            # Persistent read-only synthetic v2.0.0 & v2.3.0 regression fixtures + SHA-256 manifest
       v2.0.0/                          # legacy_session.enc, legacy_info.json, legacy_chunk.enc, legacy_main_db.sqlite
       v2.3.0/                          # stalled_transfer_history.db
-  unit/        (71 files, 1003 tests)  # Mirrors core_app/{core,migrations,application,infrastructure,presentation}
+  unit/        (76 files, 1174 tests) # Mirrors core_app/{core,migrations,application,infrastructure,presentation}
     core/
     migrations/
     application/{auth,file_system,ingest,preview,sync,system,transfer}/
     infrastructure/{database,local_fs,telegram}/
     presentation/{native_ui,web_bridge}/
-  integration/ (19 files, 166 tests)   # Mirrors core_app/{application,infrastructure,presentation} + real OS boundaries
+  integration/ (19 files, 168 tests)   # Mirrors core_app/{application,infrastructure,presentation} + real OS boundaries
     application/{file_system,ingest,share,sync,transfer}/
     infrastructure/
     presentation/
     system/                            # @pytest.mark.os_real real Windows subprocess tree, IPC, keyring, tray tests
   e2e/         ( 1 file,    3 tests)   # Critical offline end-to-end flows
-  frontend/    (12 files, 191 tests)   # JS behavior via QWebEnginePage + real bridge (no --cov on Windows)
-  frontend_js/ ( 4 files,  16 tests)   # Zero-dependency Node.js (node:test) unit tests for web/js/ logic
+  frontend/    (13 files, 211 tests)   # JS behavior via QWebEnginePage + real bridge (no --cov on Windows)
+  frontend_js/ ( 5 files,  39 tests)   # Zero-dependency Node.js (node:test) unit tests for web/js/ logic
   property/    ( 2 files,  32 tests)   # Hypothesis properties & 5 stateful state machines
 ```
 

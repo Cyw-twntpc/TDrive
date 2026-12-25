@@ -90,7 +90,12 @@ JavaScript (`web/js/core/api_service.js`) communicates with Python (`core_app/pr
 | `GET /stream/{file_id}` | `200 OK` / `206 Partial Content` | Handles HTTP `Range` requests with explicit audio MIME mappings (`AUDIO_MIME_TYPES` for `.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.wma`, `.aac`) and video streaming for VLC. |
 | `GET /thumb/{file_id}` | Image bytes | Serves decrypted gallery thumbnails directly over HTTP rather than base64 over `QWebChannel`. |
 | `GET /preview/img/{map_id}` | Image bytes | Serves 1080p progressive image previews or originals for the gallery lightbox. |
+| `GET /preview/video/{map_id}` | Video bytes | Serves encrypted/cached video preview clips or thumbnails. |
 | `GET /preview/doc/{map_id}?full=0\|1` | PDF bytes | Serves converted/decrypted PDF documents to embedded PDF.js. |
+| `OPTIONS /preview/doc/{map_id}` | CORS/Range preflight headers | Handles CORS/Range preflight for embedded PDF.js requests. |
+| `GET /tg_thumb/{chat_id}/{msg_id}` | Image bytes | Streams cached Telegram channel/chat message thumbnails for the Telegram Browser. |
+| `GET /tg_preview/{chat_id}/{msg_id}` | Media bytes | Streams full Telegram media previews for the Telegram Browser viewer. |
+| `GET /tg_avatar/{entity_id}` | Image bytes | Streams cached Telegram user/channel avatars. |
 
 ### 2. Chunk Buffering & Two-Tier Preview Caching
 

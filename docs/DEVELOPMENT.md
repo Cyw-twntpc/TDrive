@@ -34,7 +34,7 @@ uv run --frozen python main.py
 | **App Data Root** (`get_app_data_dir()`) | Repository root (`./`) | `%LOCALAPPDATA%\TDrive\` |
 | **User Data, DBs, WAL, Logs** | `./file/user_data/`, `./file/logs/` | `%LOCALAPPDATA%\TDrive\user_data\`, `logs\` |
 | **Downloaded Updates** (`UpdateManager.updates_dir`) | `./updates/` | `%LOCALAPPDATA%\TDrive\updates\` |
-| **Writable Vendor Engines** (`get_writable_vendor_dir()`) | `./core_app/vendor/` (`vlc/`, `LibreOffice/`) | `%LOCALAPPDATA%\TDrive\vendor\` |
+| **Writable Vendor Engines** (`get_writable_vendor_dir()`) | `./core_app/vendor/` (`vlc/`, `ffmpeg/`, `LibreOffice/`) | `%LOCALAPPDATA%\TDrive\vendor\` |
 | **Vendor Search Order** (`get_vendor_search_dirs()`) | Writable vendor dir → `_MEIPASS/core_app/vendor` | `%LOCALAPPDATA%\TDrive\vendor` → `<exe_dir>\vendor` → `_MEIPASS/core_app/vendor` |
 
 ---
@@ -46,15 +46,15 @@ TDrive uses a two-stage Windows build pipeline managed by **`scripts/build_insta
 ### 1. PyInstaller Onedir Bundle (`TDrive.spec`)
 * Bundles `main.py`, `core_app` submodules, and `web/` into `dist/TDrive/`.
 * **Bundle Slimming (`_should_keep_bundle_entry`):** Prunes unused Qt6 DLLs (retaining only `_REQUIRED_QT6_DLLS`), QML trees (`pyside6/qml/`), `*.debug.pak` / `qtwebengine_devtools_resources.pak`, unused Qt plugin directories (`_DROP_PLUGIN_DIRS`), and non-target QtWebEngine/PDF.js locales (keeping `en-us`, `zh-tw`, `zh-cn`).
-* **Externalized Heavy Runtimes:** `core_app/vendor/` (`vlc`, `LibreOffice`) is intentionally excluded from `dist/TDrive/` (`build_installer.py` asserts `_internal/core_app/vendor` has no leaked payloads).
+* **Externalized Heavy Runtimes:** `core_app/vendor/` (`vlc`, `ffmpeg`, `LibreOffice`) is intentionally excluded from `dist/TDrive/` (`build_installer.py` asserts `_internal/core_app/vendor` has no leaked payloads).
 
 ### 2. Inno Setup 6 Installer (`installer/TDrive.iss`)
 * Compiles `dist/TDrive/` into `dist/installer/TDrive-Setup-<APP_VERSION>.exe` using `lzma2/ultra64` solid compression.
 * **Installation Modes:**
-  * `full` (Recommended): Core app + optional **VLC Media Engine** (`~51 MB`) + **LibreOffice Document Engine** (`~178 MB`).
+  * `full` (Recommended): Core app + optional **VLC Media Engine** (`~51 MB`) + **FFmpeg Media Engine** (`~69 MB`) + **LibreOffice Document Engine** (`~178 MB`).
   * `compact`: Core app only (engines download on demand inside TDrive when needed).
   * `custom`: User-selectable components.
-* **Verified Downloads:** Downloads `vlc.zip` and `LibreOffice.zip` from the GitHub `runtime-assets` release tag, verifies SHA-256 checksums, and extracts them atomically into `%LOCALAPPDATA%\TDrive\vendor\`.
+* **Verified Downloads:** Downloads `vlc.zip`, `ffmpeg.zip`, and `LibreOffice.zip` from the GitHub `runtime-assets` release tag, verifies SHA-256 checksums, and extracts them atomically into `%LOCALAPPDATA%\TDrive\vendor\`.
 * **Protocol & Silent Upgrade:** Registers `HKCU\Software\Classes\tdrive` and supports silent in-app upgrades via `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /SP- /SUPPRESSMSGBOXES /SKIPVENDORDOWNLOAD /LAUNCHAFTER`.
 
 ### 3. Build Manifest, Delta Updates & Automated Cloud Release
@@ -90,28 +90,29 @@ Defined in `core_app/core/app_info.py`:
 
 ## Automated Testing
 
-The test suite lives under `tests/` (currently **87 test files / 1181 tests**, refreshed 2026-12-21 via `pytest --collect-only -q`; see `tests/TESTING.md`).
+The test suite lives under `tests/` (currently **116 test files / 1627 tests** — 1588 pytest + 39 Node.js — refreshed 2026-12-25 via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs`; see `tests/TESTING.md`).
 
 ```powershell
-# Run full test suite
-venv\Scripts\python.exe -m pytest tests/ -v --tb=short
+# Run full Python test suite (run frontend separately on Windows)
+uv run --frozen pytest tests/ --ignore=tests/frontend -v --tb=short
 
 # Run by category
-venv\Scripts\python.exe -m pytest tests/unit/ -v          # Unit tests (54 files, 787 tests)
-venv\Scripts\python.exe -m pytest tests/integration/ -v   # Integration E2E flows (17 files, 136 tests)
-venv\Scripts\python.exe -m pytest tests/frontend/ -v      # QWebEnginePage JS tests (12 files, 188 tests)
-venv\Scripts\python.exe -m pytest tests/property/ -v      # Hypothesis property tests (1 file, 27 tests)
-venv\Scripts\python.exe -m pytest tests/test_conftest_fixtures.py tests/test_empirical_challenger.py tests/test_share_feature.py -v  # Root fixture/feature suites (3 files, 43 tests)
+uv run --frozen pytest tests/unit/ -v          # Unit tests (76 files, 1174 tests)
+uv run --frozen pytest tests/integration/ -v   # Integration E2E flows (19 files, 168 tests)
+uv run --frozen pytest tests/e2e/ -v           # Critical offline E2E flows (1 file, 3 tests)
+uv run --frozen pytest tests/frontend/ -p no:randomly -v  # QWebEnginePage JS tests (13 files, 211 tests; NO --cov on Windows)
+uv run --frozen pytest tests/property/ -v      # Hypothesis property tests (2 files, 32 tests)
+node --test tests/frontend_js/*.test.mjs       # Node.js pure-JS unit tests (5 files, 39 tests)
 
 # Measure non-frontend Python coverage (do NOT combine --cov with tests/frontend/ on Windows due to IOCP crash)
-venv\Scripts\python.exe -m pytest tests/unit/ tests/integration/ tests/property/ tests/test_conftest_fixtures.py tests/test_empirical_challenger.py tests/test_share_feature.py --cov=core_app --cov-report=term-missing -q
+uv run --frozen pytest tests/ --ignore=tests/frontend --cov=core_app --cov-report=term-missing -q
 
 # Measure main.py coverage separately
-venv\Scripts\python.exe -m pytest tests/unit/test_single_instance_tray_autostart.py tests/unit/test_app_service_lifecycle.py --cov=main --cov-report=term-missing -q
+uv run --frozen pytest tests/unit/presentation/native_ui/test_single_instance_tray_autostart.py tests/unit/presentation/web_bridge/test_app_service_lifecycle.py --cov=main --cov-report=term-missing -q
 ```
 
 ### Coverage Acceptance Thresholds
-No pytest config file (`pytest.ini` / `pyproject.toml`) is used; pass `--cov` flags directly on the CLI. Target thresholds: `core_app` overall >= 85% (every module >= 50%), `infrastructure/telegram` >= 75%, `presentation/web_bridge` >= 80%, `application/preview` >= 80%, `application/ingest` >= 80%, `application/file_system` >= 80%, `presentation/native_ui` >= 82%, `main.py` >= 70%, `scripts/build_installer.py` >= 50%, and explicit behavioral assertions for all 39 JS modules under `web/js/`. Frontend tests (`tests/frontend/`) run in a separate command without `--cov` because combining coverage tracing with `QWebEnginePage` loops triggers a Windows IOCP fatal exception.
+Pytest configuration lives in `pyproject.toml` (`[tool.pytest.ini_options]`, including strict markers and strict asyncio mode). Pass `--cov` flags directly on the CLI. Target thresholds: `core_app` overall >= 85% (every module >= 50%), `infrastructure/telegram` >= 75%, `presentation/web_bridge` >= 80%, `application/preview` >= 80%, `application/ingest` >= 80%, `application/file_system` >= 80%, `presentation/native_ui` >= 82%, `main.py` >= 70%, `scripts/build_installer.py` >= 50%, and explicit behavioral assertions for all 39 JS modules under `web/js/`. Frontend tests (`tests/frontend/`) run in a separate command without `--cov` because combining coverage tracing with `QWebEnginePage` loops triggers a Windows IOCP fatal exception.
 
 ### Key Test Isolation Guards (`tests/conftest.py`)
 * `isolated_user_data_paths` (session autouse): Redirects all runtime data/settings paths to temporary directories so `file/user_data/` is never touched.
