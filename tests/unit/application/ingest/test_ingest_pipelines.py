@@ -741,9 +741,7 @@ class TestSniffWorkerAndVlcTrackMenus:
         )
         assert drm_dash["valid"] is True and drm_dash["media_kind"] == "dash" and drm_dash["is_drm"] is True
 
-        direct = SniffWorker._classify_candidate_response(
-            "https://cdn.example.com/file", "video/mp4", 512, "", {}
-        )
+        direct = SniffWorker._classify_candidate_response("https://cdn.example.com/file", "video/mp4", 512, "", {})
         assert direct["valid"] is True and direct["media_kind"] == "direct"
 
         non_media = SniffWorker._classify_candidate_response(

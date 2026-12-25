@@ -156,6 +156,7 @@ class TestImagePreviewerAndLRUCache:
         p_alpha, t_alpha = ImagePreviewer.generate_preview_and_thumbnail(str(alpha_path))
         assert p_alpha is None and t_alpha and t_alpha.startswith(b"\xff\xd8\xff")
         import io
+
         with Image.open(io.BytesIO(t_alpha)) as im_alpha:
             r, g, b = im_alpha.getpixel((5, 5))
             assert r >= 250 and g >= 250 and b >= 250

@@ -383,7 +383,8 @@ class TestTDriveServiceFacadeCoverage:
             }
             assert (await svc.resolve_tg_target("https://t.me/x"))["chat_id"] == -1001
         with patch(
-            "core_app.presentation.web_bridge.service_mixins.system_ingest_mixin.utils.ensure_client_connected", AsyncMock(return_value=None)
+            "core_app.presentation.web_bridge.service_mixins.system_ingest_mixin.utils.ensure_client_connected",
+            AsyncMock(return_value=None),
         ):
             assert (await svc.list_tg_dialogs("q"))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             page_down = await svc.list_tg_dialogs_page("q")

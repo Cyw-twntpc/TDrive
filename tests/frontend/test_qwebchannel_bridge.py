@@ -116,6 +116,7 @@ def test_auth_service_slots(web_bridge):
         bridge.get_user_avatar_async("u2")
         async_loop = getattr(bridge, "_loop", None) or getattr(web_bridge.shared_state, "loop", None)
         if async_loop is not None and not async_loop.is_running():
+
             async def _drain():
                 deadline = async_loop.time() + 5.0
                 while not {"u1", "u2"}.issubset(results.keys()) and async_loop.time() < deadline:

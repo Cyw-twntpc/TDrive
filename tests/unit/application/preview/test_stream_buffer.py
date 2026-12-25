@@ -360,7 +360,9 @@ class TestStreamBufferSeekAndDeduplication:
                 raise OSError("bot1 failed")
             return b"main_fallback_bytes"
 
-        with patch("core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes", side_effect=fake_dl):
+        with patch(
+            "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_data_as_bytes", side_effect=fake_dl
+        ):
             res = await buffer._get_chunk(12, 0, "hash", {1: _g(9123)})
 
         assert res == b"main_fallback_bytes"
@@ -460,7 +462,8 @@ class TestStreamBufferSeekAndDeduplication:
                 return ciphertext
 
             with patch(
-                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_encrypted_chunk", side_effect=fake_enc_dl
+                "core_app.infrastructure.media_metadata_adapter.telegram_comms.download_encrypted_chunk",
+                side_effect=fake_enc_dl,
             ):
                 res = await buf._get_chunk(50, 0, file_hash, {1: _g(9500)})
 
