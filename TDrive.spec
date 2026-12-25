@@ -58,7 +58,7 @@ version_info = VSVersionInfo(
     ],
 )
 
-# Vendor runtimes (vlc, LibreOffice) are intentionally excluded from the installer payload
+# Vendor runtimes (vlc, ffmpeg, LibreOffice) are intentionally excluded from the installer payload
 # and downloaded either during Inno Setup installation or on demand inside TDrive.
 datas = [
     ('VERSION', '.'),

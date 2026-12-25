@@ -108,7 +108,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "{cm:LaunchAtStartup}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [InstallDelete]
-; Clear stale PyInstaller runtime artifacts (e.g. removed .pyd packages like cryptg) before copying new _internal files.
+; Clear stale PyInstaller runtime artifacts (e.g. obsolete .pyd extensions from previous releases) before copying new _internal files.
 ; User data, databases, sessions, and vendor engines live in %LOCALAPPDATA%\TDrive\ and are untouched.
 Type: filesandordirs; Name: "{app}\_internal"
 

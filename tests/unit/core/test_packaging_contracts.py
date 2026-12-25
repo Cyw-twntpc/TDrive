@@ -151,6 +151,16 @@ class TestDeltaUpdateAndChangelogContracts:
                 {"files": {}},
             )
 
+        for unsafe_removed in (
+            "../evil.exe",
+            "sub/../../evil.dll",
+            "/etc/passwd",
+            "\\Windows\\cmd.exe",
+            "C:\\evil.dll",
+        ):
+            with pytest.raises(ValueError, match="Unsafe"):
+                build_installer.stage_delta_payload(dist_curr, [], [unsafe_removed], stage_dir, del_file)
+
     def test_manifest_rejects_leaked_vendor_files(self, tmp_path):
         dist = tmp_path / "dist"
         vendor = dist / "_internal" / "core_app" / "vendor" / "vlc"
@@ -161,6 +171,13 @@ class TestDeltaUpdateAndChangelogContracts:
 
     def test_tdrive_update_iss_invariants(self):
         iss_text = (ROOT_DIR / "installer" / "TDrive-Update.iss").read_text(encoding="utf-8")
+        main_iss_text = (ROOT_DIR / "installer" / "TDrive.iss").read_text(encoding="utf-8")
+        app_id_re = re.compile(r'^#define\s+MyAppId\s+"([^"]+)"', re.MULTILINE)
+        update_match = app_id_re.search(iss_text)
+        main_match = app_id_re.search(main_iss_text)
+        assert update_match is not None and main_match is not None
+        assert update_match.group(1).strip()
+        assert update_match.group(1) == main_match.group(1)
         # Delta updater must NEVER wipe _internal wholesale.
         assert 'Name: "{app}\\_internal"' not in iss_text
         assert "{#PrevAppVersion}" in iss_text
