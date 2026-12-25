@@ -401,3 +401,39 @@ async def test_p2_file_service_maps_invalid_name_and_invalid_operation_errors(in
         assert res_move_into_trash["error_code"] == ErrorCode.INVALID_OPERATION
     finally:
         svc.defrag_worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_trash_cleanup_expired_works_without_shared_state_loop(in_memory_db):
+    """cleanup_expired_trash must use asyncio.to_thread and not require shared_state.loop."""
+    from types import SimpleNamespace
+    from core_app.application.file_system.trash_service import TrashService
+
+    main_db = in_memory_db.main_db
+    folder_repo = FolderRepository(main_db)
+    file_repo = FileRepository(main_db)
+    trash_repo = TrashRepository(main_db)
+    root_id = next(f["id"] for f in folder_repo.get_folder_tree() if f["parent_id"] is None and f["name"] == "TDrive")
+    _, file_id = file_repo.add_file(root_id, "expired.txt", 1700000000.0, file_hash="h_expired", size=10)
+    trash_repo.soft_delete_item(file_id, "file")
+    with main_db.batch_write():
+        conn = main_db._get_conn()
+        conn.execute(
+            "UPDATE trash_metadata SET trashed_date = ? WHERE item_id = ? AND item_type = 'file'",
+            (0.0, file_id),
+        )
+
+    ss = SimpleNamespace(
+        client=SimpleNamespace(is_connected=lambda: True),
+        loop=None,
+        metadata_manager=SimpleNamespace(handle_deletion=AsyncMock()),
+        group_id=-1001,
+        api_id=123,
+        get_telegram_group_id=lambda _idx: -1001,
+    )
+    svc = TrashService(ss, MagicMock(), AsyncMock())
+    svc.delete_items_permanently = AsyncMock(return_value={"success": True})
+
+    await svc.cleanup_expired_trash()
+
+    svc.delete_items_permanently.assert_awaited_once_with([{"id": file_id, "type": "file"}])

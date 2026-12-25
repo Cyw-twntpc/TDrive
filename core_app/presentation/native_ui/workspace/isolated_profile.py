@@ -361,6 +361,12 @@ _MSE_CAPTURE_HOOK_JS = """
             } catch (_e) {}
             return;
         }
+        if (isTop && d.__tdriveMseDrmAbort) {
+            if (typeof window.__tdriveMseAbortDrm === 'function') {
+                window.__tdriveMseAbortDrm();
+            }
+            return;
+        }
         if (isTop && d.__tdriveMseChunk && state.enabled && !state.drmBlocked && !window.__tdriveDrmDetected) {
             if (d.buffer instanceof ArrayBuffer) {
                 enqueueChunk(d.trackId || 'iframe_t', d.mime || '', new Uint8Array(d.buffer));
@@ -414,6 +420,11 @@ _MSE_CAPTURE_HOOK_JS = """
         window.__tdriveMseAbortDrm = () => {
             state.drmBlocked = true;
             state.enabled = false;
+            state.queue = [];
+            state.queueBytes = 0;
+            try {
+                window.top.postMessage({ __tdriveMseDrmAbort: true }, '*');
+            } catch (_e) {}
         };
     }
 

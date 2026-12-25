@@ -8,8 +8,6 @@ from telethon import errors as telethon_errors
 from core_app.core import errors, utils
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
-from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
-from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
 
 if TYPE_CHECKING:
@@ -38,8 +36,6 @@ class TrashService:
         try:
             def _sync_soft_delete():
                 db = DatabaseConnection()
-                FileRepository(db)
-                FolderRepository(db)
                 trash_repo = TrashRepository(db)
                 old_parent_ids = set()
                 with db.batch_write():
@@ -86,8 +82,6 @@ class TrashService:
         try:
             def _sync_restore():
                 db = DatabaseConnection()
-                FileRepository(db)
-                FolderRepository(db)
                 trash_repo = TrashRepository(db)
                 new_parent_ids = set()
                 restored_names = []
@@ -221,8 +215,6 @@ class TrashService:
         try:
             def _sync_delete():
                 db = DatabaseConnection()
-                FileRepository(db)
-                FolderRepository(db)
                 trash_repo = TrashRepository(db)
                 deletion_results = []
                 with db.batch_write():
@@ -264,8 +256,6 @@ class TrashService:
         try:
             def _sync_empty():
                 db = DatabaseConnection()
-                FileRepository(db)
-                FolderRepository(db)
                 trash_repo = TrashRepository(db)
                 with db.batch_write():
                     return trash_repo.empty_trash()
@@ -285,8 +275,6 @@ class TrashService:
         try:
             def _sync_get():
                 db = DatabaseConnection()
-                FileRepository(db)
-                FolderRepository(db)
                 return TrashRepository(db).get_trashed_items()
 
             return await asyncio.to_thread(_sync_get)
@@ -304,11 +292,9 @@ class TrashService:
 
             def _get_expired():
                 db = DatabaseConnection()
-                FileRepository(db)
-                FolderRepository(db)
                 return TrashRepository(db).get_expired_items()
 
-            expired_items = await self.shared_state.loop.run_in_executor(None, _get_expired)
+            expired_items = await asyncio.to_thread(_get_expired)
             if expired_items:
                 logger.info(f"Found {len(expired_items)} expired items. Deleting permanently...")
                 await self.delete_items_permanently(expired_items)

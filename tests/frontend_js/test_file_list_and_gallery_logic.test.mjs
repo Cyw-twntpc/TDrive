@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
-import { createBrowserContext, loadScript } from './helpers.mjs';
+import { REPO_ROOT, createBrowserContext, loadScript } from './helpers.mjs';
 
 test('FileListView classifies audio files and preview event specs accurately', () => {
     const ctx = createBrowserContext();
@@ -762,4 +764,192 @@ test('ActionView details refresh button locks and restores state around refresh'
     await modal.click();
     assert.equal(modal.button.disabled, true);
     assert.equal(modal.iconEl.classList.contains('fa-spin'), true);
+});
+
+test('All five frontend collators rebuild on i18n events without classic-script collisions', () => {
+    const ctx = createBrowserContext({ i18n: { locale: 'zh-TW' } });
+    const scripts = [
+        'web/js/modules/file_system/file_list_controller.js',
+        'web/js/modules/file_system/file_tree_view.js',
+        'web/js/modules/file_system/action_view.js',
+        'web/js/modules/gallery/gallery_handler.js',
+        'web/js/modules/trash/trash_controller.js',
+    ];
+    for (const script of scripts) {
+        loadScript(ctx, script);
+    }
+
+    const readLocales = () => vm.runInContext(
+        `({
+            fileList: _FILE_NAME_COLLATOR.resolvedOptions().locale,
+            tree: _TREE_NAME_COLLATOR.resolvedOptions().locale,
+            moveTree: _MOVE_TREE_COLLATOR.resolvedOptions().locale,
+            gallery: _GALLERY_NAME_COLLATOR.resolvedOptions().locale,
+            trash: _TRASH_COLLATOR.resolvedOptions().locale,
+        })`,
+        ctx
+    );
+
+    const expectedZh = new Intl.Collator('zh-TW').resolvedOptions().locale;
+    const initial = readLocales();
+    assert.equal(initial.fileList, expectedZh);
+    assert.equal(initial.tree, expectedZh);
+    assert.equal(initial.moveTree, expectedZh);
+    assert.equal(initial.gallery, expectedZh);
+    assert.equal(initial.trash, expectedZh);
+
+    const changedListeners = ctx.document._listeners?.get('i18nChanged') || [];
+    assert.equal(changedListeners.length, 5);
+    ctx.i18n.locale = 'en-US';
+    for (const listener of changedListeners) {
+        listener({ detail: { locale: 'en-US' } });
+    }
+
+    const expectedEn = new Intl.Collator('en-US').resolvedOptions().locale;
+    const afterChange = readLocales();
+    assert.equal(afterChange.fileList, expectedEn);
+    assert.equal(afterChange.tree, expectedEn);
+    assert.equal(afterChange.moveTree, expectedEn);
+    assert.equal(afterChange.gallery, expectedEn);
+    assert.equal(afterChange.trash, expectedEn);
+
+    // i18nInitialized with no detail falls back to window.i18n.locale.
+    ctx.i18n.locale = 'ja-JP';
+    const initListeners = ctx.document._listeners?.get('i18nInitialized') || [];
+    assert.equal(initListeners.length, 5);
+    for (const listener of initListeners) {
+        listener({});
+    }
+    const expectedJa = new Intl.Collator('ja-JP').resolvedOptions().locale;
+    const afterInit = readLocales();
+    assert.equal(afterInit.fileList, expectedJa);
+    assert.equal(afterInit.gallery, expectedJa);
+    assert.equal(afterInit.trash, expectedJa);
+});
+
+test('SystemManager.refreshOnLanguageChange re-renders ingest tools with updated translations', () => {
+    const translations = {
+        'components.status_missing': 'MISSING_ZH',
+        'components.vlc_name': 'VLC_ZH',
+        'components.vlc_desc': 'VLC_DESC_ZH',
+        'components.libreoffice_name': 'LIBRE_ZH',
+        'components.libreoffice_desc': 'LIBRE_DESC_ZH',
+        'components.ffmpeg_name': 'FFMPEG_ZH',
+        'components.ffmpeg_desc': 'FFMPEG_DESC_ZH',
+        'components.ytdlp_name': 'YTDLP_ZH',
+        'components.ytdlp_desc': 'YTDLP_DESC_ZH',
+        'components.deno_ready': 'DENO_READY_ZH',
+        'components.deno_missing': 'DENO_MISSING_ZH',
+        'components.btn_download': 'DOWNLOAD_ZH',
+    };
+    const ctx = createBrowserContext({
+        t: (key) => translations[key] || key,
+    });
+    const componentsEl = ctx.document._registerElement('settings-components-list');
+    const ingestEl = ctx.document._registerElement('settings-ingest-tools-list');
+
+    loadScript(ctx, 'web/js/modules/system/component_controller.js');
+    loadScript(ctx, 'web/js/modules/system/system_manager.js');
+
+    vm.runInContext('SystemManager.refreshOnLanguageChange();', ctx);
+    assert.match(componentsEl.innerHTML, /VLC_ZH/);
+    assert.match(ingestEl.innerHTML, /YTDLP_ZH/);
+    assert.match(ingestEl.innerHTML, /MISSING_ZH/);
+
+    translations['components.status_missing'] = 'MISSING_EN';
+    translations['components.vlc_name'] = 'VLC_EN';
+    translations['components.ytdlp_name'] = 'YTDLP_EN';
+    vm.runInContext('SystemManager.refreshOnLanguageChange();', ctx);
+    assert.match(componentsEl.innerHTML, /VLC_EN/);
+    assert.doesNotMatch(componentsEl.innerHTML, /VLC_ZH/);
+    assert.match(ingestEl.innerHTML, /YTDLP_EN/);
+    assert.match(ingestEl.innerHTML, /MISSING_EN/);
+});
+
+test('MSE capture hook propagates child iframe DRM abort to top frame and drops later chunks', () => {
+    const pySource = fs.readFileSync(
+        path.join(REPO_ROOT, 'core_app', 'presentation', 'native_ui', 'workspace', 'isolated_profile.py'),
+        'utf-8'
+    );
+    const match = pySource.match(/_MSE_CAPTURE_HOOK_JS\s*=\s*"""([\s\S]*?)"""/);
+    assert.ok(match, 'expected to extract _MSE_CAPTURE_HOOK_JS from isolated_profile.py');
+    const hookSource = match[1];
+
+    const topReceived = [];
+    const childReceived = [];
+    const topListeners = [];
+    const childListeners = [];
+
+    const topSandbox = {
+        console,
+        frames: [],
+        __tdriveDrmDetected: false,
+        addEventListener(type, fn) {
+            if (type === 'message') topListeners.push(fn);
+        },
+        postMessage(data) {
+            topReceived.push(data);
+            for (const fn of [...topListeners]) fn({ data });
+        },
+    };
+    topSandbox.window = topSandbox;
+    topSandbox.top = topSandbox;
+
+    const childSandbox = {
+        console,
+        frames: [],
+        __tdriveDrmDetected: false,
+        top: topSandbox,
+        addEventListener(type, fn) {
+            if (type === 'message') childListeners.push(fn);
+        },
+        postMessage(data) {
+            childReceived.push(data);
+            for (const fn of [...childListeners]) fn({ data });
+        },
+    };
+    childSandbox.window = childSandbox;
+    topSandbox.frames = [childSandbox];
+
+    const topCtx = vm.createContext(topSandbox);
+    const childCtx = vm.createContext(childSandbox);
+    vm.runInContext(hookSource, topCtx);
+    vm.runInContext(hookSource, childCtx);
+
+    assert.equal(topSandbox.__tdriveMseSetEnabled(true), true);
+    const lastChildBeforeAbort = childReceived[childReceived.length - 1];
+    assert.equal(lastChildBeforeAbort.__tdriveMseControl, true);
+    assert.equal(lastChildBeforeAbort.enabled, true);
+
+    // Queue a chunk message in the top frame before DRM fires in the child.
+    const buffer = vm.runInContext('new ArrayBuffer(8)', topCtx);
+    topSandbox.postMessage({
+        __tdriveMseChunk: true,
+        trackId: 't_1',
+        mime: 'video/mp4',
+        buffer,
+    });
+
+    // Child DRM abort must propagate to window.top, set drmBlocked, clear queue, and broadcast.
+    childSandbox.__tdriveMseAbortDrm();
+    const lastChildAfterAbort = childReceived[childReceived.length - 1];
+    assert.equal(lastChildAfterAbort.__tdriveMseControl, true);
+    assert.equal(lastChildAfterAbort.drmBlocked, true);
+    assert.equal(lastChildAfterAbort.enabled, false);
+
+    const drained = JSON.parse(topSandbox.__tdriveMseDrain());
+    assert.equal(drained.drm, true);
+    assert.deepEqual(drained.chunks, []);
+
+    // Chunks arriving after abort must be rejected.
+    const laterBuffer = vm.runInContext('new ArrayBuffer(8)', topCtx);
+    topSandbox.postMessage({
+        __tdriveMseChunk: true,
+        trackId: 't_2',
+        mime: 'video/mp4',
+        buffer: laterBuffer,
+    });
+    const drainedAfter = JSON.parse(topSandbox.__tdriveMseDrain());
+    assert.equal(drainedAfter.drm, true);
+    assert.deepEqual(drainedAfter.chunks, []);
 });
