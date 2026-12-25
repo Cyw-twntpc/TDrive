@@ -310,7 +310,7 @@ const ActionController = {
 
         let destinationDir = null;
         const settings = await ActionController._apiService.getSettings();
-        const useDefault = settings.useDefaultDownloadPath === true || settings.useDefaultDownloadPath === 'true';
+        const useDefault = settings.useDefaultDownloadPath === true;
 
         if (useDefault) {
             destinationDir = settings.defaultDownloadPath;

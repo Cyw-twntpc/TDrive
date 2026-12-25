@@ -27,7 +27,7 @@ class I18nManager {
         if (this.locale === newLocale) return;
         this.locale = newLocale;
         if (window.tdrive_bridge && window.tdrive_bridge.save_setting) {
-            window.tdrive_bridge.save_setting('language', newLocale);
+            window.tdrive_bridge.save_setting('language', JSON.stringify(newLocale));
         }
         await this.loadTranslations(this.locale);
         this.translateDOM();

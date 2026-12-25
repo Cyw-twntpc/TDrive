@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import logging
 import threading
@@ -88,6 +89,56 @@ class SettingsManager:
             initial.pop("autoStartOnBoot", None)
             self._save(initial)
 
+    @classmethod
+    def _normalize_value(cls, key: str, value: Any) -> Any:
+        """Coerce a stored or incoming value to the type declared by DEFAULT_SETTINGS."""
+        if key not in cls.DEFAULT_SETTINGS:
+            return value
+        default = cls.DEFAULT_SETTINGS[key]
+        if isinstance(default, bool):
+            # Booleans are checked before int because bool subclasses int in Python.
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered == "true":
+                    return True
+                if lowered == "false":
+                    return False
+                return default
+            if isinstance(value, int):
+                return bool(value)
+            if isinstance(value, float) and math.isfinite(value):
+                return bool(value)
+            return default
+        if isinstance(default, int):
+            if isinstance(value, bool):
+                return default
+            try:
+                return int(value)
+            except (TypeError, ValueError, OverflowError):
+                return default
+        if isinstance(default, float):
+            if isinstance(value, bool):
+                return default
+            try:
+                coerced = float(value)
+            except (TypeError, ValueError):
+                return default
+            return coerced if math.isfinite(coerced) else default
+        if isinstance(default, str):
+            if value is None:
+                return default
+            return str(value)
+        if isinstance(default, list):
+            return list(value) if isinstance(value, list) else list(default)
+        return value
+
+    @classmethod
+    def _normalize_settings_dict(cls, raw: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize every key of a settings mapping against DEFAULT_SETTINGS."""
+        return {key: cls._normalize_value(key, value) for key, value in raw.items()}
+
     def get_all(self):
         """Returns all current settings as a dictionary using mtime/size cache."""
         try:
@@ -97,24 +148,40 @@ class SettingsManager:
             with _CACHE_LOCK:
                 cached = _SETTINGS_CACHE.get(self.settings_file)
                 if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-                    result = self.DEFAULT_SETTINGS.copy()
-                    result.update(cached[2])
+                    result = {
+                        k: (list(v) if isinstance(v, list) else v)
+                        for k, v in self.DEFAULT_SETTINGS.items()
+                    }
+                    result.update({
+                        k: (list(v) if isinstance(v, list) else v)
+                        for k, v in cached[2].items()
+                    })
                     return result
 
             with open(self.settings_file, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
             if isinstance(settings, dict):
+                settings = self._normalize_settings_dict(settings)
                 with _CACHE_LOCK:
                     _SETTINGS_CACHE[self.settings_file] = (stat.st_mtime_ns, stat.st_size, dict(settings))
             # Merge with defaults to ensure missing keys are present
-            result = self.DEFAULT_SETTINGS.copy()
+            result = {
+                k: (list(v) if isinstance(v, list) else v)
+                for k, v in self.DEFAULT_SETTINGS.items()
+            }
             if isinstance(settings, dict):
-                result.update(settings)
+                result.update({
+                    k: (list(v) if isinstance(v, list) else v)
+                    for k, v in settings.items()
+                })
             return result
         except Exception as e:
             logger.error(f"Error reading settings file: {e}")
-            return self.DEFAULT_SETTINGS.copy()
+            return {
+                k: (list(v) if isinstance(v, list) else v)
+                for k, v in self.DEFAULT_SETTINGS.items()
+            }
 
     def get(self, key, default=None):
         """Gets a specific setting value."""
@@ -137,7 +204,7 @@ class SettingsManager:
         """Updates a specific setting value and saves to file."""
         with _CACHE_LOCK:
             settings = self.get_all()
-            settings[key] = value
+            settings[key] = self._normalize_value(key, value)
             self._save(settings)
 
     def set_many(self, updates: Dict[str, Any]):
@@ -146,7 +213,7 @@ class SettingsManager:
             return
         with _CACHE_LOCK:
             settings = self.get_all()
-            settings.update(updates)
+            settings.update(self._normalize_settings_dict(updates))
             self._save(settings)
 
     def _save(self, settings):

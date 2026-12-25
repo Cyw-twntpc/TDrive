@@ -7,7 +7,7 @@ const SystemUpdateController = {
         try {
             if (typeof ApiService?.getSettings !== 'function') return;
             const settings = await ApiService.getSettings();
-            const enabled = settings.autoCheckUpdates !== false && settings.autoCheckUpdates !== 'false';
+            const enabled = settings.autoCheckUpdates !== false;
             if (!enabled) return;
             await SystemManager.checkForUpdates(false);
         } catch (err) {

@@ -699,7 +699,7 @@ const SettingsHandler = {
 
         if (window.tdrive_bridge) {
             if (useDefaultToggle) {
-                window.tdrive_bridge.save_setting('useDefaultDownloadPath', useDefaultToggle.checked.toString());
+                SettingsHandler.savePreference('useDefaultDownloadPath', Boolean(useDefaultToggle.checked));
             }
             if (themeSelect) {
                 window.tdrive_bridge.save_setting('theme', JSON.stringify(selectedTheme));
@@ -855,7 +855,7 @@ const SettingsHandler = {
             if (pathBtn) pathBtn.disabled = !isUsingDefault;
             if (pathDisp) pathDisp.style.opacity = isUsingDefault ? '1' : '0.5';
             if (window.tdrive_bridge) {
-                window.tdrive_bridge.save_setting('useDefaultDownloadPath', isUsingDefault.toString());
+                SettingsHandler.savePreference('useDefaultDownloadPath', Boolean(isUsingDefault));
             }
             SettingsHandler._notifyAutosaved();
         });
