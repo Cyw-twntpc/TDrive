@@ -6,6 +6,7 @@ import os
 import tempfile
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Set
+from urllib.parse import parse_qs, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -419,14 +420,68 @@ async def _extract_media_thumbnail_from_bytes(data: bytes, ext: str, media_kind:
                 pass
 
 
-async def _wait_while_transfers_busy(transfer_service: Any, poll_seconds: float = 2.0, max_wait_rounds: int = 30) -> None:
-    """Yield background backfill while user transfers are active so foreground bandwidth is preserved."""
+def _build_backfill_stream_url(stream_url: str) -> str:
+    """Append background, non-readahead flags to a local backfill stream URL."""
+    if not stream_url:
+        return ""
+    query_keys = {k.lower() for k in parse_qs(urlsplit(stream_url).query)}
+    params: list[str] = []
+    if "readahead" not in query_keys:
+        params.append("readahead=0")
+    if "background" not in query_keys:
+        params.append("background=1")
+    if not params:
+        return stream_url
+    sep = "&" if "?" in stream_url else "?"
+    return f"{stream_url}{sep}{'&'.join(params)}"
+
+
+def _cleanup_backfill_stream(video_player: Any, stream_buffer: Any, content_id: int) -> None:
+    """Best-effort cancel active local proxy streams and readaheads for one backfill item."""
+    if video_player is not None:
+        cancel_streams = getattr(video_player, "cancel_streams", None)
+        if callable(cancel_streams):
+            try:
+                cancel_streams(content_id)
+            except Exception as exc:
+                logger.debug("Backfill stream cleanup failed for file_id=%s: %s", content_id, exc)
+    if stream_buffer is not None:
+        cancel_readaheads = getattr(stream_buffer, "cancel_readaheads", None)
+        if callable(cancel_readaheads):
+            try:
+                cancel_readaheads(content_id)
+            except Exception as exc:
+                logger.debug("Backfill readahead cleanup failed for file_id=%s: %s", content_id, exc)
+
+
+async def _wait_while_transfers_busy(
+    transfer_service: Any,
+    poll_seconds: float = 2.0,
+    max_wait_rounds: Optional[int] = None,
+    *,
+    shared_state: Any = None,
+) -> bool:
+    """Yield background backfill while user transfers are active; return False on disconnect or shutdown."""
+    def _should_abort() -> bool:
+        if getattr(transfer_service, "_is_closing", False) or getattr(shared_state, "_is_closing", False):
+            return True
+        if shared_state is not None and not _is_client_connected(getattr(shared_state, "client", None)):
+            return True
+        return False
+
+    if _should_abort():
+        return False
     if transfer_service is None or not callable(getattr(transfer_service, "has_active_transfers", None)):
-        return
-    for _ in range(max_wait_rounds):
+        return True
+    rounds = 0
+    while max_wait_rounds is None or rounds < max_wait_rounds:
+        if _should_abort():
+            return False
         if not transfer_service.has_active_transfers():
-            return
-        await asyncio.sleep(poll_seconds)
+            return True
+        await asyncio.sleep(max(0.0, float(poll_seconds)))
+        rounds += 1
+    return True
 
 
 async def backfill_missing_video_thumbnails(
@@ -510,7 +565,10 @@ async def backfill_missing_video_thumbnails(
     for fid, info in candidates.items():
         if not _is_client_connected(getattr(shared_state, "client", None)):
             break
-        await _wait_while_transfers_busy(transfer_service, poll_seconds=busy_poll_seconds)
+        if not await _wait_while_transfers_busy(
+            transfer_service, poll_seconds=busy_poll_seconds, shared_state=shared_state
+        ):
+            break
 
         file_size = int(info.get("size") or 0)
         file_hash = str(info.get("hash") or "")
@@ -538,6 +596,7 @@ async def backfill_missing_video_thumbnails(
                 category=category,
                 readahead=False,
                 forward_key=forward_key,
+                realtime_demand=False,
             )
             thumb_bytes = await _extract_media_thumbnail_from_bytes(media_bytes, ext, media_kind=media_kind)
 
@@ -557,6 +616,7 @@ async def backfill_missing_video_thumbnails(
                     category="video_thumb_backfill",
                     readahead=False,
                     forward_key=forward_key,
+                    realtime_demand=False,
                 )
                 thumb_bytes = await _extract_media_thumbnail_from_bytes(full_bytes, ext, media_kind="video")
 
@@ -573,13 +633,17 @@ async def backfill_missing_video_thumbnails(
                 try:
                     if not getattr(video_player, "runner", None):
                         await video_player.start()
-                    stream_url = video_player.get_stream_url(int(info["map_id"]))
+                    raw_stream_url = video_player.get_stream_url(int(info["map_id"]))
+                    stream_url = _build_backfill_stream_url(raw_stream_url)
                     if stream_url:
                         from core_app.application.file_system.thumbnail.video_generator import (
                             VideoThumbnailGenerator,
                         )
 
-                        thumb_bytes = await asyncio.to_thread(VideoThumbnailGenerator.generate, stream_url)
+                        try:
+                            thumb_bytes = await asyncio.to_thread(VideoThumbnailGenerator.generate, stream_url)
+                        finally:
+                            _cleanup_backfill_stream(video_player, stream_buffer, fid)
                 except asyncio.CancelledError:
                     raise
                 except Exception as range_exc:
@@ -806,23 +870,25 @@ async def backfill_legacy_video_thumbs_and_previews(
     for fid, info in candidates.items():
         if fid in attempted:
             continue
-        if not _is_client_connected(getattr(shared_state, "client", None)):
+        if not await _wait_while_transfers_busy(
+            transfer_service, poll_seconds=busy_poll_seconds, shared_state=shared_state
+        ):
             break
-        if getattr(transfer_service, "_is_closing", False) or getattr(shared_state, "_is_closing", False):
-            break
-        await _wait_while_transfers_busy(transfer_service, poll_seconds=busy_poll_seconds)
 
         attempted.add(fid)
         try:
             map_id = int(info["map_id"])
-            stream_url = video_player.get_stream_url(map_id)
+            stream_url = _build_backfill_stream_url(video_player.get_stream_url(map_id))
             if not stream_url:
                 failed += 1
                 continue
 
-            thumb_bytes, preview_webp_bytes = await asyncio.to_thread(
-                VideoThumbnailGenerator.generate_with_preview, stream_url
-            )
+            try:
+                thumb_bytes, preview_webp_bytes = await asyncio.to_thread(
+                    VideoThumbnailGenerator.generate_with_preview, stream_url
+                )
+            finally:
+                _cleanup_backfill_stream(video_player, stream_buffer, fid)
             if not thumb_bytes and not preview_webp_bytes:
                 failed += 1
                 logger.warning(

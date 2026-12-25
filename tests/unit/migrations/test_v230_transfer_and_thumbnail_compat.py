@@ -877,7 +877,7 @@ class TestV240VideoPreviewBackfillCompat:
                 )
 
             assert stats == {"scanned": 1, "upgraded": 1, "failed": 0}
-            expected_stream_url = f"http://127.0.0.1:12345/stream/{map_id_legacy}?token=t"
+            expected_stream_url = f"http://127.0.0.1:12345/stream/{map_id_legacy}?token=t&readahead=0&background=1"
             mock_gen.assert_called_once_with(expected_stream_url)
             mock_upload.assert_awaited_once_with(state.client, -1001, webp_bytes, "phash_preview")
             mock_rotate.assert_awaited_once_with(state)
@@ -1127,6 +1127,122 @@ class TestV240VideoPreviewBackfillCompat:
             mock_upload.assert_not_awaited()
             assert refreshed == [[1]]
             vp.invalidate_file_info.assert_called_once_with(map_id)
+        finally:
+            thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_wait_while_transfers_busy_yields_past_30_rounds_and_stops_on_disconnect_or_close(self):
+        from core_app.migrations.thumbnail_compat import _wait_while_transfers_busy
+
+        calls = 0
+
+        class _BusyTransfer:
+            _is_closing = False
+
+            def has_active_transfers(self):
+                nonlocal calls
+                calls += 1
+                return calls <= 40
+
+        state = _make_legacy_video_state()
+        assert await _wait_while_transfers_busy(_BusyTransfer(), poll_seconds=0.0, shared_state=state) is True
+        assert calls == 41
+
+        # Disconnect stops waiting immediately.
+        state_disc = _make_legacy_video_state()
+        state_disc.client.is_connected.return_value = False
+        busy_forever = MagicMock()
+        busy_forever._is_closing = False
+        busy_forever.has_active_transfers.return_value = True
+        assert await _wait_while_transfers_busy(busy_forever, poll_seconds=0.0, shared_state=state_disc) is False
+        busy_forever.has_active_transfers.assert_not_called()
+
+        # Transfer service shutdown stops waiting immediately.
+        state_ok = _make_legacy_video_state()
+        busy_closing = MagicMock()
+        busy_closing._is_closing = True
+        busy_closing.has_active_transfers.return_value = True
+        assert await _wait_while_transfers_busy(busy_closing, poll_seconds=0.0, shared_state=state_ok) is False
+        busy_closing.has_active_transfers.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_backfill_cancels_streams_and_readaheads_after_success_decode_failure_and_cancellation(
+        self, in_memory_db, tmp_path
+    ):
+        main_db = in_memory_db.main_db
+        fid, _ = _insert_file_row(main_db, 1, "cleanup.mp4", size=4096)
+        thumb_bytes = _make_jpeg_bytes((15, 25, 35))
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "cleanup_thumbs.db"))
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock()
+        mm.sync_db_to_cloud = AsyncMock()
+        stream_buf = MagicMock()
+        stream_buf.cancel_readaheads = MagicMock()
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+        vp.get_stream_url.return_value = "http://127.0.0.1:12345/stream/1?token=t"
+        vp.cancel_streams = MagicMock()
+
+        try:
+            # 1) Disconnect during wait must break without adding fid to attempted.
+            transfer_disc = MagicMock()
+            transfer_disc._is_closing = True
+            transfer_disc.has_active_transfers.return_value = True
+            attempted_disc = set()
+            with patch.object(VideoThumbnailGenerator, "generate_with_preview") as mock_gen_disc:
+                stats_disc = await backfill_legacy_video_thumbs_and_previews(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    stream_buf,
+                    vp,
+                    state,
+                    transfer_service=transfer_disc,
+                    attempted_file_ids=attempted_disc,
+                    busy_poll_seconds=0.0,
+                )
+            assert stats_disc == {"scanned": 1, "upgraded": 0, "failed": 0}
+            assert attempted_disc == set()
+            mock_gen_disc.assert_not_called()
+
+            # 2) Decode failure (None, None) still runs cleanup in finally.
+            with patch.object(VideoThumbnailGenerator, "generate_with_preview", return_value=(None, None)):
+                stats_fail = await backfill_legacy_video_thumbs_and_previews(
+                    main_db, thumb_mgr, mm, stream_buf, vp, state, attempted_file_ids=set(), busy_poll_seconds=0.0
+                )
+            assert stats_fail == {"scanned": 1, "upgraded": 0, "failed": 1}
+            vp.cancel_streams.assert_called_with(fid)
+            stream_buf.cancel_readaheads.assert_called_with(fid)
+
+            # 3) Cancellation propagates after cleanup runs in finally.
+            vp.cancel_streams.reset_mock()
+            stream_buf.cancel_readaheads.reset_mock()
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    side_effect=asyncio.CancelledError(),
+                ),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await backfill_legacy_video_thumbs_and_previews(
+                    main_db, thumb_mgr, mm, stream_buf, vp, state, attempted_file_ids=set(), busy_poll_seconds=0.0
+                )
+            vp.cancel_streams.assert_called_with(fid)
+            stream_buf.cancel_readaheads.assert_called_with(fid)
+
+            # 4) Success path also runs cleanup in finally.
+            vp.cancel_streams.reset_mock()
+            stream_buf.cancel_readaheads.reset_mock()
+            with patch.object(VideoThumbnailGenerator, "generate_with_preview", return_value=(thumb_bytes, None)):
+                stats_ok = await backfill_legacy_video_thumbs_and_previews(
+                    main_db, thumb_mgr, mm, stream_buf, vp, state, attempted_file_ids=set(), busy_poll_seconds=0.0
+                )
+            assert stats_ok == {"scanned": 1, "upgraded": 1, "failed": 0}
+            vp.cancel_streams.assert_called_with(fid)
+            stream_buf.cancel_readaheads.assert_called_with(fid)
         finally:
             thumb_mgr.close()
 
@@ -1551,9 +1667,11 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             }
             video_player.start.assert_awaited_once()
             video_player.get_stream_url.assert_called_once_with(map_id_range)
-            mock_range_generate.assert_called_once_with(expected_stream_url)
+            mock_range_generate.assert_called_once_with(f"{expected_stream_url}&readahead=0&background=1")
             mock_extract.assert_awaited_once()
             stream_buf.read.assert_awaited_once()
+            assert stream_buf.read.await_args.kwargs["readahead"] is False
+            assert stream_buf.read.await_args.kwargs["realtime_demand"] is False
             assert fid_range in thumb_mgr.get_existing_file_ids([fid_range])
             with main_db.locked_connection() as conn:
                 row = conn.execute("SELECT has_thumb FROM files WHERE id = ?", (fid_range,)).fetchone()
