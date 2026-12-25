@@ -337,7 +337,7 @@ class TestTDriveServiceFacadeCoverage:
 
         # Components & updates
         assert svc.get_components_status()["success"] is True
-        with patch("core_app.presentation.web_bridge.app_service.release_shared_video_instance"):
+        with patch("core_app.presentation.web_bridge.service_mixins.system_ingest_mixin.release_shared_video_instance"):
             assert (await svc.download_component("vlc", reinstall=True))["success"] is True
         assert svc.cancel_component_download("vlc")["cancelled"] is True
         assert (await svc.check_for_updates(True))["success"] is True
@@ -349,7 +349,7 @@ class TestTDriveServiceFacadeCoverage:
 
         # TG browser & ingest delegates (connected + disconnected)
         with patch(
-            "core_app.presentation.web_bridge.app_service.utils.ensure_client_connected",
+            "core_app.presentation.web_bridge.service_mixins.system_ingest_mixin.utils.ensure_client_connected",
             AsyncMock(return_value=MagicMock()),
         ):
             assert (await svc.list_tg_dialogs("q"))["success"] is True
@@ -383,7 +383,7 @@ class TestTDriveServiceFacadeCoverage:
             }
             assert (await svc.resolve_tg_target("https://t.me/x"))["chat_id"] == -1001
         with patch(
-            "core_app.presentation.web_bridge.app_service.utils.ensure_client_connected", AsyncMock(return_value=None)
+            "core_app.presentation.web_bridge.service_mixins.system_ingest_mixin.utils.ensure_client_connected", AsyncMock(return_value=None)
         ):
             assert (await svc.list_tg_dialogs("q"))["error_code"] == ErrorCode.CLIENT_NOT_CONNECTED
             page_down = await svc.list_tg_dialogs_page("q")

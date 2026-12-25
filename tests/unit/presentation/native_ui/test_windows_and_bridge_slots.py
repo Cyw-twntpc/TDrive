@@ -695,7 +695,7 @@ class TestNativeWindows:
             with (
                 patch("PySide6.QtWidgets.QApplication.instance") as mock_app_inst,
                 patch.object(web_bridge.service.metadata_manager, "sync_db_to_cloud", AsyncMock()),
-                patch("core_app.presentation.web_bridge.app_service.SessionManager"),
+                patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"),
             ):
                 mock_app = MagicMock()
                 mock_app_inst.return_value = mock_app
@@ -727,7 +727,7 @@ class TestNativeWindows:
                 patch("PySide6.QtWidgets.QApplication.instance") as mock_app_inst,
                 patch.object(win, "hide") as mock_hide,
                 patch.object(web_bridge.service.metadata_manager, "sync_db_to_cloud", AsyncMock()),
-                patch("core_app.presentation.web_bridge.app_service.SessionManager"),
+                patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"),
             ):
                 mock_app = MagicMock()
                 mock_app_inst.return_value = mock_app

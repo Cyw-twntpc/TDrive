@@ -5,15 +5,12 @@ import inspect
 import logging
 from typing import Any, Dict
 
+from core_app.application.auth.session_manager import SessionManager
+from core_app.application.preview.vlc_runtime import prewarm_vlc_runtime, release_shared_video_instance
 from core_app.core.errors import ErrorCode
+from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
 
 logger = logging.getLogger(__name__)
-
-
-def _facade():
-    from core_app.presentation.web_bridge import app_service
-
-    return app_service
 
 
 class LifecycleServiceMixin:
@@ -379,7 +376,6 @@ class LifecycleServiceMixin:
 
     async def start_background_services(self):
         """Starts background tasks safely decoupled from synchronous initialization phases."""
-        mod = _facade()
         bots_ready_event = asyncio.Event()
         self._worker_bots_ready_event = bots_ready_event
         if getattr(self, "video_player", None) and not self.video_player.runner:
@@ -420,7 +416,7 @@ class LifecycleServiceMixin:
             logger.error(f"Failed to start bot manager: {e}", exc_info=True)
 
         if getattr(self, "vendor_manager", None) and self.vendor_manager.is_installed("vlc"):
-            self._schedule_background_task(asyncio.to_thread(mod.prewarm_vlc_runtime))
+            self._schedule_background_task(asyncio.to_thread(prewarm_vlc_runtime))
 
         if getattr(self, "ingest_service", None) is not None:
             self._schedule_background_task(asyncio.to_thread(self.ingest_service.startup_cleanup))
@@ -668,7 +664,6 @@ class LifecycleServiceMixin:
             logger.debug("Skipping duplicate TDriveService.close() invocation.")
             return
 
-        mod = _facade()
         self._is_closing = True
         try:
             if getattr(self, "vendor_manager", None):
@@ -694,7 +689,7 @@ class LifecycleServiceMixin:
             if getattr(self, "video_player", None):
                 await self.video_player.stop()
 
-            await asyncio.to_thread(mod.release_shared_video_instance)
+            await asyncio.to_thread(release_shared_video_instance)
 
             if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
                 self.buffer.clear()
@@ -719,7 +714,7 @@ class LifecycleServiceMixin:
                 and self._shared_state.is_logged_in
             ):
                 try:
-                    mod.SessionManager.save_session(self._shared_state.client.session, self._shared_state.api_id)
+                    SessionManager.save_session(self._shared_state.client.session, self._shared_state.api_id)
                     if needs_db_sync:
                         logger.info("Syncing database to cloud before shutdown...")
                         await asyncio.wait_for(
@@ -757,7 +752,7 @@ class LifecycleServiceMixin:
                 except Exception as e:
                     logger.error(f"Failed to sync DB on exit: {e}")
 
-            mod.TransferDatabaseConnection.close_all()
+            TransferDatabaseConnection.close_all()
             tg_browser = getattr(getattr(self, "ingest_service", None), "tg_browser_service", None)
             if tg_browser is not None and callable(getattr(tg_browser, "close", None)):
                 try:
@@ -808,7 +803,6 @@ class LifecycleServiceMixin:
             logger.warning("Logout already in progress; rejecting duplicate logout request.")
             return {"success": False, "error_code": ErrorCode.BUSY}
 
-        mod = _facade()
         self._is_logging_out = True
         try:
             logger.info("Logging out, shutting down services...")
@@ -915,7 +909,7 @@ class LifecycleServiceMixin:
             if getattr(self, "_share_service", None) and hasattr(self._share_service, "reset_caches"):
                 self._share_service.reset_caches()
 
-            mod.TransferDatabaseConnection.close_all()
+            TransferDatabaseConnection.close_all()
 
             return await self._auth_service.perform_logout()
         finally:

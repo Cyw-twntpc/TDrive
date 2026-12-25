@@ -5,6 +5,8 @@ import inspect
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
+from core_app.application.preview.vlc_runtime import release_shared_video_instance
+from core_app.core import utils
 from core_app.core.app_info import APP_VERSION
 from core_app.core.errors import ErrorCode
 from core_app.presentation.web_bridge.service_diagnostics import (
@@ -13,12 +15,6 @@ from core_app.presentation.web_bridge.service_diagnostics import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _facade():
-    from core_app.presentation.web_bridge import app_service
-
-    return app_service
 
 
 class SystemIngestServiceMixin:
@@ -90,7 +86,6 @@ class SystemIngestServiceMixin:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Download, verify SHA-256, and extract a runtime component."""
-        mod = _facade()
         if component_name == "vlc" and reinstall:
             if getattr(self, "audio_player", None) and hasattr(self.audio_player, "cleanup"):
                 cleanup_fn = self.audio_player.cleanup
@@ -102,7 +97,7 @@ class SystemIngestServiceMixin:
                     await asyncio.to_thread(cleanup_fn, False)
                 else:
                     await asyncio.to_thread(cleanup_fn)
-            await asyncio.to_thread(mod.release_shared_video_instance)
+            await asyncio.to_thread(release_shared_video_instance)
         return await self.vendor_manager.ensure_component(
             component_name,
             reinstall=bool(reinstall),
@@ -154,7 +149,7 @@ class SystemIngestServiceMixin:
 
     async def list_tg_dialogs(self, search_query: str = "") -> Dict[str, Any]:
         """List accessible Telegram dialogs excluding TDrive internal channels."""
-        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        client = await utils.ensure_client_connected(self._shared_state)
         if not client:
             return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "dialogs": []}
         dialogs = await self.ingest_service.tg_browser_service.list_dialogs(client, search_query=search_query)
@@ -179,7 +174,7 @@ class SystemIngestServiceMixin:
             )
             if isinstance(cached, dict):
                 return {"success": True, **cached}
-        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        client = await utils.ensure_client_connected(self._shared_state)
         if not client:
             return {
                 "success": False,
@@ -204,7 +199,7 @@ class SystemIngestServiceMixin:
             cached = await asyncio.to_thread(tg_browser.get_cached_forum_topics, int(chat_id))
             if isinstance(cached, dict):
                 return {"success": True, **cached}
-        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        client = await utils.ensure_client_connected(self._shared_state)
         if not client:
             return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "topics": []}
         if hasattr(tg_browser, "list_forum_topics_cached"):
@@ -240,7 +235,7 @@ class SystemIngestServiceMixin:
             )
             if isinstance(cached, dict):
                 return {"success": True, **cached}
-        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        client = await utils.ensure_client_connected(self._shared_state)
         if not client:
             return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED, "messages": []}
         res = await tg_browser.list_messages(
@@ -262,7 +257,7 @@ class SystemIngestServiceMixin:
 
     async def resolve_tg_target(self, link: str) -> Optional[Dict[str, Any]]:
         """Parse a Telegram link and resolve public usernames to a numeric chat_id."""
-        client = await _facade().utils.ensure_client_connected(self._shared_state)
+        client = await utils.ensure_client_connected(self._shared_state)
         if not client:
             return self.ingest_service.tg_browser_service.resolve_tg_link(link)
         return await self.ingest_service.tg_browser_service.resolve_tg_target(client, link)

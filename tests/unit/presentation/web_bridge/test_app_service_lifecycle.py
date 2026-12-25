@@ -70,7 +70,7 @@ def _make_service(client_connected=True, is_logged_in=True):
 async def test_close_normal_shutdown_syncs_and_disconnects():
     service = _make_service(client_connected=True, is_logged_in=True)
 
-    with patch("core_app.presentation.web_bridge.app_service.SessionManager"):
+    with patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"):
         await service.close()
 
     service.metadata_manager.sync_db_to_cloud.assert_awaited_once()
@@ -103,7 +103,7 @@ async def test_close_sync_exception_still_disconnects():
     service = _make_service(client_connected=True, is_logged_in=True)
     service.metadata_manager.sync_db_to_cloud = AsyncMock(side_effect=Exception("sync failed"))
 
-    with patch("core_app.presentation.web_bridge.app_service.SessionManager"):
+    with patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"):
         await service.close()
 
     # Despite sync failure, disconnect is still attempted
@@ -184,7 +184,7 @@ async def test_close_skips_current_task_and_awaits_cancelled_background_tasks():
 
     service._shared_state.client.disconnect = AsyncMock(side_effect=tracked_disconnect)
 
-    with patch("core_app.presentation.web_bridge.app_service.SessionManager"):
+    with patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"):
         await service.close()
 
     assert bg_task.cancelled() or bg_task.done()
@@ -299,7 +299,7 @@ async def test_close_skips_cloud_sync_when_no_pending_db_changes(tmp_path):
     service.db_handler.sync_manager = SyncManager()
     service.db_handler.transaction_logger = TransactionLogger(log_path=str(tmp_path / "pending_ops.bin"))
 
-    with patch("core_app.presentation.web_bridge.app_service.SessionManager"):
+    with patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"):
         await service.close()
 
     service.metadata_manager.sync_db_to_cloud.assert_not_awaited()
@@ -317,7 +317,7 @@ async def test_close_syncs_cloud_when_sync_manager_is_dirty(tmp_path):
     service.db_handler.sync_manager.add_change(1)
     service.db_handler.transaction_logger = TransactionLogger(log_path=str(tmp_path / "pending_ops.bin"))
 
-    with patch("core_app.presentation.web_bridge.app_service.SessionManager"):
+    with patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"):
         await service.close()
 
     service.metadata_manager.sync_db_to_cloud.assert_awaited_once()
@@ -403,7 +403,7 @@ async def test_logout_syncs_unsynced_dbs_and_closes_transfer_db_handles():
     service._auth_service.perform_logout = AsyncMock(side_effect=do_logout)
 
     with patch(
-        "core_app.presentation.web_bridge.app_service.TransferDatabaseConnection.close_all",
+        "core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.TransferDatabaseConnection.close_all",
         side_effect=lambda: events.append("close_all"),
     ):
         res = await service.logout()
@@ -473,7 +473,7 @@ async def test_logout_cancels_downloads_skips_traffic_save_and_blocks_reentrancy
 
     service._auth_service.perform_logout = AsyncMock(side_effect=slow_perform_logout)
 
-    with patch("core_app.presentation.web_bridge.app_service.TransferDatabaseConnection.close_all"):
+    with patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.TransferDatabaseConnection.close_all"):
         first_task = asyncio.create_task(service.logout())
         await started.wait()
 
@@ -526,9 +526,9 @@ async def test_close_enforces_timeouts_is_idempotent_closes_dbs_and_rechecks_wal
         service._shared_state.client.disconnect = AsyncMock(side_effect=hang_forever)
 
         with (
-            patch("core_app.presentation.web_bridge.app_service.SessionManager"),
+            patch("core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.SessionManager"),
             patch(
-                "core_app.presentation.web_bridge.app_service.TransferDatabaseConnection.close_all"
+                "core_app.presentation.web_bridge.service_mixins.lifecycle_mixin.TransferDatabaseConnection.close_all"
             ) as mock_close_all,
         ):
             await service.close()

@@ -5,35 +5,8 @@ import logging
 import time
 from typing import Callable, Optional
 
-from core_app.application.auth.auth_service import AuthService
-from core_app.application.auth.session_manager import SessionManager
-from core_app.application.file_system.file_service import FileService
-from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
-from core_app.application.file_system.thumbnail.manager import ThumbnailManager
-from core_app.application.ingest.ingest_service import IngestService
-from core_app.application.preview.audio.player import AudioPlayerManager
-from core_app.application.preview.audio.playlist_manager import PlaylistManager
-from core_app.application.preview.buffer import StreamBuffer
-from core_app.application.preview.video.player import VideoStreamer
-from core_app.application.preview.vlc_runtime import prewarm_vlc_runtime, release_shared_video_instance
-from core_app.application.share.share_service import ShareService
-from core_app.application.sync.sync_manager import SyncManager
-from core_app.application.system.update_manager import UpdateManager
-from core_app.application.system.vendor_manager import VendorComponentManager
-from core_app.application.transfer.transfer_service import TransferService
-from core_app.core import utils
-from core_app.core.shared_state import SharedState
-from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection
-from core_app.infrastructure.database.main_db.database import DatabaseConnection
-from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
-from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
-from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
-from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
-from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
-from core_app.infrastructure.telegram.forward_metadata_manager import ForwardMetadataManager
-from core_app.infrastructure.telegram.metadata_manager import MetadataManager
-from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
 from core_app.presentation.web_bridge.media_playback_coordinator import MediaPlaybackCoordinator
+from core_app.presentation.web_bridge.service_factory import build_service_dependencies
 from core_app.presentation.web_bridge.service_mixins import (
     FilesTransferServiceMixin,
     LifecycleServiceMixin,
@@ -54,39 +27,33 @@ class TDriveService(
 
     def __init__(self, loop: asyncio.AbstractEventLoop = None):
         logger.info("Initializing TDriveService...")
-        resolved_loop = loop
-        if resolved_loop:
-            logger.info(f"TDriveService is using the provided event loop: {resolved_loop}")
-        else:
-            try:
-                resolved_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                logger.warning("No running event loop found. Creating a new one.")
-                resolved_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(resolved_loop)
+        deps = build_service_dependencies(loop)
 
-        self._shared_state = SharedState(loop=resolved_loop)
+        self._shared_state = deps.shared_state
+        self.db_handler = deps.db_handler
+        self.file_repo = deps.file_repo
+        self.folder_repo = deps.folder_repo
+        self.trash_repo = deps.trash_repo
+        self.metadata_manager = deps.metadata_manager
+        self.share_db_handler = deps.share_db_handler
+        self.share_metadata_manager = deps.share_metadata_manager
+        self.forward_db_handler = deps.forward_db_handler
+        self.forward_metadata_manager = deps.forward_metadata_manager
+        self.thumb_manager = deps.thumb_manager
+        self._preview_cache = deps.preview_cache
+        self._metadata_port = deps.metadata_port
+        self.buffer = deps.buffer
+        self.video_player = deps.video_player
+        self.audio_player = deps.audio_player
+        self.playlist_manager = deps.playlist_manager
+        self._auth_service = deps.auth_service
+        self._file_service = deps.file_service
+        self._transfer_service = deps.transfer_service
+        self._share_service = deps.share_service
+        self.vendor_manager = deps.vendor_manager
+        self.update_manager = deps.update_manager
+        self.ingest_service = deps.ingest_service
 
-        self.db_handler = DatabaseConnection(sync_manager=SyncManager())
-        self.file_repo = FileRepository(self.db_handler)
-        self.folder_repo = FolderRepository(self.db_handler)
-        self.trash_repo = TrashRepository(self.db_handler)
-        self.metadata_manager = MetadataManager(self.db_handler, self._shared_state)
-        self._shared_state.metadata_manager = self.metadata_manager
-        self.share_db_handler = ShareDatabaseConnection(sync_manager=SyncManager())
-        self.share_metadata_manager = ShareMetadataManager(self.share_db_handler, self._shared_state)
-        self._shared_state.share_metadata_manager = self.share_metadata_manager
-        self.forward_db_handler = ForwardDatabaseConnection(sync_manager=SyncManager())
-        self.forward_metadata_manager = ForwardMetadataManager(self.forward_db_handler, self._shared_state)
-        self._shared_state.forward_metadata_manager = self.forward_metadata_manager
-
-        self.thumb_manager = ThumbnailManager()
-        self._preview_cache = PreviewCacheManager()
-        self.metadata_manager.attach_preview_cache(self._preview_cache)
-        self.buffer = StreamBuffer(self._shared_state, preview_cache=self._preview_cache)
-
-        self.video_player = VideoStreamer(self.buffer, self.db_handler)
-        self.audio_player = AudioPlayerManager()
         self._audio_play_seq: int = 0
         self._video_play_seq: int = 0
         self._active_video_content_id: Optional[int] = None
@@ -97,37 +64,6 @@ class TDriveService(
         self._is_logging_out: bool = False
         self._is_closing: bool = False
         self._closed: bool = False
-        self.playlist_manager = PlaylistManager(
-            db_handler=self.db_handler,
-            account_scope_getter=lambda: getattr(self._shared_state, "api_id", None),
-        )
-
-        self._auth_service = AuthService(self._shared_state)
-        self._file_service = FileService(
-            self._shared_state, self.thumb_manager, buffer=self.buffer, preview_cache=self._preview_cache
-        )
-        self.video_player.attach_file_service(self._file_service)
-
-        self._transfer_service = TransferService(self._shared_state, self.thumb_manager, self.metadata_manager)
-        self._share_service = ShareService(
-            self._shared_state,
-            self.db_handler,
-            self.share_db_handler,
-            self.share_metadata_manager,
-            self.thumb_manager,
-        )
-        self.vendor_manager = VendorComponentManager()
-        self.update_manager = UpdateManager()
-        self.ingest_service = IngestService(
-            shared_state=self._shared_state,
-            main_db=self.db_handler,
-            forward_db=self.forward_db_handler,
-            transfer_db=self._transfer_service.controller.transfer_db,
-            transfer_service=self._transfer_service,
-            vendor_manager=self.vendor_manager,
-            metadata_manager=self.metadata_manager,
-            video_streamer=self.video_player,
-        )
         self._media_coordinator = MediaPlaybackCoordinator(self)
 
     def _create_progress_adapter(self, bridge_emit_signal: Callable):
@@ -260,11 +196,4 @@ class TDriveService(
         return getattr(self._file_service, "defrag_worker", None)
 
 
-__all__ = [
-    "SessionManager",
-    "TDriveService",
-    "TransferDatabaseConnection",
-    "prewarm_vlc_runtime",
-    "release_shared_video_instance",
-    "utils",
-]
+__all__ = ["TDriveService"]
