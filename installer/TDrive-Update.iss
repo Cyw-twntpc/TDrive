@@ -137,10 +137,10 @@ begin
   InstalledVer := ReadInstalledVersion;
   if (InstalledVer = '') or (CompareText(InstalledVer, '{#PrevAppVersion}') <> 0) then
   begin
-    ErrMsg := Format(
-      'This incremental update requires TDrive v%s, but found "%s". Please download the full installer (TDrive-Setup-%s.exe).',
-      ['{#PrevAppVersion}', InstalledVer, '{#MyAppVersion}']
-    );
+    ErrMsg :=
+      'This incremental update requires TDrive v{#PrevAppVersion}, but found "' +
+      InstalledVer +
+      '". Please download the full installer (TDrive-Setup-{#MyAppVersion}.exe).';
     Log('ERROR: ' + ErrMsg);
     if not WizardSilent then
       MsgBox(ErrMsg, mbCriticalError, MB_OK);
