@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.core import errors
 from core_app.core.errors import ErrorCode
+from core_app.core.settings_manager import SettingsManager
 from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
+from core_app.infrastructure.local_fs.mp4_faststart import (
+    FASTSTART_EXTENSIONS,
+    inspect_mp4_moov_layout,
+    prepare_faststart_upload_file,
+)
+from core_app.migrations.video_subblock_compat import SUBBLOCK_BACKFILL_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +326,7 @@ class UploadFileBatchMixin:
         self.context._active_sub_tasks[main_task_id].add(sub_task_id)
         loop = asyncio.get_running_loop()
         active_sem = semaphore_override or self.context._semaphore
+        faststart_tmp_path: Optional[str] = None
         try:
             async with active_sem:
                 cancelled_ids = getattr(self.context, "_cancelled_task_ids", None)
@@ -381,7 +389,20 @@ class UploadFileBatchMixin:
                     if main_task_id == sub_task_id:
                         self.context._trigger_folder_refresh([parent_id])
 
-                    actual_size = await loop.run_in_executor(None, os.path.getsize, file_path)
+                    upload_source_path = file_path
+                    if (
+                        is_new_task
+                        and not resume_context
+                        and bool(SettingsManager().get("autoFaststartOnUpload", True))
+                    ):
+                        candidate_path = await loop.run_in_executor(
+                            None, prepare_faststart_upload_file, file_path
+                        )
+                        if candidate_path:
+                            faststart_tmp_path = candidate_path
+                            upload_source_path = candidate_path
+
+                    actual_size = await loop.run_in_executor(None, os.path.getsize, upload_source_path)
                     original_file_hash = pre_calculated_hash
 
                     if (
@@ -414,7 +435,9 @@ class UploadFileBatchMixin:
                         total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else actual_size
 
                     if not original_file_hash:
-                        computed_hash: str = await loop.run_in_executor(None, mod.crypto_handler.hash_data, file_path)
+                        computed_hash: str = await loop.run_in_executor(
+                            None, mod.crypto_handler.hash_data, upload_source_path
+                        )
                         original_file_hash = computed_hash
                         await self.context.controller.set_file_hash_async(sub_task_id, original_file_hash)
 
@@ -433,7 +456,7 @@ class UploadFileBatchMixin:
 
                     progress_callback(main_task_id, file_name, -1, -1, 'transferring', 0, is_folder=False)
                     thumb_bytes, preview_bytes, doc_preview_task = await self._generate_upload_previews(
-                        file_path, external_thumb_bytes=external_thumb_bytes
+                        upload_source_path, external_thumb_bytes=external_thumb_bytes
                     )
 
                     preview_msg_id, preview_hash = None, None
@@ -447,7 +470,8 @@ class UploadFileBatchMixin:
 
                     skip_chunk_db_cb = is_new_task and main_task_id != sub_task_id and total_size <= mod.fp.CHUNK_SIZE
                     split_files_info = await TransferDispatcher.dispatch_upload(
-                        self.context.shared_state, self.context.shared_state.group_id, file_path, original_file_hash,
+                        self.context.shared_state, self.context.shared_state.group_id,
+                        upload_source_path, original_file_hash,
                         progress_callback=ui_cb,
                         resume_context=split_files_info,
                         chunk_callback=None if skip_chunk_db_cb else chunk_cb,
@@ -499,6 +523,28 @@ class UploadFileBatchMixin:
                         file_details = await self._resolve_file_details(
                             main_task_id, sub_task_id, known_file_details, is_new_task
                         )
+
+                        ext = os.path.splitext(file_name)[1].lower()
+                        if ext in mod.fp.VIDEO_SUBBLOCK_EXTENSIONS and total_size > 0:
+                            subblock_parts = sorted(
+                                mod.fp.resolve_video_subblock_parts(upload_source_path, total_size)
+                            )
+                            if faststart_tmp_path:
+                                moov_layout = "faststart"
+                            elif ext in FASTSTART_EXTENSIONS:
+                                moov_layout = await loop.run_in_executor(
+                                    None, inspect_mp4_moov_layout, upload_source_path
+                                )
+                            else:
+                                moov_layout = "non_mp4"
+                            file_details = dict(file_details) if file_details else {}
+                            file_details.update(
+                                {
+                                    "sb_v": SUBBLOCK_BACKFILL_VERSION,
+                                    "sb_parts": subblock_parts,
+                                    "moov": moov_layout,
+                                }
+                            )
 
                         await self.context.metadata_manager.process_file_transfer(
                             client, self.context.shared_state.api_id,
@@ -582,4 +628,11 @@ class UploadFileBatchMixin:
             self.context._active_sub_tasks[main_task_id].discard(sub_task_id)
             if main_task_id == sub_task_id:
                 self.context._active_sub_tasks.pop(main_task_id, None)
+            if faststart_tmp_path:
+                try:
+                    os.unlink(faststart_tmp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_exc:
+                    logger.debug("Faststart temp cleanup failed for %s: %s", faststart_tmp_path, cleanup_exc)
             self._sync_sleep_inhibition()

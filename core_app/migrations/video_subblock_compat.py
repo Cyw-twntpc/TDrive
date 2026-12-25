@@ -1,0 +1,552 @@
+"""Idempotent post-login background migration for legacy video 512 KB sub-block encryption."""
+
+import asyncio
+import logging
+import os
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Set
+
+from telethon.errors import FloodWaitError
+
+from core_app.application.transfer.dispatcher import TransferDispatcher
+from core_app.core import crypto_handler as cr
+from core_app.core import utils
+from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+from core_app.infrastructure.local_fs.file_processor import VIDEO_SUBBLOCK_EXTENSIONS
+from core_app.infrastructure.local_fs.mp4_faststart import FASTSTART_EXTENSIONS, inspect_mp4_moov_layout
+from core_app.infrastructure.telegram import telegram_comms
+from core_app.migrations.crypto_migrations import decrypt_with_migrations
+
+logger = logging.getLogger(__name__)
+
+# Metadata marker version written into cloud map entries ("m.sb_v") once sub-block framing is applied.
+SUBBLOCK_BACKFILL_VERSION: int = 1
+
+
+def _is_client_connected(client: Any) -> bool:
+    """Return True when the Telegram client appears connected."""
+    if client is None:
+        return False
+    is_conn = getattr(client, "is_connected", None)
+    if callable(is_conn):
+        try:
+            return bool(is_conn())
+        except Exception:
+            return False
+    return True
+
+
+def _query_legacy_video_subblock_candidates(main_db: Any) -> List[Dict[str, Any]]:
+    """Query active, non-shared-zone, non-forwarded video files eligible for sub-block backfill."""
+    from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
+
+    with main_db.locked_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            WITH RECURSIVE folder_tree(folder_id, id, parent_id, name, folder_type) AS (
+                SELECT fd.id, fd.id, fd.parent_id, fd.name, fd.folder_type
+                FROM folders fd
+                UNION ALL
+                SELECT ft.folder_id, p.id, p.parent_id, p.name, p.folder_type
+                FROM folders p
+                JOIN folder_tree ft ON ft.parent_id = p.id
+            )
+            SELECT DISTINCT f.id AS file_id, m.name, f.size, f.hash, f.map_msg_id
+            FROM file_folder_map m
+            JOIN files f ON m.file_id = f.id
+            JOIN folders fd ON m.folder_id = fd.id
+            WHERE f.size > 0
+              AND f.map_msg_id IS NOT NULL
+              AND f.forward_key IS NULL
+              AND fd.name != 'Recycle Bin'
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.id AND tm.item_type = 'file'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM trash_metadata tm
+                  WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM folder_tree ft
+                  WHERE ft.folder_id = m.folder_id
+                    AND (ft.folder_type = ? OR ft.name = 'Recycle Bin')
+              )
+            ORDER BY f.id ASC
+            """,
+            (FOLDER_TYPE_SHARED_ROOT,),
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+
+    seen_file_ids: Set[int] = set()
+    candidates: List[Dict[str, Any]] = []
+    for row in rows:
+        fid = int(row["file_id"])
+        if fid in seen_file_ids:
+            continue
+        ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
+        if ext in VIDEO_SUBBLOCK_EXTENSIONS:
+            seen_file_ids.add(fid)
+            candidates.append(row)
+    return candidates
+
+
+def _is_backfill_busy(service: Any, transfer_service: Any, shared_state: Any) -> bool:
+    """Return True when active transfers, video playback, or realtime streaming demand should pause backfill."""
+    if transfer_service is not None:
+        has_active = getattr(transfer_service, "has_active_transfers", None)
+        if callable(has_active):
+            try:
+                if bool(has_active()):
+                    return True
+            except Exception:
+                pass
+    if service is not None and getattr(service, "_active_video_content_id", None) is not None:
+        return True
+    demand_ctrl = getattr(shared_state, "realtime_demand_controller", None)
+    if demand_ctrl is not None:
+        is_active = getattr(demand_ctrl, "is_active", None)
+        if callable(is_active):
+            try:
+                if bool(is_active()):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+async def _wait_while_busy_or_stopped(
+    service: Any,
+    transfer_service: Any,
+    shared_state: Any,
+    *,
+    busy_poll_seconds: float,
+) -> bool:
+    """Yield while busy; return False if the service or client disconnects/closes."""
+    while True:
+        if (
+            service is None
+            or getattr(service, "_closed", False)
+            or getattr(service, "_is_closing", False)
+            or getattr(transfer_service, "_is_closing", False)
+            or getattr(shared_state, "_is_closing", False)
+            or not _is_client_connected(getattr(shared_state, "client", None))
+        ):
+            return False
+        if not _is_backfill_busy(service, transfer_service, shared_state):
+            return True
+        await asyncio.sleep(max(0.05, float(busy_poll_seconds)))
+
+
+async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int) -> Optional[bytes]:
+    """Download one raw encrypted chunk over a single stream to keep background I/O low-impact."""
+    g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
+    target_gid = shared_state.get_telegram_group_id(g_idx)
+
+    candidates: List[Any] = []
+    try:
+        candidates = list(TransferDispatcher._select_failover_clients(shared_state, start_index=0))
+    except ConnectionError:
+        candidates = []
+
+    main_client = getattr(shared_state, "client", None)
+    if main_client is not None and _is_client_connected(main_client) and main_client not in candidates:
+        candidates.append(main_client)
+
+    if not candidates:
+        return None
+
+    last_exc: Optional[Exception] = None
+    for client in candidates:
+        try:
+            data = await telegram_comms.download_encrypted_chunk(
+                client, target_gid, raw_id, parallel_workers=1
+            )
+            if data is not None:
+                return data
+        except (FloodWaitError, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            last_exc = exc
+            logger.debug(
+                "Sub-block backfill chunk download failed on %s for msg=%s: %s",
+                getattr(client, "tdrive_worker_name", "Main_Account"),
+                global_msg_id,
+                exc,
+            )
+
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
+async def _upload_subblocked_chunk_for_backfill(
+    shared_state: Any,
+    group_id: int,
+    part_num: int,
+    encrypted_bytes: bytes,
+) -> tuple[int, str]:
+    """Hash and upload a single re-encrypted sub-blocked chunk via TransferDispatcher failover."""
+    part_hash = await asyncio.to_thread(cr.hash_bytes, encrypted_bytes)
+    new_global_msg_id = await TransferDispatcher._upload_chunk_with_failover(
+        shared_state,
+        group_id,
+        part_num,
+        encrypted_bytes,
+        progress_cb=lambda _c, _t: None,
+    )
+    return new_global_msg_id, part_hash
+
+
+async def _delete_cloud_messages_best_effort(
+    client: Any,
+    shared_state: Any,
+    global_msg_ids: List[int],
+) -> int:
+    """Group global message IDs by storage group and delete them best-effort without failing callers."""
+    if not global_msg_ids or client is None:
+        return 0
+
+    grouped_raw_ids: Dict[int, List[int]] = defaultdict(list)
+    for gmid in global_msg_ids:
+        if not isinstance(gmid, int) or isinstance(gmid, bool) or gmid <= 0:
+            continue
+        try:
+            g_idx, raw_id = utils.decode_global_msg_id(gmid)
+            peer = shared_state.get_telegram_group_id(g_idx)
+        except Exception as exc:
+            logger.debug("Skipping invalid global_msg_id=%s during backfill cleanup: %s", gmid, exc)
+            continue
+        if peer is not None and raw_id > 0:
+            grouped_raw_ids[peer].append(raw_id)
+
+    deleted_total = 0
+    for peer, raw_ids in grouped_raw_ids.items():
+        try:
+            deleted_total += await telegram_comms.delete_messages_batched(client, peer, raw_ids)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Best-effort deletion of replaced messages failed in peer=%s (%d msgs): %s",
+                peer,
+                len(raw_ids),
+                exc,
+            )
+    return deleted_total
+
+
+def _read_current_map_msg_id(main_db: Any, file_id: int) -> Optional[int]:
+    """Read the current files.map_msg_id for optimistic concurrency checks before committing."""
+    with main_db.locked_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT map_msg_id FROM files WHERE id = ?", (int(file_id),))
+        row = cur.fetchone()
+    if row is None or row[0] is None:
+        return None
+    return int(row[0])
+
+
+def _preview_cache_has_chunk(
+    preview_cache: Any, file_id: int, chunk_index: int, file_hash: str
+) -> bool:
+    """Return True if preview_cache already stores the given video chunk on disk."""
+    has_chunk = getattr(preview_cache, "has_chunk", None)
+    if callable(has_chunk):
+        try:
+            return bool(has_chunk(file_id, chunk_index, "video_chunk"))
+        except TypeError:
+            try:
+                return bool(has_chunk(file_id, chunk_index))
+            except Exception:
+                return False
+        except Exception:
+            return False
+    get_path = getattr(preview_cache, "get_chunk_path", None)
+    if callable(get_path):
+        try:
+            return get_path(file_id, chunk_index, "video_chunk") is not None
+        except TypeError:
+            try:
+                return get_path(file_id, chunk_index) is not None
+            except Exception:
+                return False
+        except Exception:
+            return False
+    get_chunk = getattr(preview_cache, "get_chunk", None)
+    if callable(get_chunk) and file_hash:
+        try:
+            return get_chunk(file_id, chunk_index, file_hash) is not None
+        except Exception:
+            return False
+    return False
+
+
+async def upgrade_single_legacy_video_subblocks(
+    file_row: Dict[str, Any],
+    main_db: Any,
+    metadata_manager: Any,
+    shared_state: Any,
+    *,
+    stream_buffer: Any = None,
+    preview_cache: Any = None,
+    active_video_content_id: Optional[int] = None,
+) -> str:
+    """Upgrade one legacy cloud video's required head/tail chunk(s) to 512 KB sub-block encryption."""
+    file_id = int(file_row["file_id"])
+    old_map_msg_id = int(file_row["map_msg_id"])
+    file_hash = str(file_row["hash"])
+    ext = os.path.splitext(str(file_row.get("name") or ""))[1].lower()
+    client = getattr(shared_state, "client", None)
+    api_id = getattr(shared_state, "api_id", None)
+
+    map_data = await metadata_manager.fetch_map_file(client, api_id, old_map_msg_id)
+    if not map_data or not isinstance(map_data, dict):
+        return "skipped"
+
+    file_entry = map_data.get(str(file_id))
+    if not isinstance(file_entry, dict):
+        return "skipped"
+
+    raw_chunks = file_entry.get("c")
+    if not isinstance(raw_chunks, list) or not raw_chunks:
+        return "skipped"
+
+    chunks: List[List[Any]] = [list(c) for c in raw_chunks if isinstance(c, (list, tuple)) and len(c) >= 3]
+    if not chunks:
+        return "skipped"
+
+    meta: Dict[str, Any] = dict(file_entry.get("m") or {})
+    # Idempotent fast-skip: avoid downloading any chunks if already upgraded or uploaded with sub-blocks.
+    if meta.get("sb_v") == SUBBLOCK_BACKFILL_VERSION:
+        return "already_upgraded"
+
+    part_to_idx: Dict[int, int] = {}
+    for idx, entry in enumerate(chunks):
+        part_num = int(entry[0])
+        part_to_idx[part_num] = idx
+
+    if 1 not in part_to_idx:
+        return "skipped"
+
+    last_part_num = max(part_to_idx.keys())
+    p1_old_gmid = int(chunks[part_to_idx[1]][1])
+
+    raw_p1 = await _download_raw_chunk_for_backfill(shared_state, p1_old_gmid)
+    if raw_p1 is None:
+        return "skipped"
+
+    key = cr.generate_key(file_hash[:32], file_hash[-32:])
+    plain_p1 = await asyncio.to_thread(
+        decrypt_with_migrations, raw_p1, key, "file_chunk", file_hash[:32], file_hash[-32:]
+    )
+
+    if ext in FASTSTART_EXTENSIONS:
+        moov_layout = await asyncio.to_thread(inspect_mp4_moov_layout, plain_p1)
+    else:
+        moov_layout = "non_mp4"
+
+    targets: Dict[int, bytes] = {}
+    if not cr.is_subblocked_payload(raw_p1):
+        targets[1] = plain_p1
+
+    needs_tail = (
+        last_part_num > 1
+        and ext in FASTSTART_EXTENSIONS
+        and moov_layout in ("moov_after_mdat", "unknown")
+    )
+    if needs_tail:
+        tail_old_gmid = int(chunks[part_to_idx[last_part_num]][1])
+        raw_tail = await _download_raw_chunk_for_backfill(shared_state, tail_old_gmid)
+        if raw_tail is None:
+            return "skipped"
+        if not cr.is_subblocked_payload(raw_tail):
+            plain_tail = await asyncio.to_thread(
+                decrypt_with_migrations, raw_tail, key, "file_chunk", file_hash[:32], file_hash[-32:]
+            )
+            targets[last_part_num] = plain_tail
+
+    newly_uploaded_msg_ids: List[int] = []
+    replaced_old_msg_ids: List[int] = []
+    new_encrypted_by_part: Dict[int, bytes] = {}
+    new_map_msg_id: Optional[int] = None
+
+    try:
+        for part_num, plain_bytes in targets.items():
+            enc_bytes = await asyncio.to_thread(cr.encrypt_subblocked, plain_bytes, key)
+            new_gid, new_hash = await _upload_subblocked_chunk_for_backfill(
+                shared_state, shared_state.group_id, part_num, enc_bytes
+            )
+            newly_uploaded_msg_ids.append(new_gid)
+            chunk_idx = part_to_idx[part_num]
+            replaced_old_msg_ids.append(int(chunks[chunk_idx][1]))
+            chunks[chunk_idx] = [part_num, new_gid, new_hash]
+            new_encrypted_by_part[part_num] = enc_bytes
+
+        meta["sb_v"] = SUBBLOCK_BACKFILL_VERSION
+        meta["sb_parts"] = sorted(set([1] + ([last_part_num] if needs_tail else [])))
+        meta["moov"] = moov_layout
+
+        _target_idx, target_gid = utils.get_upload_target(shared_state, shared_state.group_id)
+        resolved_target_gid = target_gid if target_gid is not None else shared_state.group_id
+        new_map_msg_id = await metadata_manager.save_map_file(
+            client,
+            resolved_target_gid,
+            api_id,
+            {str(file_id): {"c": chunks, "m": meta}},
+        )
+        shared_state.current_group_msg_count += 1
+        await telegram_comms.check_and_rotate_group_if_needed(shared_state)
+
+        # Optimistic concurrency guard: abort and roll back if the file was deleted or modified mid-upgrade.
+        current_map_msg_id = await asyncio.to_thread(_read_current_map_msg_id, main_db, file_id)
+        if current_map_msg_id != old_map_msg_id:
+            rollback_ids = newly_uploaded_msg_ids + ([new_map_msg_id] if new_map_msg_id else [])
+            await _delete_cloud_messages_best_effort(client, shared_state, rollback_ids)
+            return "skipped"
+
+        await asyncio.to_thread(FileRepository(main_db).update_file_map_msg_id, file_id, new_map_msg_id)
+    except (Exception, asyncio.CancelledError):
+        rollback_ids = newly_uploaded_msg_ids + ([new_map_msg_id] if new_map_msg_id else [])
+        if rollback_ids:
+            await _delete_cloud_messages_best_effort(client, shared_state, rollback_ids)
+        raise
+
+    # Post-commit cache reconciliation and best-effort cleanup of replaced cloud messages.
+    map_cache = getattr(metadata_manager, "_map_cache", None)
+    if isinstance(map_cache, dict):
+        map_cache.pop(old_map_msg_id, None)
+
+    active_vid_id = (
+        active_video_content_id
+        if active_video_content_id is not None
+        else getattr(shared_state, "_active_video_content_id", None)
+    )
+    if stream_buffer is not None and active_vid_id != file_id:
+        invalidate_fn = getattr(stream_buffer, "invalidate_file", None)
+        if callable(invalidate_fn):
+            invalidate_fn(file_id)
+
+    if preview_cache is not None and callable(getattr(preview_cache, "put_chunk", None)):
+        for part_num, enc_bytes in new_encrypted_by_part.items():
+            cache_chunk_index = part_num - 1
+            should_store = part_num == 1 or await asyncio.to_thread(
+                _preview_cache_has_chunk, preview_cache, file_id, cache_chunk_index, file_hash
+            )
+            if should_store:
+                try:
+                    await asyncio.to_thread(
+                        preview_cache.put_chunk,
+                        file_id,
+                        cache_chunk_index,
+                        enc_bytes,
+                        "video_chunk",
+                        file_hash,
+                        len(targets[part_num]),
+                    )
+                except Exception as cache_exc:
+                    logger.debug(
+                        "Preview cache update skipped during sub-block backfill for file_id=%s chunk=%s: %s",
+                        file_id,
+                        cache_chunk_index,
+                        cache_exc,
+                    )
+
+    await _delete_cloud_messages_best_effort(
+        client, shared_state, replaced_old_msg_ids + [old_map_msg_id]
+    )
+    return "upgraded"
+
+
+async def backfill_legacy_video_subblocks(
+    service: Any,
+    *,
+    attempted_file_ids: Optional[Set[int]] = None,
+    busy_poll_seconds: float = 3.0,
+    inter_item_delay_seconds: float = 3.0,
+    max_flood_wait_sleep_seconds: float = 30.0,
+) -> Dict[str, int]:
+    """Run a low-speed, yielding background pass upgrading legacy videos to 512 KB sub-blocks."""
+    stats = {"scanned": 0, "upgraded": 0, "already_upgraded": 0, "skipped": 0, "failed": 0}
+    if service is None or getattr(service, "_closed", False) or getattr(service, "_is_closing", False):
+        return stats
+
+    shared_state = getattr(service, "_shared_state", None)
+    main_db = getattr(service, "db_handler", None)
+    metadata_manager = getattr(service, "metadata_manager", None)
+    stream_buffer = getattr(service, "buffer", None)
+    preview_cache = getattr(service, "_preview_cache", None) or getattr(service, "preview_cache", None)
+    transfer_service = getattr(service, "_transfer_service", None)
+
+    if (
+        shared_state is None
+        or main_db is None
+        or metadata_manager is None
+        or not _is_client_connected(getattr(shared_state, "client", None))
+    ):
+        return stats
+
+    candidates = await asyncio.to_thread(_query_legacy_video_subblock_candidates, main_db)
+    stats["scanned"] = len(candidates)
+    if not candidates:
+        return stats
+
+    attempted = attempted_file_ids if attempted_file_ids is not None else set()
+
+    for file_row in candidates:
+        file_id = int(file_row["file_id"])
+        if file_id in attempted:
+            continue
+
+        can_continue = await _wait_while_busy_or_stopped(
+            service, transfer_service, shared_state, busy_poll_seconds=busy_poll_seconds
+        )
+        if not can_continue:
+            break
+
+        attempted.add(file_id)
+        try:
+            outcome = await upgrade_single_legacy_video_subblocks(
+                file_row,
+                main_db,
+                metadata_manager,
+                shared_state,
+                stream_buffer=stream_buffer,
+                preview_cache=preview_cache,
+                active_video_content_id=getattr(service, "_active_video_content_id", None),
+            )
+            if outcome == "upgraded":
+                stats["upgraded"] += 1
+                if inter_item_delay_seconds > 0:
+                    await asyncio.sleep(float(inter_item_delay_seconds))
+            elif outcome == "already_upgraded":
+                stats["already_upgraded"] += 1
+            else:
+                stats["skipped"] += 1
+        except asyncio.CancelledError:
+            raise
+        except FloodWaitError as fw:
+            if fw.seconds <= max_flood_wait_sleep_seconds:
+                logger.info(
+                    "Legacy video sub-block backfill hit FloodWait (%ss) for file_id=%s; sleeping.",
+                    fw.seconds,
+                    file_id,
+                )
+                await asyncio.sleep(float(fw.seconds) + 1.0)
+                continue
+            logger.warning(
+                "Legacy video sub-block backfill hit long FloodWait (%ss > %ss); pausing pass until next login.",
+                fw.seconds,
+                max_flood_wait_sleep_seconds,
+            )
+            break
+        except Exception as exc:
+            stats["failed"] += 1
+            logger.warning(
+                "Legacy video sub-block backfill failed for file_id=%s: %s",
+                file_id,
+                exc,
+            )
+
+    return stats

@@ -1918,3 +1918,111 @@ class TestTransferAuditRegressions:
 
         for ext in (".m4v", ".ts", ".mts", ".m2ts", ".opus"):
             assert ext in me._EXTENSION_EXTRACTORS
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_auto_faststart_remux_and_cleanup(self, mock_strategy_context, tmp_path):
+        src_file = tmp_path / "video.mp4"
+        src_file.write_bytes(b"original-non-faststart")
+        remuxed_file = tmp_path / "video.faststart.mp4"
+        remuxed_file.write_bytes(b"remuxed-faststart-payload-longer")
+
+        mock_strategy_context.shared_state.loop = asyncio.get_running_loop()
+        mock_strategy_context._active_sub_tasks["t_fs_on"] = set()
+        mock_strategy_context._active_sub_tasks["t_fs_off"] = set()
+
+        strategy = UploadStrategy(mock_strategy_context)
+        seen_paths = []
+        hashed_paths = []
+
+        async def fake_dispatch(
+            shared_state, group_id, file_path, file_hash, progress_callback=None, resume_context=None, chunk_callback=None
+        ):
+            seen_paths.append(file_path)
+            return [[1, 4294967301, "ph"]]
+
+        def fake_hash(path):
+            hashed_paths.append(path)
+            return f"hash-{os.path.basename(path)}"
+
+        fake_settings_on = MagicMock()
+        fake_settings_on.get.return_value = True
+        with (
+            patch(
+                "core_app.application.transfer.strategies.upload.file_batch.SettingsManager",
+                return_value=fake_settings_on,
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload.file_batch.prepare_faststart_upload_file",
+                return_value=str(remuxed_file),
+            ) as mock_prepare,
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.crypto_handler.hash_data",
+                side_effect=fake_hash,
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.extract_metadata",
+                return_value={},
+            ),
+            patch(
+                "core_app.application.transfer.dispatcher.TransferDispatcher.dispatch_upload",
+                side_effect=fake_dispatch,
+            ),
+            patch.object(strategy, "_generate_upload_previews", AsyncMock(return_value=(None, None, None))),
+            patch.object(strategy, "_finalize_thumbnails", AsyncMock()),
+        ):
+            await strategy._upload_single_file(
+                AsyncMock(),
+                "t_fs_on",
+                "t_fs_on",
+                str(src_file),
+                1,
+                MagicMock(),
+                is_new_task=True,
+            )
+
+        mock_prepare.assert_called_once_with(str(src_file))
+        assert hashed_paths == [str(remuxed_file)]
+        assert seen_paths == [str(remuxed_file)]
+        assert not remuxed_file.exists()
+
+        # Disabled toggle skips faststart remux completely.
+        fake_settings_off = MagicMock()
+        fake_settings_off.get.return_value = False
+        seen_paths.clear()
+        hashed_paths.clear()
+        with (
+            patch(
+                "core_app.application.transfer.strategies.upload.file_batch.SettingsManager",
+                return_value=fake_settings_off,
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload.file_batch.prepare_faststart_upload_file",
+            ) as mock_prepare_off,
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.crypto_handler.hash_data",
+                side_effect=fake_hash,
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.extract_metadata",
+                return_value={},
+            ),
+            patch(
+                "core_app.application.transfer.dispatcher.TransferDispatcher.dispatch_upload",
+                side_effect=fake_dispatch,
+            ),
+            patch.object(strategy, "_generate_upload_previews", AsyncMock(return_value=(None, None, None))),
+            patch.object(strategy, "_finalize_thumbnails", AsyncMock()),
+        ):
+            await strategy._upload_single_file(
+                AsyncMock(),
+                "t_fs_off",
+                "t_fs_off",
+                str(src_file),
+                1,
+                MagicMock(),
+                is_new_task=True,
+            )
+
+        mock_prepare_off.assert_not_called()
+        assert hashed_paths == [str(src_file)]
+        assert seen_paths == [str(src_file)]

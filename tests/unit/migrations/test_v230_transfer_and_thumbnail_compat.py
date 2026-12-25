@@ -1345,6 +1345,18 @@ class TestV240VideoPreviewBackfillCompat:
                 "core_app.migrations.thumbnail_compat.backfill_legacy_video_thumbs_and_previews",
                 new=AsyncMock(return_value=video_stats),
             ) as mock_video,
+            patch(
+                "core_app.migrations.video_subblock_compat.backfill_legacy_video_subblocks",
+                new=AsyncMock(
+                    return_value={
+                        "scanned": 0,
+                        "upgraded": 0,
+                        "already_upgraded": 0,
+                        "skipped": 0,
+                        "failed": 0,
+                    }
+                ),
+            ),
         ):
             res = await run_v230_post_login_compat_repairs(service)
             assert res == {
@@ -1352,6 +1364,13 @@ class TestV240VideoPreviewBackfillCompat:
                 "recovered": {"recovered_files": 1},
                 "backfilled": media_stats,
                 "video_preview_backfill": {"scanned": 0, "upgraded": 0, "failed": 0},
+                "video_subblock_backfill": {
+                    "scanned": 0,
+                    "upgraded": 0,
+                    "already_upgraded": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                },
             }
             assert isinstance(service._v230_thumb_backfill_attempted, set)
             assert isinstance(service._v240_video_preview_backfill_attempted, set)
@@ -1573,6 +1592,10 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             call_order.append("media_thumb_pass")
             return {"backfilled": 0, "failed": 0}
 
+        async def _fake_subblock(*_args, **_kwargs):
+            call_order.append("video_subblock_pass")
+            return {"scanned": 1, "upgraded": 1, "already_upgraded": 0, "skipped": 0, "failed": 0}
+
         with (
             patch("core_app.migrations.thumbnail_compat.repair_cross_folder_dedup_thumb_links", return_value=0),
             patch(
@@ -1580,10 +1603,21 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
                 side_effect=_fake_video,
             ),
             patch("core_app.migrations.thumbnail_compat.backfill_missing_media_thumbnails", side_effect=_fake_media),
+            patch(
+                "core_app.migrations.video_subblock_compat.backfill_legacy_video_subblocks",
+                side_effect=_fake_subblock,
+            ),
         ):
-            await run_v230_post_login_compat_repairs(service)
+            result = await run_v230_post_login_compat_repairs(service)
 
-        assert call_order == ["video_preview_pass", "media_thumb_pass"]
+        assert call_order == ["video_preview_pass", "media_thumb_pass", "video_subblock_pass"]
+        assert result["video_subblock_backfill"] == {
+            "scanned": 1,
+            "upgraded": 1,
+            "already_upgraded": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
 
     @pytest.mark.asyncio
     async def test_upload_previews_generates_animated_webp_with_external_thumb_for_video(self, tmp_path):

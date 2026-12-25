@@ -1125,6 +1125,13 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
             "recovered": recovery_stats,
             "backfilled": {"scanned": 0, "backfilled": 0, "failed": 0},
             "video_preview_backfill": video_preview_stats,
+            "video_subblock_backfill": {
+                "scanned": 0,
+                "upgraded": 0,
+                "already_upgraded": 0,
+                "skipped": 0,
+                "failed": 0,
+            },
         }
 
     backfill_stats = await backfill_missing_media_thumbnails(
@@ -1140,9 +1147,32 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
         defer_legacy_videos_to_preview_backfill=(video_player is not None),
     )
 
+    if getattr(service, "_closed", False) or getattr(service, "_is_closing", False):
+        subblock_stats = {
+            "scanned": 0,
+            "upgraded": 0,
+            "already_upgraded": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
+    else:
+        from core_app.migrations.video_subblock_compat import backfill_legacy_video_subblocks
+
+        subblock_attempted = getattr(service, "_v250_video_subblock_backfill_attempted", None)
+        if not isinstance(subblock_attempted, set):
+            subblock_attempted = set()
+            try:
+                service._v250_video_subblock_backfill_attempted = subblock_attempted
+            except Exception:
+                pass
+        subblock_stats = await backfill_legacy_video_subblocks(
+            service, attempted_file_ids=subblock_attempted
+        )
+
     return {
         "repaired_dedup_links": repaired_dedup_links,
         "recovered": recovery_stats,
         "backfilled": backfill_stats,
         "video_preview_backfill": video_preview_stats,
+        "video_subblock_backfill": subblock_stats,
     }

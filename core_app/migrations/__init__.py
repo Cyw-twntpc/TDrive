@@ -49,6 +49,10 @@ from core_app.migrations.transfer_compat import (
     migrate_transfer_db_compat,
     repair_v230_stalled_transfer_queue,
 )
+from core_app.migrations.video_subblock_compat import (
+    backfill_legacy_video_subblocks,
+    upgrade_single_legacy_video_subblocks,
+)
 
 # Register v2.0.0 legacy key providers at import time so existing decrypt hooks
 # (decrypt_with_migrations / secure payload fallback) can read old data seamlessly.
@@ -65,6 +69,7 @@ __all__ = [
     "VIDEO_THUMBNAIL_EXTENSIONS",
     "SchemaMigration",
     "backfill_dedup_video_preview_if_missing",
+    "backfill_legacy_video_subblocks",
     "backfill_legacy_video_thumbs_and_previews",
     "backfill_missing_media_thumbnails",
     "backfill_missing_video_thumbnails",
@@ -94,4 +99,5 @@ __all__ = [
     "run_schema_migrations",
     "run_v230_post_login_compat_repairs",
     "try_decrypt_legacy_secure_payload",
+    "upgrade_single_legacy_video_subblocks",
 ]
