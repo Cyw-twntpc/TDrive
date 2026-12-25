@@ -150,6 +150,8 @@ class StreamBuffer:
         offset: int,
         length: int,
         file_size: int,
+        *,
+        realtime_demand: bool = True,
     ) -> bytes:
         """Stream a byte range directly from a forwarded Telegram channel message."""
         file_size = int(file_size or 0)
@@ -170,7 +172,12 @@ class StreamBuffer:
 
         key_str = str(forward_key)
         buf = io.BytesIO()
-        async with self._realtime_demand("stream_forwarded_chunk"):
+        demand_ctx = (
+            self._realtime_demand("stream_forwarded_chunk")
+            if realtime_demand
+            else contextlib.nullcontext()
+        )
+        async with demand_ctx:
             msg = self._forwarded_msg_cache.get(key_str)
             if msg is not None:
                 self._forwarded_msg_cache.move_to_end(key_str)
@@ -458,12 +465,18 @@ class StreamBuffer:
         category: str = "video_chunk",
         readahead: bool = True,
         forward_key: str | None = None,
+        *,
+        realtime_demand: bool = True,
     ) -> bytes:
         """
         Reads a range of bytes from the virtual file.
         Serves cached/progressive data first, then downloads missing chunks via Telegram.
         """
         if forward_key:
+            if not realtime_demand:
+                return await self.read_forwarded(
+                    forward_key, offset, length, file_size, realtime_demand=False
+                )
             return await self.read_forwarded(forward_key, offset, length, file_size)
         # Guard: DB stores size as REAL, ensure int arithmetic
         file_size = int(file_size)
@@ -594,8 +607,11 @@ class StreamBuffer:
                 and (chunk_idx == 0 or chunk_idx == max(cmap) - 1)
             )
             if is_progressive_target:
+                get_chunk_kwargs: dict[str, Any] = {"category": category}
+                if not realtime_demand:
+                    get_chunk_kwargs["realtime_demand"] = False
                 download_task = asyncio.create_task(
-                    self._get_chunk(file_id, chunk_idx, file_hash, cmap, category=category)
+                    self._get_chunk(file_id, chunk_idx, file_hash, cmap, **get_chunk_kwargs)
                 )
                 self._track_progressive_task(download_task)
                 # Give the download task a chance to publish its progressive sub-block state.
@@ -618,8 +634,11 @@ class StreamBuffer:
                         return progressive_slice
                 chunk_data = await download_task
             else:
+                get_chunk_kwargs = {"category": category}
+                if not realtime_demand:
+                    get_chunk_kwargs["realtime_demand"] = False
                 chunk_data = await self._get_chunk(
-                    file_id, chunk_idx, file_hash, cmap, category=category
+                    file_id, chunk_idx, file_hash, cmap, **get_chunk_kwargs
                 )
             await _schedule_readahead(chunk_idx)
             clamped_end = min(len(chunk_data), slice_end)
@@ -799,7 +818,14 @@ class StreamBuffer:
                 cooldowns[id(client)] = until
 
     async def _download_chunk_from_candidates(
-        self, file_id: int, chunk_idx: int, file_hash: str, chunk_map: Dict[int, int], category: str
+        self,
+        file_id: int,
+        chunk_idx: int,
+        file_hash: str,
+        chunk_map: Dict[int, int],
+        category: str,
+        *,
+        realtime_demand: bool = True,
     ) -> bytes:
         """Download and decrypt a single chunk across worker-bot/main candidates with Tier-2 disk caching."""
         msg_id = chunk_map.get(chunk_idx + 1)  # Part nums are 1-based in DB
@@ -858,7 +884,12 @@ class StreamBuffer:
         last_exc: Exception | None = None
         port = self._get_metadata_port()
         progressive_state = self._get_progressive_state(file_id, chunk_idx)
-        async with self._realtime_demand("stream_chunk"):
+        demand_ctx = (
+            self._realtime_demand("stream_chunk")
+            if realtime_demand
+            else contextlib.nullcontext()
+        )
+        async with demand_ctx:
             for attempt_idx, client in enumerate(candidates):
                 client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
                 has_fallback = attempt_idx < len(candidates) - 1
@@ -1003,6 +1034,8 @@ class StreamBuffer:
         file_hash: str,
         chunk_map: Dict[int, int],
         category: str = "video_chunk",
+        *,
+        realtime_demand: bool = True,
     ) -> bytes:
         cache_key = (file_id, chunk_idx)
 
@@ -1063,9 +1096,14 @@ class StreamBuffer:
                     return disk_bytes
 
             # 3. Download and Decrypt from Telegram
-            decrypted_data = await self._download_chunk_from_candidates(
-                file_id, chunk_idx, file_hash, chunk_map, category
-            )
+            if not realtime_demand:
+                decrypted_data = await self._download_chunk_from_candidates(
+                    file_id, chunk_idx, file_hash, chunk_map, category, realtime_demand=False
+                )
+            else:
+                decrypted_data = await self._download_chunk_from_candidates(
+                    file_id, chunk_idx, file_hash, chunk_map, category
+                )
             if progressive_state is not None:
                 progressive_state.set_complete(decrypted_data)
 

@@ -624,3 +624,64 @@ async def test_seed_file_info_serves_head_without_db_query():
     assert resp.headers["Content-Length"] == "1024"
     mock_repo.assert_not_called()
     streamer.buffer.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_handle_stream_query_flags_disable_readahead_and_realtime_demand():
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    buffer.read = AsyncMock(side_effect=[b"x" * 1024, b"x" * 1024, b"x" * 1024])
+
+    req_bg_num = _make_request(file_id=42)
+    req_bg_num.query = {"token": "test_token_123", "readahead": "0", "background": "1"}
+
+    req_bg_word = _make_request(file_id=42)
+    req_bg_word.query = {"token": "test_token_123", "readahead": "false", "background": "true"}
+
+    req_default = _make_request(file_id=42)
+    req_default.query = {"token": "test_token_123"}
+
+    with _patch_stream_response():
+        await streamer.handle_stream(req_bg_num)
+        await streamer.handle_stream(req_bg_word)
+        await streamer.handle_stream(req_default)
+
+    assert buffer.read.await_count == 3
+    kwargs_num = buffer.read.await_args_list[0].kwargs
+    kwargs_word = buffer.read.await_args_list[1].kwargs
+    kwargs_default = buffer.read.await_args_list[2].kwargs
+
+    assert kwargs_num["readahead"] is False
+    assert kwargs_num["realtime_demand"] is False
+    assert kwargs_word["readahead"] is False
+    assert kwargs_word["realtime_demand"] is False
+    assert "readahead" not in kwargs_default
+    assert "realtime_demand" not in kwargs_default
+
+
+@pytest.mark.asyncio
+async def test_handle_stream_aborts_before_write_when_transport_closes_during_read(caplog):
+    streamer, buffer = _make_streamer(file_info=FILE_INFO)
+    req = _make_request(file_id=42)
+    req.transport.is_closing.return_value = False
+    created_responses = []
+
+    class _CapturingResponse(_FakeStreamResponse):
+        def __init__(self, status=200, headers=None):
+            super().__init__(status=status, headers=headers)
+            created_responses.append(self)
+
+    async def _slow_read(*_args, **_kwargs):
+        req.transport.is_closing.return_value = True
+        return b"x" * 1024
+
+    buffer.read = AsyncMock(side_effect=_slow_read)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="core_app.application.preview.video.player"),
+        patch("core_app.application.preview.video.player.web.StreamResponse", _CapturingResponse),
+    ):
+        resp = await streamer.handle_stream(req)
+
+    assert resp is created_responses[0]
+    resp.write.assert_not_awaited()
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)

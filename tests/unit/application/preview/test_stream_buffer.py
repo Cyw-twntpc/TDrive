@@ -408,6 +408,122 @@ class TestStreamBufferSeekAndDeduplication:
         assert len(buffer._active_readaheads) == 0
 
     @pytest.mark.asyncio
+    async def test_read_with_realtime_demand_false_skips_demand_controller(self, buffer, mock_shared_state):
+        import contextlib
+
+        demand_reasons = []
+
+        class _DemandStub:
+            def demand(self, reason):
+                demand_reasons.append(reason)
+                return contextlib.nullcontext()
+
+        mock_shared_state.client.is_connected = MagicMock(return_value=True)
+        mock_shared_state.clients_pool = []
+        mock_shared_state.bot_cooldown_until = {}
+        mock_shared_state.realtime_demand_controller = _DemandStub()
+        buffer.chunk_size = 100
+        mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(
+            return_value=[[1, _g(9350), "h_0"], [2, _g(9351), "h_1"]]
+        )
+        # Ensure _preview_cache is non-None to confirm progressive video_chunk eligibility is preserved.
+        buffer._preview_cache = MagicMock()
+        buffer._preview_cache.get_chunk = MagicMock(return_value=None)
+        buffer._preview_cache.put_chunk = MagicMock()
+        port = buffer._get_metadata_port()
+
+        with (
+            patch.object(port, "supports_progressive_download", return_value=True),
+            patch.object(
+                port,
+                "download_chunk_progressive",
+                new=AsyncMock(return_value=(b"enc", b"p" * 100)),
+            ) as mock_prog,
+            patch.object(port, "derive_chunk_key", return_value=b"k" * 32),
+        ):
+            data_bg = await buffer.read(
+                file_id=201,
+                offset=0,
+                length=10,
+                file_size=200,
+                file_hash="hash",
+                category="video_chunk",
+                readahead=False,
+                realtime_demand=False,
+            )
+            assert data_bg == b"p" * 10
+            assert demand_reasons == []
+            assert len(buffer._active_readaheads) == 0
+            mock_prog.assert_awaited_once()
+
+            data_fg = await buffer.read(
+                file_id=202,
+                offset=0,
+                length=10,
+                file_size=200,
+                file_hash="hash",
+                category="video_chunk",
+                readahead=False,
+            )
+            assert data_fg == b"p" * 10
+            assert demand_reasons == ["stream_chunk"]
+
+    @pytest.mark.asyncio
+    async def test_read_forwarded_with_realtime_demand_false_skips_demand_controller(self, buffer, mock_shared_state):
+        import contextlib
+
+        demand_reasons = []
+
+        class _DemandStub:
+            def demand(self, reason):
+                demand_reasons.append(reason)
+                return contextlib.nullcontext()
+
+        mock_shared_state.client.is_connected = MagicMock(return_value=True)
+        mock_shared_state.clients_pool = []
+        mock_shared_state.bot_cooldown_until = {}
+        mock_shared_state.realtime_demand_controller = _DemandStub()
+
+        async def _fake_iter_download(*_args, **_kwargs):
+            yield b"z" * 64
+
+        mock_msg = MagicMock()
+        mock_msg.media = object()
+        mock_shared_state.client.get_messages = AsyncMock(return_value=mock_msg)
+        mock_shared_state.client.iter_download = MagicMock(side_effect=_fake_iter_download)
+        port = buffer._get_metadata_port()
+
+        with patch.object(
+            port,
+            "get_forwarded_media_by_key",
+            return_value={"telegram_channel_id": -1009, "forward_msg_id": 55},
+        ):
+            bg = await buffer.read(
+                file_id=301,
+                offset=0,
+                length=16,
+                file_size=64,
+                file_hash="",
+                readahead=False,
+                forward_key="fwd_key_1",
+                realtime_demand=False,
+            )
+            assert bg == b"z" * 16
+            assert demand_reasons == []
+
+            fg = await buffer.read(
+                file_id=301,
+                offset=0,
+                length=16,
+                file_size=64,
+                file_hash="",
+                readahead=False,
+                forward_key="fwd_key_1",
+            )
+            assert fg == b"z" * 16
+            assert demand_reasons == ["stream_forwarded_chunk"]
+
+    @pytest.mark.asyncio
     async def test_prewarm_stream_fetches_head_and_tail_chunks_for_mp4(self, buffer, mock_shared_state):
         buffer.chunk_size = 100
         mock_shared_state.metadata_manager.get_file_chunks = AsyncMock(

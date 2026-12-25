@@ -10,7 +10,7 @@ import secrets
 import time
 from aiohttp import web
 from telethon import errors as telethon_errors
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from core_app.infrastructure.database.main_db.repositories.file_repository import AUDIO_EXTENSIONS, FileRepository
 
@@ -483,9 +483,16 @@ class VideoStreamer:
             offset = start_byte
             remaining = chunk_length
             category = "audio_chunk" if (file_name and file_name.lower().endswith(AUDIO_EXTENSIONS)) else "video_chunk"
+            readahead_enabled = str(request.query.get("readahead", "1")).strip().lower() not in {"0", "false", "no"}
+            is_background = str(request.query.get("background", "0")).strip().lower() in {"1", "true", "yes"}
+            extra_read_kwargs: dict[str, Any] = {}
+            if not readahead_enabled:
+                extra_read_kwargs["readahead"] = False
+            if is_background:
+                extra_read_kwargs["realtime_demand"] = False
 
             while remaining > 0:
-                if request.transport and request.transport.is_closing():
+                if self._is_request_closing(request):
                     break
                 if forward_key:
                     data = await self.buffer.read(
@@ -496,6 +503,7 @@ class VideoStreamer:
                         file_hash,
                         category=category,
                         forward_key=forward_key,
+                        **extra_read_kwargs,
                     )
                 else:
                     data = await self.buffer.read(
@@ -505,7 +513,11 @@ class VideoStreamer:
                         file_size,
                         file_hash,
                         category=category,
+                        **extra_read_kwargs,
                     )
+                if self._is_request_closing(request):
+                    logger.debug("Client disconnected before stream write; aborting remaining stream.")
+                    return response
                 if not data:
                     break
                 try:
