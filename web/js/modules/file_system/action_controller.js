@@ -72,6 +72,10 @@ const ActionController = {
         return true;
     },
 
+    _normalizeLocalPathKey(path) {
+        return String(path || '').replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    },
+
     async _resolveConflictPolicies(conflicts, operation) {
         const decisions = new Map();
         if (!Array.isArray(conflicts) || conflicts.length === 0) return decisions;
@@ -84,7 +88,8 @@ const ActionController = {
         let applyAllAction = null;
         for (let i = 0; i < conflicts.length; i++) {
             const conflict = conflicts[i];
-            const key = `${conflict.type || 'file'}:${conflict.name}`;
+            const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+            const label = conflict.display_name || conflict.name;
             if (applyAllAction) {
                 decisions.set(key, applyAllAction);
                 continue;
@@ -97,8 +102,8 @@ const ActionController = {
             }
             const res = await ActionController._uiModals.showConflictDialog({
                 title: window.t('dialog.conflict_title'),
-                message: window.t(messageKey).replace('{name}', conflict.name),
-                itemName: conflict.name,
+                message: window.t(messageKey).replace('{name}', label),
+                itemName: label,
                 itemType: conflict.type || 'file',
                 remainingCount: conflicts.length - i,
             });
@@ -146,13 +151,48 @@ const ActionController = {
                 targetFolderId,
                 items.map(it => ({ id: it.id, name: it.name, type: it.type }))
             );
-            const conflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
-            if (conflicts.length > 0) {
-                const decisions = await ActionController._resolveConflictPolicies(conflicts, 'move');
-                if (decisions === null) return;
+            const rawConflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
+            // Folders always merge seamlessly without prompting; only file conflicts trigger dialogs.
+            const fileConflicts = rawConflicts.filter(c => (c.type || 'file') !== 'folder');
+            const skippedSameHash = (checkRes && checkRes.success && Array.isArray(checkRes.skipped_same_hash)) ? checkRes.skipped_same_hash : [];
+
+            let decisions = new Map();
+            if (fileConflicts.length > 0) {
+                const resolved = await ActionController._resolveConflictPolicies(fileConflicts, 'move');
+                if (resolved === null) return;
+                decisions = resolved;
+            }
+
+            const filePolicyById = {};
+            for (const entry of skippedSameHash) {
+                if (entry.id !== undefined && entry.id !== null) {
+                    filePolicyById[String(entry.id)] = 'skip';
+                }
+            }
+            for (const conflict of fileConflicts) {
+                const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                const action = decisions.get(key);
+                if (action && conflict.id !== undefined && conflict.id !== null) {
+                    filePolicyById[String(conflict.id)] = action;
+                }
+            }
+
+            const hasFilePolicies = Object.keys(filePolicyById).length > 0;
+            const hasFolderItem = items.some(it => it.type === 'folder');
+            if (fileConflicts.length > 0 || skippedSameHash.length > 0 || hasFolderItem) {
                 resolvedItems = [];
                 for (const item of items) {
-                    const action = decisions.get(`${item.type}:${item.name}`);
+                    if (item.type === 'folder') {
+                        hasPolicy = true;
+                        const folderEntry = { ...item, conflict_policy: 'overwrite' };
+                        if (hasFilePolicies) {
+                            folderEntry.file_conflict_policies = { ...filePolicyById };
+                        }
+                        resolvedItems.push(folderEntry);
+                        continue;
+                    }
+                    const action = (item.id !== undefined && item.id !== null && filePolicyById[String(item.id)])
+                        || decisions.get(`file:${item.name}`);
                     if (action === 'skip') continue;
                     if (action === 'overwrite' || action === 'rename') {
                         hasPolicy = true;
@@ -482,24 +522,63 @@ const ActionController = {
         let resolvedDownloads = itemsToDownload;
         if (resolvedDownloads.length > 0 && typeof ActionController._apiService.checkLocalDownloadConflicts === 'function') {
             const checkRes = await ActionController._apiService.checkLocalDownloadConflicts(resolvedDownloads, destinationDir);
-            const conflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
-            if (conflicts.length > 0) {
-                const decisions = await ActionController._resolveConflictPolicies(conflicts, 'download');
-                if (decisions === null) return;
-                resolvedDownloads = [];
-                for (const item of itemsToDownload) {
-                    const action = decisions.get(`${item.type}:${item.name}`);
-                    if (action === 'skip') continue;
-                    if (action === 'overwrite' || action === 'rename') {
-                        resolvedDownloads.push({ ...item, conflict_policy: action });
-                    } else {
-                        resolvedDownloads.push(item);
+            const rawConflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
+            const fileConflicts = rawConflicts.filter(c => (c.type || 'file') !== 'folder');
+            const skippedSameHash = (checkRes && checkRes.success && Array.isArray(checkRes.skipped_same_hash)) ? checkRes.skipped_same_hash : [];
+
+            let decisions = new Map();
+            if (fileConflicts.length > 0) {
+                const resolved = await ActionController._resolveConflictPolicies(fileConflicts, 'download');
+                if (resolved === null) return;
+                decisions = resolved;
+            }
+
+            const topFilePolicyById = {};
+            const folderFilePolicies = {};
+            const recordPolicy = (entry, action) => {
+                if (!action) return;
+                if (entry.folder_db_id !== undefined && entry.folder_db_id !== null) {
+                    const fid = String(entry.folder_db_id);
+                    if (!folderFilePolicies[fid]) folderFilePolicies[fid] = {};
+                    if (entry.db_id !== undefined && entry.db_id !== null) {
+                        folderFilePolicies[fid][String(entry.db_id)] = action;
                     }
+                } else if (entry.db_id !== undefined && entry.db_id !== null) {
+                    topFilePolicyById[String(entry.db_id)] = action;
                 }
-                if (resolvedDownloads.length === 0) {
-                    ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
-                    return;
+            };
+            for (const entry of skippedSameHash) {
+                recordPolicy(entry, 'skip');
+            }
+            for (const conflict of fileConflicts) {
+                const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                recordPolicy(conflict, decisions.get(key));
+            }
+
+            resolvedDownloads = [];
+            for (const item of itemsToDownload) {
+                if (item.type === 'folder') {
+                    // Always merge folders seamlessly into existing local folders.
+                    const folderEntry = { ...item, conflict_policy: 'overwrite' };
+                    const perFile = folderFilePolicies[String(item.db_id)];
+                    if (perFile && Object.keys(perFile).length > 0) {
+                        folderEntry.file_conflict_policies = perFile;
+                    }
+                    resolvedDownloads.push(folderEntry);
+                    continue;
                 }
+                const action = (item.db_id !== undefined && item.db_id !== null && topFilePolicyById[String(item.db_id)])
+                    || decisions.get(`file:${item.name}`);
+                if (action === 'skip') continue;
+                if (action === 'overwrite' || action === 'rename') {
+                    resolvedDownloads.push({ ...item, conflict_policy: action });
+                } else {
+                    resolvedDownloads.push(item);
+                }
+            }
+            if (resolvedDownloads.length === 0) {
+                ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
+                return;
             }
         }
 
@@ -541,29 +620,47 @@ const ActionController = {
             await ActionController.handleFileUpload(files);
         }
 
-        const currentContents = ActionController._appState.currentFolderContents || { files: [], folders: [] };
         const folderCandidates = folders.map(folderPath => ({
             folderPath,
             folderName: folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath,
         }));
-        const folderConflicts = folderCandidates
-            .filter(c => (currentContents.folders || []).some(f => f.name === c.folderName))
-            .map(c => ({ name: c.folderName, type: 'folder' }));
-        let folderDecisions = new Map();
-        if (folderConflicts.length > 0) {
-            const resolved = await ActionController._resolveConflictPolicies(folderConflicts, 'upload');
-            if (resolved === null) return;
-            folderDecisions = resolved;
+
+        let allFilePolicies = {};
+        if (folderCandidates.length > 0 && typeof ActionController._apiService.checkUploadConflicts === 'function') {
+            const checkRes = await ActionController._apiService.checkUploadConflicts(targetFolderId, folders);
+            if (checkRes && checkRes.success) {
+                const fileConflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
+                const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
+                for (const entry of skippedSameHash) {
+                    const p = entry.local_path || entry.key;
+                    if (p) allFilePolicies[p] = 'skip';
+                }
+                if (fileConflicts.length > 0) {
+                    const decisions = await ActionController._resolveConflictPolicies(fileConflicts, 'upload');
+                    if (decisions === null) return;
+                    for (const conflict of fileConflicts) {
+                        const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                        const action = decisions.get(key);
+                        const p = conflict.local_path || conflict.key;
+                        if (action && p) allFilePolicies[p] = action;
+                    }
+                }
+            } else if (checkRes && checkRes.success === false) {
+                console.warn('checkUploadConflicts failed for dropped folders:', checkRes.error_code);
+            }
         }
 
         let queuedFolders = 0;
-        let skippedFolders = 0;
         for (const { folderPath, folderName } of folderCandidates) {
-            const policy = folderDecisions.get(`folder:${folderName}`) || null;
-            if (policy === 'skip') {
-                skippedFolders += 1;
-                continue;
+            const folderNorm = ActionController._normalizeLocalPathKey(folderPath);
+            const folderPolicies = {};
+            for (const [rawKey, policy] of Object.entries(allFilePolicies)) {
+                const entryNorm = ActionController._normalizeLocalPathKey(rawKey);
+                if (entryNorm === folderNorm || entryNorm.startsWith(`${folderNorm}/`)) {
+                    folderPolicies[rawKey] = policy;
+                }
             }
+            const hasFolderPolicies = Object.keys(folderPolicies).length > 0;
 
             const taskId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
                 ? crypto.randomUUID()
@@ -580,8 +677,8 @@ const ActionController = {
                 TransferView.updateAllUI();
             }
             queuedFolders += 1;
-            const res = policy
-                ? await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId, policy)
+            const res = hasFolderPolicies
+                ? await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId, null, folderPolicies)
                 : await ActionController._apiService.uploadFolder(targetFolderId, folderPath, taskId);
             if (res && res.success === false) {
                 TransferModel.updateTask({
@@ -596,8 +693,6 @@ const ActionController = {
         }
         if (queuedFolders > 0) {
             ActionController._notify('info', window.t('ux.toast_upload_queued').replace('{count}', String(queuedFolders)));
-        } else if (skippedFolders > 0 && files.length === 0) {
-            ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
         }
     },
 
@@ -625,9 +720,25 @@ const ActionController = {
                 candidates.push({ path, fileName });
             });
 
-            const conflicts = candidates
-                .filter(c => existingFiles.some(f => f.name === c.fileName))
-                .map(c => ({ name: c.fileName, type: 'file' }));
+            let conflicts = [];
+            const skippedPathKeys = new Set();
+            if (typeof ActionController._apiService.checkUploadConflicts === 'function') {
+                const checkRes = await ActionController._apiService.checkUploadConflicts(parentId, localPaths);
+                if (checkRes && checkRes.success) {
+                    conflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
+                    const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
+                    for (const entry of skippedSameHash) {
+                        const k = entry.local_path || entry.key;
+                        if (k) skippedPathKeys.add(ActionController._normalizeLocalPathKey(k));
+                    }
+                } else if (checkRes && checkRes.success === false) {
+                    console.warn('checkUploadConflicts failed for files:', checkRes.error_code);
+                }
+            } else {
+                conflicts = candidates
+                    .filter(c => existingFiles.some(f => f.name === c.fileName))
+                    .map(c => ({ name: c.fileName, type: 'file' }));
+            }
 
             let decisions = new Map();
             if (conflicts.length > 0) {
@@ -636,10 +747,25 @@ const ActionController = {
                 decisions = resolved;
             }
 
+            const decisionByPath = new Map();
+            for (const conflict of conflicts) {
+                const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                const action = decisions.get(key);
+                const p = conflict.local_path || conflict.key;
+                if (action && p) {
+                    decisionByPath.set(ActionController._normalizeLocalPathKey(p), action);
+                }
+            }
+
             const filesToUpload = [];
             const skippedNames = [];
             candidates.forEach(({ path, fileName }) => {
-                const policy = decisions.get(`file:${fileName}`) || null;
+                const normKey = ActionController._normalizeLocalPathKey(path);
+                if (skippedPathKeys.has(normKey)) {
+                    skippedNames.push(fileName);
+                    return;
+                }
+                const policy = decisionByPath.get(normKey) || decisions.get(`file:${fileName}`) || null;
                 if (policy === 'skip') {
                     skippedNames.push(fileName);
                     return;
@@ -690,15 +816,29 @@ const ActionController = {
             const folderName = String(folderPath || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
             if (!folderName) return;
 
-            const isDuplicate = (ActionController._appState.currentFolderContents?.folders || []).some(f => f.name === folderName);
-            let policy = null;
-            if (isDuplicate) {
-                const decisions = await ActionController._resolveConflictPolicies([{ name: folderName, type: 'folder' }], 'upload');
-                if (decisions === null) return;
-                policy = decisions.get(`folder:${folderName}`) || null;
-                if (policy === 'skip') {
-                    ActionController._notify('info', window.t('ux.toast_conflict_all_skipped'));
-                    return;
+            // Folders always merge seamlessly; only nested differing-hash files prompt.
+            const filePolicies = {};
+            if (typeof ActionController._apiService.checkUploadConflicts === 'function') {
+                const checkRes = await ActionController._apiService.checkUploadConflicts(parentId, [folderPath]);
+                if (checkRes && checkRes.success) {
+                    const fileConflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
+                    const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
+                    for (const entry of skippedSameHash) {
+                        const p = entry.local_path || entry.key;
+                        if (p) filePolicies[p] = 'skip';
+                    }
+                    if (fileConflicts.length > 0) {
+                        const decisions = await ActionController._resolveConflictPolicies(fileConflicts, 'upload');
+                        if (decisions === null) return;
+                        for (const conflict of fileConflicts) {
+                            const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                            const action = decisions.get(key);
+                            const p = conflict.local_path || conflict.key;
+                            if (action && p) filePolicies[p] = action;
+                        }
+                    }
+                } else if (checkRes && checkRes.success === false) {
+                    console.warn('checkUploadConflicts failed for folder:', checkRes.error_code);
                 }
             }
 
@@ -713,8 +853,8 @@ const ActionController = {
                 size: 0
             });
 
-            if (policy) {
-                ActionController._apiService.uploadFolder(parentId, folderPath, taskId, policy);
+            if (Object.keys(filePolicies).length > 0) {
+                ActionController._apiService.uploadFolder(parentId, folderPath, taskId, null, filePolicies);
             } else {
                 ActionController._apiService.uploadFolder(parentId, folderPath, taskId);
             }

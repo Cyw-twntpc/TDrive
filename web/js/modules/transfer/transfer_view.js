@@ -13,6 +13,28 @@ const TransferView = {
         TransferView.updateMainFileListUI();
     },
 
+    /** Format sidebar transfer speed so the numeric value is strictly at most 3 digits. */
+    _formatSidebarSpeed(bytesPerSec) {
+        if (typeof bytesPerSec !== 'number' || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+            return '-- B/s';
+        }
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const k = 1024;
+        let unitIndex = Math.max(0, Math.min(Math.floor(Math.log(bytesPerSec) / Math.log(k)), units.length - 1));
+        let val = bytesPerSec / Math.pow(k, unitIndex);
+        if (val >= 999.5 && unitIndex < units.length - 1) {
+            unitIndex += 1;
+            val = bytesPerSec / Math.pow(k, unitIndex);
+        }
+        let numStr;
+        if (val >= 100) {
+            numStr = String(Math.round(val));
+        } else {
+            numStr = String(parseFloat(val.toFixed(1)));
+        }
+        return `${numStr} ${units[unitIndex]}/s`;
+    },
+
     updateSummaryPanel() {
         const panel = document.getElementById('sidebar-transfer-status');
         if (!panel) return;
@@ -69,9 +91,7 @@ const TransferView = {
                     : 'fas fa-sync-alt fa-spin transfer-status-svg-icon');
             badgeVisible = true;
             titleText = window.t('transfer.status_active').replace('{count}', activeCount);
-            speedText = (currentSpeed > 0 && TransferManager.UIManager?.formatBytes)
-                ? `${TransferManager.UIManager.formatBytes(currentSpeed)}/s`
-                : '-- B/s';
+            speedText = TransferView._formatSidebarSpeed(currentSpeed);
         } else if (hasPaused) {
             stateMode = 'paused';
             iconClass = 'fas fa-pause transfer-status-svg-icon';
@@ -756,9 +776,14 @@ const TransferView = {
         TransferView._completedListDirty = true;
 
         document.querySelectorAll('.sort-item').forEach(el => {
-            el.classList.toggle('active', el.dataset.sort === key);
+            const isActive = el.dataset.sort === key;
+            el.classList.toggle('active', isActive);
             const icon = el.querySelector('i');
-            if (icon) icon.className = el.dataset.sort === key ? (TransferView.completedSort.order === 'asc' ? 'fas fa-sort-up' : 'fas fa-sort-down') : 'fas fa-sort';
+            if (icon) {
+                icon.className = isActive
+                    ? (TransferView.completedSort.order === 'asc' ? 'fas fa-sort-up' : 'fas fa-sort-down')
+                    : 'fas fa-sort-down hidden';
+            }
         });
         TransferView._renderCompletedList();
     },

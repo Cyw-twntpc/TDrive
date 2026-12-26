@@ -265,16 +265,29 @@ const ApiService = {
         }
         return Promise.resolve({ success: true, conflicts: [] });
     },
+    checkUploadConflicts: (parentId, localPaths) => {
+        if (window.tdrive_bridge && typeof window.tdrive_bridge.check_upload_conflicts_async === 'function' && window.tdrive_bridge.queryResultReady) {
+            return ApiService._callBridgeSignalWithOptions(
+                'check_upload_conflicts_async',
+                'queryResultReady',
+                { timeoutMs: 120000, cancelOnTimeout: false },
+                Number(parentId),
+                JSON.stringify(localPaths || [])
+            );
+        }
+        return Promise.resolve({ success: true, conflicts: [], skipped_same_hash: [] });
+    },
     checkLocalDownloadConflicts: (items, destinationDir) => {
         if (window.tdrive_bridge && typeof window.tdrive_bridge.check_local_download_conflicts_async === 'function' && window.tdrive_bridge.queryResultReady) {
-            return ApiService._callBridgeSignal(
+            return ApiService._callBridgeSignalWithOptions(
                 'check_local_download_conflicts_async',
                 'queryResultReady',
+                { timeoutMs: 120000, cancelOnTimeout: false },
                 JSON.stringify(items || []),
                 String(destinationDir || '')
             );
         }
-        return Promise.resolve({ success: true, conflicts: [] });
+        return Promise.resolve({ success: true, conflicts: [], skipped_same_hash: [] });
     },
     moveItems: (items, targetFolderId, conflictPolicy = null) => {
         if (conflictPolicy && window.tdrive_bridge && typeof window.tdrive_bridge.move_items_with_policy_async === 'function' && window.tdrive_bridge.queryResultReady) {
@@ -320,7 +333,25 @@ const ApiService = {
 
     uploadFiles: (parentId, files) =>
         ApiService._callBridgePreferSignal('upload_files_async', 'upload_files', parentId, files),
-    uploadFolder: (parentId, folderPath, taskId, conflictPolicy = null) => {
+    uploadFolder: (parentId, folderPath, taskId, conflictPolicy = null, filePolicies = null) => {
+        const hasFilePolicies = filePolicies && typeof filePolicies === 'object' && Object.keys(filePolicies).length > 0;
+        if (
+            hasFilePolicies &&
+            window.tdrive_bridge &&
+            typeof window.tdrive_bridge.upload_folder_with_policies_async === 'function' &&
+            window.tdrive_bridge.queryResultReady
+        ) {
+            return ApiService._callBridgeSignalWithOptions(
+                'upload_folder_with_policies_async',
+                'queryResultReady',
+                { timeoutMs: 120000, cancelOnTimeout: false },
+                parentId,
+                folderPath,
+                taskId,
+                String(conflictPolicy || 'fail'),
+                JSON.stringify(filePolicies)
+            );
+        }
         if (conflictPolicy && window.tdrive_bridge && typeof window.tdrive_bridge.upload_folder_with_policy_async === 'function' && window.tdrive_bridge.queryResultReady) {
             return ApiService._callBridgeSignalWithOptions(
                 'upload_folder_with_policy_async',

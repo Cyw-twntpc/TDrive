@@ -748,7 +748,9 @@ const FileListView = {
 
         const folders = AppState?.currentFolderContents?.folders || [];
         const files = AppState?.currentFolderContents?.files || [];
-        const totalBytes = files.reduce((acc, f) => acc + Number(f.raw_size || 0), 0);
+        const folderBytes = folders.reduce((acc, f) => acc + Number(f.raw_size || 0), 0);
+        const fileBytes = files.reduce((acc, f) => acc + Number(f.raw_size || 0), 0);
+        const totalBytes = folderBytes + fileBytes;
 
         if (summaryEl) {
             if (folders.length === 0 && files.length === 0) {
@@ -766,7 +768,7 @@ const FileListView = {
             if (selected.length === 0) {
                 selectionEl.textContent = '';
             } else {
-                const selBytes = selected.reduce((acc, item) => acc + (item.type === 'file' ? Number(item.raw_size || 0) : 0), 0);
+                const selBytes = selected.reduce((acc, item) => acc + Number(item.raw_size || 0), 0);
                 selectionEl.textContent = window.t('ux.status_selected')
                     .replace('{count}', String(selected.length))
                     .replace('{size}', UIManager.formatBytes(selBytes));

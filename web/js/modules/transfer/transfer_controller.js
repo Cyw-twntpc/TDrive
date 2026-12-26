@@ -189,7 +189,22 @@ const TransferManager = {
     },
 
     resumeAll() {
-        [TransferModel.uploads, TransferModel.downloads].forEach(map => map.forEach(t => { if(['paused', 'failed'].includes(t.status)) TransferManager.resumeTask(t.id); }));
+        const resumable = [];
+        let idx = 0;
+        [TransferModel.uploads, TransferModel.downloads].forEach(map => {
+            map.forEach(t => {
+                if (['paused', 'failed'].includes(t.status)) {
+                    const size = Number(t.size);
+                    const progress = Number(t.progress);
+                    const ratio = (Number.isFinite(size) && size > 0 && Number.isFinite(progress) && progress > 0)
+                        ? Math.min(1, progress / size)
+                        : 0;
+                    resumable.push({ task: t, ratio, idx: idx++ });
+                }
+            });
+        });
+        resumable.sort((a, b) => (b.ratio - a.ratio) || (a.idx - b.idx));
+        resumable.forEach(entry => TransferManager.resumeTask(entry.task.id));
     },
 
     pauseAll() {

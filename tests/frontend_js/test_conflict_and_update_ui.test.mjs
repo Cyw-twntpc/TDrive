@@ -284,14 +284,17 @@ function createActionHarness({
     return { ctx, apiCalls, uiCalls, transfer, notifications };
 }
 
-test('ActionController.executeMove applies overwrite/rename policies with fail batch default', async () => {
+test('ActionController.executeMove merges folders seamlessly and applies file conflict policies', async () => {
     const { ctx, apiCalls, uiCalls } = createActionHarness({
         apiService: {
             checkNameConflicts: async () => ({
                 success: true,
                 conflicts: [
-                    { name: 'a.txt', type: 'file' },
-                    { name: 'Folder', type: 'folder' },
+                    { id: 10, key: 'file:10', name: 'a.txt', display_name: 'a.txt', type: 'file' },
+                    { id: 21, key: 'file:21', name: 'nested.txt', display_name: 'Folder/nested.txt', type: 'file' },
+                ],
+                skipped_same_hash: [
+                    { id: 22, key: 'file:22', name: 'same.txt', display_name: 'Folder/same.txt', type: 'file' },
                 ],
             }),
         },
@@ -306,13 +309,20 @@ test('ActionController.executeMove applies overwrite/rename policies with fail b
         2
     );
 
+    assert.equal(uiCalls.conflictDialogs.length, 2);
+    assert.equal(uiCalls.conflictDialogs[1].itemName, 'Folder/nested.txt');
     assert.equal(apiCalls.moves.length, 1);
     const [resolvedItems, targetFolderId, defaultPolicy] = apiCalls.moves[0];
     assert.equal(targetFolderId, 2);
     assert.equal(defaultPolicy, 'fail');
     assert.equal(resolvedItems.length, 2);
     assert.equal(resolvedItems[0].conflict_policy, 'overwrite');
-    assert.equal(resolvedItems[1].conflict_policy, 'rename');
+    assert.equal(resolvedItems[1].conflict_policy, 'overwrite');
+    assert.deepEqual({ ...resolvedItems[1].file_conflict_policies }, {
+        10: 'overwrite',
+        21: 'rename',
+        22: 'skip',
+    });
     assert.equal(uiCalls.refreshed, 1);
     assert.equal(uiCalls.startProgress, 1);
     assert.equal(uiCalls.stopProgress, 1);
@@ -462,53 +472,129 @@ test('ActionController.handleFileUpload forwards conflict policies and handles s
     }
 });
 
-test('ActionController.handleFolderUpload passes selected policy and skips or aborts correctly', async () => {
+test('ActionController.handleFolderUpload merges seamlessly and sends per-file policies', async () => {
     const collidingState = { currentFolderContents: { files: [], folders: [{ name: 'Folder' }] } };
 
-    for (const policy of ['overwrite', 'rename']) {
-        const { ctx, apiCalls, transfer } = createActionHarness({
+    // No nested conflicts -> merges silently with zero dialogs
+    {
+        const { ctx, apiCalls, uiCalls, transfer } = createActionHarness({
             appState: collidingState,
-            apiService: { selectDirectory: async () => '/tmp/Folder' },
-            conflictResponses: [{ action: policy }],
+            apiService: {
+                selectDirectory: async () => '/tmp/Folder',
+                checkUploadConflicts: async () => ({
+                    success: true,
+                    conflicts: [],
+                    skipped_same_hash: [
+                        { key: '/tmp/Folder/same.txt', local_path: '/tmp/Folder/same.txt', name: 'same.txt', display_name: 'Folder/same.txt', type: 'file' },
+                    ],
+                }),
+            },
         });
         await ctx.ActionController.handleFolderUpload();
+        assert.equal(uiCalls.conflictDialogs.length, 0);
         assert.equal(apiCalls.folders.length, 1);
-        const args = apiCalls.folders[0];
-        assert.equal(args.length, 4);
-        assert.equal(args[0], 1);
-        assert.equal(args[1], '/tmp/Folder');
-        assert.equal(args[3], policy);
+        assert.equal(apiCalls.folders[0][0], 1);
+        assert.equal(apiCalls.folders[0][1], '/tmp/Folder');
+        assert.equal(apiCalls.folders[0][3], null);
+        assert.deepEqual({ ...apiCalls.folders[0][4] }, { '/tmp/Folder/same.txt': 'skip' });
         assert.equal(transfer.uploads.length, 1);
         assert.equal(transfer.uploads[0].isFolder, true);
     }
 
-    // skip
+    // Nested differing-hash file prompts once and forwards decision
     {
-        const { ctx, apiCalls, transfer, notifications } = createActionHarness({
+        const { ctx, apiCalls, uiCalls } = createActionHarness({
             appState: collidingState,
-            apiService: { selectDirectory: async () => '/tmp/Folder' },
-            conflictResponses: [{ action: 'skip' }],
+            apiService: {
+                selectDirectory: async () => '/tmp/Folder',
+                checkUploadConflicts: async () => ({
+                    success: true,
+                    conflicts: [
+                        { key: '/tmp/Folder/diff.txt', local_path: '/tmp/Folder/diff.txt', name: 'diff.txt', display_name: 'Folder/diff.txt', type: 'file' },
+                    ],
+                    skipped_same_hash: [],
+                }),
+            },
+            conflictResponses: [{ action: 'rename' }],
+        });
+        await ctx.ActionController.handleFolderUpload();
+        assert.equal(uiCalls.conflictDialogs.length, 1);
+        assert.equal(uiCalls.conflictDialogs[0].itemName, 'Folder/diff.txt');
+        assert.equal(apiCalls.folders.length, 1);
+        assert.deepEqual({ ...apiCalls.folders[0][4] }, { '/tmp/Folder/diff.txt': 'rename' });
+    }
+
+    // Cancel aborts folder upload
+    {
+        const { ctx, apiCalls, transfer } = createActionHarness({
+            appState: collidingState,
+            apiService: {
+                selectDirectory: async () => '/tmp/Folder',
+                checkUploadConflicts: async () => ({
+                    success: true,
+                    conflicts: [
+                        { key: '/tmp/Folder/diff.txt', local_path: '/tmp/Folder/diff.txt', name: 'diff.txt', display_name: 'Folder/diff.txt', type: 'file' },
+                    ],
+                    skipped_same_hash: [],
+                }),
+            },
+            conflictResponses: [{ action: 'cancel' }],
         });
         await ctx.ActionController.handleFolderUpload();
         assert.equal(apiCalls.folders.length, 0);
         assert.equal(transfer.uploads.length, 0);
+    }
+});
+
+test('ActionController auto-skips same-hash files on upload and folder download', async () => {
+    // Upload auto-skips matching hash with zero dialogs
+    {
+        const { ctx, apiCalls, uiCalls, notifications } = createActionHarness({
+            apiService: {
+                checkUploadConflicts: async () => ({
+                    success: true,
+                    conflicts: [],
+                    skipped_same_hash: [
+                        { key: '/tmp/same.txt', local_path: '/tmp/same.txt', name: 'same.txt', display_name: 'same.txt', type: 'file' },
+                    ],
+                }),
+            },
+        });
+        await ctx.ActionController.handleFileUpload(['/tmp/same.txt']);
+        assert.equal(uiCalls.conflictDialogs.length, 0);
+        assert.equal(apiCalls.uploads.length, 0);
         assert.equal(
             notifications.some((n) => n.message === 'ux.toast_conflict_all_skipped' && n.type === 'info'),
             true
         );
     }
 
-    // cancel
+    // Folder download merges seamlessly and passes per-file hash-skip + user decisions
     {
-        const { ctx, apiCalls, transfer, notifications } = createActionHarness({
-            appState: collidingState,
-            apiService: { selectDirectory: async () => '/tmp/Folder' },
-            conflictResponses: [{ action: 'cancel' }],
+        const { ctx, apiCalls, uiCalls } = createActionHarness({
+            appState: {
+                selectedItems: [{ id: 50, type: 'folder', name: 'Docs', raw_size: 100 }],
+            },
+            apiService: {
+                checkLocalDownloadConflicts: async () => ({
+                    success: true,
+                    conflicts: [
+                        { key: 'folder:50:2', folder_db_id: 50, db_id: 2, name: 'diff.txt', display_name: 'Docs/diff.txt', type: 'file' },
+                    ],
+                    skipped_same_hash: [
+                        { key: 'folder:50:1', folder_db_id: 50, db_id: 1, name: 'same.txt', display_name: 'Docs/same.txt', type: 'file' },
+                    ],
+                }),
+            },
+            conflictResponses: [{ action: 'overwrite' }],
         });
-        await ctx.ActionController.handleFolderUpload();
-        assert.equal(apiCalls.folders.length, 0);
-        assert.equal(transfer.uploads.length, 0);
-        assert.equal(notifications.length, 0);
+        await ctx.ActionController.handleDownload();
+        assert.equal(uiCalls.conflictDialogs.length, 1);
+        assert.equal(uiCalls.conflictDialogs[0].itemName, 'Docs/diff.txt');
+        assert.equal(apiCalls.downloads.length, 1);
+        const dlItem = apiCalls.downloads[0][0][0];
+        assert.equal(dlItem.conflict_policy, 'overwrite');
+        assert.deepEqual({ ...dlItem.file_conflict_policies }, { 1: 'skip', 2: 'overwrite' });
     }
 });
 
@@ -652,4 +738,112 @@ test('SettingsHandler.save clamps and persists realtime throttle settings throug
     assert.equal(saved.get('realtimeDemandIdleSeconds'), '30');
     assert.equal(mbpsInput.value, '0.1');
     assert.equal(idleInput.value, '30');
+});
+
+test('TransferView._formatSidebarSpeed enforces strictly at most 3 digits', () => {
+    const ctx = createBrowserContext();
+    loadScript(ctx, 'web/js/modules/transfer/transfer_view.js', 'TransferView');
+
+    const fmt = (v) => ctx.TransferView._formatSidebarSpeed(v);
+    assert.equal(fmt(0), '-- B/s');
+    assert.equal(fmt(-10), '-- B/s');
+    assert.equal(fmt(NaN), '-- B/s');
+    assert.equal(fmt(Infinity), '-- B/s');
+    assert.equal(fmt(999.4), '999 B/s');
+    assert.equal(fmt(999.6), '1 KB/s');
+    assert.equal(fmt(1500), '1.5 KB/s');
+    assert.equal(fmt(123.4 * 1024), '123 KB/s');
+    assert.equal(fmt(99.94 * 1024), '99.9 KB/s');
+    assert.equal(fmt(99.96 * 1024), '100 KB/s');
+    assert.equal(fmt(1000 * 1024), '1 MB/s');
+    assert.equal(fmt(2 * 1024 * 1024), '2 MB/s');
+});
+
+test('TransferView.sortCompleted shows triangle only on the active button', () => {
+    const ctx = createBrowserContext();
+    const timeIcon = { className: 'fas fa-sort-down' };
+    const nameIcon = { className: 'fas fa-sort-down hidden' };
+    const timeEl = {
+        dataset: { sort: 'time' },
+        classList: {
+            active: true,
+            toggle(cls, force) {
+                if (cls === 'active') this.active = Boolean(force);
+            },
+        },
+        querySelector: (sel) => (sel === 'i' ? timeIcon : null),
+    };
+    const nameEl = {
+        dataset: { sort: 'name' },
+        classList: {
+            active: false,
+            toggle(cls, force) {
+                if (cls === 'active') this.active = Boolean(force);
+            },
+        },
+        querySelector: (sel) => (sel === 'i' ? nameIcon : null),
+    };
+    ctx.document.querySelectorAll = (sel) => (sel === '.sort-item' ? [timeEl, nameEl] : []);
+    loadScript(ctx, 'web/js/modules/transfer/transfer_view.js', 'TransferView');
+    ctx.TransferView._renderCompletedList = () => {};
+
+    ctx.TransferView.sortCompleted('name');
+    assert.equal(timeEl.classList.active, false);
+    assert.equal(timeIcon.className, 'fas fa-sort-down hidden');
+    assert.equal(nameEl.classList.active, true);
+    assert.equal(nameIcon.className, 'fas fa-sort-down');
+
+    ctx.TransferView.sortCompleted('name');
+    assert.equal(timeIcon.className, 'fas fa-sort-down hidden');
+    assert.equal(nameIcon.className, 'fas fa-sort-up');
+});
+
+test('FileListView.updateStatusBar includes subfolder raw_size in summary and selection', () => {
+    const ctx = createBrowserContext({
+        UIManager: { formatBytes: (n) => `${n} B` },
+    });
+    ctx.window.t = (k) => {
+        if (k === 'ux.status_summary') return '{folders}F/{files}f/{size}';
+        if (k === 'ux.status_selected') return '{count}:{size}';
+        return k;
+    };
+    const summaryEl = ctx.document._registerElement('file-status-summary');
+    const selectionEl = ctx.document._registerElement('file-status-selection');
+    loadScript(ctx, 'web/js/modules/file_system/file_list_view.js', 'FileListView');
+
+    ctx.FileListView.updateStatusBar({
+        currentFolderContents: {
+            folders: [{ id: 1, raw_size: 300 }, { id: 2, raw_size: null }],
+            files: [{ id: 3, raw_size: 200 }],
+        },
+        selectedItems: [
+            { id: 1, type: 'folder', raw_size: 300 },
+            { id: 3, type: 'file', raw_size: 200 },
+        ],
+    });
+    assert.equal(summaryEl.textContent, '2F/1f/500 B');
+    assert.equal(selectionEl.textContent, '2:500 B');
+});
+
+test('TransferManager.resumeAll resumes tasks by descending progress ratio with FIFO ties', () => {
+    const resumed = [];
+    const ctx = createBrowserContext({
+        TransferModel: {
+            uploads: new Map([
+                ['u_zero', { id: 'u_zero', status: 'paused', size: 100, progress: 0 }],
+                ['u_high_a', { id: 'u_high_a', status: 'paused', size: 100, progress: 80 }],
+                ['u_bad_size', { id: 'u_bad_size', status: 'paused', size: 0, progress: 10 }],
+            ]),
+            downloads: new Map([
+                ['d_mid', { id: 'd_mid', status: 'failed', size: 200, progress: 60 }],
+                ['d_high_b', { id: 'd_high_b', status: 'paused', size: 100, progress: 80 }],
+                ['d_active', { id: 'd_active', status: 'transferring', size: 100, progress: 99 }],
+            ]),
+        },
+    });
+    loadScript(ctx, 'web/js/modules/transfer/transfer_controller.js', 'TransferManager');
+    ctx.TransferManager.resumeTask = (id) => resumed.push(id);
+
+    ctx.TransferManager.resumeAll();
+    assert.deepEqual(resumed, ['u_high_a', 'd_high_b', 'd_mid', 'u_zero', 'u_bad_size']);
 });
