@@ -220,12 +220,20 @@ const TelegramMediaViewer = {
     },
 
     /** Attach a JS error listener that swaps a broken media thumbnail for a typed fallback. */
-    attachThumbFallback(imgEl, msg, containerEl, mode = 'tile') {
+    attachThumbFallback(imgEl, msg, containerEl, mode = 'tile', onFallback = null) {
         if (!imgEl) return;
         imgEl.addEventListener('error', () => {
+            const prevHeight = containerEl && typeof containerEl.getBoundingClientRect === 'function'
+                ? containerEl.getBoundingClientRect().height
+                : 0;
             if (imgEl.parentNode) imgEl.remove();
             if (!containerEl) return;
+            containerEl.classList.remove('is-loading');
             containerEl.classList.add('tg-thumb-fallback');
+            if (containerEl.style) {
+                containerEl.style.width = '';
+                containerEl.style.height = '';
+            }
             while (containerEl.firstChild) containerEl.removeChild(containerEl.firstChild);
             if (msg && msg.media_subtype === 'sticker') {
                 if (msg.sticker_alt) {
@@ -233,16 +241,20 @@ const TelegramMediaViewer = {
                     emoji.className = 'tg-sticker-fallback';
                     emoji.textContent = msg.sticker_alt;
                     containerEl.appendChild(emoji);
+                    if (typeof onFallback === 'function') onFallback(containerEl, prevHeight);
                     return;
                 }
                 containerEl.appendChild(this.createFileIconElement(msg, 'tg-file-icon-sm'));
+                if (typeof onFallback === 'function') onFallback(containerEl, prevHeight);
                 return;
             }
             if (mode === 'bubble' || mode === 'album') {
                 containerEl.appendChild(this.createFileFallbackCard(msg, mode));
+                if (typeof onFallback === 'function') onFallback(containerEl, prevHeight);
                 return;
             }
             containerEl.appendChild(this.createFileIconElement(msg, mode === 'compact' ? 'tg-file-icon-sm' : ''));
+            if (typeof onFallback === 'function') onFallback(containerEl, prevHeight);
         });
     },
 

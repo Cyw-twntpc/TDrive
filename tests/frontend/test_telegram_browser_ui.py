@@ -2096,3 +2096,465 @@ def test_tg_browser_swr_cached_render_and_silent_refresh(tg_ui_env):
     assert out["countInitial"] == 1
     assert out["countAfterSwr"] == 2
     assert out["hasEnterAfterSwr"] is False
+
+
+def test_tg_browser_permanent_dock_and_noforwards_disables_only_forward(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            try {
+                TelegramBrowser.clearSelection();
+                TelegramBrowser._activeDialogMeta = { id: -6101, title: 'Dock', type: 'channel', noforwards: false };
+                const dock = document.getElementById('tg-selection-dock');
+                const fwdBtn = document.getElementById('tg-dock-forward-btn');
+                const encBtn = document.getElementById('tg-dock-encrypted-btn');
+                const locBtn = document.getElementById('tg-dock-local-btn');
+                const idleHidden = dock.classList.contains('hidden');
+                const idlePos = getComputedStyle(dock).position;
+                const idleDisabled = [fwdBtn.disabled, encBtn.disabled, locBtn.disabled];
+
+                const item = { chat_id: -6101, msg_id: 1, media_type: 'photo', media_subtype: 'photo', file_name: 'a.jpg' };
+                TelegramBrowser.toggleSelectMessage(item, true);
+                const selectedDisabled = [fwdBtn.disabled, encBtn.disabled, locBtn.disabled];
+
+                encBtn.click();
+                const drawerEncChecked = document.querySelector('input[name="tg-ingest-mode"][value="encrypted"]').checked;
+                TelegramBrowser.closeDrawer();
+
+                locBtn.click();
+                const drawerLocChecked = document.querySelector('input[name="tg-ingest-mode"][value="local"]').checked;
+                TelegramBrowser.closeDrawer();
+
+                TelegramBrowser._activeDialogMeta.noforwards = true;
+                TelegramBrowser._updateSelectionDock();
+                const restrictedDisabled = [fwdBtn.disabled, encBtn.disabled, locBtn.disabled];
+
+                return {
+                    idleHidden,
+                    idlePos,
+                    idleDisabled,
+                    selectedDisabled,
+                    drawerEncChecked,
+                    drawerLocChecked,
+                    restrictedDisabled,
+                };
+            } finally {
+                TelegramBrowser.clearSelection();
+                TelegramBrowser.closeDrawer();
+            }
+        })()"""
+    )
+    assert out["idleHidden"] is False
+    assert out["idlePos"] != "absolute"
+    assert out["idleDisabled"] == [True, True, True]
+    assert out["selectedDisabled"] == [False, False, False]
+    assert out["drawerEncChecked"] is True
+    assert out["drawerLocChecked"] is True
+    assert out["restrictedDisabled"] == [True, False, False]
+
+
+def test_tg_browser_avatar_gutter_frameless_emoji_sticker_and_inline_footer(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            try {
+                TelegramBrowser.clearSelection();
+                TelegramBrowser._activeChatId = -6102;
+                TelegramBrowser._activeDialogMeta = { id: -6102, title: 'Group', type: 'group' };
+                TelegramBrowser._viewMode = 'timeline';
+                TelegramBrowser._firstUnreadMsgId = null;
+                TelegramBrowser._messages = [
+                    { msg_id: 4, chat_id: -6102, date: 1700000004, is_outgoing: false, sender_id: 1, sender_name: 'Alice', media_subtype: 'sticker', sticker_alt: '🔥', thumb_url: '' },
+                    { msg_id: 3, chat_id: -6102, date: 1700000003, is_outgoing: false, sender_id: 2, sender_name: 'Bob', text: '😀' },
+                    { msg_id: 2, chat_id: -6102, date: 1700000002, is_outgoing: false, sender_id: 1, sender_name: 'Alice', text: 'Second' },
+                    { msg_id: 1, chat_id: -6102, date: 1700000001, is_outgoing: false, sender_id: 1, sender_name: 'Alice', text: 'First' },
+                ];
+                TelegramBrowser._renderMessages();
+
+                const row1 = document.querySelector('#tg-message-list .tg-msg-card[data-msg-id="1"]').closest('.tg-msg-row');
+                const row2 = document.querySelector('#tg-message-list .tg-msg-card[data-msg-id="2"]').closest('.tg-msg-row');
+                const slot1 = row1.querySelector('.tg-msg-avatar-slot');
+                const slot2 = row2.querySelector('.tg-msg-avatar-slot');
+                const emojiBubble = document.querySelector('#tg-message-list .tg-bubble[data-msg-id="3"]');
+                const stickerBubble = document.querySelector('#tg-message-list .tg-bubble[data-msg-id="4"]');
+                const textBubble = document.querySelector('#tg-message-list .tg-bubble[data-msg-id="1"]');
+                const tailOnRunLast = Boolean(row2.querySelector('.tg-bubble-tail'));
+                const tailOnRunFirst = Boolean(row1.querySelector('.tg-bubble-tail'));
+                return {
+                    slot1IsSpacer: Boolean(slot1 && slot1.classList.contains('is-spacer')),
+                    slot2IsSpacer: Boolean(slot2 && slot2.classList.contains('is-spacer')),
+                    slotWidthsEqual: Math.round(slot1.getBoundingClientRect().width) === Math.round(slot2.getBoundingClientRect().width),
+                    emojiClass: emojiBubble.classList.contains('tg-bubble-emoji-only'),
+                    emojiBg: getComputedStyle(emojiBubble).backgroundColor,
+                    stickerBg: getComputedStyle(stickerBubble).backgroundColor,
+                    stickerShadow: getComputedStyle(stickerBubble).boxShadow,
+                    hasInlineFooter: Boolean(textBubble.querySelector('.tg-bubble-text-wrap .tg-bubble-footer.is-inline')),
+                    tailOnRunLast,
+                    tailOnRunFirst,
+                };
+            } finally {
+                TelegramBrowser.clearSelection();
+            }
+        })()"""
+    )
+    assert out["slot1IsSpacer"] is True
+    assert out["slot2IsSpacer"] is False
+    assert out["slotWidthsEqual"] is True
+    assert out["emojiClass"] is True
+    assert out["emojiBg"] in ("rgba(0, 0, 0, 0)", "transparent")
+    assert out["stickerBg"] in ("rgba(0, 0, 0, 0)", "transparent")
+    assert out["stickerShadow"] == "none"
+    assert out["hasInlineFooter"] is True
+    assert out["tailOnRunLast"] is True
+    assert out["tailOnRunFirst"] is False
+
+
+def test_tg_browser_media_placeholder_loader_and_anchor_lock(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    res = env.eval_json(
+        f"""(() => {{
+            TelegramBrowser.init();
+            try {{
+                TelegramBrowser._activeChatId = -6103;
+                TelegramBrowser._activeDialogMeta = {{ id: -6103, title: 'Scroll', type: 'channel' }};
+                TelegramBrowser._viewMode = 'timeline';
+                TelegramBrowser._firstUnreadMsgId = null;
+                TelegramBrowser._messages = Array.from({{ length: 12 }}, (_, i) => ({{
+                    msg_id: 20 - i,
+                    chat_id: -6103,
+                    date: 1700000000 + (20 - i),
+                    text: 'Line ' + (20 - i) + '\\nExtra line for height',
+                    media_type: i === 0 ? 'photo' : null,
+                    media_subtype: i === 0 ? 'photo' : null,
+                    width: i === 0 ? 1200 : 0,
+                    height: i === 0 ? 600 : 0,
+                    thumb_url: i === 0 ? {json.dumps(data_uri)} : '',
+                }}));
+                TelegramBrowser._renderMessages({{ scrollToBottom: true }});
+                const photoBox = document.querySelector('#tg-message-list .tg-msg-card[data-msg-id="20"] .tg-media-photo');
+                const hasPreallocSize = Boolean(photoBox && parseInt(photoBox.style.width, 10) > 0 && parseInt(photoBox.style.height, 10) > 0);
+                const img = photoBox?.querySelector('img.tg-media-img');
+                const initiallyLoading = photoBox?.classList.contains('is-loading') || photoBox?.classList.contains('is-loaded');
+                if (img) img.dispatchEvent(new Event('load'));
+                const loadedAfterEvent = photoBox?.classList.contains('is-loaded');
+
+                const container = document.getElementById('tg-message-container');
+                container.scrollTop = Math.max(0, Math.floor(container.scrollHeight / 2));
+                const anchor = TelegramBrowser._captureScrollAnchor(container);
+                const beforeAnchorTop = anchor.msgId
+                    ? document.querySelector(`[data-msg-id="${{anchor.msgId}}"]`).getBoundingClientRect().top - container.getBoundingClientRect().top
+                    : 0;
+
+                // Prepend older messages above viewport
+                const older = Array.from({{ length: 8 }}, (_, i) => ({{
+                    msg_id: 8 - i,
+                    chat_id: -6103,
+                    date: 1700000000 + (8 - i),
+                    text: 'Older ' + (8 - i) + '\\nHeight line',
+                }}));
+                TelegramBrowser._messages = TelegramBrowser._mergeMessages(TelegramBrowser._messages, older);
+                TelegramBrowser._renderMessages({{ preserveScroll: true, anchor }});
+                const afterPrependTop = anchor.msgId
+                    ? document.querySelector(`[data-msg-id="${{anchor.msgId}}"]`).getBoundingClientRect().top - container.getBoundingClientRect().top
+                    : 0;
+
+                // Append newer messages below viewport
+                const newer = [
+                    {{ msg_id: 21, chat_id: -6103, date: 1700000021, text: 'Newer 21' }},
+                    {{ msg_id: 22, chat_id: -6103, date: 1700000022, text: 'Newer 22' }},
+                ];
+                TelegramBrowser._messages = TelegramBrowser._mergeMessages(TelegramBrowser._messages, newer);
+                TelegramBrowser._renderMessages({{ preserveScroll: true, anchor }});
+                const afterAppendTop = anchor.msgId
+                    ? document.querySelector(`[data-msg-id="${{anchor.msgId}}"]`).getBoundingClientRect().top - container.getBoundingClientRect().top
+                    : 0;
+
+                return {{
+                    hasPreallocSize,
+                    initiallyLoading,
+                    loadedAfterEvent,
+                    prependDrift: Math.abs(afterPrependTop - beforeAnchorTop),
+                    appendDrift: Math.abs(afterAppendTop - beforeAnchorTop),
+                }};
+            }} finally {{
+                TelegramBrowser.clearSelection();
+            }}
+        }})()"""
+    )
+    assert res["hasPreallocSize"] is True
+    assert res["initiallyLoading"] is True
+    assert res["loadedAfterEvent"] is True
+    assert res["prependDrift"] <= 2
+    assert res["appendDrift"] <= 2
+
+
+def test_tg_browser_bottom_right_badge_no_row_shift_and_user_select_policy(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            try {
+                TelegramBrowser.clearSelection();
+                TelegramBrowser._activeChatId = -6104;
+                TelegramBrowser._activeDialogMeta = { id: -6104, title: 'Policy', type: 'group' };
+                TelegramBrowser._viewMode = 'timeline';
+                TelegramBrowser._messages = [
+                    { msg_id: 102, chat_id: -6104, date: 1700000002, text: 'Selectable text', media_type: 'document', media_subtype: 'document', file_name: 'report.pdf', file_size: 1024 },
+                    { msg_id: 101, chat_id: -6104, date: 1700000001, text: 'Poll msg', media_subtype: 'poll', poll: { question: 'Q?', closed: false, quiz: false, total_voters: 1, options: [{ text: 'OptA', voters: 1, percent: 100 }] } },
+                ];
+                TelegramBrowser._renderMessages();
+
+                const listEl = document.getElementById('tg-message-list');
+                const docRow = document.querySelector('#tg-message-list .tg-msg-card[data-msg-id="102"]').closest('.tg-msg-row');
+                const padBefore = getComputedStyle(docRow).paddingLeft;
+                const badge = docRow.querySelector('.tg-bubble > .tg-select-badge');
+                const badgeRight = getComputedStyle(badge).right;
+                const badgeBottom = getComputedStyle(badge).bottom;
+
+                TelegramBrowser.toggleSelectMessage(TelegramBrowser._messages[0], true);
+                const padAfter = getComputedStyle(docRow).paddingLeft;
+
+                const docNameSel = getComputedStyle(docRow.querySelector('.tg-doc-name')).userSelect;
+                const pollOptSel = getComputedStyle(document.querySelector('.tg-poll-option-text')).userSelect;
+                const textEl = docRow.querySelector('.tg-bubble-text');
+                listEl.classList.remove('is-selecting');
+                const bubbleTextSel = getComputedStyle(textEl).userSelect;
+
+                // Simulate active text selection
+                const range = document.createRange();
+                range.selectNodeContents(textEl.firstChild);
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+                const hadSelection = !sel.isCollapsed;
+
+                // Right-click preserves selection
+                document.getElementById('tg-chat-header').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 2 }));
+                const preservedOnRightClick = !window.getSelection().isCollapsed;
+
+                // Left-click outside clears selection
+                document.getElementById('tg-chat-header').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+                const clearedOnLeftClick = window.getSelection().isCollapsed;
+
+                return {
+                    padUnchanged: padBefore === padAfter,
+                    badgeRight,
+                    badgeBottom,
+                    docNameSel,
+                    pollOptSel,
+                    bubbleTextSel,
+                    hadSelection,
+                    preservedOnRightClick,
+                    clearedOnLeftClick,
+                };
+            } finally {
+                window.getSelection()?.removeAllRanges?.();
+                TelegramBrowser.clearSelection();
+            }
+        })()"""
+    )
+    assert out["padUnchanged"] is True
+    assert out["badgeRight"] == "-11px"
+    assert out["badgeBottom"] == "-7px"
+    assert out["docNameSel"] == "none"
+    assert out["pollOptSel"] == "none"
+    assert out["bubbleTextSel"] == "text"
+    assert out["hadSelection"] is True
+    assert out["preservedOnRightClick"] is True
+    assert out["clearedOnLeftClick"] is True
+
+
+def test_tg_browser_file_action_modal_timeline_grid_and_selecting_bypass(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    out = env.eval_json(
+        """(() => {
+            TelegramBrowser.init();
+            try {
+                TelegramBrowser.clearSelection();
+                TelegramBrowser.closeFileActionModal();
+                TelegramBrowser._activeChatId = -6105;
+                TelegramBrowser._activeDialogMeta = { id: -6105, title: 'Files', type: 'channel', noforwards: false };
+                TelegramBrowser._messages = [
+                    { msg_id: 201, chat_id: -6105, date: 1700000100, media_type: 'document', media_subtype: 'document', file_name: 'archive.7z', file_size: 2048, mime_type: 'application/x-7z-compressed', sender_name: 'Uploader' },
+                ];
+                TelegramBrowser._viewMode = 'timeline';
+                TelegramBrowser._renderMessages();
+
+                const modal = document.getElementById('tg-file-action-modal');
+                document.querySelector('#tg-message-list .tg-doc-card').click();
+                const openedFromTimeline = !modal.classList.contains('hidden');
+                const shownName = document.getElementById('tg-file-modal-name').textContent;
+                TelegramBrowser.closeFileActionModal();
+
+                // While selecting, clicking doc card toggles selection instead of opening modal
+                TelegramBrowser.toggleSelectMessage(TelegramBrowser._messages[0], true);
+                document.querySelector('#tg-message-list .tg-doc-card').click();
+                const hiddenWhenSelecting = modal.classList.contains('hidden');
+                const deselectedByClick = TelegramBrowser._selectedMap.size === 0;
+
+                // Grid view click opens modal too
+                TelegramBrowser._viewMode = 'grid';
+                TelegramBrowser._renderMessages();
+                document.querySelector('#tg-message-list .tg-grid-card[data-msg-id="201"]').click();
+                const openedFromGrid = !modal.classList.contains('hidden');
+
+                // Clicking local mode button in modal selects msg, closes modal, opens drawer with local radio
+                document.getElementById('tg-file-modal-local-btn').click();
+                const modalClosedAfterAction = modal.classList.contains('hidden');
+                const drawerLocalChecked = document.querySelector('input[name="tg-ingest-mode"][value="local"]').checked;
+
+                return {
+                    openedFromTimeline,
+                    shownName,
+                    hiddenWhenSelecting,
+                    deselectedByClick,
+                    openedFromGrid,
+                    modalClosedAfterAction,
+                    drawerLocalChecked,
+                };
+            } finally {
+                TelegramBrowser.closeFileActionModal();
+                TelegramBrowser.closeDrawer();
+                TelegramBrowser.clearSelection();
+                TelegramBrowser._viewMode = 'timeline';
+            }
+        })()"""
+    )
+    assert out["openedFromTimeline"] is True
+    assert out["shownName"] == "archive.7z"
+    assert out["hiddenWhenSelecting"] is True
+    assert out["deselectedByClick"] is True
+    assert out["openedFromGrid"] is True
+    assert out["modalClosedAfterAction"] is True
+    assert out["drawerLocalChecked"] is True
+
+
+def test_tg_browser_unread_jump_divider_and_collapsible_header_filter(tg_ui_env):
+    env, _bridge, _service, _loop = tg_ui_env
+    res = env.eval_json(
+        """(() => {
+            window.__tgUnreadDone = false;
+            window.__tgUnreadOut = null;
+            const origList = ApiService.listTgMessages;
+            const calls = [];
+            (async () => {
+                try {
+                    TelegramBrowser.init();
+                    TelegramBrowser.clearSelection();
+                    TelegramBrowser._chatCache.clear();
+                    TelegramBrowser._mediaFilter = 'all';
+                    TelegramBrowser._searchQuery = '';
+                    TelegramBrowser._viewMode = 'timeline';
+                    const filterBar = document.getElementById('tg-filter-bar');
+                    filterBar.classList.add('hidden');
+
+                    const filterDefaultHidden = filterBar.classList.contains('hidden');
+                    document.getElementById('tg-search-filter-toggle-btn').click();
+                    const filterOpenedByBtn = !filterBar.classList.contains('hidden');
+                    TelegramBrowser.toggleFilterBar(false);
+
+                    // Simulate Ctrl+F while on telegram page
+                    const origPage = AppState.currentPage;
+                    AppState.currentPage = 'telegram';
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true }));
+                    const filterOpenedByCtrlF = !filterBar.classList.contains('hidden');
+                    AppState.currentPage = origPage;
+
+                    TelegramBrowser._mediaFilter = 'video';
+                    TelegramBrowser._syncFilterToggleIndicator();
+                    const dotVisible = !document.querySelector('#tg-search-filter-toggle-btn .tg-filter-active-dot').classList.contains('hidden');
+                    TelegramBrowser._mediaFilter = 'all';
+                    TelegramBrowser._syncFilterToggleIndicator();
+
+                    ApiService.listTgMessages = async (_cid, opts) => {
+                        calls.push(JSON.parse(JSON.stringify(opts || {})));
+                        if (opts && opts.unread_after_msg_id) {
+                            return {
+                                success: true,
+                                from_cache: false,
+                                messages: [
+                                    { msg_id: 12, chat_id: -6106, date: 1700000012, text: 'unread 12' },
+                                    { msg_id: 11, chat_id: -6106, date: 1700000011, text: 'unread 11' },
+                                    { msg_id: 10, chat_id: -6106, date: 1700000010, text: 'read 10' },
+                                ],
+                                first_unread_msg_id: 11,
+                                has_more: false,
+                                has_more_newer: true,
+                                newer_offset_id: 12,
+                                next_offset_id: 10,
+                            };
+                        }
+                        if (opts && opts.min_id) {
+                            return {
+                                success: true,
+                                from_cache: false,
+                                messages: [
+                                    { msg_id: 13, chat_id: -6106, date: 1700000013, text: 'newer 13' },
+                                ],
+                                first_unread_msg_id: 0,
+                                has_more: false,
+                                has_more_newer: false,
+                                newer_offset_id: 13,
+                                next_offset_id: 13,
+                            };
+                        }
+                        return { success: true, messages: [], has_more: false, has_more_newer: false };
+                    };
+
+                    await TelegramBrowser.selectDialog({
+                        id: -6106,
+                        title: 'UnreadChat',
+                        type: 'group',
+                        unread_count: 3,
+                        read_inbox_max_id: 10,
+                    });
+                    const divider = document.getElementById('tg-unread-divider');
+                    const dividerMsgId = divider ? divider.dataset.unreadMsgId : null;
+                    await TelegramBrowser.loadNewerMessages();
+                    const hasMsg13 = Boolean(document.querySelector('#tg-message-list [data-msg-id="13"]'));
+                    const headerHeight = document.getElementById('tg-chat-header').offsetHeight;
+
+                    window.__tgUnreadOut = {
+                        filterDefaultHidden,
+                        filterOpenedByBtn,
+                        filterOpenedByCtrlF,
+                        dotVisible,
+                        unreadArg: calls[0]?.unread_after_msg_id,
+                        dividerMsgId,
+                        minIdArg: calls[1]?.min_id,
+                        hasMsg13,
+                        headerHeight,
+                    };
+                } finally {
+                    ApiService.listTgMessages = origList;
+                    TelegramBrowser._firstUnreadMsgId = null;
+                    TelegramBrowser._hasMoreNewer = false;
+                    TelegramBrowser._newerOffsetId = 0;
+                    TelegramBrowser.toggleFilterBar(false);
+                    window.__tgUnreadDone = true;
+                }
+            })();
+            return true;
+        })()"""
+    )
+    assert res is True
+    for _ in range(40):
+        if env.eval_json("window.__tgUnreadDone"):
+            break
+        QApplication.processEvents()
+        ev = QEventLoop()
+        QTimer.singleShot(25, ev.quit)
+        ev.exec()
+    out = env.eval_json("window.__tgUnreadOut")
+    assert out["filterDefaultHidden"] is True
+    assert out["filterOpenedByBtn"] is True
+    assert out["filterOpenedByCtrlF"] is True
+    assert out["dotVisible"] is True
+    assert out["unreadArg"] == 10
+    assert out["dividerMsgId"] == "11"
+    assert out["minIdArg"] == 12
+    assert out["hasMsg13"] is True
+    assert out["headerHeight"] <= 52

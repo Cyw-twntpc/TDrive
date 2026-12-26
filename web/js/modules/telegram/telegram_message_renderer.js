@@ -297,8 +297,98 @@ const TelegramMessageRenderer = {
         return this._t(ctx, entry[0], entry[1]);
     },
 
-    /** Group descending messages into chronological timeline rows (date/service/album/message). */
-    groupMessagesForTimeline(descMessages, tFn) {
+    /** Compute a pre-allocated media box size from dimensions with safe fallback bounds. */
+    _computeMediaBoxSize(width, height, opts = {}) {
+        const maxW = Number(opts.maxW) || 340;
+        const maxH = Number(opts.maxH) || 340;
+        const minW = Number(opts.minW) || 120;
+        const minH = Number(opts.minH) || 96;
+        const fallbackW = Number(opts.fallbackW) || 260;
+        const fallbackH = Number(opts.fallbackH) || 195;
+        const w = Number(width);
+        const h = Number(height);
+        if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+            return { width: fallbackW, height: fallbackH };
+        }
+        const scale = Math.min(maxW / w, maxH / h, 1);
+        let targetW = Math.round(w * scale);
+        let targetH = Math.round(h * scale);
+        if (targetW < minW) {
+            const up = minW / Math.max(targetW, 1);
+            targetW = minW;
+            targetH = Math.min(maxH, Math.round(targetH * up));
+        }
+        if (targetH < minH) {
+            const up = minH / Math.max(targetH, 1);
+            targetH = minH;
+            targetW = Math.min(maxW, Math.round(targetW * up));
+        }
+        return {
+            width: Math.max(minW, Math.min(maxW, targetW)),
+            height: Math.max(minH, Math.min(maxH, targetH)),
+        };
+    },
+
+    /** Attach shimmer + spinner loading states and fade-in transition to a media thumbnail. */
+    _attachProgressiveImage(imgEl, boxEl, msg, fallbackMode, ctx) {
+        if (!imgEl || !boxEl) return;
+        boxEl.classList.add('is-loading');
+        const loader = this._el('div', 'tg-media-loader');
+        loader.appendChild(this._el('span', 'tg-media-spinner'));
+        boxEl.appendChild(loader);
+        imgEl.className = 'tg-media-img';
+        imgEl.decoding = 'async';
+        const finishLoad = () => {
+            boxEl.classList.remove('is-loading');
+            boxEl.classList.add('is-loaded');
+            const activeLoader = boxEl.querySelector('.tg-media-loader');
+            if (activeLoader) activeLoader.remove();
+        };
+        imgEl.addEventListener('load', finishLoad);
+        TelegramMediaViewer.attachThumbFallback(imgEl, msg, boxEl, fallbackMode, (el, prevH) => {
+            if (ctx && typeof ctx.onMediaHeightChanged === 'function') {
+                ctx.onMediaHeightChanged(el, prevH);
+            }
+            const bubble = el && el.closest ? el.closest('.tg-bubble') : null;
+            if (bubble && !bubble.querySelector('.tg-bubble-footer') && msg) {
+                bubble.appendChild(this._buildFooter(msg, 'default'));
+            }
+        });
+        imgEl.src = msg.thumb_url;
+        if (imgEl.complete && imgEl.naturalWidth > 0) {
+            finishLoad();
+        }
+    },
+
+    /** Return True when trimmed text contains 1-3 standalone emoji clusters and no text/links. */
+    _isEmojiOnlyText(text) {
+        const raw = String(text || '').trim();
+        if (!raw) return false;
+        const compact = raw.replace(/\s+/g, '');
+        if (!compact || /[A-Za-z0-9]/.test(compact)) return false;
+        try {
+            return /^(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|[\u{1F3FB}-\u{1F3FF}])*){1,3}$/u.test(compact);
+        } catch (_err) {
+            return false;
+        }
+    },
+
+    /** Build a curved inline SVG tail for the last bubble in a sender run. */
+    _buildBubbleTail() {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('class', 'tg-bubble-tail');
+        svg.setAttribute('viewBox', '0 0 9 16');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', 'M9 0v16H0c5-1 8-5 9-16z');
+        path.setAttribute('fill', 'currentColor');
+        svg.appendChild(path);
+        return svg;
+    },
+
+    /** Group descending messages into chronological timeline rows (date/unread/service/album/message). */
+    groupMessagesForTimeline(descMessages, tFn, firstUnreadMsgId = null) {
         const source = Array.isArray(descMessages) ? descMessages.slice() : [];
         source.sort((a, b) => Number(a && a.msg_id) - Number(b && b.msg_id));
         const entries = [];
@@ -341,6 +431,20 @@ const TelegramMessageRenderer = {
                 continue;
             }
             entries.push({ kind: 'message', msg });
+        }
+        const unreadId = Number(firstUnreadMsgId);
+        if (Number.isFinite(unreadId) && unreadId > 0) {
+            const insertIdx = entries.findIndex((entry) => {
+                if (entry.kind === 'date') return false;
+                if (entry.kind === 'album') {
+                    const minId = Math.min(...entry.items.map((it) => Number(it.msg_id)));
+                    return minId >= unreadId;
+                }
+                return Number(entry.msg && entry.msg.msg_id) >= unreadId;
+            });
+            if (insertIdx >= 0) {
+                entries.splice(insertIdx, 0, { kind: 'unread', msgId: unreadId });
+            }
         }
         return entries;
     },
@@ -598,8 +702,9 @@ const TelegramMessageRenderer = {
     },
 
     /** Build the timestamp + lock footer shared by bubbles and albums. */
-    _buildFooter(msg) {
-        const footer = this._el('div', 'tg-bubble-footer');
+    _buildFooter(msg, variant = 'default') {
+        const variantClass = variant && variant !== 'default' ? ` is-${variant}` : '';
+        const footer = this._el('div', `tg-bubble-footer${variantClass}`);
         footer.appendChild(this._el('span', 'tg-msg-time', this.formatTime(msg && msg.date)));
         if (msg && msg.noforwards) {
             footer.appendChild(this._el('i', 'fas fa-lock'));
@@ -607,16 +712,20 @@ const TelegramMessageRenderer = {
         return footer;
     },
 
-    /** Build a photo media block with filename fallback and strict preview gating. */
+    /** Build a photo media block with pre-allocated dimensions, shimmer loader, and fallback. */
     _buildPhotoMedia(msg, ctx) {
         const box = this._el('div', 'tg-media-photo tg-kind-photo');
         if (msg.thumb_url) {
+            const size = this._computeMediaBoxSize(msg.width, msg.height, {
+                maxW: 340, maxH: 340, minW: 150, minH: 100, fallbackW: 260, fallbackH: 195,
+            });
+            box.style.width = `${size.width}px`;
+            box.style.height = `${size.height}px`;
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, msg, box, 'bubble');
-            img.src = msg.thumb_url;
             box.appendChild(img);
+            this._attachProgressiveImage(img, box, msg, 'bubble', ctx);
         } else {
             box.classList.add('tg-thumb-fallback');
             box.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'bubble'));
@@ -645,19 +754,23 @@ const TelegramMessageRenderer = {
         return box;
     },
 
-    /** Build a video/GIF media block with play overlay, duration, and size badges. */
+    /** Build a video/GIF media block with pre-allocated dimensions, loader, play overlay, and badges. */
     _buildVideoMedia(msg, ctx, subtype) {
         const isGif = String(subtype || '').toLowerCase() === 'gif';
         const box = this._el('div', 'tg-media-video');
         if (msg.thumb_url) {
+            const size = this._computeMediaBoxSize(msg.width, msg.height, {
+                maxW: 320, maxH: 240, minW: 180, minH: 110, fallbackW: 288, fallbackH: 162,
+            });
+            box.style.width = `${size.width}px`;
+            box.style.height = `${size.height}px`;
             const thumbWrap = this._el('div', 'tg-media-thumb');
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, msg, box, 'bubble');
-            img.src = msg.thumb_url;
             thumbWrap.appendChild(img);
             box.appendChild(thumbWrap);
+            this._attachProgressiveImage(img, box, msg, 'bubble', ctx);
         } else {
             box.classList.add('tg-thumb-fallback');
             box.appendChild(TelegramMediaViewer.createFileFallbackCard(msg, 'bubble'));
@@ -687,16 +800,20 @@ const TelegramMessageRenderer = {
         return box;
     },
 
-    /** Build a frameless sticker block with emoji/icon fallback. */
-    _buildStickerMedia(msg) {
+    /** Build a frameless sticker block with pre-allocated box, loader, and emoji/icon fallback. */
+    _buildStickerMedia(msg, ctx) {
         const wrap = this._el('div', 'tg-sticker-wrap');
         if (msg.thumb_url) {
+            const size = this._computeMediaBoxSize(msg.width, msg.height, {
+                maxW: 160, maxH: 160, minW: 96, minH: 96, fallbackW: 148, fallbackH: 148,
+            });
+            wrap.style.width = `${size.width}px`;
+            wrap.style.height = `${size.height}px`;
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = msg.sticker_alt || '';
-            TelegramMediaViewer.attachThumbFallback(img, msg, wrap, 'tile');
-            img.src = msg.thumb_url;
             wrap.appendChild(img);
+            this._attachProgressiveImage(img, wrap, msg, 'tile', ctx);
         } else if (msg.sticker_alt) {
             wrap.appendChild(this._el('span', 'tg-sticker-fallback', msg.sticker_alt));
         } else {
@@ -820,6 +937,14 @@ const TelegramMessageRenderer = {
             meta.appendChild(subRow);
         }
         card.appendChild(meta);
+        card.addEventListener('click', (e) => {
+            if (this._consumeLongPress(card.closest('.tg-msg-card') || card, e)) return;
+            if (this._isSelecting(ctx)) return;
+            if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+            if (this._hasTextSelection()) return;
+            e.stopPropagation();
+            if (ctx && typeof ctx.onOpenFile === 'function') ctx.onOpenFile(msg);
+        });
         return card;
     },
 
@@ -877,7 +1002,7 @@ const TelegramMessageRenderer = {
         const kind = subtype || mediaType;
         if (kind === 'photo') return this._buildPhotoMedia(msg, ctx);
         if (kind === 'video' || kind === 'gif') return this._buildVideoMedia(msg, ctx, kind);
-        if (kind === 'sticker') return this._buildStickerMedia(msg);
+        if (kind === 'sticker') return this._buildStickerMedia(msg, ctx);
         if (kind === 'voice' || kind === 'audio') return this._buildAudioMedia(msg, ctx);
         if (kind === 'document') return this._buildDocumentMedia(msg, ctx);
         if (kind === 'poll' || msg.poll) return this._buildPollMedia(msg, ctx);
@@ -951,7 +1076,8 @@ const TelegramMessageRenderer = {
         if (opts.selected) bubble.classList.add('selected');
         if (opts.highlighted) bubble.classList.add('is-highlighted');
         const subtype = String(msg.media_subtype || '').toLowerCase();
-        if (subtype === 'sticker') bubble.classList.add('tg-bubble-sticker');
+        const isSticker = subtype === 'sticker';
+        if (isSticker) bubble.classList.add('tg-bubble-sticker');
         const visualKind = this.classifyVisualMediaKind(msg);
         if (visualKind) bubble.classList.add(`tg-kind-${visualKind}`);
         if (opts.showSender && msg.sender_name) {
@@ -967,17 +1093,41 @@ const TelegramMessageRenderer = {
         if (reply) bubble.appendChild(reply);
         const isWebpage = subtype === 'webpage' || Boolean(msg.webpage);
         const media = isWebpage ? null : this._buildMediaElement(msg, ctx);
+        const isEmojiOnly = !media && !reply && !msg.forwarded_from && !isWebpage && this._isEmojiOnlyText(msg.text);
+        if (isEmojiOnly) bubble.classList.add('tg-bubble-emoji-only');
         if (media) bubble.appendChild(media);
         if (msg.text) {
             const textEl = this._el('div', 'tg-bubble-text');
             this._appendLinkifiedText(textEl, msg.text, ctx);
-            bubble.appendChild(textEl);
+            if (!isWebpage && !isEmojiOnly) {
+                const textWrap = this._el('div', 'tg-bubble-text-wrap');
+                const spacer = this._el('span', `tg-inline-time-spacer${msg.noforwards ? ' has-lock' : ''}`);
+                textEl.appendChild(spacer);
+                textWrap.appendChild(textEl);
+                textWrap.appendChild(this._buildFooter(msg, 'inline'));
+                bubble.appendChild(textWrap);
+            } else {
+                bubble.appendChild(textEl);
+            }
         }
         if (isWebpage) {
             const webpageCard = this._buildWebpageMedia(msg, ctx);
             if (webpageCard) bubble.appendChild(webpageCard);
         }
-        bubble.appendChild(this._buildFooter(msg));
+        if (isEmojiOnly || isSticker) {
+            bubble.appendChild(this._buildFooter(msg, 'pill'));
+        } else if (media && !msg.text && !isWebpage && (subtype === 'photo' || subtype === 'video' || subtype === 'gif')) {
+            if (!media.classList.contains('tg-thumb-fallback')) {
+                media.appendChild(this._buildFooter(msg, 'media-overlay'));
+            } else {
+                bubble.appendChild(this._buildFooter(msg, 'default'));
+            }
+        } else if (!msg.text || isWebpage) {
+            bubble.appendChild(this._buildFooter(msg, 'default'));
+        }
+        if (opts.lastInRun && !isSticker && !isEmojiOnly) {
+            bubble.appendChild(this._buildBubbleTail());
+        }
         const quickActions = this._buildQuickActionsBar(msg, ctx);
         if (quickActions) bubble.appendChild(quickActions);
         if (msg.media_type) {
@@ -987,8 +1137,13 @@ const TelegramMessageRenderer = {
         return bubble;
     },
 
-    /** Build a compact avatar slot for group/channel incoming runs. */
-    _buildAvatarSlot(msg) {
+    /** Build a compact avatar slot (or empty alignment spacer) for group/channel incoming runs. */
+    _buildAvatarSlot(msg, isSpacer = false) {
+        if (isSpacer) {
+            const spacer = this._el('div', 'tg-msg-avatar-slot is-spacer');
+            spacer.setAttribute('aria-hidden', 'true');
+            return spacer;
+        }
         const slot = this._el('div', 'tg-msg-avatar-slot');
         slot.appendChild(TelegramMediaViewer.createAvatarElement(
             msg.sender_avatar_url,
@@ -1018,24 +1173,30 @@ const TelegramMessageRenderer = {
         return this._senderKey(nextMsg) !== senderKey;
     },
 
-    /** Build one chronological timeline message row with avatar, bubble, and optional sender header. */
+    /** Build one chronological timeline message row with uniform avatar gutter and run classes. */
     _buildMessageRow(entries, idx, ctx, flags, state) {
         const msg = entries[idx].msg;
         const outgoing = Boolean(msg.is_outgoing) && !flags.isChannel;
         const senderKey = this._senderKey(msg);
-        const showSender = !outgoing && flags.isGroupLike && Boolean(msg.sender_name)
-            && senderKey !== state.prevSenderKey;
+        const firstInRun = senderKey !== state.prevSenderKey;
+        const showSender = !outgoing && flags.isGroupLike && Boolean(msg.sender_name) && firstInRun;
         const lastInRun = this._isLastInSenderRun(entries, idx, senderKey, flags.isChannel);
         const showAvatar = !outgoing && flags.isGroupLike && Boolean(msg.sender_name || msg.sender_id) && lastInRun;
-        const row = this._el('div', `tg-msg-row ${outgoing ? 'is-outgoing' : 'is-incoming'}`);
+        let runClass = 'is-run-middle';
+        if (firstInRun && lastInRun) runClass = 'is-run-single';
+        else if (firstInRun) runClass = 'is-run-first';
+        else if (lastInRun) runClass = 'is-run-last';
+        const row = this._el('div', `tg-msg-row ${outgoing ? 'is-outgoing' : 'is-incoming'} ${runClass}`);
         if (msg.media_type) row.classList.add('is-selectable');
-        if (showAvatar) row.appendChild(this._buildAvatarSlot(msg));
+        if (!outgoing && flags.isGroupLike) {
+            row.appendChild(this._buildAvatarSlot(msg, !showAvatar));
+        }
         const key = `${msg.chat_id}:${msg.msg_id}`;
         const selected = Boolean(ctx.selectedMap && typeof ctx.selectedMap.has === 'function' && ctx.selectedMap.has(key));
         if (selected) row.classList.add('selected');
         const highlighted = ctx.highlightMsgId !== undefined && ctx.highlightMsgId !== null
             && Number(ctx.highlightMsgId) === Number(msg.msg_id);
-        const bubble = this._buildMessageBubble(msg, ctx, { selected, highlighted, showSender, showAvatar });
+        const bubble = this._buildMessageBubble(msg, ctx, { selected, highlighted, showSender, showAvatar, lastInRun });
         row.appendChild(bubble);
         this._bindRowSelection(row, msg, ctx);
         state.prevSenderKey = outgoing ? null : senderKey;
@@ -1069,9 +1230,8 @@ const TelegramMessageRenderer = {
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, item, thumb, 'album');
-            img.src = item.thumb_url;
             thumb.appendChild(img);
+            this._attachProgressiveImage(img, thumb, item, 'album', ctx);
         } else {
             thumb.classList.add('tg-thumb-fallback');
             thumb.appendChild(TelegramMediaViewer.createFileFallbackCard(item, 'album'));
@@ -1189,14 +1349,20 @@ const TelegramMessageRenderer = {
         const last = items[items.length - 1];
         const outgoing = Boolean(lead.is_outgoing) && !flags.isChannel;
         const senderKey = this._senderKey(lead);
-        const showSender = !outgoing && flags.isGroupLike && Boolean(lead.sender_name)
-            && senderKey !== state.prevSenderKey;
+        const firstInRun = senderKey !== state.prevSenderKey;
+        const showSender = !outgoing && flags.isGroupLike && Boolean(lead.sender_name) && firstInRun;
         const lastInRun = this._isLastInSenderRun(entries, idx, senderKey, flags.isChannel);
         const showAvatar = !outgoing && flags.isGroupLike && Boolean(lead.sender_name || lead.sender_id) && lastInRun;
-        const row = this._el('div', `tg-msg-row ${outgoing ? 'is-outgoing' : 'is-incoming'}`);
+        let runClass = 'is-run-middle';
+        if (firstInRun && lastInRun) runClass = 'is-run-single';
+        else if (firstInRun) runClass = 'is-run-first';
+        else if (lastInRun) runClass = 'is-run-last';
+        const row = this._el('div', `tg-msg-row ${outgoing ? 'is-outgoing' : 'is-incoming'} ${runClass}`);
         const rowMsg = lead && lead.media_type ? lead : items.find((it) => it && it.media_type);
         if (rowMsg) row.classList.add('is-selectable');
-        if (showAvatar) row.appendChild(this._buildAvatarSlot(lead));
+        if (!outgoing && flags.isGroupLike) {
+            row.appendChild(this._buildAvatarSlot(lead, !showAvatar));
+        }
         const bubble = this._el('div', 'tg-bubble tg-bubble-album');
         if (showSender && lead.sender_name) {
             const sender = this._el('div', 'tg-bubble-sender', lead.sender_name);
@@ -1223,6 +1389,7 @@ const TelegramMessageRenderer = {
             bubble.appendChild(textEl);
         }
         bubble.appendChild(this._buildFooter(last));
+        if (lastInRun) bubble.appendChild(this._buildBubbleTail());
         row.appendChild(bubble);
         if (rowMsg) this._bindRowSelection(row, rowMsg, ctx);
         state.prevSenderKey = outgoing ? null : senderKey;
@@ -1238,7 +1405,7 @@ const TelegramMessageRenderer = {
         if (!Array.isArray(c.photoItems)) c.photoItems = [];
         c.photoItems.length = 0;
         listEl.replaceChildren();
-        const entries = this.groupMessagesForTimeline(descMessages, c.t);
+        const entries = this.groupMessagesForTimeline(descMessages, c.t, c.firstUnreadMsgId);
         const dialogMeta = c.dialogMeta || {};
         const dtype = String(dialogMeta.type || '').toLowerCase();
         const flags = {
@@ -1260,6 +1427,13 @@ const TelegramMessageRenderer = {
             const entry = entries[i];
             if (entry.kind === 'date') {
                 listEl.appendChild(this._el('div', 'tg-date-divider', entry.label));
+                state.prevSenderKey = null;
+            } else if (entry.kind === 'unread') {
+                const divider = this._el('div', 'tg-unread-divider');
+                divider.id = 'tg-unread-divider';
+                divider.dataset.unreadMsgId = String(entry.msgId);
+                divider.appendChild(this._el('span', '', this._t(c, 'telegram.unread_divider', 'Unread messages')));
+                listEl.appendChild(divider);
                 state.prevSenderKey = null;
             } else if (entry.kind === 'service') {
                 const msg = entry.msg || {};
@@ -1297,9 +1471,8 @@ const TelegramMessageRenderer = {
             const img = document.createElement('img');
             img.loading = 'lazy';
             img.alt = '';
-            TelegramMediaViewer.attachThumbFallback(img, msg, thumb, 'tile');
-            img.src = msg.thumb_url;
             thumb.appendChild(img);
+            this._attachProgressiveImage(img, thumb, msg, 'tile', ctx);
         } else {
             thumb.classList.add('tg-thumb-fallback');
             thumb.appendChild(TelegramMediaViewer.createFileIconElement(msg));
@@ -1361,6 +1534,8 @@ const TelegramMessageRenderer = {
                 if (typeof ctx.onPlayVideo === 'function') ctx.onPlayVideo(msg);
             } else if (subtype === 'audio' || subtype === 'voice') {
                 TelegramMediaViewer.toggleAudio(cardEl, msg);
+            } else if (subtype === 'document') {
+                if (typeof ctx.onOpenFile === 'function') ctx.onOpenFile(msg);
             }
         });
     },

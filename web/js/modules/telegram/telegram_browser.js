@@ -20,6 +20,12 @@ const TelegramBrowser = {
     _nextOffsetId: 0,
     _hasMore: false,
     _isLoadingMore: false,
+    _firstUnreadMsgId: null,
+    _hasMoreNewer: false,
+    _newerOffsetId: 0,
+    _isLoadingNewer: false,
+    _loadingNewerSeq: null,
+    _activeFileModalMsg: null,
     _dialogsNextOffsetDate: 0,
     _dialogsHasMore: false,
     _isLoadingMoreDialogs: false,
@@ -85,11 +91,15 @@ const TelegramBrowser = {
         TelegramBrowser._bindDialogEvents();
         TelegramBrowser._bindMessageEvents();
         TelegramBrowser._bindDrawerEvents();
+        TelegramBrowser._bindFileModalEvents();
         TelegramBrowser._bindScrollEvents();
+        TelegramBrowser._bindSelectionDismissHandler();
         TelegramBrowser._bindPageVisibilityObserver();
+        TelegramBrowser._updateSelectionDock();
+        TelegramBrowser._syncFilterToggleIndicator();
     },
 
-    /** Pause inline audio and close the lightbox whenever #page-telegram is hidden. */
+    /** Pause inline audio and close overlays whenever #page-telegram is hidden. */
     _bindPageVisibilityObserver() {
         const pageEl = document.getElementById('page-telegram');
         if (!pageEl || typeof MutationObserver === 'undefined' || TelegramBrowser._pageObserver) return;
@@ -97,10 +107,51 @@ const TelegramBrowser = {
             if (pageEl.classList.contains('hidden')) {
                 TelegramMediaViewer?.stopAudio?.();
                 TelegramMediaViewer?.closeLightbox?.();
+                TelegramBrowser.closeFileActionModal();
                 if (typeof ContextMenuManager !== 'undefined') ContextMenuManager?.hide?.();
             }
         });
         TelegramBrowser._pageObserver.observe(pageEl, { attributes: true, attributeFilter: ['class'] });
+    },
+
+    /** Clear stuck text selections on left-click outside selectable message text or inputs. */
+    _bindSelectionDismissHandler() {
+        const pageEl = document.getElementById('page-telegram');
+        if (!pageEl) return;
+        pageEl.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            const target = e.target;
+            if (target && target.closest && target.closest(
+                'input, textarea, [contenteditable="true"], .tg-bubble-text, .tg-file-modal-selectable, #tdrive-context-menu'
+            )) {
+                return;
+            }
+            const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function'
+                ? window.getSelection()
+                : null;
+            if (sel && !sel.isCollapsed) {
+                sel.removeAllRanges();
+            }
+        });
+    },
+
+    /** Toggle or force the collapsible message search & media-filter strip. */
+    toggleFilterBar(forceOpen = null) {
+        const bar = document.getElementById('tg-filter-bar');
+        const btn = document.getElementById('tg-search-filter-toggle-btn');
+        if (!bar) return;
+        const willOpen = forceOpen === null ? bar.classList.contains('hidden') : Boolean(forceOpen);
+        bar.classList.toggle('hidden', !willOpen);
+        if (btn) btn.classList.toggle('active', willOpen);
+    },
+
+    /** Show an accent dot on the header filter toggle when a filter or search is active. */
+    _syncFilterToggleIndicator() {
+        const dot = document.querySelector('#tg-search-filter-toggle-btn .tg-filter-active-dot');
+        if (!dot) return;
+        const filtered = (TelegramBrowser._mediaFilter && TelegramBrowser._mediaFilter !== 'all')
+            || Boolean(String(TelegramBrowser._searchQuery || '').trim());
+        dot.classList.toggle('hidden', !filtered);
     },
 
     _bindDialogEvents() {
@@ -151,10 +202,19 @@ const TelegramBrowser = {
                 document.querySelectorAll('#page-telegram [data-tg-filter]').forEach((el) => {
                     el.classList.toggle('active', el === btn);
                 });
+                TelegramBrowser._syncFilterToggleIndicator();
                 if (TelegramBrowser._activeChatId !== null) {
                     TelegramBrowser.loadMessages(TelegramBrowser._activeChatId, TelegramBrowser._activeTopicId);
                 }
             });
+        });
+
+        document.getElementById('tg-search-filter-toggle-btn')?.addEventListener('click', () => {
+            TelegramBrowser.toggleFilterBar();
+            const bar = document.getElementById('tg-filter-bar');
+            if (bar && !bar.classList.contains('hidden')) {
+                document.getElementById('tg-msg-search')?.focus();
+            }
         });
 
         const msgSearch = document.getElementById('tg-msg-search');
@@ -166,13 +226,28 @@ const TelegramBrowser = {
         msgSearch?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && TelegramBrowser._activeChatId !== null) {
                 TelegramBrowser._searchQuery = e.target.value || '';
+                TelegramBrowser._syncFilterToggleIndicator();
                 TelegramBrowser.loadMessages(TelegramBrowser._activeChatId, TelegramBrowser._activeTopicId);
+            } else if (e.key === 'Escape') {
+                e.stopPropagation();
+                if (msgSearch.value.trim() || TelegramBrowser._searchQuery) {
+                    msgSearch.value = '';
+                    syncClear();
+                    TelegramBrowser._searchQuery = '';
+                    TelegramBrowser._syncFilterToggleIndicator();
+                    if (TelegramBrowser._activeChatId !== null) {
+                        TelegramBrowser.loadMessages(TelegramBrowser._activeChatId, TelegramBrowser._activeTopicId);
+                    }
+                } else {
+                    TelegramBrowser.toggleFilterBar(false);
+                }
             }
         });
         msgClear?.addEventListener('click', () => {
             if (msgSearch) msgSearch.value = '';
             syncClear();
             TelegramBrowser._searchQuery = '';
+            TelegramBrowser._syncFilterToggleIndicator();
             if (TelegramBrowser._activeChatId !== null) {
                 TelegramBrowser.loadMessages(TelegramBrowser._activeChatId, TelegramBrowser._activeTopicId);
             }
@@ -187,6 +262,11 @@ const TelegramBrowser = {
             }
         });
         document.getElementById('tg-scroll-bottom-btn')?.addEventListener('click', () => {
+            if (TelegramBrowser._hasMoreNewer && TelegramBrowser._activeChatId !== null) {
+                TelegramBrowser._firstUnreadMsgId = null;
+                TelegramBrowser.loadMessages(TelegramBrowser._activeChatId, TelegramBrowser._activeTopicId, { forceRefresh: true });
+                return;
+            }
             const container = document.getElementById('tg-message-container');
             if (!container) return;
             if (typeof container.scrollTo === 'function') {
@@ -199,7 +279,12 @@ const TelegramBrowser = {
     },
 
     _bindDrawerEvents() {
-        document.getElementById('tg-dock-send-btn')?.addEventListener('click', () => TelegramBrowser.openDrawer());
+        document.querySelectorAll('#tg-selection-dock [data-tg-dock-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                if (btn.disabled) return;
+                TelegramBrowser.openDrawer(btn.dataset.tgDockMode || null);
+            });
+        });
         document.getElementById('tg-dock-clear-btn')?.addEventListener('click', () => TelegramBrowser.clearSelection());
         document.getElementById('tg-drawer-close-btn')?.addEventListener('click', () => TelegramBrowser.closeDrawer());
         document.getElementById('tg-confirm-ingest-btn')?.addEventListener('click', () => TelegramBrowser.confirmIngest());
@@ -211,20 +296,126 @@ const TelegramBrowser = {
         });
     },
 
+    /** Wire controls inside the File Info & Quick Action modal. */
+    _bindFileModalEvents() {
+        document.getElementById('tg-file-modal-backdrop')?.addEventListener('click', () => TelegramBrowser.closeFileActionModal());
+        document.getElementById('tg-file-modal-close-btn')?.addEventListener('click', () => TelegramBrowser.closeFileActionModal());
+        document.getElementById('tg-file-modal-copy-btn')?.addEventListener('click', () => {
+            const msg = TelegramBrowser._activeFileModalMsg;
+            if (!msg) return;
+            const fileName = String(msg.file_name || `${msg.media_subtype || msg.media_type || 'file'}_${msg.msg_id || ''}`);
+            TelegramBrowser._copyText(fileName);
+        });
+        document.getElementById('tg-file-modal-select-btn')?.addEventListener('click', () => {
+            const msg = TelegramBrowser._activeFileModalMsg;
+            if (!msg) return;
+            TelegramBrowser.toggleSelectMessage(msg, null);
+            TelegramBrowser._syncFileModalSelectBtn(msg);
+        });
+        document.querySelectorAll('#tg-file-action-modal [data-tg-file-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                if (btn.disabled) return;
+                const msg = TelegramBrowser._activeFileModalMsg;
+                const mode = btn.dataset.tgFileMode || 'forward';
+                if (!msg) return;
+                const key = `${msg.chat_id}:${msg.msg_id}`;
+                if (!TelegramBrowser._selectedMap.has(key)) {
+                    TelegramBrowser.toggleSelectMessage(msg, true);
+                }
+                TelegramBrowser.closeFileActionModal();
+                TelegramBrowser.openDrawer(mode);
+            });
+        });
+    },
+
+    _syncFileModalSelectBtn(msg) {
+        const selectBtn = document.getElementById('tg-file-modal-select-btn');
+        if (!selectBtn || !msg) return;
+        const selected = TelegramBrowser._selectedMap.has(`${msg.chat_id}:${msg.msg_id}`);
+        const span = selectBtn.querySelector('span');
+        const label = selected
+            ? TelegramBrowser._t('telegram.file_btn_deselect', 'Deselect File')
+            : TelegramBrowser._t('telegram.file_btn_select', 'Select File');
+        if (span) span.textContent = label;
+        else selectBtn.textContent = label;
+    },
+
+    /** Open the File Info & Quick Action modal for a pure document card. */
+    openFileActionModal(msg) {
+        if (!msg) return;
+        const modal = document.getElementById('tg-file-action-modal');
+        if (!modal) return;
+        window.getSelection?.()?.removeAllRanges?.();
+        TelegramBrowser._activeFileModalMsg = msg;
+        const fileName = String(msg.file_name || `${msg.media_subtype || msg.media_type || 'file'}_${msg.msg_id || ''}`);
+        const iconHost = document.getElementById('tg-file-modal-icon');
+        if (iconHost) {
+            iconHost.replaceChildren();
+            if (typeof TelegramMediaViewer !== 'undefined' && typeof TelegramMediaViewer.createFileIconElement === 'function') {
+                iconHost.appendChild(TelegramMediaViewer.createFileIconElement(msg));
+            }
+        }
+        const nameEl = document.getElementById('tg-file-modal-name');
+        if (nameEl) nameEl.textContent = fileName;
+        const sizeEl = document.getElementById('tg-file-modal-size');
+        if (sizeEl) {
+            sizeEl.textContent = typeof TelegramMessageRenderer !== 'undefined'
+                ? (TelegramMessageRenderer._formatBytes(msg.file_size) || '-')
+                : String(msg.file_size || '-');
+        }
+        const typeEl = document.getElementById('tg-file-modal-type');
+        if (typeEl) {
+            const ext = typeof TelegramMessageRenderer !== 'undefined'
+                ? TelegramMessageRenderer._extractExtTag(fileName, msg.mime_type)
+                : '';
+            typeEl.textContent = msg.mime_type || ext || '-';
+        }
+        const senderEl = document.getElementById('tg-file-modal-sender');
+        if (senderEl) senderEl.textContent = msg.sender_name || '-';
+        const dateEl = document.getElementById('tg-file-modal-date');
+        if (dateEl) {
+            if (msg.date) {
+                const d = new Date(Number(msg.date) * 1000);
+                dateEl.textContent = Number.isNaN(d.getTime()) ? '-' : d.toLocaleString();
+            } else {
+                dateEl.textContent = '-';
+            }
+        }
+        const captionEl = document.getElementById('tg-file-modal-caption');
+        if (captionEl) {
+            const text = String(msg.text || '').trim();
+            captionEl.textContent = text;
+            captionEl.classList.toggle('hidden', !text);
+        }
+        const restricted = Boolean(TelegramBrowser._activeDialogMeta?.noforwards) || Boolean(msg.noforwards);
+        const forwardBtn = document.getElementById('tg-file-modal-forward-btn');
+        if (forwardBtn) forwardBtn.disabled = restricted;
+        document.getElementById('tg-file-modal-noforwards-notice')?.classList.toggle('hidden', !restricted);
+        TelegramBrowser._syncFileModalSelectBtn(msg);
+        modal.classList.remove('hidden');
+    },
+
+    closeFileActionModal() {
+        TelegramBrowser._activeFileModalMsg = null;
+        document.getElementById('tg-file-action-modal')?.classList.add('hidden');
+    },
+
     _bindScrollEvents() {
         const msgContainer = document.getElementById('tg-message-container');
         if (msgContainer) {
             msgContainer.addEventListener('scroll', () => {
                 if (typeof ContextMenuManager !== 'undefined') ContextMenuManager?.hide?.();
                 TelegramBrowser._syncScrollBottomButton();
-                if (!TelegramBrowser._hasMore || TelegramBrowser._isLoadingMore || TelegramBrowser._activeChatId === null) {
-                    return;
-                }
+                if (TelegramBrowser._activeChatId === null) return;
+                const remaining = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight;
                 if (TelegramBrowser._viewMode === 'timeline') {
-                    if (msgContainer.scrollTop < 160) TelegramBrowser.loadMoreMessages();
-                } else {
-                    const remaining = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight;
-                    if (remaining < 160) TelegramBrowser.loadMoreMessages();
+                    if (TelegramBrowser._hasMore && !TelegramBrowser._isLoadingMore && msgContainer.scrollTop < 160) {
+                        TelegramBrowser.loadMoreMessages();
+                    } else if (TelegramBrowser._hasMoreNewer && !TelegramBrowser._isLoadingNewer && remaining < 160) {
+                        TelegramBrowser.loadNewerMessages();
+                    }
+                } else if (TelegramBrowser._hasMore && !TelegramBrowser._isLoadingMore && remaining < 160) {
+                    TelegramBrowser.loadMoreMessages();
                 }
             });
         }
@@ -246,7 +437,7 @@ const TelegramBrowser = {
             return;
         }
         const remaining = container.scrollHeight - container.scrollTop - container.clientHeight;
-        btn.classList.toggle('hidden', remaining <= 240);
+        btn.classList.toggle('hidden', remaining <= 240 && !TelegramBrowser._hasMoreNewer);
     },
 
     setViewMode(mode) {
@@ -317,7 +508,7 @@ const TelegramBrowser = {
         }
     },
 
-    openDrawer() {
+    openDrawer(preferredMode = null) {
         if (TelegramBrowser._selectedMap.size === 0) return;
         const drawer = document.getElementById('tg-ingest-drawer');
         if (drawer) drawer.classList.remove('collapsed');
@@ -329,6 +520,11 @@ const TelegramBrowser = {
         const encRadio = document.querySelector('input[name="tg-ingest-mode"][value="encrypted"]');
         const localRadio = document.querySelector('input[name="tg-ingest-mode"][value="local"]');
         const notice = document.getElementById('tg-noforwards-notice');
+
+        if (preferredMode === 'forward' && forwardRadio) forwardRadio.checked = true;
+        else if (preferredMode === 'encrypted' && encRadio) encRadio.checked = true;
+        else if (preferredMode === 'local' && localRadio) localRadio.checked = true;
+
         if (forwardRadio) forwardRadio.disabled = hasRestricted;
         if (hasRestricted && encRadio && !localRadio?.checked) encRadio.checked = true;
         if (notice) notice.classList.toggle('hidden', !hasRestricted);
@@ -365,13 +561,42 @@ const TelegramBrowser = {
     _updateSelectionDock() {
         const dock = document.getElementById('tg-selection-dock');
         const label = document.getElementById('tg-selected-count');
+        const idleHint = document.getElementById('tg-dock-idle-hint');
+        const clearBtn = document.getElementById('tg-dock-clear-btn');
+        const forwardBtn = document.getElementById('tg-dock-forward-btn');
         const count = TelegramBrowser._selectedMap.size;
-        if (dock) dock.classList.toggle('hidden', count === 0);
+        const hasSelection = count > 0;
+        const selected = hasSelection ? Array.from(TelegramBrowser._selectedMap.values()) : [];
+        const hasRestricted = hasSelection && (
+            Boolean(TelegramBrowser._activeDialogMeta?.noforwards)
+            || selected.some((item) => Boolean(item.noforwards))
+        );
+        if (dock) {
+            dock.classList.remove('hidden');
+            dock.classList.toggle('has-selection', hasSelection);
+        }
         if (label) {
+            label.classList.toggle('hidden', !hasSelection);
             label.textContent = TelegramBrowser._t('telegram.selected_count', '{count} selected').replace(
                 '{count}',
                 String(count)
             );
+        }
+        if (idleHint) idleHint.classList.toggle('hidden', hasSelection);
+        if (clearBtn) clearBtn.disabled = !hasSelection;
+        document.querySelectorAll('#tg-selection-dock [data-tg-dock-mode]').forEach((btn) => {
+            btn.disabled = !hasSelection;
+        });
+        if (forwardBtn) {
+            forwardBtn.disabled = !hasSelection || hasRestricted;
+            if (hasRestricted) {
+                forwardBtn.setAttribute(
+                    'data-tooltip',
+                    TelegramBrowser._t('telegram.noforwards_locked', 'Forwarding is restricted in this chat.')
+                );
+            } else {
+                forwardBtn.removeAttribute('data-tooltip');
+            }
         }
     },
 
@@ -454,6 +679,7 @@ const TelegramBrowser = {
 
     /** Select or deselect every media item that belongs to one album. */
     toggleSelectAlbum(items, shouldSelect) {
+        window.getSelection?.()?.removeAllRanges?.();
         const list = Array.isArray(items) ? items : [];
         let lastKey = null;
         for (const item of list) {
@@ -469,6 +695,7 @@ const TelegramBrowser = {
 
     toggleSelectMessage(msg, explicitChecked = null) {
         if (!msg || !msg.media_type) return;
+        window.getSelection?.()?.removeAllRanges?.();
         const key = `${msg.chat_id}:${msg.msg_id}`;
         const checked = explicitChecked === null || explicitChecked === undefined
             ? !TelegramBrowser._selectedMap.has(key)
@@ -484,6 +711,7 @@ const TelegramBrowser = {
 
     selectRangeTo(msg) {
         if (!msg || !msg.media_type) return;
+        window.getSelection?.()?.removeAllRanges?.();
         const targetKey = `${msg.chat_id}:${msg.msg_id}`;
         const order = Array.isArray(TelegramBrowser._selectableOrder) ? TelegramBrowser._selectableOrder : [];
         const keys = order.map((entry) => entry && entry.key);
@@ -506,6 +734,7 @@ const TelegramBrowser = {
     },
 
     toggleSelectAllMedia() {
+        window.getSelection?.()?.removeAllRanges?.();
         const order = Array.isArray(TelegramBrowser._selectableOrder) ? TelegramBrowser._selectableOrder : [];
         const mediaEntries = order.filter((entry) => entry && entry.msg && entry.msg.media_type);
         if (mediaEntries.length === 0) return;
@@ -762,7 +991,17 @@ const TelegramBrowser = {
                     if (TelegramBrowser._activeTopicId === topic.id) tEl.classList.add('active');
                     tEl.addEventListener('click', (e) => {
                         e.stopPropagation();
-                        TelegramBrowser.loadMessages(dlg.id, topic.id);
+                        const hasUnreadTopic = Number(topic.unread_count) > 0
+                            && Number(topic.read_inbox_max_id) > 0
+                            && TelegramBrowser._mediaFilter === 'all'
+                            && !TelegramBrowser._searchQuery;
+                        if (hasUnreadTopic) {
+                            TelegramBrowser.loadMessages(dlg.id, topic.id, {
+                                unreadAfterMsgId: Number(topic.read_inbox_max_id),
+                            });
+                        } else {
+                            TelegramBrowser.loadMessages(dlg.id, topic.id);
+                        }
                     });
                     branch.appendChild(tEl);
                 }
@@ -819,7 +1058,7 @@ const TelegramBrowser = {
 
         if (avatarHolder) {
             const avatar = TelegramMediaViewer.createAvatarElement(
-                meta?.avatar_url || '', meta?.title || '', meta?.id ?? 0, 'tg-avatar-md'
+                meta?.avatar_url || '', meta?.title || '', meta?.id ?? 0, 'tg-avatar-header'
             );
             avatar.id = 'tg-chat-header-avatar';
             avatarHolder.replaceWith(avatar);
@@ -839,6 +1078,7 @@ const TelegramBrowser = {
         if (changed) {
             TelegramMediaViewer?.stopAudio?.();
             TelegramMediaViewer?.closeLightbox?.();
+            TelegramBrowser.closeFileActionModal();
             TelegramBrowser.clearSelection();
             if (typeof ContextMenuManager !== 'undefined') ContextMenuManager?.hide?.();
         }
@@ -879,7 +1119,17 @@ const TelegramBrowser = {
         }
         TelegramBrowser._renderDialogs();
         TelegramBrowser._renderChatHeader();
-        await TelegramBrowser.loadMessages(dialog.id, null);
+        const shouldOpenUnread = Number(dialog.unread_count) > 0
+            && Number(dialog.read_inbox_max_id) > 0
+            && TelegramBrowser._mediaFilter === 'all'
+            && !TelegramBrowser._searchQuery;
+        if (shouldOpenUnread) {
+            await TelegramBrowser.loadMessages(dialog.id, null, {
+                unreadAfterMsgId: Number(dialog.read_inbox_max_id),
+            });
+        } else {
+            await TelegramBrowser.loadMessages(dialog.id, null);
+        }
     },
 
     /** Show or clear shimmer skeleton rows inside the message list. */
@@ -936,6 +1186,77 @@ const TelegramBrowser = {
         if (btn) btn.disabled = Boolean(TelegramBrowser._isLoadingMore);
     },
 
+    /** Capture the first visible message anchor inside the scroll container. */
+    _captureScrollAnchor(container) {
+        if (!container) return null;
+        const containerRect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+        const topEdge = containerRect ? containerRect.top + 1 : 1;
+        const nodes = container.querySelectorAll ? container.querySelectorAll('[data-msg-id]') : [];
+        let anchorMsgId = null;
+        let anchorOffsetTop = 0;
+        for (const node of nodes) {
+            if (!node.getBoundingClientRect) continue;
+            const rect = node.getBoundingClientRect();
+            if (rect.bottom > topEdge) {
+                anchorMsgId = node.dataset ? node.dataset.msgId : null;
+                anchorOffsetTop = rect.top - (containerRect ? containerRect.top : 0);
+                break;
+            }
+        }
+        return {
+            msgId: anchorMsgId,
+            offsetTop: anchorOffsetTop,
+            scrollTop: Number(container.scrollTop) || 0,
+            scrollHeight: Number(container.scrollHeight) || 0,
+        };
+    },
+
+    /** Restore scroll position relative to a previously captured message anchor. */
+    _restoreScrollAnchor(container, anchor) {
+        if (!container || !anchor) return;
+        if (anchor.msgId && container.querySelector && container.getBoundingClientRect) {
+            const el = container.querySelector(`[data-msg-id="${anchor.msgId}"]`);
+            if (el && el.getBoundingClientRect) {
+                const containerTop = container.getBoundingClientRect().top;
+                const newOffsetTop = el.getBoundingClientRect().top - containerTop;
+                container.scrollTop += (newOffsetTop - anchor.offsetTop);
+                return;
+            }
+        }
+        const prevHeight = Number(anchor.scrollHeight) || 0;
+        const prevTop = Number(anchor.scrollTop) || 0;
+        container.scrollTop = prevTop + (container.scrollHeight - prevHeight);
+    },
+
+    /** Compensate scrollTop when an element above the viewport changes height (e.g. thumb fallback). */
+    _adjustScrollForElementAboveViewport(el, prevHeight) {
+        const container = document.getElementById('tg-message-container');
+        if (!container || !el || !container.contains(el)) return;
+        if (!container.getBoundingClientRect || !el.getBoundingClientRect) return;
+        const cRect = container.getBoundingClientRect();
+        const eRect = el.getBoundingClientRect();
+        if (eRect.bottom <= cRect.top + 1) {
+            const delta = eRect.height - (Number(prevHeight) || 0);
+            if (Math.abs(delta) > 0.5) container.scrollTop += delta;
+        }
+    },
+
+    /** Merge incoming message arrays by msg_id (fresh metadata wins) sorted descending. */
+    _mergeMessages(existing, incoming) {
+        const map = new Map();
+        for (const msg of Array.isArray(existing) ? existing : []) {
+            if (msg && msg.msg_id !== undefined && msg.msg_id !== null) {
+                map.set(Number(msg.msg_id), msg);
+            }
+        }
+        for (const msg of Array.isArray(incoming) ? incoming : []) {
+            if (msg && msg.msg_id !== undefined && msg.msg_id !== null) {
+                map.set(Number(msg.msg_id), msg);
+            }
+        }
+        return Array.from(map.values()).sort((a, b) => Number(b.msg_id) - Number(a.msg_id));
+    },
+
     async loadMoreMessages() {
         if (!TelegramBrowser._hasMore || TelegramBrowser._isLoadingMore || TelegramBrowser._activeChatId === null) {
             return;
@@ -947,22 +1268,43 @@ const TelegramBrowser = {
         );
     },
 
+    async loadNewerMessages() {
+        if (
+            !TelegramBrowser._hasMoreNewer
+            || TelegramBrowser._isLoadingNewer
+            || TelegramBrowser._activeChatId === null
+            || !(TelegramBrowser._newerOffsetId > 0)
+        ) {
+            return;
+        }
+        await TelegramBrowser.loadMessages(
+            TelegramBrowser._activeChatId,
+            TelegramBrowser._activeTopicId,
+            { appendNewer: true }
+        );
+    },
+
     async loadMessages(chatId, topicId = null, options = {}) {
         if (typeof ApiService?.listTgMessages !== 'function') return;
         const opts = options || {};
         const append = Boolean(opts.append);
+        const appendNewer = Boolean(opts.appendNewer);
+        const isIncremental = append || appendNewer;
         const aroundMsgId = opts.aroundMsgId ? Number(opts.aroundMsgId) : null;
+        const unreadAfterMsgId = opts.unreadAfterMsgId ? Number(opts.unreadAfterMsgId) : null;
         const forceRefresh = Boolean(opts.forceRefresh);
         const normTopicId = topicId === undefined ? null : topicId;
         const contextChanged = String(TelegramBrowser._activeChatId) !== String(chatId)
             || TelegramBrowser._activeTopicId !== normTopicId;
-        if (!append && contextChanged) {
+        if (!isIncremental && contextChanged) {
             TelegramMediaViewer?.stopAudio?.();
             TelegramMediaViewer?.closeLightbox?.();
+            TelegramBrowser.closeFileActionModal();
             TelegramBrowser.clearSelection();
             if (typeof ContextMenuManager !== 'undefined') ContextMenuManager?.hide?.();
         }
         if (append && TelegramBrowser._isLoadingMore) return;
+        if (appendNewer && TelegramBrowser._isLoadingNewer) return;
 
         const seq = ++TelegramBrowser._loadSeq;
         const cacheKey = TelegramBrowser._chatCacheKey(
@@ -974,10 +1316,10 @@ const TelegramBrowser = {
         }
         TelegramBrowser._activeChatId = chatId;
         TelegramBrowser._activeTopicId = normTopicId;
-        if (!append) TelegramBrowser._syncDialogMetaForChat(chatId);
+        if (!isIncremental) TelegramBrowser._syncDialogMetaForChat(chatId);
 
         let silent = false;
-        if (!append && !aroundMsgId && !forceRefresh) {
+        if (!isIncremental && !aroundMsgId && !unreadAfterMsgId && !forceRefresh) {
             const cached = TelegramBrowser._chatCache.get(cacheKey);
             if (cached) {
                 TelegramBrowser._chatCache.delete(cacheKey);
@@ -985,8 +1327,13 @@ const TelegramBrowser = {
                 TelegramBrowser._messages = Array.isArray(cached.messages) ? cached.messages.slice() : [];
                 TelegramBrowser._nextOffsetId = Number(cached.nextOffsetId || 0);
                 TelegramBrowser._hasMore = Boolean(cached.hasMore);
+                TelegramBrowser._hasMoreNewer = false;
+                TelegramBrowser._newerOffsetId = 0;
+                TelegramBrowser._firstUnreadMsgId = null;
                 TelegramBrowser._isLoadingMore = false;
                 TelegramBrowser._loadingMoreSeq = null;
+                TelegramBrowser._isLoadingNewer = false;
+                TelegramBrowser._loadingNewerSeq = null;
                 TelegramBrowser._renderMessages({
                     scrollToBottom: TelegramBrowser._viewMode === 'timeline' && !TelegramBrowser._highlightMsgId,
                     animateEnter: true,
@@ -999,15 +1346,22 @@ const TelegramBrowser = {
             }
         }
 
-        if (!append && !silent) {
+        if (!isIncremental && !silent) {
             TelegramBrowser._hasMore = false;
+            TelegramBrowser._hasMoreNewer = false;
+            TelegramBrowser._newerOffsetId = 0;
+            TelegramBrowser._firstUnreadMsgId = null;
             TelegramBrowser._isLoadingMore = false;
+            TelegramBrowser._isLoadingNewer = false;
             TelegramBrowser._updateLoadMoreUI();
             TelegramBrowser._setMessageLoading(true);
         } else if (append) {
             TelegramBrowser._isLoadingMore = true;
             TelegramBrowser._loadingMoreSeq = seq;
             TelegramBrowser._updateLoadMoreUI();
+        } else if (appendNewer) {
+            TelegramBrowser._isLoadingNewer = true;
+            TelegramBrowser._loadingNewerSeq = seq;
         }
         try {
             const queryOpts = {
@@ -1019,6 +1373,10 @@ const TelegramBrowser = {
             };
             if (aroundMsgId && aroundMsgId > 0) {
                 queryOpts.around_msg_id = aroundMsgId;
+            } else if (unreadAfterMsgId && unreadAfterMsgId > 0) {
+                queryOpts.unread_after_msg_id = unreadAfterMsgId;
+            } else if (appendNewer) {
+                queryOpts.min_id = Number(TelegramBrowser._newerOffsetId || 0);
             }
             if (silent || forceRefresh) {
                 queryOpts.force_refresh = true;
@@ -1027,43 +1385,61 @@ const TelegramBrowser = {
             if (seq !== TelegramBrowser._loadSeq) return;
             if (!res || !res.success) return;
             const incoming = Array.isArray(res.messages) ? res.messages : [];
+            const container = document.getElementById('tg-message-container');
+            const anchor = (isIncremental || silent) && TelegramBrowser._viewMode === 'timeline'
+                ? TelegramBrowser._captureScrollAnchor(container)
+                : null;
+            const prevScrollHeight = container ? container.scrollHeight : 0;
+            const prevScrollTop = container ? container.scrollTop : 0;
+
             if (append) {
-                const seen = new Set(TelegramBrowser._messages.map((m) => Number(m.msg_id)));
-                for (const msg of incoming) {
-                    if (!seen.has(Number(msg.msg_id))) {
-                        TelegramBrowser._messages.push(msg);
-                        seen.add(Number(msg.msg_id));
-                    }
+                TelegramBrowser._messages = TelegramBrowser._mergeMessages(TelegramBrowser._messages, incoming);
+                TelegramBrowser._nextOffsetId = Number(res.next_offset_id || 0);
+                TelegramBrowser._hasMore = Boolean(res.has_more && TelegramBrowser._nextOffsetId > 0);
+            } else if (appendNewer) {
+                TelegramBrowser._messages = TelegramBrowser._mergeMessages(TelegramBrowser._messages, incoming);
+                const nextNewer = Number(res.newer_offset_id || 0);
+                if (nextNewer > TelegramBrowser._newerOffsetId) TelegramBrowser._newerOffsetId = nextNewer;
+                TelegramBrowser._hasMoreNewer = Boolean(res.has_more_newer && TelegramBrowser._newerOffsetId > 0);
+            } else if (silent) {
+                TelegramBrowser._messages = TelegramBrowser._mergeMessages(TelegramBrowser._messages, incoming);
+                if (!TelegramBrowser._nextOffsetId) {
+                    TelegramBrowser._nextOffsetId = Number(res.next_offset_id || 0);
+                    TelegramBrowser._hasMore = Boolean(res.has_more && TelegramBrowser._nextOffsetId > 0);
                 }
             } else {
                 TelegramBrowser._messages = incoming;
+                TelegramBrowser._nextOffsetId = Number(res.next_offset_id || 0);
+                TelegramBrowser._hasMore = Boolean(res.has_more && TelegramBrowser._nextOffsetId > 0);
+                TelegramBrowser._newerOffsetId = Number(res.newer_offset_id || 0);
+                TelegramBrowser._hasMoreNewer = Boolean(res.has_more_newer && TelegramBrowser._newerOffsetId > 0);
+                const unreadId = Number(res.first_unread_msg_id || 0);
+                TelegramBrowser._firstUnreadMsgId = unreadId > 0 ? unreadId : null;
             }
-            TelegramBrowser._nextOffsetId = Number(res.next_offset_id || 0);
-            TelegramBrowser._hasMore = Boolean(res.has_more && TelegramBrowser._nextOffsetId > 0);
-            TelegramBrowser._chatCacheSet(cacheKey, {
-                messages: TelegramBrowser._messages.slice(),
-                nextOffsetId: TelegramBrowser._nextOffsetId,
-                hasMore: TelegramBrowser._hasMore,
-                cachedAt: Date.now(),
-            });
 
-            const container = document.getElementById('tg-message-container');
-            const prevScrollHeight = container ? container.scrollHeight : 0;
-            const prevScrollTop = container ? container.scrollTop : 0;
+            if (!unreadAfterMsgId && !appendNewer && !aroundMsgId) {
+                TelegramBrowser._chatCacheSet(cacheKey, {
+                    messages: TelegramBrowser._messages.slice(),
+                    nextOffsetId: TelegramBrowser._nextOffsetId,
+                    hasMore: TelegramBrowser._hasMore,
+                    cachedAt: Date.now(),
+                });
+            }
+
+            const shouldScrollToUnread = Boolean(unreadAfterMsgId && TelegramBrowser._firstUnreadMsgId);
             TelegramBrowser._renderMessages({
-                preserveScroll: append && TelegramBrowser._viewMode === 'timeline',
+                preserveScroll: (isIncremental || silent) && TelegramBrowser._viewMode === 'timeline',
+                anchor,
                 prevScrollHeight,
                 prevScrollTop,
-                scrollToBottom: !append && !silent && TelegramBrowser._viewMode === 'timeline'
-                    && !TelegramBrowser._highlightMsgId,
-                animateEnter: !append && !silent,
+                scrollToUnread: shouldScrollToUnread && TelegramBrowser._viewMode === 'timeline',
+                scrollToBottom: !isIncremental && !silent && !shouldScrollToUnread
+                    && TelegramBrowser._viewMode === 'timeline' && !TelegramBrowser._highlightMsgId,
+                animateEnter: !isIncremental && !silent,
             });
-            if (silent && container) {
-                container.scrollTop = prevScrollTop;
-            }
             TelegramBrowser._renderChatHeader();
 
-            if (!append && !aroundMsgId) {
+            if (!isIncremental && !aroundMsgId && !unreadAfterMsgId) {
                 if (forceRefresh || !res.from_cache) {
                     TelegramBrowser._swrRefreshedKeys.add(msgSwrKey);
                 } else if (
@@ -1086,12 +1462,15 @@ const TelegramBrowser = {
                             if (!bgRes || !bgRes.success) return;
                             TelegramBrowser._swrRefreshedKeys.add(msgSwrKey);
                             const freshMsgs = Array.isArray(bgRes.messages) ? bgRes.messages : [];
-                            const changed = TelegramBrowser._messagesFingerprint(freshMsgs)
+                            const mergedMsgs = TelegramBrowser._mergeMessages(TelegramBrowser._messages, freshMsgs);
+                            const changed = TelegramBrowser._messagesFingerprint(mergedMsgs)
                                 !== TelegramBrowser._messagesFingerprint(TelegramBrowser._messages);
-                            TelegramBrowser._nextOffsetId = Number(bgRes.next_offset_id || 0);
-                            TelegramBrowser._hasMore = Boolean(bgRes.has_more && TelegramBrowser._nextOffsetId > 0);
+                            if (!TelegramBrowser._nextOffsetId) {
+                                TelegramBrowser._nextOffsetId = Number(bgRes.next_offset_id || 0);
+                                TelegramBrowser._hasMore = Boolean(bgRes.has_more && TelegramBrowser._nextOffsetId > 0);
+                            }
                             TelegramBrowser._chatCacheSet(cacheKey, {
-                                messages: freshMsgs.slice(),
+                                messages: mergedMsgs.slice(),
                                 nextOffsetId: TelegramBrowser._nextOffsetId,
                                 hasMore: TelegramBrowser._hasMore,
                                 cachedAt: Date.now(),
@@ -1101,11 +1480,15 @@ const TelegramBrowser = {
                                 return;
                             }
                             const scrollEl = document.getElementById('tg-message-container');
+                            const curAnchor = TelegramBrowser._viewMode === 'timeline'
+                                ? TelegramBrowser._captureScrollAnchor(scrollEl)
+                                : null;
                             const curScrollHeight = scrollEl ? scrollEl.scrollHeight : 0;
                             const curScrollTop = scrollEl ? scrollEl.scrollTop : 0;
-                            TelegramBrowser._messages = freshMsgs;
+                            TelegramBrowser._messages = mergedMsgs;
                             TelegramBrowser._renderMessages({
                                 preserveScroll: true,
+                                anchor: curAnchor,
                                 prevScrollHeight: curScrollHeight,
                                 prevScrollTop: curScrollTop,
                                 animateEnter: false,
@@ -1122,7 +1505,11 @@ const TelegramBrowser = {
                 TelegramBrowser._isLoadingMore = false;
                 TelegramBrowser._loadingMoreSeq = null;
             }
-            if (seq === TelegramBrowser._loadSeq || append) {
+            if (appendNewer && TelegramBrowser._loadingNewerSeq === seq) {
+                TelegramBrowser._isLoadingNewer = false;
+                TelegramBrowser._loadingNewerSeq = null;
+            }
+            if (seq === TelegramBrowser._loadSeq || isIncremental) {
                 TelegramBrowser._setMessageLoading(false);
                 TelegramBrowser._updateLoadMoreUI();
             }
@@ -1216,6 +1603,7 @@ const TelegramBrowser = {
             dialogMeta: TelegramBrowser._activeDialogMeta,
             selectedMap: TelegramBrowser._selectedMap,
             highlightMsgId: TelegramBrowser._highlightMsgId,
+            firstUnreadMsgId: TelegramBrowser._firstUnreadMsgId,
             mediaFilter: TelegramBrowser._mediaFilter,
             t: (key, fallback) => TelegramBrowser._t(key, fallback),
             esc: (val) => TelegramBrowser._esc(val),
@@ -1223,6 +1611,8 @@ const TelegramBrowser = {
             onRangeSelect: (msg) => TelegramBrowser.selectRangeTo(msg),
             onPlayVideo: (msg) => TelegramBrowser._playVideoPreview(msg),
             onOpenPhoto: (msg) => TelegramBrowser._openPhotoLightbox(msg),
+            onOpenFile: (msg) => TelegramBrowser.openFileActionModal(msg),
+            onMediaHeightChanged: (el, prevH) => TelegramBrowser._adjustScrollForElementAboveViewport(el, prevH),
             onJumpReply: (replyId) => TelegramBrowser.jumpToReply(replyId),
             isSelecting: () => TelegramBrowser._selectedMap.size > 0,
             onOpenLink: (url) => TelegramBrowser._openExternalOrTgLink(url),
@@ -1252,10 +1642,23 @@ const TelegramBrowser = {
 
         if (container) {
             const opts = renderOpts || {};
-            if (opts.preserveScroll) {
+            if (opts.preserveScroll && opts.anchor) {
+                TelegramBrowser._restoreScrollAnchor(container, opts.anchor);
+            } else if (opts.preserveScroll) {
                 const prevHeight = Number(opts.prevScrollHeight) || 0;
                 const prevTop = Number(opts.prevScrollTop) || 0;
                 container.scrollTop = prevTop + (container.scrollHeight - prevHeight);
+            } else if (opts.scrollToUnread && TelegramBrowser._firstUnreadMsgId) {
+                const target = document.getElementById('tg-unread-divider')
+                    || listEl.querySelector(`[data-msg-id="${TelegramBrowser._firstUnreadMsgId}"]`);
+                if (target && container.getBoundingClientRect && target.getBoundingClientRect) {
+                    const elTopInContainer = target.getBoundingClientRect().top
+                        - container.getBoundingClientRect().top
+                        + container.scrollTop;
+                    container.scrollTop = Math.max(0, elTopInContainer - 48);
+                } else if (target) {
+                    container.scrollTop = Math.max(0, (Number(target.offsetTop) || 0) - 48);
+                }
             } else if (TelegramBrowser._highlightMsgId) {
                 const target = listEl.querySelector(`[data-msg-id="${TelegramBrowser._highlightMsgId}"]`);
                 target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });

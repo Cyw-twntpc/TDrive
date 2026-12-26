@@ -8,7 +8,7 @@
     <title data-i18n="main.window_title"></title>
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6">
     <link rel="stylesheet" href="vendor/highlightjs/github.min.css?v=11.11.1">
-    <link rel="stylesheet" href="css/style.css?v=10">
+    <link rel="stylesheet" href="css/style.css?v=11">
     <link rel="stylesheet" href="css/themes/_dark.css?v=2">
     <script defer src="vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
     <script type="text/javascript" src="js/qwebchannel.js?v=6"></script>
@@ -483,7 +483,7 @@
                     <section class="tg-main-pane">
                         <header class="tg-chat-header" id="tg-chat-header">
                             <div class="tg-chat-header-info">
-                                <div id="tg-chat-header-avatar" class="tg-avatar tg-avatar-md"></div>
+                                <div id="tg-chat-header-avatar" class="tg-avatar tg-avatar-header"></div>
                                 <div class="tg-chat-header-titles">
                                     <div id="tg-chat-header-title" class="tg-chat-header-title" data-i18n="telegram.page_title"></div>
                                     <div id="tg-chat-header-subtitle" class="tg-chat-header-subtitle"></div>
@@ -494,6 +494,10 @@
                                     <button type="button" class="tg-view-btn active" data-tg-view="timeline" data-i18n="telegram.view_timeline"></button>
                                     <button type="button" class="tg-view-btn" data-tg-view="grid" data-i18n="telegram.view_grid"></button>
                                 </div>
+                                <button id="tg-search-filter-toggle-btn" type="button" class="tg-header-icon-btn" data-i18n-tooltip="telegram.filter_toggle_tooltip">
+                                    <i class="fas fa-search"></i>
+                                    <span class="tg-filter-active-dot hidden"></span>
+                                </button>
                                 <button id="tg-select-all-btn" type="button" class="tg-header-icon-btn" data-i18n-tooltip="telegram.btn_select_all_media">
                                     <i class="fas fa-check-double"></i>
                                 </button>
@@ -502,7 +506,7 @@
                                 </button>
                             </div>
                         </header>
-                        <div class="tg-filter-bar">
+                        <div id="tg-filter-bar" class="tg-filter-bar hidden">
                             <div class="tg-filter-pills" id="tg-filter-pills">
                                 <button type="button" class="tg-filter-pill active" data-tg-filter="all" data-i18n="telegram.filter_all"></button>
                                 <button type="button" class="tg-filter-pill" data-tg-filter="video" data-i18n="telegram.filter_video"></button>
@@ -537,13 +541,26 @@
                         <button id="tg-scroll-bottom-btn" type="button" class="tg-scroll-bottom-btn hidden" data-i18n-tooltip="telegram.btn_scroll_bottom">
                             <i class="fas fa-chevron-down"></i>
                         </button>
-                        <div id="tg-readonly-footer" class="tg-readonly-footer">
-                            <i class="fas fa-eye"></i><span data-i18n="telegram.readonly_bar_hint"></span>
-                        </div>
-                        <div id="tg-selection-dock" class="tg-selection-dock hidden">
-                            <span id="tg-selected-count" class="tg-selected-count">0</span>
-                            <button id="tg-dock-send-btn" type="button" class="btn" data-i18n="telegram.btn_send_to_drive"></button>
-                            <button id="tg-dock-clear-btn" type="button" class="btn btn-secondary" data-i18n="telegram.btn_clear_selection"></button>
+                        <div id="tg-selection-dock" class="tg-selection-dock" role="toolbar">
+                            <div class="tg-dock-status">
+                                <span id="tg-selected-count" class="tg-selected-count hidden">0</span>
+                                <span id="tg-dock-idle-hint" class="tg-dock-idle-hint">
+                                    <i class="fas fa-eye"></i>
+                                    <span data-i18n="telegram.dock_idle_hint"></span>
+                                </span>
+                            </div>
+                            <div class="tg-dock-actions">
+                                <button id="tg-dock-forward-btn" type="button" class="btn tg-dock-mode-btn" data-tg-dock-mode="forward" disabled>
+                                    <i class="fas fa-share"></i><span data-i18n="telegram.dock_mode_forward"></span>
+                                </button>
+                                <button id="tg-dock-encrypted-btn" type="button" class="btn tg-dock-mode-btn" data-tg-dock-mode="encrypted" disabled>
+                                    <i class="fas fa-shield-alt"></i><span data-i18n="telegram.dock_mode_encrypted"></span>
+                                </button>
+                                <button id="tg-dock-local-btn" type="button" class="btn btn-secondary tg-dock-mode-btn" data-tg-dock-mode="local" disabled>
+                                    <i class="fas fa-download"></i><span data-i18n="telegram.dock_mode_local"></span>
+                                </button>
+                                <button id="tg-dock-clear-btn" type="button" class="btn btn-secondary tg-dock-clear-btn" disabled data-i18n="telegram.btn_clear_selection"></button>
+                            </div>
                         </div>
                     </section>
                     <aside class="tg-ingest-drawer collapsed" id="tg-ingest-drawer">
@@ -616,6 +633,58 @@
                         <i class="fas fa-chevron-right"></i>
                     </button>
                     <div id="tg-lightbox-caption" class="tg-lightbox-caption"></div>
+                </div>
+                <div id="tg-file-action-modal" class="tg-file-action-modal hidden" role="dialog" aria-modal="true">
+                    <div id="tg-file-modal-backdrop" class="tg-file-modal-backdrop"></div>
+                    <div class="tg-file-modal-card">
+                        <div class="tg-file-modal-header">
+                            <h4 data-i18n="telegram.file_modal_title"></h4>
+                            <button id="tg-file-modal-close-btn" type="button" class="icon-ghost-btn"><i class="fas fa-times"></i></button>
+                        </div>
+                        <div class="tg-file-modal-hero">
+                            <div id="tg-file-modal-icon" class="tg-file-modal-icon"></div>
+                            <div class="tg-file-modal-title-wrap">
+                                <div id="tg-file-modal-name" class="tg-file-modal-name tg-file-modal-selectable"></div>
+                                <button id="tg-file-modal-copy-btn" type="button" class="btn btn-secondary tg-file-modal-copy-btn">
+                                    <i class="fas fa-copy"></i><span data-i18n="telegram.file_btn_copy_name"></span>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="tg-file-modal-meta">
+                            <div class="tg-file-meta-row">
+                                <span class="tg-file-meta-label" data-i18n="telegram.file_meta_size"></span>
+                                <span id="tg-file-modal-size" class="tg-file-meta-value"></span>
+                            </div>
+                            <div class="tg-file-meta-row">
+                                <span class="tg-file-meta-label" data-i18n="telegram.file_meta_type"></span>
+                                <span id="tg-file-modal-type" class="tg-file-meta-value"></span>
+                            </div>
+                            <div class="tg-file-meta-row">
+                                <span class="tg-file-meta-label" data-i18n="telegram.file_meta_sender"></span>
+                                <span id="tg-file-modal-sender" class="tg-file-meta-value"></span>
+                            </div>
+                            <div class="tg-file-meta-row">
+                                <span class="tg-file-meta-label" data-i18n="telegram.file_meta_date"></span>
+                                <span id="tg-file-modal-date" class="tg-file-meta-value"></span>
+                            </div>
+                        </div>
+                        <div id="tg-file-modal-noforwards-notice" class="tg-noforwards-notice hidden" data-i18n="telegram.noforwards_locked"></div>
+                        <div id="tg-file-modal-caption" class="tg-file-modal-caption hidden"></div>
+                        <div class="tg-file-modal-actions">
+                            <button id="tg-file-modal-forward-btn" type="button" class="btn tg-file-action-btn" data-tg-file-mode="forward">
+                                <i class="fas fa-share"></i><span data-i18n="telegram.dock_mode_forward"></span>
+                            </button>
+                            <button id="tg-file-modal-encrypted-btn" type="button" class="btn tg-file-action-btn" data-tg-file-mode="encrypted">
+                                <i class="fas fa-shield-alt"></i><span data-i18n="telegram.dock_mode_encrypted"></span>
+                            </button>
+                            <button id="tg-file-modal-local-btn" type="button" class="btn btn-secondary tg-file-action-btn" data-tg-file-mode="local">
+                                <i class="fas fa-download"></i><span data-i18n="telegram.dock_mode_local"></span>
+                            </button>
+                            <button id="tg-file-modal-select-btn" type="button" class="btn btn-secondary tg-file-action-btn">
+                                <i class="fas fa-check-circle"></i><span data-i18n="telegram.file_btn_select"></span>
+                            </button>
+                        </div>
+                    </div>
                 </div>
             </div>
         </main>
@@ -2350,12 +2419,12 @@
     <script type="text/javascript" src="js/modules/system/component_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/update_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/system_manager.js?v=5"></script>
-    <script type="text/javascript" src="js/modules/telegram/telegram_media_viewer.js?v=1"></script>
-    <script type="text/javascript" src="js/modules/telegram/telegram_message_renderer.js?v=1"></script>
-    <script type="text/javascript" src="js/modules/telegram/telegram_browser.js?v=2"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_media_viewer.js?v=2"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_message_renderer.js?v=2"></script>
+    <script type="text/javascript" src="js/modules/telegram/telegram_browser.js?v=3"></script>
     <script type="text/javascript" src="js/modules/shell/nav_shell.js?v=1"></script>
     <script type="text/javascript" src="js/modules/shell/drag_drop_controller.js?v=1"></script>
-    <script type="text/javascript" src="js/modules/shell/shortcuts_and_events.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/shell/shortcuts_and_events.js?v=2"></script>
     <script type="text/javascript" src="js/main.js?v=13"></script>
 </body>
 </html>

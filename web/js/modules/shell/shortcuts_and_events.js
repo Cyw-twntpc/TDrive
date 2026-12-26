@@ -209,6 +209,12 @@ window.ShellEvents = {
                     e.preventDefault();
                     searchInput?.focus();
                     searchInput?.select();
+                } else if (AppState.currentPage === 'telegram' && !hasOpenModal()) {
+                    e.preventDefault();
+                    if (typeof TelegramBrowser !== 'undefined') TelegramBrowser.toggleFilterBar?.(true);
+                    const tgSearch = document.getElementById('tg-msg-search');
+                    tgSearch?.focus();
+                    tgSearch?.select?.();
                 }
                 return;
             }
@@ -234,6 +240,31 @@ window.ShellEvents = {
                     return;
                 }
                 if (hasOpenModal()) return;
+                if (AppState.currentPage === 'telegram') {
+                    const lightbox = document.getElementById('tg-photo-lightbox');
+                    if (lightbox && !lightbox.classList.contains('hidden')) return;
+                    const fileModal = document.getElementById('tg-file-action-modal');
+                    if (fileModal && !fileModal.classList.contains('hidden') && typeof TelegramBrowser !== 'undefined') {
+                        TelegramBrowser.closeFileActionModal();
+                        return;
+                    }
+                    const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function'
+                        ? window.getSelection()
+                        : null;
+                    if (sel && !sel.isCollapsed) {
+                        sel.removeAllRanges();
+                        return;
+                    }
+                    if (typeof TelegramBrowser !== 'undefined' && TelegramBrowser._selectedMap?.size > 0) {
+                        TelegramBrowser.clearSelection();
+                        return;
+                    }
+                    const filterBar = document.getElementById('tg-filter-bar');
+                    if (!isTyping && filterBar && !filterBar.classList.contains('hidden') && typeof TelegramBrowser !== 'undefined') {
+                        TelegramBrowser.toggleFilterBar(false);
+                        return;
+                    }
+                }
                 if (isTyping && document.activeElement === searchInput && AppState.isSearching) {
                     ActionController.exitSearchMode();
                     navigateTo(AppState.currentFolderId);
