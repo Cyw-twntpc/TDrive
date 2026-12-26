@@ -376,10 +376,12 @@ class TestTDriveServiceFacadeCoverage:
                 "chat_id": -1001,
                 "topic_id": None,
                 "offset_id": 0,
+                "min_id": 0,
                 "limit": 40,
                 "media_filter": "all",
                 "search_query": "",
                 "around_msg_id": None,
+                "unread_after_msg_id": None,
                 "force_refresh": True,
             }
             assert (await svc.resolve_tg_target("https://t.me/x"))["chat_id"] == -1001
