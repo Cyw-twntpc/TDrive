@@ -73,12 +73,57 @@ const FileListView = {
     _getCenterHoverOverlayEls() {
         const overlay = document.getElementById('grid-hover-preview-overlay');
         if (!overlay) return null;
+        const cardEl = typeof overlay.querySelector === 'function'
+            ? overlay.querySelector('.grid-hover-preview-card')
+            : null;
         return {
             overlay,
+            cardEl,
             thumbImg: document.getElementById('grid-hover-preview-thumb'),
             mediaImg: document.getElementById('grid-hover-preview-media'),
             captionEl: document.getElementById('grid-hover-preview-caption'),
         };
+    },
+
+    /** Position the fixed-size hover preview card centered on itemEl, clamped within #file-list-container. */
+    _positionGridHoverPreview(itemEl, els) {
+        if (!itemEl || !els || !els.cardEl || !els.cardEl.style) return;
+        const containerEl = typeof document.getElementById === 'function'
+            ? document.getElementById('file-list-container')
+            : null;
+        if (
+            !containerEl ||
+            typeof itemEl.getBoundingClientRect !== 'function' ||
+            typeof containerEl.getBoundingClientRect !== 'function'
+        ) {
+            return;
+        }
+        const itemRect = itemEl.getBoundingClientRect();
+        const containerRect = containerEl.getBoundingClientRect();
+        const viewLeft = containerEl.scrollLeft || 0;
+        const viewTop = containerEl.scrollTop || 0;
+        const viewW = containerEl.clientWidth || containerRect.width || 0;
+        const viewH = containerEl.clientHeight || containerRect.height || 0;
+        const cardW = els.cardEl.offsetWidth || 380;
+        const cardH = els.cardEl.offsetHeight || 274;
+        const edgePad = 12;
+
+        let centerX = (itemRect.left - containerRect.left) + viewLeft + (itemRect.width / 2);
+        let centerY = (itemRect.top - containerRect.top) + viewTop + (itemRect.height / 2);
+
+        if (viewW > 0) {
+            const minX = viewLeft + (cardW / 2) + edgePad;
+            const maxX = viewLeft + viewW - (cardW / 2) - edgePad;
+            centerX = minX <= maxX ? Math.max(minX, Math.min(maxX, centerX)) : viewLeft + (viewW / 2);
+        }
+        if (viewH > 0) {
+            const minY = viewTop + (cardH / 2) + edgePad;
+            const maxY = viewTop + viewH - (cardH / 2) - edgePad;
+            centerY = minY <= maxY ? Math.max(minY, Math.min(maxY, centerY)) : viewTop + (viewH / 2);
+        }
+
+        els.cardEl.style.left = `${Math.round(centerX)}px`;
+        els.cardEl.style.top = `${Math.round(centerY)}px`;
     },
 
     _clearImgElement(imgEl) {
@@ -172,17 +217,8 @@ const FileListView = {
             FileListView._clearImgElement(els.mediaImg);
             if (els.captionEl) els.captionEl.textContent = String(item.name || '');
 
-            // Anchor overlay to the visible scrolled viewport inside #file-list-container.
-            const containerEl = typeof document.getElementById === 'function'
-                ? document.getElementById('file-list-container')
-                : null;
-            if (containerEl && els.overlay.style) {
-                els.overlay.style.top = `${containerEl.scrollTop || 0}px`;
-                els.overlay.style.bottom = 'auto';
-                if (containerEl.clientHeight) {
-                    els.overlay.style.height = `${containerEl.clientHeight}px`;
-                }
-            }
+            // Center fixed-size preview card over the hovered grid item, clamped within viewport bounds.
+            FileListView._positionGridHoverPreview(itemEl, els);
 
             if (staticThumbUrl && els.thumbImg) {
                 els.thumbImg.src = staticThumbUrl;

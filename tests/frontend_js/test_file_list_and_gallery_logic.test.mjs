@@ -1031,3 +1031,41 @@ test('MSE capture hook propagates child iframe DRM abort to top frame and drops 
     assert.equal(drainedAfter.drm, true);
     assert.deepEqual(drainedAfter.chunks, []);
 });
+
+test('FileListView._positionGridHoverPreview centers card on hovered grid item and clamps to container edges', () => {
+    const ctx = createBrowserContext();
+    const containerEl = {
+        scrollLeft: 0,
+        scrollTop: 100,
+        clientWidth: 1000,
+        clientHeight: 600,
+        getBoundingClientRect: () => ({ left: 50, top: 80, width: 1000, height: 600 }),
+    };
+    const cardEl = ctx._makeElement('div');
+    cardEl.offsetWidth = 380;
+    cardEl.offsetHeight = 274;
+    const origGetById = ctx.document.getElementById;
+    ctx.document.getElementById = (id) => {
+        if (id === 'file-list-container') return containerEl;
+        return origGetById ? origGetById(id) : null;
+    };
+
+    loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
+    const fileListView = vm.runInContext('FileListView', ctx);
+
+    // Middle item: centered directly on item in scroll coordinates.
+    const middleItem = {
+        getBoundingClientRect: () => ({ left: 450, top: 280, width: 180, height: 140 }),
+    };
+    fileListView._positionGridHoverPreview(middleItem, { cardEl });
+    assert.equal(cardEl.style.left, '490px');
+    assert.equal(cardEl.style.top, '370px');
+
+    // Top-left edge item: clamped to stay inside container with 12px padding.
+    const edgeItem = {
+        getBoundingClientRect: () => ({ left: 50, top: 80, width: 160, height: 120 }),
+    };
+    fileListView._positionGridHoverPreview(edgeItem, { cardEl });
+    assert.equal(cardEl.style.left, '202px');
+    assert.equal(cardEl.style.top, '249px');
+});
