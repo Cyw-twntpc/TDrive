@@ -226,10 +226,18 @@ class SystemIngestServiceMixin:
         search_query: str = "",
         around_msg_id: Optional[int] = None,
         force_refresh: bool = False,
+        min_id: int = 0,
+        unread_after_msg_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Fetch paginated Telegram messages/media with SWR local cache shortcut."""
         tg_browser = self.ingest_service.tg_browser_service
-        if not force_refresh and not around_msg_id and hasattr(tg_browser, "get_cached_messages"):
+        if (
+            not force_refresh
+            and not around_msg_id
+            and not min_id
+            and not unread_after_msg_id
+            and hasattr(tg_browser, "get_cached_messages")
+        ):
             cached = await asyncio.to_thread(
                 tg_browser.get_cached_messages,
                 int(chat_id),
@@ -254,6 +262,8 @@ class SystemIngestServiceMixin:
             search_query=str(search_query or ""),
             around_msg_id=around_msg_id,
             force_refresh=bool(force_refresh),
+            min_id=int(min_id or 0),
+            unread_after_msg_id=unread_after_msg_id,
         )
         return {"success": True, **res}
 

@@ -120,7 +120,29 @@ class IngestBridgeMixin:
                 numeric_chat_id = int(chat_id)
             except (TypeError, ValueError):
                 return {"success": False, "error_code": ErrorCode.INVALID_OPERATION, "messages": []}
-            opts = json.loads(options_json) if options_json else {}
+            try:
+                opts = json.loads(options_json) if options_json else {}
+                if not isinstance(opts, dict):
+                    raise ValueError("options must be a JSON object")
+                raw_min_id = opts.get("min_id")
+                if raw_min_id is None or raw_min_id == "":
+                    min_id = 0
+                elif isinstance(raw_min_id, bool):
+                    raise ValueError("min_id must be an integer")
+                else:
+                    min_id = int(raw_min_id)
+                    if min_id < 0:
+                        min_id = 0
+                raw_unread = opts.get("unread_after_msg_id")
+                if raw_unread is None or raw_unread == "":
+                    unread_after_msg_id = None
+                elif isinstance(raw_unread, bool):
+                    raise ValueError("unread_after_msg_id must be an integer")
+                else:
+                    unread_val = int(raw_unread)
+                    unread_after_msg_id = unread_val if unread_val > 0 else None
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return {"success": False, "error_code": ErrorCode.INVALID_OPERATION, "messages": []}
             return await self._service.list_tg_messages(
                 chat_id=numeric_chat_id,
                 topic_id=opts.get("topic_id"),
@@ -130,6 +152,8 @@ class IngestBridgeMixin:
                 search_query=str(opts.get("search_query") or ""),
                 around_msg_id=opts.get("around_msg_id"),
                 force_refresh=bool(opts.get("force_refresh", False)),
+                min_id=min_id,
+                unread_after_msg_id=unread_after_msg_id,
             )
 
         self._run_background_task(_op(), self.queryResultReady, request_id)

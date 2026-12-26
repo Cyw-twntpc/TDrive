@@ -743,6 +743,133 @@ class TestTelegramBrowserService:
         ):
             assert svc.get_original_source_for_file(1)["src_msg_id"] == 9
 
+    @pytest.mark.asyncio
+    async def test_dialog_unread_fields_dimensions_service_actor_and_bidirectional_paging(self, in_memory_db):
+        svc = TelegramBrowserService(
+            SharedState(),
+            main_db=in_memory_db["main_db"],
+            forward_db=in_memory_db["forward_db"],
+        )
+
+        # 1. _dialog_to_dict extracts read_inbox_max_id and top_message_id from dialog.dialog
+        dlg = SimpleNamespace(
+            id=-100501,
+            name="Unread Channel",
+            is_channel=True,
+            is_group=False,
+            unread_count=7,
+            pinned=False,
+            entity=SimpleNamespace(forum=False, username="unread_ch", noforwards=False, participants_count=42),
+            dialog=SimpleNamespace(read_inbox_max_id=100, top_message=107),
+            message=SimpleNamespace(id=107, text="latest", date=1700000100, out=False),
+        )
+        mapped = svc._dialog_to_dict(dlg, set(), "all", "")
+        assert mapped is not None
+        assert mapped["read_inbox_max_id"] == 100
+        assert mapped["top_message_id"] == 107
+
+        # 2. _extract_media_dimensions fallbacks: photo.sizes, DocumentAttributeImageSize, document.thumbs
+        photo_msg = SimpleNamespace(
+            photo=SimpleNamespace(sizes=[SimpleNamespace(w=320, h=240), SimpleNamespace(w=1280, h=720)]),
+            document=None,
+        )
+        assert svc._extract_media_dimensions(photo_msg, SimpleNamespace(width=0, height=0)) == (1280, 720)
+
+        class DocumentAttributeImageSize:
+            def __init__(self, w, h):
+                self.w = w
+                self.h = h
+
+        doc_attr_msg = SimpleNamespace(
+            photo=None,
+            document=SimpleNamespace(attributes=[DocumentAttributeImageSize(800, 600)], thumbs=[]),
+        )
+        assert svc._extract_media_dimensions(doc_attr_msg, None) == (800, 600)
+
+        doc_thumb_msg = SimpleNamespace(
+            photo=None,
+            document=SimpleNamespace(
+                attributes=[], thumbs=[SimpleNamespace(w=160, h=120), SimpleNamespace(w=640, h=480)]
+            ),
+        )
+        assert svc._extract_media_dimensions(doc_thumb_msg, None) == (640, 480)
+
+        # 3. _extract_service_text actor prefix vs neutral fallback
+        class MessageActionPinMessage:
+            pass
+
+        class MessageActionChatJoinedByLink:
+            pass
+
+        pin_no_sender = SimpleNamespace(action=MessageActionPinMessage(), sender=None)
+        pin_with_sender = SimpleNamespace(
+            action=MessageActionPinMessage(),
+            sender=SimpleNamespace(first_name="Alice", last_name="Lee"),
+        )
+        join_with_sender = SimpleNamespace(
+            action=MessageActionChatJoinedByLink(),
+            sender=SimpleNamespace(first_name="Bob", last_name=""),
+        )
+        assert svc._extract_service_text(pin_no_sender) == "Pinned a message"
+        assert svc._extract_service_text(pin_with_sender) == "Alice Lee pinned a message"
+        assert svc._extract_service_text(join_with_sender) == "Bob joined the group via invite link"
+
+        # 4. Bidirectional paging: unread_after_msg_id window + empty fallback + min_id newer page
+        def _mk_msg(mid):
+            return SimpleNamespace(
+                id=mid,
+                text=f"m{mid}",
+                date=1700000000 + mid,
+                media=None,
+                out=False,
+                noforwards=False,
+            )
+
+        all_msgs = [_mk_msg(i) for i in range(1, 21)]
+        seen_calls = []
+
+        class _BidiClient:
+            def iter_messages(self, _cid, **kwargs):
+                seen_calls.append(dict(kwargs))
+                limit = int(kwargs.get("limit", 40))
+                offset_id = int(kwargs.get("offset_id", 0))
+                min_id = int(kwargs.get("min_id", 0))
+                reverse = bool(kwargs.get("reverse", False))
+
+                async def _gen():
+                    if reverse and min_id > 0:
+                        items = [m for m in all_msgs if m.id > min_id][:limit]
+                    elif offset_id > 0:
+                        items = [m for m in reversed(all_msgs) if m.id < offset_id][:limit]
+                    else:
+                        items = list(reversed(all_msgs))[:limit]
+                    for it in items:
+                        yield it
+
+                return _gen()
+
+        unread_res = await svc.list_messages(_BidiClient(), -100501, limit=12, unread_after_msg_id=10)
+        assert unread_res["first_unread_msg_id"] == 11
+        assert unread_res["has_more"] is True
+        assert unread_res["has_more_newer"] is True
+        assert unread_res["newer_offset_id"] == 18
+        assert [m["msg_id"] for m in unread_res["messages"]] == sorted(
+            [m["msg_id"] for m in unread_res["messages"]], reverse=True
+        )
+
+        # Empty unread window (unread_after >= top msg id) falls back to latest messages
+        fallback_res = await svc.list_messages(_BidiClient(), -100501, limit=6, unread_after_msg_id=99)
+        assert fallback_res["first_unread_msg_id"] == 0
+        assert fallback_res["has_more_newer"] is False
+        assert fallback_res["messages"][0]["msg_id"] == 20
+
+        # min_id forward pagination returns descending items with newer_offset_id
+        newer_res = await svc.list_messages(_BidiClient(), -100501, limit=5, min_id=15)
+        assert [m["msg_id"] for m in newer_res["messages"]] == [20, 19, 18, 17, 16]
+        assert newer_res["has_more_newer"] is True
+        assert newer_res["newer_offset_id"] == 20
+        assert newer_res["has_more"] is False
+
 
 class TestFileStatusWatcherAndSessionManager:
     @pytest.mark.asyncio

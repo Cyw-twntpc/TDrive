@@ -117,6 +117,8 @@ class TelegramBrowserService:
             "messages": messages,
             "next_offset_id": int(payload.get("next_offset_id") or 0),
             "has_more": bool(payload.get("has_more", False)),
+            "has_more_newer": bool(payload.get("has_more_newer", False)),
+            "newer_offset_id": int(payload.get("newer_offset_id") or 0),
         }
 
     def _rehydrate_messages_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -152,6 +154,8 @@ class TelegramBrowserService:
             "messages": messages,
             "next_offset_id": int(payload.get("next_offset_id") or 0),
             "has_more": bool(payload.get("has_more", False)),
+            "has_more_newer": bool(payload.get("has_more_newer", False)),
+            "newer_offset_id": int(payload.get("newer_offset_id") or 0),
         }
 
     def close(self) -> None:
@@ -480,12 +484,33 @@ class TelegramBrowserService:
             if (self.video_streamer is not None and has_photo)
             else ""
         )
+        raw_dialog = getattr(dialog, "dialog", None)
+        raw_read_inbox = getattr(raw_dialog, "read_inbox_max_id", None)
+        if raw_read_inbox is None:
+            raw_read_inbox = getattr(dialog, "read_inbox_max_id", 0)
+        try:
+            read_inbox_max_id = max(0, int(raw_read_inbox or 0))
+        except (TypeError, ValueError):
+            read_inbox_max_id = 0
+
+        raw_top_msg = getattr(raw_dialog, "top_message", None)
+        if raw_top_msg is None:
+            raw_top_msg = getattr(getattr(dialog, "message", None), "id", None)
+        if raw_top_msg is None:
+            raw_top_msg = getattr(dialog, "top_message_id", 0)
+        try:
+            top_message_id = max(0, int(raw_top_msg or 0))
+        except (TypeError, ValueError):
+            top_message_id = 0
+
         return {
             "id": dialog_id,
             "title": title,
             "type": dtype,
             "is_forum": bool(getattr(entity, "forum", False)),
             "unread_count": int(getattr(dialog, "unread_count", 0) or 0),
+            "read_inbox_max_id": read_inbox_max_id,
+            "top_message_id": top_message_id,
             "username": getattr(entity, "username", None),
             "noforwards": bool(getattr(entity, "noforwards", False)),
             "pinned": bool(getattr(dialog, "pinned", False)),
@@ -571,16 +596,21 @@ class TelegramBrowserService:
                 )
             )
         topics = getattr(res, "topics", []) or []
-        parsed = [
-            {
+        parsed = []
+        for t in topics:
+            if getattr(t, "id", None) is None:
+                continue
+            item: Dict[str, Any] = {
                 "id": int(getattr(t, "id", 0)),
                 "title": str(getattr(t, "title", "") or f"Topic {getattr(t, 'id', '')}"),
                 "icon_color": getattr(t, "icon_color", None),
                 "closed": bool(getattr(t, "closed", False)),
             }
-            for t in topics
-            if getattr(t, "id", None) is not None
-        ]
+            if getattr(t, "unread_count", None) is not None:
+                item["unread_count"] = int(getattr(t, "unread_count") or 0)
+            if getattr(t, "read_inbox_max_id", None) is not None:
+                item["read_inbox_max_id"] = int(getattr(t, "read_inbox_max_id") or 0)
+            parsed.append(item)
         mem_key = (c_id, req_limit)
         self._topic_cache[mem_key] = (time.monotonic(), copy.deepcopy(parsed))
         self._topic_cache.move_to_end(mem_key)
@@ -797,27 +827,86 @@ class TelegramBrowserService:
         return {"url": url, "site_name": site_name, "title": title, "description": description}
 
     @staticmethod
+    def _extract_media_dimensions(msg: Any, file_obj: Any) -> tuple[int, int]:
+        """Resolve media (width, height) from file metadata, photo sizes, doc attributes, or thumbs."""
+        def _to_pos_int(val: Any) -> int:
+            try:
+                num = int(val or 0)
+                return num if num > 0 else 0
+            except (TypeError, ValueError):
+                return 0
+
+        if file_obj is not None:
+            fw = _to_pos_int(getattr(file_obj, "width", 0))
+            fh = _to_pos_int(getattr(file_obj, "height", 0))
+            if fw > 0 and fh > 0:
+                return fw, fh
+
+        def _largest_size(items: Any) -> tuple[int, int]:
+            best_w = 0
+            best_h = 0
+            best_area = 0
+            for sz in items or ():
+                sw = _to_pos_int(getattr(sz, "w", None) or getattr(sz, "width", None))
+                sh = _to_pos_int(getattr(sz, "h", None) or getattr(sz, "height", None))
+                area = sw * sh
+                if area > best_area:
+                    best_w, best_h, best_area = sw, sh, area
+            return best_w, best_h
+
+        photo = getattr(msg, "photo", None)
+        if photo is not None:
+            pw, ph = _largest_size(getattr(photo, "sizes", None))
+            if pw > 0 and ph > 0:
+                return pw, ph
+
+        document = getattr(msg, "document", None)
+        if document is not None:
+            for attr in getattr(document, "attributes", None) or ():
+                if type(attr).__name__ in ("DocumentAttributeImageSize", "DocumentAttributeVideo"):
+                    aw = _to_pos_int(getattr(attr, "w", None))
+                    ah = _to_pos_int(getattr(attr, "h", None))
+                    if aw > 0 and ah > 0:
+                        return aw, ah
+            tw, th = _largest_size(getattr(document, "thumbs", None))
+            if tw > 0 and th > 0:
+                return tw, th
+
+        return 0, 0
+
+    @staticmethod
     def _extract_service_text(msg: Any) -> str:
-        """Map Telethon service actions into concise neutral labels."""
+        """Map Telethon service actions into concise actor-attributed or neutral labels."""
         action = getattr(msg, "action", None)
         if action is None:
             return ""
+        try:
+            sender_entity = getattr(msg, "sender", None)
+        except Exception:
+            sender_entity = None
+        fallback_author = getattr(msg, "sender_name", None) or getattr(msg, "post_author", None)
+        actor = TelegramBrowserService._extract_sender_name(sender_entity, fallback_author)
         name = type(action).__name__
         if name == "MessageActionChatEditTitle":
-            return f"Changed title to {getattr(action, 'title', '')}"
-        mapping = {
-            "MessageActionPinMessage": "Pinned a message",
-            "MessageActionChatAddUser": "Joined the group",
-            "MessageActionChatJoinedByLink": "Joined the group",
-            "MessageActionChatJoinedByRequest": "Joined the group",
-            "MessageActionChannelCreate": "Created the chat",
-            "MessageActionChatCreate": "Created the chat",
-            "MessageActionChatDeletePhoto": "Removed the photo",
-            "MessageActionChatEditPhoto": "Changed the photo",
-            "MessageActionChatDeleteUser": "Left the group",
-            "MessageActionHistoryClear": "Cleared history",
-        }
-        return mapping.get(name, "")
+            title = getattr(action, "title", "")
+            return f"{actor} changed title to {title}" if actor else f"Changed title to {title}"
+        if name == "MessageActionChatJoinedByLink":
+            return f"{actor} joined the group via invite link" if actor else "Joined the group"
+        if name in ("MessageActionChatAddUser", "MessageActionChatJoinedByRequest"):
+            return f"{actor} joined the group" if actor else "Joined the group"
+        if name == "MessageActionChatDeleteUser":
+            return f"{actor} left the group" if actor else "Left the group"
+        if name == "MessageActionPinMessage":
+            return f"{actor} pinned a message" if actor else "Pinned a message"
+        if name == "MessageActionChatEditPhoto":
+            return f"{actor} changed the photo" if actor else "Changed the photo"
+        if name == "MessageActionChatDeletePhoto":
+            return f"{actor} removed the photo" if actor else "Removed the photo"
+        if name in ("MessageActionChannelCreate", "MessageActionChatCreate"):
+            return f"{actor} created the chat" if actor else "Created the chat"
+        if name == "MessageActionHistoryClear":
+            return "Cleared history"
+        return ""
 
     @staticmethod
     def _extract_forwarded_from(msg: Any) -> str:
@@ -930,11 +1019,24 @@ class TelegramBrowserService:
             try:
                 iter_res = client.iter_messages(int(chat_id), **kwargs)
             except TypeError:
-                if not used_server_filter:
+                if used_server_filter:
+                    used_server_filter = False
+                    kwargs.pop("filter", None)
+                    try:
+                        iter_res = client.iter_messages(int(chat_id), **kwargs)
+                    except TypeError:
+                        # Gracefully drop optional forward-pagination args on minimal test mocks.
+                        if "reverse" not in kwargs and "min_id" not in kwargs:
+                            raise
+                        kwargs.pop("reverse", None)
+                        kwargs.pop("min_id", None)
+                        iter_res = client.iter_messages(int(chat_id), **kwargs)
+                elif "reverse" in kwargs or "min_id" in kwargs:
+                    kwargs.pop("reverse", None)
+                    kwargs.pop("min_id", None)
+                    iter_res = client.iter_messages(int(chat_id), **kwargs)
+                else:
                     raise
-                used_server_filter = False
-                kwargs.pop("filter", None)
-                iter_res = client.iter_messages(int(chat_id), **kwargs)
 
             if hasattr(iter_res, "__aiter__"):
                 async for msg in iter_res:
@@ -1000,15 +1102,26 @@ class TelegramBrowserService:
         limit: int = 40,
         around_msg_id: Optional[int] = None,
         force_refresh: bool = False,
+        min_id: int = 0,
+        unread_after_msg_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Fetch paginated messages with server-side media filters, SWR caching, and jump support."""
+        """Fetch paginated messages with server-side filters, SWR cache, unread entry, and bidirectional paging."""
         norm_filter = str(media_filter or "all").lower()
         norm_query = str(search_query or "").strip()
         req_limit = max(1, int(limit or 40))
         norm_topic = int(topic_id) if topic_id is not None else None
         target_msg_id = int(around_msg_id) if around_msg_id and int(around_msg_id) > 0 else 0
+        try:
+            norm_min_id = max(0, int(min_id or 0))
+        except (TypeError, ValueError):
+            norm_min_id = 0
+        try:
+            unread_after = max(0, int(unread_after_msg_id or 0))
+        except (TypeError, ValueError):
+            unread_after = 0
+
         cache_key = None
-        if target_msg_id == 0:
+        if target_msg_id == 0 and norm_min_id == 0 and unread_after == 0:
             cache_key = (int(chat_id), norm_topic, norm_filter, norm_query, int(offset_id or 0), req_limit)
             if not force_refresh:
                 cached = self.get_cached_messages(
@@ -1021,16 +1134,12 @@ class TelegramBrowserService:
                 )
                 if cached is not None:
                     return cached
-        # Telethon offset_id is exclusive in descending order, so target + 1 starts at target_msg_id.
-        effective_offset = (target_msg_id + 1) if target_msg_id > 0 else int(offset_id or 0)
-        kwargs: Dict[str, Any] = {
-            "limit": req_limit,
-            "offset_id": effective_offset,
-        }
+
+        topic_kwargs: Dict[str, Any] = {}
         if topic_id is not None:
-            kwargs["reply_to"] = int(topic_id)
-        if search_query:
-            kwargs["search"] = str(search_query).strip()
+            topic_kwargs["reply_to"] = int(topic_id)
+        if norm_query:
+            topic_kwargs["search"] = norm_query
 
         single_filter_map = {
             "video": InputMessagesFilterVideo,
@@ -1040,33 +1149,133 @@ class TelegramBrowserService:
 
         raw_messages: List[Any] = []
         has_more = False
-        if norm_filter == "audio":
-            music_msgs, used_music_filter = await self._collect_messages_from_client(
-                client, chat_id, kwargs, msg_filter=InputMessagesFilterMusic()
+        has_more_newer = False
+        first_unread_msg_id = 0
+
+        if unread_after > 0 and target_msg_id == 0 and norm_filter == "all" and not norm_query:
+            # Split the budget into a small read-context slice plus forward unread messages.
+            older_limit = min(10, max(4, req_limit // 4))
+            newer_limit = max(1, req_limit - older_limit)
+            older_msgs, _ = await self._collect_messages_from_client(
+                client,
+                chat_id,
+                {**topic_kwargs, "offset_id": unread_after + 1, "limit": older_limit},
+                msg_filter=None,
             )
-            if used_music_filter:
-                voice_msgs, _used_voice_filter = await self._collect_messages_from_client(
-                    client, chat_id, kwargs, msg_filter=InputMessagesFilterVoice()
+            newer_msgs, _ = await self._collect_messages_from_client(
+                client,
+                chat_id,
+                {**topic_kwargs, "min_id": unread_after, "reverse": True, "limit": newer_limit},
+                msg_filter=None,
+            )
+            if not newer_msgs:
+                # All unread messages were deleted or already caught up: fall back to latest page.
+                raw_messages, _ = await self._collect_messages_from_client(
+                    client,
+                    chat_id,
+                    {**topic_kwargs, "offset_id": 0, "limit": req_limit},
+                    msg_filter=None,
                 )
-                merged: Dict[int, Any] = {}
-                for m in (*music_msgs, *voice_msgs):
+                has_more = len(raw_messages) >= req_limit
+                has_more_newer = False
+                first_unread_msg_id = 0
+            else:
+                merged_unread: Dict[int, Any] = {}
+                for m in (*older_msgs, *newer_msgs):
                     mid = getattr(m, "id", None)
                     if mid is not None:
-                        merged[int(mid)] = m
-                raw_messages = sorted(merged.values(), key=lambda m: int(m.id), reverse=True)[:req_limit]
-                has_more = len(music_msgs) >= req_limit or len(voice_msgs) >= req_limit
+                        merged_unread[int(mid)] = m
+                raw_messages = sorted(merged_unread.values(), key=lambda m: int(m.id), reverse=True)
+                newer_ids = [int(m.id) for m in newer_msgs if getattr(m, "id", None) is not None]
+                first_unread_msg_id = min(newer_ids) if newer_ids else 0
+                has_more = len(older_msgs) >= older_limit
+                has_more_newer = len(newer_msgs) >= newer_limit
+        elif norm_min_id > 0 and target_msg_id == 0 and unread_after == 0:
+            kwargs_newer: Dict[str, Any] = {
+                **topic_kwargs,
+                "limit": req_limit,
+                "min_id": norm_min_id,
+                "reverse": True,
+            }
+            if norm_filter == "audio":
+                music_msgs, used_music_filter = await self._collect_messages_from_client(
+                    client, chat_id, kwargs_newer, msg_filter=InputMessagesFilterMusic()
+                )
+                if used_music_filter:
+                    voice_msgs, _ = await self._collect_messages_from_client(
+                        client, chat_id, kwargs_newer, msg_filter=InputMessagesFilterVoice()
+                    )
+                    merged_audio: Dict[int, Any] = {}
+                    for m in (*music_msgs, *voice_msgs):
+                        mid = getattr(m, "id", None)
+                        if mid is not None:
+                            merged_audio[int(mid)] = m
+                    raw_messages = sorted(merged_audio.values(), key=lambda m: int(m.id), reverse=True)[:req_limit]
+                    has_more_newer = len(music_msgs) >= req_limit or len(voice_msgs) >= req_limit
+                else:
+                    raw_messages = sorted(
+                        (m for m in music_msgs if getattr(m, "id", None) is not None),
+                        key=lambda m: int(m.id),
+                        reverse=True,
+                    )
+                    has_more_newer = len(music_msgs) >= req_limit
+            elif norm_filter in single_filter_map:
+                filter_cls = single_filter_map[norm_filter]
+                collected, _ = await self._collect_messages_from_client(
+                    client, chat_id, kwargs_newer, msg_filter=filter_cls()
+                )
+                raw_messages = sorted(
+                    (m for m in collected if getattr(m, "id", None) is not None),
+                    key=lambda m: int(m.id),
+                    reverse=True,
+                )
+                has_more_newer = len(collected) >= req_limit
             else:
-                raw_messages = music_msgs
-                has_more = len(music_msgs) >= req_limit
-        elif norm_filter in single_filter_map:
-            filter_cls = single_filter_map[norm_filter]
-            raw_messages, _used_filter = await self._collect_messages_from_client(
-                client, chat_id, kwargs, msg_filter=filter_cls()
-            )
-            has_more = len(raw_messages) >= req_limit
+                collected, _ = await self._collect_messages_from_client(
+                    client, chat_id, kwargs_newer, msg_filter=None
+                )
+                raw_messages = sorted(
+                    (m for m in collected if getattr(m, "id", None) is not None),
+                    key=lambda m: int(m.id),
+                    reverse=True,
+                )
+                has_more_newer = len(collected) >= req_limit
+            has_more = False
         else:
-            raw_messages, _ = await self._collect_messages_from_client(client, chat_id, kwargs, msg_filter=None)
-            has_more = len(raw_messages) >= req_limit
+            # Telethon offset_id is exclusive in descending order, so target + 1 starts at target_msg_id.
+            effective_offset = (target_msg_id + 1) if target_msg_id > 0 else int(offset_id or 0)
+            kwargs: Dict[str, Any] = {
+                **topic_kwargs,
+                "limit": req_limit,
+                "offset_id": effective_offset,
+            }
+            if norm_filter == "audio":
+                music_msgs, used_music_filter = await self._collect_messages_from_client(
+                    client, chat_id, kwargs, msg_filter=InputMessagesFilterMusic()
+                )
+                if used_music_filter:
+                    voice_msgs, _used_voice_filter = await self._collect_messages_from_client(
+                        client, chat_id, kwargs, msg_filter=InputMessagesFilterVoice()
+                    )
+                    merged: Dict[int, Any] = {}
+                    for m in (*music_msgs, *voice_msgs):
+                        mid = getattr(m, "id", None)
+                        if mid is not None:
+                            merged[int(mid)] = m
+                    raw_messages = sorted(merged.values(), key=lambda m: int(m.id), reverse=True)[:req_limit]
+                    has_more = len(music_msgs) >= req_limit or len(voice_msgs) >= req_limit
+                else:
+                    raw_messages = music_msgs
+                    has_more = len(music_msgs) >= req_limit
+            elif norm_filter in single_filter_map:
+                filter_cls = single_filter_map[norm_filter]
+                raw_messages, _used_filter = await self._collect_messages_from_client(
+                    client, chat_id, kwargs, msg_filter=filter_cls()
+                )
+                has_more = len(raw_messages) >= req_limit
+            else:
+                raw_messages, _ = await self._collect_messages_from_client(client, chat_id, kwargs, msg_filter=None)
+                has_more = len(raw_messages) >= req_limit
 
         if target_msg_id > 0 and not any(getattr(m, "id", None) == target_msg_id for m in raw_messages):
             if hasattr(client, "get_messages"):
@@ -1151,6 +1360,7 @@ class TelegramBrowserService:
                 reply_to_msg_id = None
             reply_preview = reply_map.get(reply_to_msg_id) if reply_to_msg_id else None
             rich_meta = self._extract_audio_sticker_meta(msg)
+            media_w, media_h = self._extract_media_dimensions(msg, file_obj)
 
             items.append({
                 "msg_id": msg_id,
@@ -1163,8 +1373,8 @@ class TelegramBrowserService:
                 "file_size": int(getattr(file_obj, "size", 0) or 0),
                 "mime_type": getattr(file_obj, "mime_type", None),
                 "duration_sec": float(getattr(file_obj, "duration", 0.0) or 0.0),
-                "width": int(getattr(file_obj, "width", 0) or 0),
-                "height": int(getattr(file_obj, "height", 0) or 0),
+                "width": media_w,
+                "height": media_h,
                 "noforwards": bool(getattr(msg, "noforwards", False)),
                 "thumb_url": thumb_url,
                 "preview_url": preview_url,
@@ -1191,10 +1401,16 @@ class TelegramBrowserService:
             if raw_messages and getattr(raw_messages[-1], "id", None) is not None
             else (min(valid_ids) if valid_ids else 0)
         )
+        newer_offset_id = max(valid_ids) if valid_ids else norm_min_id
+        if target_msg_id > 0:
+            has_more_newer = bool(valid_ids)
         result = {
             "messages": items,
             "next_offset_id": next_offset_id,
             "has_more": bool(has_more and next_offset_id > 0),
+            "has_more_newer": bool(has_more_newer and newer_offset_id > 0),
+            "newer_offset_id": int(newer_offset_id),
+            "first_unread_msg_id": int(first_unread_msg_id),
         }
         if cache_key is not None:
             stripped = self._strip_messages_for_cache(result)
