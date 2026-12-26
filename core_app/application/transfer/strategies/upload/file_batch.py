@@ -320,8 +320,11 @@ class UploadFileBatchMixin:
 
         curr_task = asyncio.current_task()
         if curr_task is not None:
-            # Custom attribute attached to asyncio.Task and read by PrioritySemaphore.reorder_waiters.
+            # Custom attributes attached to asyncio.Task and read by PrioritySemaphore.
             curr_task._tdrive_main_task_id = main_task_id  # type: ignore[attr-defined]
+            denom = known_total_size if (known_total_size and known_total_size > 0) else 0
+            progress_ratio = min(1.0, float(last_uploaded) / float(denom)) if (denom > 0 and last_uploaded > 0) else 0.0
+            curr_task._tdrive_progress_ratio = progress_ratio  # type: ignore[attr-defined]
             # Register queued task without overwriting an active parent handle (e.g. resume_transfer)
             existing = self.context.shared_state.active_tasks.get(sub_task_id)
             if existing is None or existing.done():

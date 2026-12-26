@@ -395,13 +395,64 @@ class FileService:
     async def check_name_conflicts(
         self, target_folder_id: int, candidates: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        """Return existing same-name file/folder entries in target_folder_id matching candidates."""
+        """Return file conflicts and auto-skipped identical-hash files (folders merge seamlessly)."""
         try:
             def _sync_check():
                 db = DatabaseConnection()
                 file_repo = FileRepository(db)
                 folder_repo = FolderRepository(db)
                 conflicts: List[Dict[str, Any]] = []
+                skipped_same_hash: List[Dict[str, Any]] = []
+
+                def _record_file_collision(
+                    src_map_id: int | None, dst_map_id: int, name: str, display_name: str
+                ) -> None:
+                    entry = {
+                        "id": src_map_id,
+                        "key": f"file:{src_map_id}" if src_map_id is not None else f"file:{name}",
+                        "name": name,
+                        "display_name": display_name,
+                        "type": "file",
+                        "existing_id": dst_map_id,
+                    }
+                    src_details = file_repo.get_file_details(src_map_id) if src_map_id is not None else None
+                    dst_details = file_repo.get_file_details(dst_map_id)
+                    src_hash = (src_details or {}).get("hash") or ""
+                    dst_hash = (dst_details or {}).get("hash") or ""
+                    if src_details and dst_details and src_hash and src_hash == dst_hash:
+                        skipped_same_hash.append(entry)
+                    else:
+                        conflicts.append(entry)
+
+                def _scan_folder_conflicts(
+                    src_fid: int, dst_fid: int, rel_prefix: str, visited: set[tuple[int, int]]
+                ) -> None:
+                    pair = (src_fid, dst_fid)
+                    if pair in visited:
+                        return
+                    visited.add(pair)
+                    with db._db_lock:
+                        cursor = db._get_conn().cursor()
+                        cursor.execute("SELECT id, name FROM file_folder_map WHERE folder_id = ?", (src_fid,))
+                        child_files = [(int(r["id"]), str(r["name"] or "")) for r in cursor.fetchall()]
+                        cursor.execute("SELECT id, name FROM folders WHERE parent_id = ?", (src_fid,))
+                        child_folders = [(int(r["id"]), str(r["name"] or "")) for r in cursor.fetchall()]
+                    for child_map_id, child_name in child_files:
+                        if not child_name:
+                            continue
+                        dest_map_id = file_repo.find_file_by_name_in_folder(dst_fid, child_name)
+                        if dest_map_id is not None:
+                            _record_file_collision(
+                                child_map_id, dest_map_id, child_name, f"{rel_prefix}/{child_name}"
+                            )
+                    for sub_id, sub_name in child_folders:
+                        if not sub_name:
+                            continue
+                        dest_sub_id = folder_repo.find_folder_by_name_in_parent(dst_fid, sub_name)
+                        if dest_sub_id is not None:
+                            _scan_folder_conflicts(sub_id, dest_sub_id, f"{rel_prefix}/{sub_name}", visited)
+
+                visited_folders: set[tuple[int, int]] = set()
                 for cand in candidates or []:
                     if not isinstance(cand, dict):
                         continue
@@ -412,26 +463,30 @@ class FileService:
                     exclude_id = cand.get("id")
                     exclude_int = int(exclude_id) if exclude_id is not None else None
                     if item_type == "folder":
-                        existing_id = folder_repo.find_folder_by_name_in_parent(
+                        existing_folder_id = folder_repo.find_folder_by_name_in_parent(
                             target_folder_id, name, exclude_id=exclude_int
                         )
+                        # Same-name folders always merge seamlessly; only nested file collisions are checked.
+                        if existing_folder_id is not None and exclude_int is not None:
+                            _scan_folder_conflicts(exclude_int, existing_folder_id, name, visited_folders)
                     else:
                         existing_id = file_repo.find_file_by_name_in_folder(
                             target_folder_id, name, exclude_id=exclude_int
                         )
-                    if existing_id is not None:
-                        conflicts.append({
-                            "name": name,
-                            "type": item_type,
-                            "existing_id": existing_id,
-                        })
-                return conflicts
+                        if existing_id is not None:
+                            _record_file_collision(exclude_int, existing_id, name, name)
+                return conflicts, skipped_same_hash
 
-            conflicts = await asyncio.to_thread(_sync_check)
-            return {"success": True, "conflicts": conflicts}
+            conflicts, skipped_same_hash = await asyncio.to_thread(_sync_check)
+            return {"success": True, "conflicts": conflicts, "skipped_same_hash": skipped_same_hash}
         except Exception as e:
             logger.error(f"Error checking name conflicts in folder {target_folder_id}: {e}", exc_info=True)
-            return {"success": False, "conflicts": [], "error_code": errors.ErrorCode.INTERNAL_ERROR}
+            return {
+                "success": False,
+                "conflicts": [],
+                "skipped_same_hash": [],
+                "error_code": errors.ErrorCode.INTERNAL_ERROR,
+            }
 
     async def move_items(
         self,
@@ -465,7 +520,24 @@ class FileService:
                         if row and row[parent_col] is not None:
                             old_parents.add(row[parent_col])
                         if item_type == 'folder':
-                            outcome = folder_repo.move_folder(item_id, target_folder_id, conflict_policy=item_policy)
+                            raw_file_policies = item.get("file_conflict_policies")
+                            file_policies: dict[int, str] | None = None
+                            if isinstance(raw_file_policies, dict):
+                                file_policies = {}
+                                for k, v in raw_file_policies.items():
+                                    try:
+                                        key_id = int(k)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    val = str(v)
+                                    if val in VALID_CONFLICT_POLICIES:
+                                        file_policies[key_id] = val
+                            outcome = folder_repo.move_folder(
+                                item_id,
+                                target_folder_id,
+                                conflict_policy=item_policy,
+                                file_conflict_policies=file_policies,
+                            )
                         else:
                             outcome = file_repo.move_file(item_id, target_folder_id, conflict_policy=item_policy)
                         if outcome in counts:

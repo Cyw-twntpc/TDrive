@@ -178,6 +178,12 @@ class DownloadStrategy(TransferStrategy):
             
             root_folder_name = contents['folder_name']
             conflict_policy = str(folder_item.get("conflict_policy") or "rename")
+            raw_file_policies = folder_item.get("file_conflict_policies")
+            file_policies: dict[str, str] = (
+                {str(k): str(v) for k, v in raw_file_policies.items()}
+                if isinstance(raw_file_policies, dict)
+                else {}
+            )
             if conflict_policy in ("overwrite", "skip"):
                 safe_root_name = fp.sanitize_local_filename(root_folder_name, fallback="folder")
                 local_root_path = os.path.join(dest_path, safe_root_name)
@@ -199,8 +205,15 @@ class DownloadStrategy(TransferStrategy):
                 if item['type'] == 'folder':
                     os.makedirs(full_local_path, exist_ok=True)
                 elif item['type'] == 'file':
-                    if conflict_policy == "skip" and os.path.exists(full_local_path):
+                    item_policy = file_policies.get(str(item['id']), conflict_policy)
+                    if item_policy == "skip" and os.path.exists(full_local_path):
                         continue
+                    if item_policy == "rename" and os.path.exists(full_local_path):
+                        parent_local_dir = os.path.dirname(full_local_path)
+                        os.makedirs(parent_local_dir, exist_ok=True)
+                        full_local_path = await loop.run_in_executor(
+                            None, fp.get_unique_filepath, parent_local_dir, item['name'], reserved_paths
+                        )
                     total_size += item['size']
                     file_items.append({
                         "db_id": item['id'],
@@ -268,10 +281,12 @@ class DownloadStrategy(TransferStrategy):
                     )
                 )
 
-            await self.context.controller.add_child_tasks_bulk_async(main_task_id, child_tasks_map)
+            if child_tasks_map:
+                await self.context.controller.add_child_tasks_bulk_async(main_task_id, child_tasks_map)
 
             progress_callback(main_task_id, root_folder_name, -1, total_size, 'transferring', 0)
-            await asyncio.gather(*tasks_to_run, return_exceptions=True)
+            if tasks_to_run:
+                await asyncio.gather(*tasks_to_run, return_exceptions=True)
             
             ctrl = self.context.controller
             if callable(getattr(type(ctrl), 'get_main_task_status_async', None)):
@@ -527,8 +542,11 @@ class DownloadStrategy(TransferStrategy):
 
         curr_task = asyncio.current_task()
         if curr_task is not None:
-            # Custom attribute attached to asyncio.Task and read by PrioritySemaphore.reorder_waiters.
+            # Custom attributes attached to asyncio.Task and read by PrioritySemaphore.
             curr_task._tdrive_main_task_id = main_task_id  # type: ignore[attr-defined]
+            total_size = int(file_details.get('size') or 0)
+            progress_ratio = min(1.0, float(last_downloaded) / float(total_size)) if (total_size > 0 and last_downloaded > 0) else 0.0
+            curr_task._tdrive_progress_ratio = progress_ratio  # type: ignore[attr-defined]
             # Register queued task without overwriting an active parent handle (e.g. resume_transfer)
             existing = self.context.shared_state.active_tasks.get(sub_task_id)
             if existing is None or existing.done():

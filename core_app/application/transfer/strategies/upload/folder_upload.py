@@ -168,18 +168,29 @@ class UploadFolderMixin:
         path_to_remote_id: dict[str, int],
         progress_callback: Callable,
         conflict_policy: str = "fail",
+        file_conflict_policies: Optional[Dict[str, str]] = None,
     ) -> tuple[list, int]:
         """Extract metadata, queue bulk child tasks in DB, and return coroutines plus verified total size."""
         mod = _facade()
         loop = asyncio.get_running_loop()
+        normalized_policies: dict[str, str] = {}
+        if isinstance(file_conflict_policies, dict):
+            for raw_path, raw_policy in file_conflict_policies.items():
+                if raw_path and isinstance(raw_policy, str):
+                    normalized_policies[self.context._normalize_path(raw_path).lower()] = raw_policy
+
         valid_files = []
         for file_path, f_size in file_list:
             file_dir = self.context._normalize_path(os.path.dirname(file_path)).lower()
             target_parent_id = path_to_remote_id.get(file_dir)
-            if target_parent_id:
-                valid_files.append((file_path, f_size, target_parent_id))
-            else:
+            if not target_parent_id:
                 logger.warning(f"[TaskGen] Skipping file {file_path} because parent folder ID not found.")
+                continue
+            norm_file_key = self.context._normalize_path(file_path).lower()
+            effective_policy = normalized_policies.get(norm_file_key, conflict_policy)
+            if effective_policy == "skip":
+                continue
+            valid_files.append((file_path, f_size, target_parent_id, effective_policy))
 
         meta_sem = asyncio.Semaphore(8)
 
@@ -188,7 +199,7 @@ class UploadFolderMixin:
                 return await loop.run_in_executor(None, mod.extract_metadata, fp_path)
 
         metas = await asyncio.gather(
-            *(_extract_bounded(fp_path) for fp_path, _, _ in valid_files)
+            *(_extract_bounded(fp_path) for fp_path, _, _, _ in valid_files)
         ) if valid_files else []
 
         base_concurrency = getattr(self.context, "concurrency_limit", 3)
@@ -199,11 +210,11 @@ class UploadFolderMixin:
         tasks_to_run = []
         real_total_size = 0
 
-        for (file_path, f_size, target_parent_id), meta in zip(valid_files, metas):
+        for (file_path, f_size, target_parent_id, effective_policy), meta in zip(valid_files, metas):
             sub_task_id = str(uuid.uuid4())
             real_total_size += f_size
-            if isinstance(meta, dict) and conflict_policy and conflict_policy != "fail":
-                meta["_conflict_policy"] = conflict_policy
+            if isinstance(meta, dict) and effective_policy and effective_policy != "fail":
+                meta["_conflict_policy"] = effective_policy
             child_tasks_map[sub_task_id] = {
                 "file_path": file_path,
                 "parent_id": target_parent_id,
@@ -220,7 +231,7 @@ class UploadFolderMixin:
                     known_file_details=meta,
                     is_new_task=True,
                     semaphore_override=small_file_sem if f_size <= mod.fp.CHUNK_SIZE else None,
-                    conflict_policy=conflict_policy,
+                    conflict_policy=effective_policy,
                 )
             )
 
@@ -229,7 +240,8 @@ class UploadFolderMixin:
             total_size = real_total_size
             progress_callback(main_task_id, base_folder_name, 0, total_size, 'transferring', 0)
 
-        await self.context.controller.add_child_tasks_bulk_async(main_task_id, child_tasks_map)
+        if child_tasks_map:
+            await self.context.controller.add_child_tasks_bulk_async(main_task_id, child_tasks_map)
         return tasks_to_run, total_size
 
     async def upload_folder_recursive(
@@ -239,6 +251,7 @@ class UploadFolderMixin:
         main_task_id: str,
         progress_callback: Callable,
         conflict_policy: str = "fail",
+        file_conflict_policies: Optional[Dict[str, str]] = None,
     ):
         """Recursively upload a local directory while preserving hierarchy and batching DB snapshots."""
         mod = _facade()
@@ -289,13 +302,15 @@ class UploadFolderMixin:
                     client, main_task_id, base_folder_name, parent_id, total_size,
                     file_list, path_to_remote_id, progress_callback,
                     conflict_policy=conflict_policy,
+                    file_conflict_policies=file_conflict_policies,
                 )
                 progress_callback(main_task_id, base_folder_name, -1, total_size, 'transferring', 0)
 
-                results = await asyncio.gather(*tasks_to_run, return_exceptions=True)
-                for res in results:
-                    if isinstance(res, Exception):
-                        logger.error(f"Sub-task failed: {res}")
+                if tasks_to_run:
+                    results = await asyncio.gather(*tasks_to_run, return_exceptions=True)
+                    for res in results:
+                        if isinstance(res, Exception):
+                            logger.error(f"Sub-task failed: {res}")
 
                 affected_folders = list(set(path_to_remote_id.values())) + [parent_id]
                 await self._finalize_thumbnails(client, main_task_id)

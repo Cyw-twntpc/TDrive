@@ -324,7 +324,17 @@ class TestFileServiceConflictAndRenameGuards:
                 dst, [{"name": "doc.pdf", "type": "file"}, {"name": "missing.pdf", "type": "file"}]
             )
             assert check["success"] is True
-            assert check["conflicts"] == [{"name": "doc.pdf", "type": "file", "existing_id": f_dst}]
+            assert check["skipped_same_hash"] == []
+            assert check["conflicts"] == [
+                {
+                    "id": None,
+                    "key": "file:doc.pdf",
+                    "name": "doc.pdf",
+                    "display_name": "doc.pdf",
+                    "type": "file",
+                    "existing_id": f_dst,
+                }
+            ]
 
             # Rename collision must continue failing with ITEM_ALREADY_EXISTS
             ren_res = await svc.rename_item(f_dst, "other.pdf", "file")
@@ -871,6 +881,13 @@ class TestUploadStrategyConflictPolicies:
             conflict_policy=policy,
         )
 
+        if policy == "skip":
+            assert total_size == 0
+            assert tasks == []
+            ctx.controller.add_child_tasks_bulk_async.assert_not_awaited()
+            upload_mock.assert_not_called()
+            return
+
         assert total_size == 4
         assert tasks == [None]
         ctx.controller.add_child_tasks_bulk_async.assert_awaited_once()
@@ -886,3 +903,217 @@ class TestUploadStrategyConflictPolicies:
         call = upload_mock.call_args
         assert call.kwargs["known_file_details"] == child["file_details"]
         assert call.kwargs["conflict_policy"] == policy
+
+
+class TestSeamlessFolderMergeAndHashConflicts:
+    @pytest.mark.asyncio
+    async def test_check_name_conflicts_recursive_hash_comparison_and_folder_skip(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        src_proj = folder_repo.add_folder(src, "Proj")
+        dst_proj = folder_repo.add_folder(dst, "Proj")
+        src_sub = folder_repo.add_folder(src_proj, "Sub")
+        dst_sub = folder_repo.add_folder(dst_proj, "Sub")
+
+        same_fid, src_same = file_repo.add_file(src_proj, "same.txt", time.time(), file_hash="h_same", size=10)
+        _, dst_same = file_repo.add_file(dst_proj, "same.txt", time.time(), file_id=same_fid, size=10)
+        _, src_diff = file_repo.add_file(src_sub, "diff.txt", time.time(), file_hash="h_new", size=12)
+        _, dst_diff = file_repo.add_file(dst_sub, "diff.txt", time.time(), file_hash="h_old", size=12)
+
+        from core_app.core.shared_state import SharedState
+
+        svc = FileService(
+            shared_state=SharedState(loop=asyncio.get_running_loop()),
+            thumb_manager=MagicMock(),
+        )
+        try:
+            res = await svc.check_name_conflicts(dst, [{"id": src_proj, "name": "Proj", "type": "folder"}])
+            assert res["success"] is True
+            assert res["skipped_same_hash"] == [
+                {
+                    "id": src_same,
+                    "key": f"file:{src_same}",
+                    "name": "same.txt",
+                    "display_name": "Proj/same.txt",
+                    "type": "file",
+                    "existing_id": dst_same,
+                }
+            ]
+            assert res["conflicts"] == [
+                {
+                    "id": src_diff,
+                    "key": f"file:{src_diff}",
+                    "name": "diff.txt",
+                    "display_name": "Proj/Sub/diff.txt",
+                    "type": "file",
+                    "existing_id": dst_diff,
+                }
+            ]
+        finally:
+            svc.defrag_worker.stop()
+            bg_tasks = list(svc.shared_state.background_tasks)
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    def test_move_folder_with_file_conflict_policies_keeps_skipped_in_source(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        src_proj = folder_repo.add_folder(src, "Proj")
+        dst_proj = folder_repo.add_folder(dst, "Proj")
+
+        skip_fid, src_skip = file_repo.add_file(src_proj, "skip.txt", time.time(), file_hash="h_skip", size=15)
+        file_repo.add_file(dst_proj, "skip.txt", time.time(), file_id=skip_fid, size=15)
+        _, src_ow = file_repo.add_file(src_proj, "ow.txt", time.time(), file_hash="h_ow_new", size=20)
+        file_repo.add_file(dst_proj, "ow.txt", time.time(), file_hash="h_ow_old", size=5)
+        _, src_ren = file_repo.add_file(src_proj, "ren.txt", time.time(), file_hash="h_ren_new", size=10)
+        file_repo.add_file(dst_proj, "ren.txt", time.time(), file_hash="h_ren_old", size=10)
+
+        outcome = folder_repo.move_folder(
+            src_proj,
+            dst,
+            conflict_policy="overwrite",
+            file_conflict_policies={str(src_skip): "skip", src_ow: "overwrite", src_ren: "rename"},
+        )
+        assert outcome == "merged"
+        assert folder_repo.check_folder_exists(src_proj) is True
+        assert file_repo.find_file_by_name_in_folder(src_proj, "skip.txt") == src_skip
+        assert file_repo.find_file_by_name_in_folder(dst_proj, "ow.txt") == src_ow
+        assert file_repo.find_file_by_name_in_folder(dst_proj, "ren (1).txt") == src_ren
+        assert _get_folder_total_size(in_memory_db, src_proj) == pytest.approx(15.0)
+        assert _get_folder_total_size(in_memory_db, dst_proj) == pytest.approx(55.0)
+
+    def test_check_upload_and_download_conflicts_hash_aware(self, tmp_path, in_memory_db):
+        from core_app.presentation.web_bridge.service_mixins.files_transfer_mixin import FilesTransferServiceMixin
+
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+        remote_folder = folder_repo.add_folder(root_id, "Docs")
+
+        same_bytes = b"identical-content"
+        same_hash = hashlib.sha256(same_bytes).hexdigest()
+        old_bytes = b"old-content-1234"
+        old_hash = hashlib.sha256(old_bytes).hexdigest()
+        new_bytes = b"new-content-5678"
+
+        _, remote_same_id = file_repo.add_file(
+            remote_folder, "same.txt", time.time(), file_hash=same_hash, size=len(same_bytes)
+        )
+        _, remote_diff_id = file_repo.add_file(
+            remote_folder, "diff.txt", time.time(), file_hash=old_hash, size=len(old_bytes)
+        )
+
+        local_dir = tmp_path / "Docs"
+        local_dir.mkdir()
+        local_same = local_dir / "same.txt"
+        local_same.write_bytes(same_bytes)
+        local_diff = local_dir / "diff.txt"
+        local_diff.write_bytes(new_bytes)
+
+        mixin = FilesTransferServiceMixin()
+        up_res = mixin.check_upload_conflicts(root_id, [str(local_dir)])
+        assert up_res["success"] is True
+        assert [e["display_name"] for e in up_res["skipped_same_hash"]] == ["Docs/same.txt"]
+        assert [e["display_name"] for e in up_res["conflicts"]] == ["Docs/diff.txt"]
+
+        dl_res = mixin.check_local_download_conflicts(
+            [{"db_id": remote_folder, "name": "Docs", "type": "folder"}], str(tmp_path)
+        )
+        assert dl_res["success"] is True
+        assert [e["db_id"] for e in dl_res["skipped_same_hash"]] == [remote_same_id]
+        assert [e["db_id"] for e in dl_res["conflicts"]] == [remote_diff_id]
+
+    @pytest.mark.asyncio
+    async def test_upload_folder_tasks_and_download_folder_honor_file_conflict_policies(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        import core_app.application.transfer.strategies.upload_strategy as upload_strategy_mod
+
+        ctx, strategy, _client, _dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        monkeypatch.setattr(upload_strategy_mod, "extract_metadata", lambda _p: {"meta": "v"})
+        upload_mock = MagicMock(return_value=None)
+        monkeypatch.setattr(strategy, "_upload_single_file", upload_mock)
+
+        f_skip = tmp_path / "skip.txt"
+        f_skip.write_bytes(b"1111")
+        f_ow = tmp_path / "ow.txt"
+        f_ow.write_bytes(b"22222")
+        path_map = {_norm_path(str(tmp_path)).lower(): 77}
+
+        tasks, total_size = await strategy._build_folder_upload_tasks(
+            MagicMock(),
+            "task_fp",
+            "Folder",
+            77,
+            9,
+            [(str(f_skip), 4), (str(f_ow), 5)],
+            path_map,
+            MagicMock(),
+            conflict_policy="fail",
+            file_conflict_policies={str(f_skip): "skip", str(f_ow): "overwrite"},
+        )
+        assert total_size == 5
+        assert len(tasks) == 1
+        assert upload_mock.call_args.kwargs["conflict_policy"] == "overwrite"
+
+        # Download folder honors per-file skip and rename inside merged folder
+        dest_root = tmp_path / "dest"
+        merged_dir = dest_root / "Docs"
+        merged_dir.mkdir(parents=True)
+        (merged_dir / "skip.txt").write_bytes(b"KEEP")
+        (merged_dir / "ren.txt").write_bytes(b"ORIG")
+
+        contents = {
+            "folder_name": "Docs",
+            "items": [
+                {
+                    "id": 1,
+                    "file_id": 11,
+                    "type": "file",
+                    "name": "skip.txt",
+                    "relative_path": "skip.txt",
+                    "size": 4,
+                    "hash": "h1",
+                },
+                {
+                    "id": 2,
+                    "file_id": 12,
+                    "type": "file",
+                    "name": "ren.txt",
+                    "relative_path": "ren.txt",
+                    "size": 4,
+                    "hash": "h2",
+                },
+            ],
+        }
+        dl_ctx = _make_download_context(contents=contents)
+        dl_strategy = DownloadStrategy(dl_ctx)
+        dl_calls = []
+
+        async def _fake_dl(_client, _mid, _sid, save_path, file_details, _cb, **_kw):
+            dl_calls.append((save_path, file_details["name"]))
+
+        monkeypatch.setattr(dl_strategy, "_download_single_item", _fake_dl)
+        await dl_strategy._download_folder(
+            MagicMock(),
+            "dl_main",
+            {
+                "db_id": 99,
+                "name": "Docs",
+                "conflict_policy": "overwrite",
+                "file_conflict_policies": {"1": "skip", "2": "rename"},
+            },
+            str(dest_root),
+            MagicMock(),
+        )
+        assert len(dl_calls) == 1
+        assert os.path.basename(dl_calls[0][0]) == "ren (1).txt"
+        assert (merged_dir / "skip.txt").read_bytes() == b"KEEP"

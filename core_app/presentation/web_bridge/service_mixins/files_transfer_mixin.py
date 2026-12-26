@@ -165,22 +165,140 @@ class FilesTransferServiceMixin:
         task_id: str,
         progress_callback: Callable,
         conflict_policy: str = "fail",
+        file_conflict_policies: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)
         task_coro = self._transfer_service.upload_folder_recursive(
-            parent_id, folder_path, task_id, adapter, conflict_policy=conflict_policy
+            parent_id,
+            folder_path,
+            task_id,
+            adapter,
+            conflict_policy=conflict_policy,
+            file_conflict_policies=file_conflict_policies,
         )
         self._schedule_background_task(task_coro)
         return {"success": True}
 
+    @staticmethod
+    def _normalize_conflict_local_path(path: str) -> str:
+        """Normalize a local path without Windows extended-length prefixes."""
+        cleaned = str(path or "").replace(r'\\?\\', '').replace('\\\\?\\', '')
+        return os.path.normpath(os.path.abspath(cleaned))
+
+    @staticmethod
+    def _local_matches_remote_hash(local_path: str, remote_details: Dict[str, Any], to_extended_fn: Callable[[str], str]) -> bool:
+        """Return True when local file size and SHA-256 hash match remote metadata."""
+        try:
+            from core_app.core import crypto_handler
+
+            scan_path = to_extended_fn(local_path)
+            local_size = os.path.getsize(scan_path)
+            remote_size = int(remote_details.get("size") or 0)
+            remote_hash = str(remote_details.get("hash") or "")
+            if local_size != remote_size or not remote_hash:
+                return False
+            local_hash = crypto_handler.hash_data(scan_path)
+            return bool(local_hash and local_hash == remote_hash)
+        except OSError:
+            return False
+
+    def check_upload_conflicts(self, parent_id: int, local_paths: List[str]) -> Dict[str, Any]:
+        """Inspect local files/folders against remote DB, auto-skipping matching SHA-256 hashes."""
+        from core_app.application.transfer.strategies.upload.folder_upload import _to_extended_path
+        from core_app.infrastructure.database.main_db.database import DatabaseConnection
+        from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+        from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
+
+        db = DatabaseConnection()
+        file_repo = FileRepository(db)
+        folder_repo = FolderRepository(db)
+        conflicts: List[Dict[str, Any]] = []
+        skipped_same_hash: List[Dict[str, Any]] = []
+
+        for raw_path in local_paths or []:
+            if not raw_path or not isinstance(raw_path, str):
+                continue
+            norm_path = self._normalize_conflict_local_path(raw_path)
+            scan_path = _to_extended_path(norm_path)
+            if os.path.isfile(scan_path):
+                file_name = os.path.basename(norm_path)
+                if not file_name:
+                    continue
+                existing_map_id = file_repo.find_file_by_name_in_folder(parent_id, file_name)
+                if existing_map_id is None:
+                    continue
+                details = file_repo.get_file_details(existing_map_id)
+                entry = {
+                    "key": norm_path,
+                    "local_path": norm_path,
+                    "name": file_name,
+                    "display_name": file_name,
+                    "type": "file",
+                }
+                if details and self._local_matches_remote_hash(norm_path, details, _to_extended_path):
+                    skipped_same_hash.append(entry)
+                else:
+                    conflicts.append(entry)
+            elif os.path.isdir(scan_path):
+                base_name = os.path.basename(norm_path)
+                if not base_name:
+                    continue
+                # Same-name folders always merge seamlessly; inspect only nested files inside matched dirs.
+                remote_root_id = folder_repo.find_folder_by_name_in_parent(parent_id, base_name)
+                if remote_root_id is None:
+                    continue
+                dir_to_remote_id: Dict[str, int] = {os.path.normcase(norm_path): remote_root_id}
+                for root, dirs, files in os.walk(scan_path):
+                    norm_root = self._normalize_conflict_local_path(root)
+                    cur_remote_id = dir_to_remote_id.get(os.path.normcase(norm_root))
+                    if cur_remote_id is None:
+                        dirs[:] = []
+                        continue
+                    matched_dirs = []
+                    for d in dirs:
+                        sub_remote_id = folder_repo.find_folder_by_name_in_parent(cur_remote_id, d)
+                        if sub_remote_id is not None:
+                            matched_dirs.append(d)
+                            dir_to_remote_id[os.path.normcase(os.path.join(norm_root, d))] = sub_remote_id
+                    dirs[:] = matched_dirs
+                    for fname in files:
+                        existing_map_id = file_repo.find_file_by_name_in_folder(cur_remote_id, fname)
+                        if existing_map_id is None:
+                            continue
+                        full_path = os.path.join(norm_root, fname)
+                        rel_posix = os.path.relpath(full_path, norm_path).replace("\\", "/")
+                        details = file_repo.get_file_details(existing_map_id)
+                        entry = {
+                            "key": full_path,
+                            "local_path": full_path,
+                            "name": fname,
+                            "display_name": f"{base_name}/{rel_posix}",
+                            "type": "file",
+                        }
+                        if details and self._local_matches_remote_hash(full_path, details, _to_extended_path):
+                            skipped_same_hash.append(entry)
+                        else:
+                            conflicts.append(entry)
+
+        return {"success": True, "conflicts": conflicts, "skipped_same_hash": skipped_same_hash}
+
     def check_local_download_conflicts(self, items: List[Dict[str, Any]], destination_dir: str) -> Dict[str, Any]:
-        """Inspect destination_dir for existing local files/folders matching sanitized download item names."""
+        """Inspect destination_dir for file conflicts, auto-skipping matching SHA-256 hashes and merging folders."""
+        from core_app.application.transfer.strategies.upload.folder_upload import _to_extended_path
+        from core_app.infrastructure.database.main_db.database import DatabaseConnection
+        from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+        from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
         from core_app.infrastructure.local_fs import file_processor as fp
 
         if not destination_dir or not os.path.isdir(destination_dir):
-            return {"success": True, "conflicts": []}
+            return {"success": True, "conflicts": [], "skipped_same_hash": []}
 
+        db = DatabaseConnection()
+        file_repo = FileRepository(db)
+        folder_repo = FolderRepository(db)
         conflicts: List[Dict[str, Any]] = []
+        skipped_same_hash: List[Dict[str, Any]] = []
+
         for item in items or []:
             if not isinstance(item, dict):
                 continue
@@ -191,13 +309,53 @@ class FilesTransferServiceMixin:
             fallback = "folder" if item_type == "folder" else "unnamed"
             safe_name = fp.sanitize_local_filename(raw_name, fallback=fallback)
             candidate = os.path.join(destination_dir, safe_name)
-            if os.path.exists(candidate):
-                conflicts.append({
+            db_id = item.get("db_id")
+
+            if item_type == "folder":
+                if not os.path.isdir(candidate) or db_id is None:
+                    continue
+                folder_db_id = int(db_id)
+                contents = folder_repo.get_folder_contents_recursive(folder_db_id)
+                if not contents:
+                    continue
+                for entry in contents.get("items") or []:
+                    if entry.get("type") != "file":
+                        continue
+                    rel_path = str(entry.get("relative_path") or entry.get("name") or "")
+                    if not rel_path:
+                        continue
+                    full_local = fp.safe_join_under_root(candidate, rel_path)
+                    if not os.path.isfile(full_local):
+                        continue
+                    col_entry = {
+                        "key": f"folder:{folder_db_id}:{entry['id']}",
+                        "folder_db_id": folder_db_id,
+                        "db_id": entry["id"],
+                        "name": entry["name"],
+                        "display_name": f"{raw_name}/{rel_path}",
+                        "type": "file",
+                        "local_path": full_local,
+                    }
+                    if self._local_matches_remote_hash(full_local, entry, _to_extended_path):
+                        skipped_same_hash.append(col_entry)
+                    else:
+                        conflicts.append(col_entry)
+            elif os.path.isfile(candidate):
+                details = file_repo.get_file_details(int(db_id)) if db_id is not None else None
+                col_entry = {
+                    "key": f"file:{db_id}",
+                    "db_id": db_id,
                     "name": raw_name,
-                    "type": item_type,
+                    "display_name": raw_name,
+                    "type": "file",
                     "local_path": candidate,
-                })
-        return {"success": True, "conflicts": conflicts}
+                }
+                if details and self._local_matches_remote_hash(candidate, details, _to_extended_path):
+                    skipped_same_hash.append(col_entry)
+                else:
+                    conflicts.append(col_entry)
+
+        return {"success": True, "conflicts": conflicts, "skipped_same_hash": skipped_same_hash}
 
     def download_items(self, items: List[Dict], destination_dir: str, progress_callback: Callable) -> Dict[str, Any]:
         adapter = self._create_progress_adapter(progress_callback)

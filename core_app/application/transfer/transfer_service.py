@@ -1,6 +1,7 @@
 import collections
 import logging
 import asyncio
+import math
 import sqlite3
 from core_app.core.settings_manager import SettingsManager
 import time
@@ -51,6 +52,24 @@ class PrioritySemaphore(asyncio.Semaphore):
         self._limit = max(1, int(value))
         self._in_use = 0
         self._value = self._limit
+        self._next_seq: int = 0
+
+    def _sort_waiters(self) -> None:
+        """Sort pending waiters: manual rank first, then descending progress ratio, then FIFO seq."""
+        if not self._waiters:
+            return
+        waiters_list = list(self._waiters)
+
+        def _waiter_key(fut: Any) -> tuple[int, float, int]:
+            manual_rank = getattr(fut, "_tdrive_manual_rank", None)
+            seq = int(getattr(fut, "_tdrive_seq", 0))
+            if manual_rank is not None:
+                return (0, float(manual_rank), seq)
+            ratio = float(getattr(fut, "_tdrive_progress_ratio", 0.0))
+            return (1, -ratio, seq)
+
+        waiters_list.sort(key=_waiter_key)
+        self._waiters = collections.deque(waiters_list)
 
     def locked(self):
         return self._in_use >= self._limit or (
@@ -79,7 +98,21 @@ class PrioritySemaphore(asyncio.Semaphore):
         fut = self._get_loop().create_future()  # type: ignore[attr-defined]
         current_task = asyncio.current_task()
         fut._tdrive_main_task_id = getattr(current_task, "_tdrive_main_task_id", None) if current_task else None
+        raw_ratio = getattr(current_task, "_tdrive_progress_ratio", 0.0) if current_task else 0.0
+        try:
+            parsed_ratio = float(raw_ratio)
+            progress_ratio = parsed_ratio if math.isfinite(parsed_ratio) else 0.0
+        except (TypeError, ValueError):
+            progress_ratio = 0.0
+        progress_ratio = max(0.0, min(1.0, progress_ratio))
+        fut._tdrive_progress_ratio = progress_ratio
+        fut._tdrive_seq = self._next_seq
+        self._next_seq += 1
+        fut._tdrive_manual_rank = None
+        has_manual_rank = any(getattr(w, "_tdrive_manual_rank", None) is not None for w in self._waiters)
         self._waiters.append(fut)
+        if progress_ratio > 0.0 or has_manual_rank:
+            self._sort_waiters()
 
         try:
             await fut
@@ -115,15 +148,11 @@ class PrioritySemaphore(asyncio.Semaphore):
             return 0
         rank = {tid: idx for idx, tid in enumerate(ordered_task_ids)}
         fallback_rank = len(rank)
-        waiters_list = list(self._waiters)
-        # Stable sort preserves relative FIFO order for untagged waiters or sibling subfiles.
-        def _waiter_rank(fut: Any) -> int:
+        for fut in self._waiters:
             tid = getattr(fut, "_tdrive_main_task_id", None)
-            return rank.get(tid, fallback_rank) if tid is not None else fallback_rank
-
-        waiters_list.sort(key=_waiter_rank)
-        self._waiters = collections.deque(waiters_list)
-        return len(waiters_list)
+            fut._tdrive_manual_rank = rank.get(tid, fallback_rank) if tid is not None else fallback_rank  # type: ignore[attr-defined]
+        self._sort_waiters()
+        return len(self._waiters)
 
 
 def _clamp_concurrency_limit(value: Any, default: int = DEFAULT_CONCURRENCY) -> int:
@@ -437,12 +466,19 @@ class TransferService:
         main_task_id: str,
         progress_callback: Callable,
         conflict_policy: str = "fail",
+        file_conflict_policies: Optional[Dict[str, str]] = None,
     ):
         cancelled = getattr(self, "_cancelled_task_ids", None)
         if isinstance(cancelled, set):
             cancelled.discard(main_task_id)
         return await self.uploader.start(
-            'folder', parent_id, local_folder_path, main_task_id, progress_callback, conflict_policy=conflict_policy
+            'folder',
+            parent_id,
+            local_folder_path,
+            main_task_id,
+            progress_callback,
+            conflict_policy=conflict_policy,
+            file_conflict_policies=file_conflict_policies,
         )
 
     async def download_items(self, items: List[Dict], destination_dir: str, progress_callback: Callable):
@@ -626,8 +662,8 @@ class TransferService:
         if not callable(cb):
             return []
 
-        resumed_ids: list[str] = []
-        for task_id in task_ids:
+        candidates: list[tuple[float, int, str, dict]] = []
+        for idx, task_id in enumerate(task_ids):
             try:
                 task_info = self.controller.get_task(task_id)
             except Exception as exc:
@@ -635,6 +671,18 @@ class TransferService:
                 continue
             if not task_info or task_info.get("status") != "paused":
                 continue
+            total_size = float(task_info.get("total_size") or 0)
+            ratio = (
+                min(1.0, float(self._compute_initial_resume_progress(task_info)) / total_size)
+                if total_size > 0
+                else 0.0
+            )
+            candidates.append((ratio, idx, task_id, task_info))
+
+        # Resume higher-completion tasks first; keep original order for equal ratios.
+        candidates.sort(key=lambda entry: (-entry[0], entry[1]))
+        resumed_ids: list[str] = []
+        for _ratio, _idx, task_id, task_info in candidates:
             name = task_info.get("name", "")
             cb(task_id, name, -1, -1, "queued", 0)
             self.shared_state.create_background_task(self.resume_transfer(task_id, cb))
@@ -695,10 +743,21 @@ class TransferService:
                 )
             ]
 
-        tasks_to_run = []
-        for sub_id, sub_data in task_info.get("child_tasks", {}).items():
+        incomplete_children: list[tuple[float, int, str, dict]] = []
+        for idx, (sub_id, sub_data) in enumerate(task_info.get("child_tasks", {}).items()):
             if sub_data['status'] == 'completed':
                 continue
+            total_size = float(sub_data.get('total_size') or 0)
+            completed_bytes = fp.compute_completed_parts_bytes(
+                sub_data.get('transferred_parts', []), sub_data.get('total_size')
+            )
+            ratio = min(1.0, float(completed_bytes) / total_size) if total_size > 0 else 0.0
+            incomplete_children.append((ratio, idx, sub_id, sub_data))
+
+        incomplete_children.sort(key=lambda entry: (-entry[0], entry[1]))
+
+        tasks_to_run = []
+        for _ratio, _idx, sub_id, sub_data in incomplete_children:
             sub_data['status'] = 'queued'
             if is_upload:
                 details = sub_data.get('file_details')

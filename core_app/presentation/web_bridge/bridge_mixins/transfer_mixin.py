@@ -175,6 +175,37 @@ class TransferBridgeMixin:
 
         self._run_background_task(_op(), self.queryResultReady, request_id)
 
+    @Slot(int, str, str, str, str, str)
+    def upload_folder_with_policies_async(
+        self,
+        parent_id: int,
+        folder_path: str,
+        task_id: str,
+        conflict_policy: str,
+        file_policies_json: str,
+        request_id: str,
+    ):
+        async def _op():
+            file_policies = None
+            if file_policies_json:
+                try:
+                    parsed = json.loads(file_policies_json)
+                    if isinstance(parsed, dict):
+                        file_policies = {str(k): str(v) for k, v in parsed.items()}
+                except (TypeError, ValueError) as exc:
+                    logger.warning("Invalid file_policies_json in upload_folder_with_policies_async: %s", exc)
+                    file_policies = {}
+            return self._service.upload_folder(
+                parent_id,
+                folder_path,
+                task_id,
+                self.transfer_progress_updated.emit,
+                conflict_policy=str(conflict_policy or "fail"),
+                file_conflict_policies=file_policies,
+            )
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
     @Slot(str, str, str)
     def check_local_download_conflicts_async(self, items_json: str, destination_dir: str, request_id: str):
         async def _op():
@@ -184,7 +215,21 @@ class TransferBridgeMixin:
                     raise ValueError("items_json must be a JSON array")
             except (TypeError, ValueError) as exc:
                 logger.warning("Invalid items_json in check_local_download_conflicts_async: %s", exc)
-                return {"success": False, "conflicts": []}
+                return {"success": False, "conflicts": [], "skipped_same_hash": []}
             return await asyncio.to_thread(self._service.check_local_download_conflicts, items, destination_dir)
+
+        self._run_background_task(_op(), self.queryResultReady, request_id)
+
+    @Slot(int, str, str)
+    def check_upload_conflicts_async(self, parent_id: int, local_paths_json: str, request_id: str):
+        async def _op():
+            try:
+                paths = json.loads(local_paths_json) if local_paths_json else []
+                if not isinstance(paths, list):
+                    raise ValueError("local_paths_json must be a JSON array")
+            except (TypeError, ValueError) as exc:
+                logger.warning("Invalid local_paths_json in check_upload_conflicts_async: %s", exc)
+                return {"success": False, "conflicts": [], "skipped_same_hash": []}
+            return await asyncio.to_thread(self._service.check_upload_conflicts, int(parent_id), paths)
 
         self._run_background_task(_op(), self.queryResultReady, request_id)

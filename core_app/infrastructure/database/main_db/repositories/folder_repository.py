@@ -261,27 +261,58 @@ class FolderRepository(BaseRepository):
             candidate = f"{desired_name} ({counter})"
 
     def _merge_folder_into_existing(
-        self, cursor, src_folder_id: int, dest_folder_id: int, old_parent_id: int, conflict_policy: str
+        self,
+        cursor,
+        src_folder_id: int,
+        dest_folder_id: int,
+        old_parent_id: int,
+        conflict_policy: str,
+        file_conflict_policies: dict[int, str] | None = None,
     ) -> None:
-        """Recursively merge all children of src_folder_id into dest_folder_id, then delete empty source."""
-        from .file_repository import FileRepository
+        """Recursively merge all children of src_folder_id into dest_folder_id, keeping skipped items intact."""
+        from .file_repository import FileRepository, VALID_CONFLICT_POLICIES
+
+        normalized_policies: dict[int, str] | None = None
+        if file_conflict_policies is not None:
+            normalized_policies = {}
+            for raw_key, raw_val in file_conflict_policies.items():
+                try:
+                    key_id = int(raw_key)
+                except (TypeError, ValueError):
+                    continue
+                val = str(raw_val)
+                if val in VALID_CONFLICT_POLICIES:
+                    normalized_policies[key_id] = val
 
         file_repo = FileRepository(self.db)
         cursor.execute("SELECT id FROM file_folder_map WHERE folder_id = ?", (src_folder_id,))
         child_files = [int(row['id']) for row in cursor.fetchall()]
         for child_map_id in child_files:
-            file_repo.move_file(child_map_id, dest_folder_id, conflict_policy=conflict_policy)
+            child_policy = (
+                normalized_policies.get(child_map_id, conflict_policy)
+                if normalized_policies is not None
+                else conflict_policy
+            )
+            file_repo.move_file(child_map_id, dest_folder_id, conflict_policy=child_policy)
 
         cursor.execute("SELECT id FROM folders WHERE parent_id = ?", (src_folder_id,))
         child_folders = [int(row['id']) for row in cursor.fetchall()]
         for child_folder_id in child_folders:
-            self.move_folder(child_folder_id, dest_folder_id, conflict_policy=conflict_policy)
+            self.move_folder(
+                child_folder_id,
+                dest_folder_id,
+                conflict_policy=conflict_policy,
+                file_conflict_policies=normalized_policies,
+            )
 
         cursor.execute("SELECT COUNT(*) FROM file_folder_map WHERE folder_id = ?", (src_folder_id,))
         remaining_files = int(cursor.fetchone()[0])
         cursor.execute("SELECT COUNT(*) FROM folders WHERE parent_id = ?", (src_folder_id,))
         remaining_folders = int(cursor.fetchone()[0])
         if remaining_files > 0 or remaining_folders > 0:
+            # Preserve source folder containing only intentionally skipped nested items.
+            if normalized_policies is not None:
+                return
             raise errors.InvalidOperationError(
                 f"Cannot remove source folder {src_folder_id} after merge: "
                 f"{remaining_files} files and {remaining_folders} folders remain."
@@ -290,7 +321,13 @@ class FolderRepository(BaseRepository):
         # Child moves already updated total_size across old_parent_id and dest_folder_id chains.
         self._execute_write(cursor, "DELETE FROM folders WHERE id = ?", (src_folder_id,), score=2)
 
-    def move_folder(self, folder_id: int, new_parent_id: int, conflict_policy: str = "fail") -> str:
+    def move_folder(
+        self,
+        folder_id: int,
+        new_parent_id: int,
+        conflict_policy: str = "fail",
+        file_conflict_policies: dict[int, str] | None = None,
+    ) -> str:
         from .file_repository import VALID_CONFLICT_POLICIES
 
         policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "fail"
@@ -345,7 +382,14 @@ class FolderRepository(BaseRepository):
                         outcome = "renamed"
                     elif policy == "overwrite":
                         if dest_folder_id != int(folder_id):
-                            self._merge_folder_into_existing(cursor, int(folder_id), dest_folder_id, old_parent_id, "overwrite")
+                            self._merge_folder_into_existing(
+                                cursor,
+                                int(folder_id),
+                                dest_folder_id,
+                                old_parent_id,
+                                "overwrite",
+                                file_conflict_policies=file_conflict_policies,
+                            )
                         return "merged"
                     else:
                         self._check_name_collision(cursor, new_parent_id, info['name'], 'folder')

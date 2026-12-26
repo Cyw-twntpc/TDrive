@@ -398,3 +398,151 @@ async def test_priority_semaphore_reorder_and_waiter_cancellation_no_slot_leak()
     assert order == ["task_3", "task_1"]
     assert sem._in_use == 0
     assert sem._value == 1
+
+
+@pytest.mark.asyncio
+async def test_priority_semaphore_progress_ratio_ordering_fifo_and_manual_override():
+    from core_app.application.transfer.transfer_service import PrioritySemaphore
+
+    sem = PrioritySemaphore(1)
+    await sem.acquire()
+
+    order = []
+
+    async def waiter(tid: str, ratio: float):
+        task = asyncio.current_task()
+        task._tdrive_main_task_id = tid
+        task._tdrive_progress_ratio = ratio
+        async with sem:
+            order.append(tid)
+
+    t_zero_1 = asyncio.create_task(waiter("zero_1", 0.0))
+    t_low = asyncio.create_task(waiter("low_30", 0.3))
+    t_zero_2 = asyncio.create_task(waiter("zero_2", 0.0))
+    t_high_1 = asyncio.create_task(waiter("high_80_a", 0.8))
+    t_high_2 = asyncio.create_task(waiter("high_80_b", 0.8))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Drain without manual reorder: descending progress ratio, FIFO on ties.
+    sem.release()
+    await asyncio.gather(t_zero_1, t_low, t_zero_2, t_high_1, t_high_2)
+    assert order == ["high_80_a", "high_80_b", "low_30", "zero_1", "zero_2"]
+    assert sem._in_use == 0
+
+    # Manual reorder takes precedence over higher progress ratio.
+    order.clear()
+    await sem.acquire()
+    t_a = asyncio.create_task(waiter("task_high", 0.9))
+    t_b = asyncio.create_task(waiter("task_zero", 0.0))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert sem.reorder_waiters(["task_zero", "task_high"]) == 2
+    sem.release()
+    await asyncio.gather(t_a, t_b)
+    assert order == ["task_zero", "task_high"]
+    assert sem._in_use == 0
+
+
+def test_resume_network_paused_transfers_sorts_by_progress_ratio(transfer_service):
+    ts = transfer_service
+    cb = MagicMock()
+    resumed_order = []
+
+    def _capture_task(coro):
+        coro.close()
+        resumed_order.append(len(resumed_order))
+
+    tasks_by_id = {
+        "t_zero": {
+            "status": "paused",
+            "name": "zero.bin",
+            "total_size": 1000,
+            "is_folder": False,
+            "transferred_parts": [],
+        },
+        "t_mid": {
+            "status": "paused",
+            "name": "mid.bin",
+            "total_size": 1000,
+            "is_folder": False,
+            "transferred_parts": [],
+        },
+        "t_high": {
+            "status": "paused",
+            "name": "high.bin",
+            "total_size": 1000,
+            "is_folder": False,
+            "transferred_parts": [],
+        },
+    }
+    progress_by_id = {"t_zero": 0, "t_mid": 400, "t_high": 900}
+
+    ts._network_paused_task_ids = {"t_zero", "t_mid", "t_high"}
+    with (
+        patch.object(ts.controller, "get_task", side_effect=lambda tid: tasks_by_id.get(tid)),
+        patch.object(
+            ts,
+            "_compute_initial_resume_progress",
+            side_effect=lambda info: progress_by_id[next(k for k, v in tasks_by_id.items() if v is info)],
+        ),
+        patch.object(ts.shared_state, "create_background_task", side_effect=_capture_task),
+    ):
+        resumed = ts.resume_network_paused_transfers(progress_callback=cb)
+
+    assert resumed == ["t_high", "t_mid", "t_zero"]
+
+
+def test_build_resume_coroutines_sorts_folder_children_by_progress_ratio(transfer_service):
+    ts = transfer_service
+    seen_sub_paths = []
+
+    def _fake_upload(*args, **_kwargs):
+        seen_sub_paths.append(args[2])
+        return None
+
+    chunk = 8 * 1024 * 1024
+    task_info = {
+        "type": "upload",
+        "is_folder": True,
+        "child_tasks": {
+            "sub_zero": {
+                "status": "paused",
+                "file_path": "/tmp/zero.bin",
+                "parent_id": 1,
+                "total_size": chunk * 2,
+                "transferred_parts": [],
+                "split_files_info": [],
+            },
+            "sub_high": {
+                "status": "paused",
+                "file_path": "/tmp/high.bin",
+                "parent_id": 1,
+                "total_size": chunk * 2,
+                "transferred_parts": [1],
+                "split_files_info": [],
+            },
+            "sub_mid": {
+                "status": "paused",
+                "file_path": "/tmp/mid.bin",
+                "parent_id": 1,
+                "total_size": chunk * 4,
+                "transferred_parts": [1],
+                "split_files_info": [],
+            },
+            "sub_done": {
+                "status": "completed",
+                "file_path": "/tmp/done.bin",
+                "parent_id": 1,
+                "total_size": chunk,
+                "transferred_parts": [1],
+                "split_files_info": [],
+            },
+        },
+    }
+
+    with patch.object(ts.uploader, "_upload_single_file", new=MagicMock(side_effect=_fake_upload)):
+        coros = ts._build_resume_coroutines(MagicMock(), "main_1", task_info, MagicMock())
+
+    assert len(coros) == 3
+    assert seen_sub_paths == ["sub_high", "sub_mid", "sub_zero"]
