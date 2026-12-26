@@ -55,8 +55,8 @@ class ThumbnailManager:
         msg = str(exc).lower()
         return any(token in msg for token in ("malformed", "not a database", "corrupt"))
 
-    def _quarantine_corrupt_db_locked(self) -> None:
-        """Close the broken connection and move the corrupt cache DB (and WAL/SHM sidecars) aside."""
+    def _quarantine_corrupt_db_locked(self) -> Optional[str]:
+        """Close the broken connection, quarantine corrupt cache files, and return the main backup path."""
         if self.conn is not None:
             try:
                 self.conn.close()
@@ -65,9 +65,10 @@ class ThumbnailManager:
             self.conn = None
 
         if self.db_path == ":memory:":
-            return
+            return None
 
         timestamp = int(time.time())
+        main_backup_path: Optional[str] = None
         for suffix in ("", "-wal", "-shm"):
             src = f"{self.db_path}{suffix}"
             if not os.path.exists(src):
@@ -76,12 +77,115 @@ class ThumbnailManager:
             try:
                 os.replace(src, dst)
                 logger.warning("Quarantined corrupt thumbnail cache file: %s -> %s", src, dst)
+                if suffix == "":
+                    main_backup_path = dst
             except OSError as move_exc:
                 logger.warning("Failed to quarantine %s (%s); removing instead.", src, move_exc)
                 try:
                     os.remove(src)
                 except OSError as remove_exc:
                     logger.error("Failed to remove corrupt thumbnail cache file %s: %s", src, remove_exc)
+        return main_backup_path
+
+    def _find_unrecovered_corrupt_backup_locked(self) -> Optional[str]:
+        """Return the newest unrecovered '<db>.corrupt.<ts>' backup path in the cache directory, if any."""
+        if self.db_path == ":memory:":
+            return None
+        cache_dir = os.path.dirname(os.path.abspath(self.db_path))
+        prefix = f"{os.path.basename(self.db_path)}.corrupt."
+        if not os.path.isdir(cache_dir):
+            return None
+        candidates: list[tuple[float, str]] = []
+        try:
+            for entry in os.listdir(cache_dir):
+                if not entry.startswith(prefix):
+                    continue
+                if entry.endswith(("-wal", "-shm", ".recovered")):
+                    continue
+                full_path = os.path.join(cache_dir, entry)
+                if not os.path.isfile(full_path):
+                    continue
+                try:
+                    mtime = os.path.getmtime(full_path)
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, full_path))
+        except OSError as exc:
+            logger.debug("Failed scanning for corrupt thumbnail backups in '%s': %s", cache_dir, exc)
+            return None
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[-1][1]
+
+    def _salvage_from_corrupt_db_locked(self, corrupt_db_path: str) -> int:
+        """Salvage readable thumbnails and sync markers row-by-row from a quarantined corrupt DB."""
+        if not self.conn or not corrupt_db_path or not os.path.isfile(corrupt_db_path):
+            return 0
+        salvaged = 0
+        skipped = 0
+        src_conn: Optional[sqlite3.Connection] = None
+        try:
+            src_conn = sqlite3.connect(f"file:{corrupt_db_path}?mode=ro&immutable=1", uri=True)
+            try:
+                file_ids = [int(row[0]) for row in src_conn.execute("SELECT file_id FROM local_thumbs").fetchall()]
+            except sqlite3.DatabaseError as scan_exc:
+                logger.warning("Cannot scan file_ids from corrupt thumbnail DB '%s': %s", corrupt_db_path, scan_exc)
+                file_ids = []
+
+            for fid in file_ids:
+                try:
+                    row = src_conn.execute(
+                        "SELECT thumb_data, last_accessed_at FROM local_thumbs WHERE file_id = ?",
+                        (fid,),
+                    ).fetchone()
+                    if row is None or not row[0]:
+                        continue
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO local_thumbs (file_id, thumb_data, last_accessed_at) VALUES (?, ?, ?)",
+                        (fid, row[0], row[1]),
+                    )
+                    salvaged += 1
+                except sqlite3.DatabaseError:
+                    skipped += 1
+
+            try:
+                sync_rows = src_conn.execute(
+                    "SELECT folder_id, thumbs_db_msg_id FROM folder_thumbs_sync"
+                ).fetchall()
+                if sync_rows:
+                    self.conn.executemany(
+                        "INSERT OR IGNORE INTO folder_thumbs_sync (folder_id, thumbs_db_msg_id) VALUES (?, ?)",
+                        [(int(r[0]), int(r[1])) for r in sync_rows],
+                    )
+            except sqlite3.DatabaseError as sync_exc:
+                logger.debug("Skipped folder_thumbs_sync salvage from '%s': %s", corrupt_db_path, sync_exc)
+
+            self._cached_total_bytes = int(
+                self.conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
+            )
+            self.conn.commit()
+            logger.info(
+                "Salvaged %d thumbnails (skipped %d corrupt rows) from '%s'.",
+                salvaged,
+                skipped,
+                corrupt_db_path,
+            )
+        except sqlite3.DatabaseError as open_exc:
+            logger.warning("Failed opening corrupt thumbnail backup '%s' for salvage: %s", corrupt_db_path, open_exc)
+        finally:
+            if src_conn is not None:
+                try:
+                    src_conn.close()
+                except sqlite3.Error:
+                    pass
+
+        recovered_path = f"{corrupt_db_path}.recovered"
+        try:
+            os.replace(corrupt_db_path, recovered_path)
+        except OSError as rename_exc:
+            logger.debug("Could not mark corrupt thumbnail backup as recovered (%s): %s", corrupt_db_path, rename_exc)
+        return salvaged
 
     def _open_and_init_db_locked(self) -> None:
         """Open SQLite connection, ensure schema/indexes exist, and compute cached byte total."""
@@ -130,8 +234,16 @@ class ThumbnailManager:
                     self.db_path,
                     exc,
                 )
-                self._quarantine_corrupt_db_locked()
+                quarantined_path = self._quarantine_corrupt_db_locked()
                 self._open_and_init_db_locked()
+                if quarantined_path:
+                    self._salvage_from_corrupt_db_locked(quarantined_path)
+                return
+
+            if self._cached_total_bytes == 0:
+                backup_path = self._find_unrecovered_corrupt_backup_locked()
+                if backup_path:
+                    self._salvage_from_corrupt_db_locked(backup_path)
 
     def _flush_access_updates_locked(self, commit: bool = False) -> None:
         """Persist debounced thumbnail access timestamps into SQLite (caller holds _lock)."""

@@ -547,3 +547,42 @@ def test_thumbnail_manager_recovers_from_corrupt_db(tmp_path):
     ):
         with pytest.raises(sqlite3.DatabaseError, match="disk I/O error"):
             ThumbnailManager(db_path=str(db_path3))
+
+
+def test_thumbnail_manager_salvages_intact_rows_from_corrupt_backup(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "local_thumbs.db"
+    backup_path = tmp_path / "local_thumbs.db.corrupt.1700000000"
+
+    # Build a valid backup DB with two thumbnails and one folder sync row.
+    src_conn = sqlite3.connect(str(backup_path))
+    src_conn.execute("CREATE TABLE local_thumbs (file_id INTEGER PRIMARY KEY, thumb_data BLOB, last_accessed_at REAL)")
+    src_conn.execute(
+        "CREATE TABLE folder_thumbs_sync (folder_id INTEGER PRIMARY KEY, thumbs_db_msg_id INTEGER NOT NULL)"
+    )
+    src_conn.execute("INSERT INTO local_thumbs VALUES (10, ?, 2460000.0)", (b"thumb_10",))
+    src_conn.execute("INSERT INTO local_thumbs VALUES (20, ?, 2460001.0)", (b"thumb_20",))
+    src_conn.execute("INSERT INTO folder_thumbs_sync VALUES (7, 4295000007)")
+    src_conn.commit()
+    src_conn.close()
+
+    # Fresh empty local_thumbs.db beside an unrecovered .corrupt.<ts> backup should salvage and mark .recovered.
+    tm = ThumbnailManager(db_path=str(db_path))
+    try:
+        thumbs = tm.get_thumbnails([10, 20])
+        assert set(thumbs.keys()) == {"10", "20"}
+        assert tm.get_folder_thumbs_versions([7]) == {7: 4295000007}
+        assert not backup_path.exists()
+        assert (tmp_path / "local_thumbs.db.corrupt.1700000000.recovered").exists()
+    finally:
+        tm.close()
+
+    # Second startup must not re-run salvage once backup is marked .recovered.
+    with patch.object(ThumbnailManager, "_salvage_from_corrupt_db_locked") as mock_salvage:
+        tm_again = ThumbnailManager(db_path=str(db_path))
+        try:
+            mock_salvage.assert_not_called()
+            assert set(tm_again.get_thumbnails([10, 20]).keys()) == {"10", "20"}
+        finally:
+            tm_again.close()
