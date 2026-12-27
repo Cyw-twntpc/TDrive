@@ -47,6 +47,11 @@ RETRIABLE_EXCEPTIONS = (
 
 _rotation_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 _CHUNK_RETRY_POLICY: ContextVar[tuple[int, float] | None] = ContextVar("_chunk_retry_policy", default=None)
+# Tracks a (client_obj_id, group_id, raw_msg_id) confirmed missing by download_chunk_progressive
+# within an active retry-policy scope so the immediate encrypted fallback skips a duplicate RPC.
+_PROGRESSIVE_MISSING_CHUNK: ContextVar[tuple[int, int, int] | None] = ContextVar(
+    "_progressive_missing_chunk", default=None
+)
 
 
 def _get_rotation_lock() -> asyncio.Lock:
@@ -588,6 +593,15 @@ async def download_encrypted_chunk(
     """Download the raw AES-256-GCM ciphertext bytes of a single Telegram chunk with retry."""
     policy = _CHUNK_RETRY_POLICY.get()
     retry_kwargs: dict[str, Any] = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
+    missing_key = _PROGRESSIVE_MISSING_CHUNK.get()
+    if missing_key is not None:
+        _PROGRESSIVE_MISSING_CHUNK.set(None)
+        if (
+            policy is not None
+            and prefetched_msg is None
+            and missing_key == (id(client), int(group_id), int(raw_msg_id))
+        ):
+            return None
     try:
         if prefetched_msg is not None:
             msg = prefetched_msg
@@ -663,6 +677,7 @@ async def download_chunk_progressive(
     """Stream one encrypted chunk once, emitting 512 KB sub-blocks as soon as each frame arrives."""
     policy = _CHUNK_RETRY_POLICY.get()
     retry_kwargs: dict[str, Any] = {"max_retries": policy[0], "max_flood_wait": policy[1]} if policy is not None else {}
+    _PROGRESSIVE_MISSING_CHUNK.set(None)
     stream = None
     raw_buf = bytearray()
     try:
@@ -675,10 +690,14 @@ async def download_chunk_progressive(
             )
             messages = [m for m in (messages or []) if m]
             if not messages:
+                client_name = getattr(client, "tdrive_worker_name", "Main_Account")
+                if policy is not None:
+                    _PROGRESSIVE_MISSING_CHUNK.set((id(client), int(group_id), int(raw_msg_id)))
                 logger.warning(
-                    "download_chunk_progressive: no message returned for raw_msg_id=%s (group_id=%s)",
+                    "download_chunk_progressive: no message returned for raw_msg_id=%s (group_id=%s, client=%s)",
                     raw_msg_id,
                     group_id,
+                    client_name,
                 )
                 return None, None
             msg = messages[0]

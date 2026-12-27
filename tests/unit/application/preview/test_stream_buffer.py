@@ -1099,3 +1099,102 @@ async def test_stream_buffer_uses_injected_metadata_port_for_read_and_read_forwa
     fwd = await buf.read_forwarded("fwd_key_1", 0, 4, 6)
     assert fwd == b"abcd"
     fake_port.get_forwarded_media_by_key.assert_called_once_with("fwd_key_1")
+
+
+class TestHealthLeaseOwnerBotRoutingAndMissingFallback:
+    @staticmethod
+    def _make_bot(worker_id: int, name: str):
+        bot = MagicMock(name=name)
+        bot.is_connected.return_value = True
+        bot.tdrive_worker_id = worker_id
+        bot.tdrive_worker_name = name
+        return bot
+
+    def test_health_lease_respects_sender_cache_routing(self):
+        main = MagicMock(name="main")
+        main.is_connected.return_value = True
+        main._self_id = 500
+        bot1 = self._make_bot(7001, "bot1")
+        bot2 = self._make_bot(7002, "bot2")
+        bot3 = self._make_bot(7003, "bot3")
+        leased = [bot1, bot2, main]
+        lease = MagicMock()
+        lease.get_leased_clients.return_value = leased
+        state = SimpleNamespace(
+            client=main,
+            clients_pool=[bot1, bot2, bot3],
+            bot_cooldown_until={},
+            health_client_lease=lease,
+            get_telegram_group_id=lambda _g_idx: 10001,
+        )
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+
+        # Uncached chunk falls back to the leased client list unchanged.
+        assert buf._select_stream_clients_for_chunk(10001, 100, use_health_lease=True) == leased
+
+        # Chunk owned by a leased worker bot routes directly to that owner before main.
+        buf._cache_msg_sender(10001, 101, 7002, is_bot_sender=True)
+        assert buf._select_stream_clients_for_chunk(10001, 101, use_health_lease=True) == [bot2, main]
+
+        # Cooled-down leased owner bot puts main first, then owner bot.
+        state.bot_cooldown_until[id(bot2)] = 9e18
+        assert buf._select_stream_clients_for_chunk(10001, 101, use_health_lease=True) == [main, bot2]
+        state.bot_cooldown_until.clear()
+
+        # Chunk owned by an unleased worker bot routes directly to main without hitting blind bots.
+        buf._cache_msg_sender(10001, 102, 7003, is_bot_sender=True)
+        assert buf._select_stream_clients_for_chunk(10001, 102, use_health_lease=True) == [main]
+
+        # Unknown bot sender also routes directly to main.
+        buf._cache_msg_sender(10001, 103, 99999, is_bot_sender=True)
+        assert buf._select_stream_clients_for_chunk(10001, 103, use_health_lease=True) == [main]
+
+        # Main-account messages are visible to all bots, so keep the leased list.
+        buf._cache_msg_sender(10001, 104, 500, is_bot_sender=False)
+        assert buf._select_stream_clients_for_chunk(10001, 104, use_health_lease=True) == leased
+
+    @pytest.mark.asyncio
+    async def test_progressive_missing_message_skips_duplicate_encrypted_get_messages(self, caplog):
+        from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+
+        adapter = DefaultMediaChunkMetadataAdapter()
+        bot = self._make_bot(7001, "tdrive_worker_test_bot")
+        bot.get_messages = AsyncMock(return_value=[None])
+
+        token = adapter.set_chunk_retry_policy((1, 0.0))
+        try:
+            with caplog.at_level("WARNING", logger="core_app.infrastructure.telegram.telegram_comms"):
+                prog_enc, prog_plain = await adapter.download_chunk_progressive(bot, -100123, 53039, b"k" * 32)
+                enc = await adapter.download_encrypted_chunk(bot, -100123, 53039)
+        finally:
+            adapter.reset_chunk_retry_policy(token)
+
+        assert (prog_enc, prog_plain) == (None, None)
+        assert enc is None
+        assert bot.get_messages.await_count == 1
+        assert "client=tdrive_worker_test_bot" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_progressive_non_missing_fallback_still_calls_encrypted_download(self):
+        from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+
+        adapter = DefaultMediaChunkMetadataAdapter()
+        bot = self._make_bot(7001, "tdrive_worker_test_bot")
+        msg = SimpleNamespace(
+            file=SimpleNamespace(size=10),
+            media=SimpleNamespace(document=SimpleNamespace(size=10)),
+            download_media=AsyncMock(return_value=b"0123456789"),
+        )
+        bot.get_messages = AsyncMock(return_value=[msg])
+        bot.iter_download = None  # Trigger non-missing (None, None) return from progressive path.
+
+        token = adapter.set_chunk_retry_policy((1, 0.0))
+        try:
+            prog_enc, prog_plain = await adapter.download_chunk_progressive(bot, -100123, 53040, b"k" * 32)
+            enc = await adapter.download_encrypted_chunk(bot, -100123, 53040)
+        finally:
+            adapter.reset_chunk_retry_policy(token)
+
+        assert (prog_enc, prog_plain) == (None, None)
+        assert enc == b"0123456789"
+        assert bot.get_messages.await_count == 2

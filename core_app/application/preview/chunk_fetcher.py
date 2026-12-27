@@ -262,16 +262,17 @@ class ProgressiveChunkFetcher:
     def select_stream_clients_for_chunk(
         self, target_gid: int, raw_id: int, *, use_health_lease: bool = False
     ) -> list:
-        """Select stream candidate clients for one chunk, respecting health lease routing."""
+        """Select stream candidate clients for one chunk, respecting health lease and sender routing."""
+        leased: list = []
         if use_health_lease:
             leased = self.get_usable_health_leased_clients()
-            if leased:
-                return leased
         bot_by_id = self.get_worker_bot_by_id()
         sender_cache = self._buffer._get_msg_sender_cache()
         key = (int(target_gid), int(raw_id))
         entry = sender_cache.get(key)
         if entry is None or not bot_by_id:
+            if leased:
+                return leased
             return self._buffer._select_stream_clients(use_health_lease=use_health_lease)
         sender_cache.move_to_end(key)
         sender_id, is_bot_sender = entry
@@ -280,6 +281,41 @@ class ProgressiveChunkFetcher:
         main_client = getattr(shared_state, "client", None) if shared_state is not None else None
         main_usable = self.is_client_usable(main_client)
         main_user_id = self.extract_positive_int(getattr(main_client, "_self_id", None))
+
+        if leased:
+            leased_ids = {id(c) for c in leased}
+            leased_main = main_client if (main_usable and id(main_client) in leased_ids) else None
+            fallback_main = leased_main if leased_main is not None else (main_client if main_usable else None)
+
+            if sender_id is not None and sender_id in bot_by_id:
+                owner_bot = bot_by_id[sender_id]
+                if id(owner_bot) in leased_ids:
+                    cooldowns = getattr(shared_state, "bot_cooldown_until", None)
+                    owner_healthy = (
+                        not isinstance(cooldowns, dict)
+                        or cooldowns.get(id(owner_bot), 0.0) <= time.monotonic()
+                    )
+                    if owner_healthy or fallback_main is None:
+                        candidates = [owner_bot]
+                        if fallback_main is not None and fallback_main is not owner_bot:
+                            candidates.append(fallback_main)
+                        return candidates
+                    if fallback_main is owner_bot:
+                        return [owner_bot]
+                    return [fallback_main, owner_bot]
+                # Owner bot is not in the health lease; other bots cannot read its messages in supergroups.
+                if fallback_main is not None:
+                    return [fallback_main]
+                return [owner_bot]
+
+            if is_bot_sender or (
+                sender_id is not None and main_user_id is not None and sender_id != main_user_id
+            ):
+                if fallback_main is not None:
+                    return [fallback_main]
+                return leased
+
+            return leased
 
         if sender_id is not None and sender_id in bot_by_id:
             owner_bot = bot_by_id[sender_id]

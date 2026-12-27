@@ -336,12 +336,18 @@ class DefaultMediaChunkMetadataAdapter:
         return crypto_handler.generate_key(file_hash[:32], file_hash[-32:])
 
     def set_chunk_retry_policy(self, policy: tuple[int, float]) -> Any:
+        missing_var = getattr(telegram_comms, "_PROGRESSIVE_MISSING_CHUNK", None)
+        if missing_var is not None and callable(getattr(missing_var, "set", None)):
+            missing_var.set(None)
         retry_var = getattr(telegram_comms, "_CHUNK_RETRY_POLICY", None)
         if retry_var is None or not callable(getattr(retry_var, "set", None)):
             return None
         return retry_var.set(policy)
 
     def reset_chunk_retry_policy(self, token: Any) -> None:
+        missing_var = getattr(telegram_comms, "_PROGRESSIVE_MISSING_CHUNK", None)
+        if missing_var is not None and callable(getattr(missing_var, "set", None)):
+            missing_var.set(None)
         if token is None:
             return
         retry_var = getattr(telegram_comms, "_CHUNK_RETRY_POLICY", None)
