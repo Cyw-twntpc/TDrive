@@ -1,7 +1,7 @@
 const _createFileTreeCollator = (locale) => {
     const activeLocale = (typeof locale === 'string' && locale)
         || (typeof window !== 'undefined' && window.i18n && window.i18n.locale)
-        || 'zh-TW';
+        || 'en-US';
     try {
         return new Intl.Collator(activeLocale, { numeric: true, sensitivity: 'base' });
     } catch (_e) {

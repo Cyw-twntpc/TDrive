@@ -32,6 +32,8 @@ function triggerClientResetForMethodScreen() {
 }
 let selectedCountry = { iso: 'TW', dial: '+886', zh: '台灣', en: 'Taiwan' };
 let userSelectedCountryManually = false;
+let userSelectedLanguageManually = false;
+let detectedIpCountryCode = null;
 let pendingIpCountryRequestId = null;
 let hasRequestedIpCountry = false;
 
@@ -42,8 +44,31 @@ function getCountryList() {
     return [{ iso: 'TW', dial: '+886', zh: '台灣', en: 'Taiwan' }];
 }
 
+const _regionDisplayNamesCache = new Map();
+
 function getCountryDisplayName(country) {
-    const locale = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'zh-TW';
+    const locale = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'en-US';
+    if (locale === 'zh-TW') {
+        return country.zh || country.en;
+    }
+    if (locale === 'en-US') {
+        return country.en || country.zh;
+    }
+    if (country.iso && typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+        try {
+            let formatter = _regionDisplayNamesCache.get(locale);
+            if (!formatter) {
+                formatter = new Intl.DisplayNames([locale], { type: 'region' });
+                _regionDisplayNamesCache.set(locale, formatter);
+            }
+            const localized = formatter.of(country.iso);
+            if (localized && localized !== country.iso) {
+                return localized;
+            }
+        } catch (err) {
+            // Fall through to bundled zh/en labels if Intl locale data is unavailable
+        }
+    }
     return locale.startsWith('zh') ? (country.zh || country.en) : (country.en || country.zh);
 }
 
@@ -308,6 +333,17 @@ function callLoginBridge(asyncSlot, args, callback) {
     }
 }
 
+async function applyInitialLanguageFromCountry(countryCode) {
+    if (!countryCode || userSelectedLanguageManually) return;
+    if (!window.i18n || !window.i18n.loaded || window.i18n.languageExplicit) return;
+    if (typeof window.i18n.resolveLocaleFromCountry !== 'function') return;
+    const targetLocale = window.i18n.resolveLocaleFromCountry(countryCode);
+    if (targetLocale && targetLocale !== window.i18n.locale) {
+        await window.i18n.changeLanguage(targetLocale, { explicit: false });
+        syncLoginLangButtons();
+    }
+}
+
 function onQueryResultReady(payload) {
     if (!payload) return;
     if (payload.request_id && pendingLoginRequests.has(payload.request_id)) {
@@ -323,18 +359,47 @@ function onQueryResultReady(payload) {
         return;
     }
     pendingIpCountryRequestId = null;
-    if (!userSelectedCountryManually && payload.data && payload.data.success && payload.data.country_code) {
-        setSelectedCountry(payload.data.country_code, false);
+    if (payload.data && payload.data.success && payload.data.country_code) {
+        detectedIpCountryCode = payload.data.country_code;
+        if (!userSelectedCountryManually) {
+            setSelectedCountry(payload.data.country_code, false);
+        }
+        applyInitialLanguageFromCountry(detectedIpCountryCode);
     }
 }
 
+function toggleLoginLangMenu() {
+    const switcher = document.getElementById('loginLangSwitcher');
+    const trigger = document.getElementById('loginLangTrigger');
+    if (!switcher) return;
+    const isOpen = switcher.classList.toggle('open');
+    if (trigger) trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+}
+
+function closeLoginLangMenu() {
+    const switcher = document.getElementById('loginLangSwitcher');
+    const trigger = document.getElementById('loginLangTrigger');
+    if (!switcher) return;
+    switcher.classList.remove('open');
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+}
+
 function syncLoginLangButtons() {
-    const current = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'zh-TW';
+    const current = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'en-US';
+    let activeLabel = '';
     document.querySelectorAll('#loginLangSwitcher [data-login-lang]').forEach((btn) => {
         const isMatch = btn.dataset.loginLang === current;
         btn.classList.toggle('active', isMatch);
         btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+        if (isMatch) activeLabel = btn.textContent.trim();
     });
+    const currentLabelEl = document.getElementById('loginLangCurrent');
+    if (currentLabelEl) {
+        if (!activeLabel && window.i18n && typeof window.i18n.getLocaleMeta === 'function') {
+            activeLabel = window.i18n.getLocaleMeta(current).label;
+        }
+        if (activeLabel) currentLabelEl.textContent = activeLabel;
+    }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -351,6 +416,9 @@ document.addEventListener('TDriveBridgeReady', () => {
 
 document.addEventListener('i18nInitialized', () => {
     syncLoginLangButtons();
+    if (detectedIpCountryCode) {
+        applyInitialLanguageFromCountry(detectedIpCountryCode);
+    }
     if (typeof ApiGuide !== 'undefined') {
         ApiGuide.updateCounter();
     }
@@ -470,6 +538,10 @@ function setupEventListeners() {
         if (wrapper && !wrapper.contains(e.target)) {
             closeCountryDropdown();
         }
+        const langSwitcher = document.getElementById('loginLangSwitcher');
+        if (langSwitcher && langSwitcher.classList.contains('open') && !langSwitcher.contains(e.target)) {
+            closeLoginLangMenu();
+        }
     });
 
     document.addEventListener('keydown', (e) => {
@@ -493,15 +565,23 @@ function setupEventListeners() {
         }
         if (e.key === 'Escape') {
             closeCountryDropdown();
+            closeLoginLangMenu();
         }
     });
 
     // Stage 1 Language Switcher & API Setup Guide listeners
+    document.getElementById('loginLangTrigger')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleLoginLangMenu();
+    });
     document.querySelectorAll('#loginLangSwitcher [data-login-lang]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
             const locale = btn.dataset.loginLang;
+            userSelectedLanguageManually = true;
+            closeLoginLangMenu();
             if (!locale || !window.i18n || typeof window.i18n.changeLanguage !== 'function') return;
-            await window.i18n.changeLanguage(locale);
+            await window.i18n.changeLanguage(locale, { explicit: true });
             syncLoginLangButtons();
         });
     });

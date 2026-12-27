@@ -145,24 +145,75 @@
 }
 
 .onboarding-lang-switcher {
+    position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 3px;
-    padding: 3px;
-    border-radius: var(--radius-pill);
-    background: var(--surface-canvas);
+}
+
+.onboarding-lang-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
     border: 1px solid var(--border-subtle);
+    background: var(--surface-canvas);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.onboarding-lang-trigger:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong, var(--border-subtle));
+}
+
+.onboarding-lang-caret {
+    font-size: 10px;
+    color: var(--text-secondary);
+    transition: transform 0.16s ease;
+}
+
+.onboarding-lang-switcher.open .onboarding-lang-caret {
+    transform: rotate(180deg);
+}
+
+.onboarding-lang-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 148px;
+    max-height: 220px;
+    overflow-y: auto;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px;
+    border-radius: var(--radius-md, 10px);
+    background: var(--surface-elevated, var(--surface-canvas));
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-lg, 0 10px 28px rgba(0, 0, 0, 0.22));
+    z-index: 30;
+}
+
+.onboarding-lang-switcher.open .onboarding-lang-menu {
+    display: flex;
 }
 
 .onboarding-lang-btn {
+    width: 100%;
+    text-align: left;
     border: none;
     background: transparent;
     color: var(--text-secondary);
     font-family: inherit;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
-    padding: 4px 10px;
-    border-radius: var(--radius-pill);
+    padding: 6px 10px;
+    border-radius: var(--radius-sm, 6px);
     cursor: pointer;
     transition: background-color 0.15s ease, color 0.15s ease;
 }

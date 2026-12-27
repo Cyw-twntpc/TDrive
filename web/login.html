@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -32,8 +32,24 @@
         <div class="window-drag-area"></div>
 
         <div class="login-lang-switcher" id="loginLangSwitcher" role="group" aria-label="Language">
-            <button type="button" class="login-lang-btn active" data-login-lang="zh-TW" aria-pressed="true">繁中</button>
-            <button type="button" class="login-lang-btn" data-login-lang="en-US" aria-pressed="false">EN</button>
+            <button type="button" class="login-lang-trigger" id="loginLangTrigger" aria-haspopup="listbox" aria-expanded="false">
+                <i class="fas fa-globe" aria-hidden="true"></i>
+                <span id="loginLangCurrent">English</span>
+                <i class="fas fa-chevron-down login-lang-caret" aria-hidden="true"></i>
+            </button>
+            <div class="login-lang-menu" id="loginLangMenu" role="listbox" aria-label="Language">
+                <button type="button" class="login-lang-btn" data-login-lang="zh-TW" aria-pressed="false">繁體中文</button>
+                <button type="button" class="login-lang-btn" data-login-lang="zh-CN" aria-pressed="false">简体中文</button>
+                <button type="button" class="login-lang-btn active" data-login-lang="en-US" aria-pressed="true">English</button>
+                <button type="button" class="login-lang-btn" data-login-lang="ja-JP" aria-pressed="false">日本語</button>
+                <button type="button" class="login-lang-btn" data-login-lang="ko-KR" aria-pressed="false">한국어</button>
+                <button type="button" class="login-lang-btn" data-login-lang="de-DE" aria-pressed="false">Deutsch</button>
+                <button type="button" class="login-lang-btn" data-login-lang="fr-FR" aria-pressed="false">Français</button>
+                <button type="button" class="login-lang-btn" data-login-lang="es-ES" aria-pressed="false">Español</button>
+                <button type="button" class="login-lang-btn" data-login-lang="pt-PT" aria-pressed="false">Português</button>
+                <button type="button" class="login-lang-btn" data-login-lang="ru-RU" aria-pressed="false">Русский</button>
+                <button type="button" class="login-lang-btn" data-login-lang="hi-IN" aria-pressed="false">हिन्दी</button>
+            </div>
         </div>
 
         <div class="window-controls">

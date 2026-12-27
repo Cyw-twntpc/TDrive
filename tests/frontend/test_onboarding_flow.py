@@ -290,9 +290,15 @@ def test_stage1_login_api_guide_wizard(js_env):
         const trimmedId = apiIdEl.value;
         const trimmedHash = apiHashEl.value;
 
-        // Switch language to English and back to zh-TW on Stage 1 login & guide
+        // Switch language to zh-TW and back to en-US on Stage 1 login & guide
         const enBtn = document.querySelector('#loginLangSwitcher [data-login-lang="en-US"]');
         const zhBtn = document.querySelector('#loginLangSwitcher [data-login-lang="zh-TW"]');
+        const waitZh = new Promise(r => document.addEventListener('i18nChanged', r, { once: true }));
+        zhBtn.click();
+        await waitZh;
+        const zhLocaleRestored = window.i18n.locale;
+        const zhBtnActive = zhBtn.classList.contains('active');
+
         const waitEn = new Promise(r => document.addEventListener('i18nChanged', r, { once: true }));
         enBtn.click();
         await waitEn;
@@ -300,12 +306,6 @@ def test_stage1_login_api_guide_wizard(js_env):
         const enBtnActive = enBtn.classList.contains('active');
         const enStep1Title = document.querySelector('#apiGuideScreen .api-guide-step[data-step="0"] .api-guide-step-title').textContent;
         const enCounter = document.getElementById('apiGuideStepCounter').textContent;
-
-        const waitZh = new Promise(r => document.addEventListener('i18nChanged', r, { once: true }));
-        zhBtn.click();
-        await waitZh;
-        const zhLocaleRestored = window.i18n.locale;
-        const zhBtnActive = zhBtn.classList.contains('active');
 
         // Prefill hides "New" badge
         window.prefill_api_credentials('98765', 'hash98765');
@@ -399,16 +399,16 @@ def test_stage2_onboarding_spotlight_tour_and_help_replay(js_env):
 
             const onbEnBtn = document.querySelector('#onboarding-lang-switcher [data-onboarding-lang="en-US"]');
             const onbZhBtn = document.querySelector('#onboarding-lang-switcher [data-onboarding-lang="zh-TW"]');
+            const waitOnbZh = new Promise(r => document.addEventListener('i18nChanged', r, { once: true }));
+            onbZhBtn.click();
+            await waitOnbZh;
+            const welcomeTitleZh = document.getElementById('onboarding-title').textContent;
+
             const waitOnbEn = new Promise(r => document.addEventListener('i18nChanged', r, { once: true }));
             onbEnBtn.click();
             await waitOnbEn;
             const welcomeTitleEn = document.getElementById('onboarding-title').textContent;
             const settingsLangSyncedEn = document.getElementById('language-select')?.value;
-
-            const waitOnbZh = new Promise(r => document.addEventListener('i18nChanged', r, { once: true }));
-            onbZhBtn.click();
-            await waitOnbZh;
-            const welcomeTitleZh = document.getElementById('onboarding-title').textContent;
 
             // Advance to Step 1 (#sidebar-new-btn) -> language row hidden, sidebar temporarily expands & SVG cutout > 0
             OnboardingTour.next();

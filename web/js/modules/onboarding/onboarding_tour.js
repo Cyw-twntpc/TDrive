@@ -106,15 +106,32 @@ const OnboardingTour = {
             OnboardingTour._teardown({ persist: true, showSkipToast: false, openSettings: true });
         });
 
+        const langSwitcher = document.getElementById('onboarding-lang-switcher');
+        const langTrigger = document.getElementById('onboarding-lang-trigger');
+        if (langTrigger) {
+            langTrigger.addEventListener('click', (e) => {
+                e.stopPropagation();
+                OnboardingTour._toggleLangMenu();
+            });
+        }
+
         document.querySelectorAll('#onboarding-lang-switcher [data-onboarding-lang]').forEach((btn) => {
             btn.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 const locale = btn.dataset.onboardingLang;
+                OnboardingTour._closeLangMenu();
                 if (!locale || !window.i18n || typeof window.i18n.changeLanguage !== 'function') return;
                 await window.i18n.changeLanguage(locale);
                 OnboardingTour._syncLangButtons();
             });
         });
+
+        document.addEventListener('click', (e) => {
+            if (langSwitcher && langSwitcher.classList.contains('open') && !langSwitcher.contains(e.target)) {
+                OnboardingTour._closeLangMenu();
+            }
+        });
+
         OnboardingTour._syncLangButtons();
 
         document.addEventListener('keydown', (e) => {
@@ -125,11 +142,15 @@ const OnboardingTour = {
             if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
+                if (langSwitcher && langSwitcher.classList.contains('open')) {
+                    OnboardingTour._closeLangMenu();
+                    return;
+                }
                 OnboardingTour.skip();
             } else if (e.key === 'ArrowRight' || e.key === 'Enter') {
                 // Only advance via Enter if focus is not explicitly on Skip/Prev/Open Settings buttons
                 const activeId = document.activeElement?.id || '';
-                if (e.key === 'Enter' && (activeId === 'onboarding-skip-btn' || activeId === 'onboarding-prev-btn' || activeId === 'onboarding-open-settings-btn' || activeId === 'onboarding-close-btn')) {
+                if (e.key === 'Enter' && (activeId === 'onboarding-skip-btn' || activeId === 'onboarding-prev-btn' || activeId === 'onboarding-open-settings-btn' || activeId === 'onboarding-close-btn' || activeId === 'onboarding-lang-trigger')) {
                     return;
                 }
                 e.preventDefault();
@@ -168,13 +189,38 @@ const OnboardingTour = {
         });
     },
 
+    _toggleLangMenu() {
+        const switcher = document.getElementById('onboarding-lang-switcher');
+        const trigger = document.getElementById('onboarding-lang-trigger');
+        if (!switcher) return;
+        const isOpen = switcher.classList.toggle('open');
+        if (trigger) trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    },
+
+    _closeLangMenu() {
+        const switcher = document.getElementById('onboarding-lang-switcher');
+        const trigger = document.getElementById('onboarding-lang-trigger');
+        if (!switcher) return;
+        switcher.classList.remove('open');
+        if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    },
+
     _syncLangButtons() {
-        const current = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'zh-TW';
+        const current = (window.i18n && window.i18n.locale) ? window.i18n.locale : 'en-US';
+        let activeLabel = '';
         document.querySelectorAll('#onboarding-lang-switcher [data-onboarding-lang]').forEach((btn) => {
             const isMatch = btn.dataset.onboardingLang === current;
             btn.classList.toggle('active', isMatch);
             btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+            if (isMatch) activeLabel = btn.textContent.trim();
         });
+        const labelEl = document.getElementById('onboarding-lang-current');
+        if (labelEl) {
+            if (!activeLabel && window.i18n && typeof window.i18n.getLocaleMeta === 'function') {
+                activeLabel = window.i18n.getLocaleMeta(current).label;
+            }
+            if (activeLabel) labelEl.textContent = activeLabel;
+        }
     },
 
     isActive() {

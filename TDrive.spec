@@ -153,8 +153,44 @@ _DROP_PLUGIN_DIRS = frozenset({
     'texttospeech',
     'webview',
 })
-_KEEP_WEBENGINE_LOCALES = frozenset({'en-us.pak', 'zh-tw.pak', 'zh-cn.pak'})
-_KEEP_PDFJS_LOCALES = frozenset({'en-us', 'zh-tw', 'zh-cn'})
+_KEEP_WEBENGINE_LOCALES = frozenset({
+    'en-us.pak',
+    'zh-tw.pak',
+    'zh-cn.pak',
+    'ja.pak',
+    'ko.pak',
+    'de.pak',
+    'fr.pak',
+    'es.pak',
+    'pt-pt.pak',
+    'ru.pak',
+    'hi.pak',
+})
+_KEEP_PDFJS_LOCALES = frozenset({
+    'en-us',
+    'zh-tw',
+    'zh-cn',
+    'ja',
+    'ko',
+    'de',
+    'fr',
+    'es-es',
+    'pt-pt',
+    'ru',
+    'hi-in',
+})
+_KEEP_QT_QM_SUFFIXES = (
+    '_zh_tw.qm',
+    '_zh_cn.qm',
+    '_en.qm',
+    '_ja.qm',
+    '_ko.qm',
+    '_de.qm',
+    '_fr.qm',
+    '_es.qm',
+    '_pt_br.qm',
+    '_ru.qm',
+)
 
 
 def _should_keep_bundle_entry(entry) -> bool:
@@ -172,7 +208,7 @@ def _should_keep_bundle_entry(entry) -> bool:
         return base in _KEEP_WEBENGINE_LOCALES
 
     if norm.startswith('pyside6/translations/') and base.endswith('.qm'):
-        return base.endswith('_zh_tw.qm') or base.endswith('_zh_cn.qm') or base.endswith('_en.qm')
+        return base.endswith(_KEEP_QT_QM_SUFFIXES)
 
     if norm.startswith('pyside6/plugins/'):
         parts = norm.split('/')

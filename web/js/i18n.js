@@ -1,31 +1,125 @@
+const TDRIVE_SUPPORTED_LOCALES = Object.freeze([
+    Object.freeze({ code: 'zh-TW', label: '繁體中文', shortLabel: '繁中', htmlLang: 'zh-Hant' }),
+    Object.freeze({ code: 'zh-CN', label: '简体中文', shortLabel: '简中', htmlLang: 'zh-Hans' }),
+    Object.freeze({ code: 'en-US', label: 'English', shortLabel: 'EN', htmlLang: 'en' }),
+    Object.freeze({ code: 'ja-JP', label: '日本語', shortLabel: '日本語', htmlLang: 'ja' }),
+    Object.freeze({ code: 'ko-KR', label: '한국어', shortLabel: '한국어', htmlLang: 'ko' }),
+    Object.freeze({ code: 'de-DE', label: 'Deutsch', shortLabel: 'DE', htmlLang: 'de' }),
+    Object.freeze({ code: 'fr-FR', label: 'Français', shortLabel: 'FR', htmlLang: 'fr' }),
+    Object.freeze({ code: 'es-ES', label: 'Español', shortLabel: 'ES', htmlLang: 'es' }),
+    Object.freeze({ code: 'pt-PT', label: 'Português', shortLabel: 'PT', htmlLang: 'pt-PT' }),
+    Object.freeze({ code: 'ru-RU', label: 'Русский', shortLabel: 'RU', htmlLang: 'ru' }),
+    Object.freeze({ code: 'hi-IN', label: 'हिन्दी', shortLabel: 'हिन्दी', htmlLang: 'hi' }),
+]);
+
+const TDRIVE_DEFAULT_LOCALE = 'en-US';
+
+const TDRIVE_COUNTRY_TO_LOCALE = Object.freeze({
+    TW: 'zh-TW',
+    HK: 'zh-TW',
+    MO: 'zh-TW',
+    CN: 'zh-CN',
+    JP: 'ja-JP',
+    KR: 'ko-KR',
+    DE: 'de-DE',
+    AT: 'de-DE',
+    CH: 'de-DE',
+    LI: 'de-DE',
+    FR: 'fr-FR',
+    MC: 'fr-FR',
+    ES: 'es-ES',
+    MX: 'es-ES',
+    AR: 'es-ES',
+    CO: 'es-ES',
+    CL: 'es-ES',
+    PE: 'es-ES',
+    VE: 'es-ES',
+    EC: 'es-ES',
+    GT: 'es-ES',
+    CU: 'es-ES',
+    BO: 'es-ES',
+    DO: 'es-ES',
+    HN: 'es-ES',
+    PY: 'es-ES',
+    SV: 'es-ES',
+    NI: 'es-ES',
+    CR: 'es-ES',
+    PA: 'es-ES',
+    UY: 'es-ES',
+    PT: 'pt-PT',
+    BR: 'pt-PT',
+    AO: 'pt-PT',
+    MZ: 'pt-PT',
+    RU: 'ru-RU',
+    BY: 'ru-RU',
+    KZ: 'ru-RU',
+    IN: 'hi-IN',
+});
+
 class I18nManager {
     constructor() {
-        this.locale = 'zh-TW'; // Default locale
+        this.locale = TDRIVE_DEFAULT_LOCALE; // Default locale
+        this.languageExplicit = false;
         this.translations = {};
         this.loaded = false;
+        this.supportedLocales = TDRIVE_SUPPORTED_LOCALES;
     }
 
-    async init(defaultLocale = 'zh-TW') {
+    /** Return metadata entry for a locale code, falling back to en-US. */
+    getLocaleMeta(localeCode) {
+        return TDRIVE_SUPPORTED_LOCALES.find((item) => item.code === localeCode)
+            || TDRIVE_SUPPORTED_LOCALES.find((item) => item.code === TDRIVE_DEFAULT_LOCALE)
+            || TDRIVE_SUPPORTED_LOCALES[0];
+    }
+
+    /** Map an ISO 3166-1 alpha-2 country code to a supported UI locale (defaults to en-US). */
+    resolveLocaleFromCountry(countryCode) {
+        const iso = String(countryCode || '').trim().toUpperCase();
+        return TDRIVE_COUNTRY_TO_LOCALE[iso] || TDRIVE_DEFAULT_LOCALE;
+    }
+
+    /** Sync <html lang="..."> with the active locale for font shaping and accessibility. */
+    _syncDocumentLang(localeCode) {
+        if (typeof document !== 'undefined' && document.documentElement) {
+            const meta = this.getLocaleMeta(localeCode);
+            document.documentElement.lang = meta.htmlLang;
+        }
+    }
+
+    async init(defaultLocale = TDRIVE_DEFAULT_LOCALE) {
         let savedLocale = defaultLocale;
+        let savedExplicit = false;
         if (window.tdrive_bridge && window.tdrive_bridge.get_settings) {
             const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
             try {
                 const settings = JSON.parse(settingsStr);
                 if (settings.language) savedLocale = settings.language;
+                if (typeof settings.languageExplicit === 'boolean') {
+                    savedExplicit = settings.languageExplicit;
+                }
             } catch (e) {
                 console.error('Failed to parse settings', e);
             }
         }
         this.locale = savedLocale || defaultLocale;
+        this.languageExplicit = savedExplicit;
+        this._syncDocumentLang(this.locale);
         await this.loadTranslations(this.locale);
         this.translateDOM();
         this.loaded = true;
         document.dispatchEvent(new CustomEvent('i18nInitialized', { detail: { locale: this.locale } }));
     }
     
-    async changeLanguage(newLocale) {
+    async changeLanguage(newLocale, { explicit = true } = {}) {
+        if (explicit) {
+            this.languageExplicit = true;
+            if (window.tdrive_bridge && window.tdrive_bridge.save_setting) {
+                window.tdrive_bridge.save_setting('languageExplicit', JSON.stringify(true));
+            }
+        }
         if (this.locale === newLocale) return;
         this.locale = newLocale;
+        this._syncDocumentLang(this.locale);
         if (window.tdrive_bridge && window.tdrive_bridge.save_setting) {
             window.tdrive_bridge.save_setting('language', JSON.stringify(newLocale));
         }
@@ -47,8 +141,8 @@ class I18nManager {
             // Using a relative path that works from /web/
             const response = await fetch(`locales/${locale}.json`);
             if (!response.ok) {
-                console.warn(`Failed to load locale: ${locale}. Falling back to zh-TW.`);
-                if (locale !== 'zh-TW') await this.loadTranslations('zh-TW');
+                console.warn(`Failed to load locale: ${locale}. Falling back to ${TDRIVE_DEFAULT_LOCALE}.`);
+                if (locale !== TDRIVE_DEFAULT_LOCALE) await this.loadTranslations(TDRIVE_DEFAULT_LOCALE);
                 return;
             }
             this.translations = await response.json();
@@ -115,6 +209,7 @@ class I18nManager {
 }
 
 // Global instance
+window.TDRIVE_SUPPORTED_LOCALES = TDRIVE_SUPPORTED_LOCALES;
 window.i18n = new I18nManager();
 window.t = (key) => window.i18n.t(key);
 

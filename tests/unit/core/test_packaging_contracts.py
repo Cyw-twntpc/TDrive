@@ -72,7 +72,8 @@ class TestVersionAndManifestContracts:
         assert keep(("PySide6/Qt6Charts.dll", "", "")) is False
         assert keep(("PySide6/plugins/multimedia/ffmpegmediaplugin.dll", "", "")) is False
         assert keep(("PySide6/translations/qtwebengine_locales/zh-tw.pak", "", "")) is True
-        assert keep(("PySide6/translations/qtwebengine_locales/fr.pak", "", "")) is False
+        assert keep(("PySide6/translations/qtwebengine_locales/fr.pak", "", "")) is True
+        assert keep(("PySide6/translations/qtwebengine_locales/ar.pak", "", "")) is False
         assert keep(("web/vendor/pdfjs/locale/en-us/viewer.ftl", "", "")) is True
 
     def test_inno_vendor_defines_emit_valid_sha256_hashes(self):
