@@ -584,6 +584,8 @@ class MainWindow(QMainWindow):
         self.bridge.audio_state_changed.connect(self._on_audio_state_changed)
         self.bridge.logout_completed.connect(self.on_logout_complete)
         self.bridge.update_install_requested.connect(self.handle_update_install_exit)
+        if hasattr(self.bridge, "app_restart_requested"):
+            self.bridge.app_restart_requested.connect(self.handle_app_restart_exit)
         if hasattr(self.bridge, "nav_rail_state_changed"):
             self.bridge.nav_rail_state_changed.connect(self._on_nav_rail_state_changed)
         if hasattr(self.bridge, "open_workspace_requested"):
@@ -1781,6 +1783,32 @@ class MainWindow(QMainWindow):
         logger.info("Update installation confirmed; shutting down gracefully before launching installer...")
         self._launch_update_on_exit = True
         self.tdrive_service._launch_update_after_exit = True
+        self._force_quit = True
+        self._force_quit_no_prompt = True
+        self._cancel_workspace_transition(dispose=True)
+        self._disconnect_app_state_signal()
+        self._dispose_browser_workspace()
+        self._detach_request_interceptor()
+        self._detach_web_channel()
+        self._dispose_web_view()
+        if self._tray_manager is not None:
+            self._tray_manager.hide()
+        self.hide()
+        if self.player_widget:
+            self._destroy_video_player_widget()
+        self._shutdown_task = asyncio.create_task(self._graceful_shutdown())
+        self.tdrive_service._shared_state.background_tasks.add(self._shutdown_task)
+        self._shutdown_task.add_done_callback(self.tdrive_service._shared_state.background_tasks.discard)
+
+    def handle_app_restart_exit(self) -> None:
+        """Gracefully sync cloud metadata and exit so main() relaunches TDrive with the new graphics mode."""
+        if self._is_logging_out or getattr(self.tdrive_service, "_is_logging_out", False):
+            return
+        existing_task = getattr(self, "_shutdown_task", None)
+        if isinstance(existing_task, asyncio.Future) and not existing_task.done():
+            return
+        logger.info("Application restart requested for graphics mode change; shutting down gracefully...")
+        self.tdrive_service._restart_app_after_exit = True
         self._force_quit = True
         self._force_quit_no_prompt = True
         self._cancel_workspace_transition(dispose=True)

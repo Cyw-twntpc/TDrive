@@ -444,6 +444,65 @@
     opacity: 0.55;
 }
 
+.settings-label-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.settings-runtime-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.5;
+    letter-spacing: 0.01em;
+    border: 1px solid var(--border-subtle);
+    background-color: var(--surface-subtle);
+    color: var(--text-secondary);
+}
+
+.settings-runtime-badge.badge-gpu {
+    background-color: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+}
+
+.settings-runtime-badge.badge-igpu {
+    background-color: var(--success-soft);
+    border-color: rgba(var(--success-rgb), 0.28);
+    color: var(--success);
+}
+
+.settings-runtime-badge.badge-cpu {
+    background-color: var(--warning-soft);
+    border-color: rgba(245, 158, 11, 0.30);
+    color: var(--warning);
+}
+
+@keyframes setting-highlight-fade {
+    0% {
+        background-color: var(--accent-soft);
+        box-shadow: inset 0 0 0 1px var(--accent-border);
+    }
+    70% {
+        background-color: var(--accent-soft);
+        box-shadow: inset 0 0 0 1px var(--accent-border);
+    }
+    100% {
+        background-color: transparent;
+        box-shadow: inset 0 0 0 1px transparent;
+    }
+}
+
+.setting-item.setting-highlight-pulse {
+    border-radius: var(--radius-sm);
+    animation: setting-highlight-fade 2.2s var(--ease-out);
+}
+
 #set-default-download-path-btn:disabled {
     opacity: 0.55;
     cursor: not-allowed;

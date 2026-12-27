@@ -1,0 +1,218 @@
+/* ==========================================================================
+   Dedicated Balanced iGPU Effects Suite
+   Light: Tactile Porcelain | Dark: Brushed Obsidian
+
+   Designed specifically for integrated GPUs and software-rendering fallbacks:
+   - Eliminates expensive backdrop-filter readback passes everywhere.
+   - Replaces wide multi-pass blurs with calibrated single-pass shadows and
+     crisp hairline elevation rings.
+   - Uses subtle top-to-bottom tinted gradients and 1px specular top rims
+     so floating surfaces keep depth and polish at a fraction of the fill cost.
+   - Retains snappy, compositor-only (transform + opacity) micro-interactions.
+   ========================================================================== */
+
+:root[data-effects-profile="igpu"] {
+    /* Tactile Porcelain Surface Tokens */
+    --surface-elevated: #FCFDFE;
+    --surface-scrim: rgba(15, 23, 42, 0.42);
+    --igpu-surface-gradient: linear-gradient(180deg, #FFFFFF 0%, #F6F8FC 100%);
+    --igpu-dock-gradient: linear-gradient(180deg, #FFFFFF 0%, #F2F5FA 100%);
+    --igpu-scrim-strong: rgba(15, 23, 42, 0.56);
+    --igpu-pill-bg: rgba(15, 23, 42, 0.78);
+    --igpu-top-rim: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+
+    /* Calibrated Compact Elevation Shadows */
+    --shadow-canvas: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.04);
+    --shadow-elevated: 0 8px 20px rgba(15, 23, 42, 0.11), 0 0 0 1px rgba(15, 23, 42, 0.07);
+    --shadow-dock: 0 8px 22px rgba(15, 23, 42, 0.13), 0 0 0 1px rgba(15, 23, 42, 0.08);
+    --tooltip-shadow: 0 6px 14px rgba(15, 23, 42, 0.18);
+
+    /* Snappy Compositor Motion Tokens */
+    --igpu-ease: cubic-bezier(0.2, 0.85, 0.3, 1);
+    --igpu-duration-fast: 120ms;
+    --igpu-duration-base: 160ms;
+}
+
+:root[data-theme="dark"][data-effects-profile="igpu"] {
+    /* Brushed Obsidian Surface Tokens */
+    --surface-elevated: #222735;
+    --surface-scrim: rgba(8, 10, 16, 0.72);
+    --igpu-surface-gradient: linear-gradient(180deg, #272D3D 0%, #1F2431 100%);
+    --igpu-dock-gradient: linear-gradient(180deg, #2A3142 0%, #1E2330 100%);
+    --igpu-scrim-strong: rgba(6, 8, 14, 0.78);
+    --igpu-pill-bg: rgba(15, 19, 28, 0.88);
+    --igpu-top-rim: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+    --shadow-canvas: 0 1px 3px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --shadow-elevated: 0 10px 24px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(210, 220, 238, 0.10);
+    --shadow-dock: 0 10px 26px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(210, 220, 238, 0.11);
+    --tooltip-shadow: 0 6px 16px rgba(0, 0, 0, 0.42);
+}
+
+/* ==========================================================================
+   Compositor-Only Keyframes
+   ========================================================================== */
+@keyframes igpu-pop-in {
+    from {
+        opacity: 0;
+        transform: translateY(-4px) scale(0.985);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}
+
+@keyframes igpu-dock-rise {
+    from {
+        opacity: 0;
+        transform: translateX(-50%) translateY(10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+    }
+}
+
+/* ==========================================================================
+   Remove All Backdrop-Filter Readbacks Across Floating Surfaces & Overlays
+   ========================================================================== */
+:root[data-effects-profile="igpu"] .popover,
+:root[data-effects-profile="igpu"] .floating-toolbar,
+:root[data-effects-profile="igpu"] .floating-toolbar.visible,
+:root[data-effects-profile="igpu"] .modal-overlay,
+:root[data-effects-profile="igpu"] #connection-lost-overlay,
+:root[data-effects-profile="igpu"] .external-drop-overlay,
+:root[data-effects-profile="igpu"] .toast-item,
+:root[data-effects-profile="igpu"] .tdrive-context-menu,
+:root[data-effects-profile="igpu"] .tdrive-tooltip,
+:root[data-effects-profile="igpu"] #tree-tooltip,
+:root[data-effects-profile="igpu"] .tdrive-select-menu,
+:root[data-effects-profile="igpu"] .audio-studio-backdrop,
+:root[data-effects-profile="igpu"] .audio-floating-resume,
+:root[data-effects-profile="igpu"] .audio-studio[data-mode="bar"],
+:root[data-effects-profile="igpu"] #document-modal .doc-footer,
+:root[data-effects-profile="igpu"] .grid-hover-preview-card,
+:root[data-effects-profile="igpu"] .grid-thumb-container .tg-forward-badge,
+:root[data-effects-profile="igpu"] .tg-welcome-card,
+:root[data-effects-profile="igpu"] .tg-date-divider,
+:root[data-effects-profile="igpu"] .tg-service-pill,
+:root[data-effects-profile="igpu"] .tg-unread-divider,
+:root[data-effects-profile="igpu"] .tg-bubble-quick-actions,
+:root[data-effects-profile="igpu"] .tg-bubble-footer.is-media-overlay,
+:root[data-effects-profile="igpu"] .tg-bubble-footer.is-pill,
+:root[data-effects-profile="igpu"] .tg-media-spinner,
+:root[data-effects-profile="igpu"] .tg-media-play-badge,
+:root[data-effects-profile="igpu"] .tg-file-modal-backdrop,
+:root[data-effects-profile="igpu"] .qr-overlay {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+}
+
+/* ==========================================================================
+   Tactile Layered Surface Craft (Gradients + Top Specular Rim + Crisp Border)
+   ========================================================================== */
+:root[data-effects-profile="igpu"] .popover {
+    background: var(--igpu-surface-gradient);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-elevated), var(--igpu-top-rim);
+    animation: igpu-pop-in var(--igpu-duration-base) var(--igpu-ease);
+}
+
+:root[data-effects-profile="igpu"] .floating-toolbar {
+    background: var(--igpu-dock-gradient);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-dock), var(--igpu-top-rim);
+    transition: opacity var(--igpu-duration-base) var(--igpu-ease),
+                transform var(--igpu-duration-base) var(--igpu-ease);
+}
+
+:root[data-effects-profile="igpu"] .floating-toolbar.visible {
+    animation: igpu-dock-rise var(--igpu-duration-base) var(--igpu-ease);
+}
+
+:root[data-effects-profile="igpu"] .toast-item {
+    background: var(--igpu-surface-gradient);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-elevated), var(--igpu-top-rim);
+    transition: opacity var(--igpu-duration-base) var(--igpu-ease),
+                transform var(--igpu-duration-base) var(--igpu-ease);
+}
+
+:root[data-effects-profile="igpu"] .tdrive-context-menu,
+:root[data-effects-profile="igpu"] .tdrive-select-menu,
+:root[data-effects-profile="igpu"] .grid-hover-preview-card,
+:root[data-effects-profile="igpu"] .tg-welcome-card,
+:root[data-effects-profile="igpu"] .tg-bubble-quick-actions {
+    background: var(--igpu-surface-gradient);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-elevated), var(--igpu-top-rim);
+}
+
+:root[data-effects-profile="igpu"] .audio-studio[data-mode="bar"],
+:root[data-effects-profile="igpu"] .audio-floating-resume,
+:root[data-effects-profile="igpu"] #document-modal .doc-footer {
+    background: var(--igpu-dock-gradient);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-dock), var(--igpu-top-rim);
+}
+
+:root[data-effects-profile="igpu"] .tdrive-tooltip,
+:root[data-effects-profile="igpu"] #tree-tooltip {
+    background: var(--tooltip-bg);
+    box-shadow: var(--tooltip-shadow);
+    border-color: var(--tooltip-border);
+}
+
+/* Crisp Scrims (no blur cost, clear visual focus separation) */
+:root[data-effects-profile="igpu"] .modal-overlay,
+:root[data-effects-profile="igpu"] .external-drop-overlay,
+:root[data-effects-profile="igpu"] .audio-studio-backdrop,
+:root[data-effects-profile="igpu"] .tg-file-modal-backdrop {
+    background-color: var(--igpu-scrim-strong);
+}
+
+:root[data-effects-profile="igpu"] #connection-lost-overlay {
+    background-color: var(--surface-scrim);
+}
+
+/* Media Overlay Pills & Badges */
+:root[data-effects-profile="igpu"] .tg-bubble-footer.is-media-overlay,
+:root[data-effects-profile="igpu"] .tg-bubble-footer.is-pill,
+:root[data-effects-profile="igpu"] .tg-media-play-badge,
+:root[data-effects-profile="igpu"] .tg-media-spinner,
+:root[data-effects-profile="igpu"] .grid-thumb-container .tg-forward-badge {
+    background-color: var(--igpu-pill-bg);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
+:root[data-effects-profile="igpu"] .tg-date-divider,
+:root[data-effects-profile="igpu"] .tg-service-pill,
+:root[data-effects-profile="igpu"] .tg-unread-divider {
+    background-color: var(--surface-elevated);
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08), 0 0 0 1px var(--border-subtle);
+}
+
+:root[data-theme="dark"][data-effects-profile="igpu"] .tg-date-divider,
+:root[data-theme="dark"][data-effects-profile="igpu"] .tg-service-pill,
+:root[data-theme="dark"][data-effects-profile="igpu"] .tg-unread-divider {
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.30), 0 0 0 1px var(--border-subtle);
+}
+
+/* ==========================================================================
+   Snappy Tactile Micro-Interactions (Compositor-Friendly)
+   ========================================================================== */
+:root[data-effects-profile="igpu"] .btn,
+:root[data-effects-profile="igpu"] .toolbar-btn,
+:root[data-effects-profile="igpu"] .popover-item,
+:root[data-effects-profile="igpu"] .context-menu-item,
+:root[data-effects-profile="igpu"] .nav-item,
+:root[data-effects-profile="igpu"] .file-item {
+    transition-duration: var(--igpu-duration-fast);
+    transition-timing-function: var(--igpu-ease);
+}
+
+:root[data-effects-profile="igpu"] #settings-popover.settings-modal-popover {
+    animation: igpu-pop-in var(--igpu-duration-base) var(--igpu-ease);
+    box-shadow: var(--shadow-elevated), var(--igpu-top-rim);
+}

@@ -276,6 +276,24 @@ class SystemBridgeMixin:
 
         self._fire_and_forget(_op())
 
+    @Slot(result=str)
+    def get_graphics_runtime_info(self) -> str:
+        """Return the active startup graphics profile and current persisted toggle value as JSON."""
+        from core_app.application.system import graphics_mode_manager
+
+        info = graphics_mode_manager.get_active_graphics_profile().to_dict()
+        info["saved_gpu_rendering_enabled"] = bool(self._settings_manager.get("gpuRenderingEnabled", True))
+        return json.dumps(info)
+
+    @Slot(bool, result=bool)
+    def set_gpu_rendering_and_restart(self, enabled: bool) -> bool:
+        """Persist gpuRenderingEnabled preference and request a clean shutdown plus relaunch."""
+        self._get_settings_coordinator().save_setting("gpuRenderingEnabled", bool(enabled))
+        if self._service is not None:
+            self._service._restart_app_after_exit = True
+        self.app_restart_requested.emit()
+        return True
+
     @Slot(bool)
     def report_network_status(self, is_online: bool):
         """Receive immediate browser offline/online notifications from QtWebEngine."""

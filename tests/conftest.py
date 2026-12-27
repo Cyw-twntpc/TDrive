@@ -305,9 +305,9 @@ def isolated_user_data_paths():
         orig_update_init(self, *args, updates_dir=updates_dir, **kwargs)
 
     mp.setattr(UpdateManager, "__init__", patched_update_init)
-    # 7c. Isolate Windows auto-start registry & OS power execution-state calls during tests
+    # 7c. Isolate Windows auto-start/GPU-preference registry, relaunch & OS power execution-state calls during tests
     try:
-        from core_app.application.system import autostart_manager, power_manager
+        from core_app.application.system import autostart_manager, graphics_mode_manager, power_manager
 
         if hasattr(autostart_manager, "set_autostart_enabled"):
             autostart_manager._orig_set_autostart_enabled = autostart_manager.set_autostart_enabled
@@ -315,11 +315,19 @@ def isolated_user_data_paths():
         if hasattr(autostart_manager, "is_autostart_enabled"):
             autostart_manager._orig_is_autostart_enabled = autostart_manager.is_autostart_enabled
             mp.setattr(autostart_manager, "is_autostart_enabled", lambda *args, **kwargs: False)
+        if hasattr(graphics_mode_manager, "apply_windows_gpu_preference"):
+            graphics_mode_manager._orig_apply_windows_gpu_preference = (
+                graphics_mode_manager.apply_windows_gpu_preference
+            )
+            mp.setattr(graphics_mode_manager, "apply_windows_gpu_preference", lambda *args, **kwargs: True)
+        if hasattr(graphics_mode_manager, "relaunch_application"):
+            graphics_mode_manager._orig_relaunch_application = graphics_mode_manager.relaunch_application
+            mp.setattr(graphics_mode_manager, "relaunch_application", lambda *args, **kwargs: True)
         if hasattr(power_manager, "_set_thread_execution_state"):
             power_manager._orig_set_thread_execution_state = power_manager._set_thread_execution_state
             mp.setattr(power_manager, "_set_thread_execution_state", lambda *args, **kwargs: True)
     except Exception as exc:
-        logger.debug("Skipping Windows-specific autostart/power patch on %s: %s", sys.platform, exc)
+        logger.debug("Skipping Windows-specific autostart/graphics/power patch on %s: %s", sys.platform, exc)
 
     # 8. Patch shutil.rmtree for ./file/user_data to protect real file/user_data directory during logout tests
     orig_rmtree = shutil.rmtree

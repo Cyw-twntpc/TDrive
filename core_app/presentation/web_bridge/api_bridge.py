@@ -73,6 +73,7 @@ class Bridge(
     update_progress_updated = Signal(dict)
     update_operation_finished = Signal(dict)
     update_install_requested = Signal()
+    app_restart_requested = Signal()
     nav_rail_state_changed = Signal(dict)
     open_workspace_requested = Signal(str, str)
     page_transition_ready = Signal(int)

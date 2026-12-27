@@ -1,48 +1,62 @@
+import asyncio
+import ctypes
+import json
+import logging
 import os
 import sys
+import time
 
 os.environ['QT_API'] = 'pyside6'
 
-if sys.platform == 'win32':
-    # Mitigate Windows 11 DWM/MPO drag stutter while keeping VBlank sync intact
-    existing_flags = os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '').split()
-    if '--disable-direct-composition' not in existing_flags:
-        existing_flags.append('--disable-direct-composition')
-    os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = ' '.join(existing_flags)
+from core_app.application.system.graphics_mode_manager import (  # noqa: E402
+    configure_startup_graphics,
+    relaunch_application,
+)
 
-import ctypes
-import asyncio
-import json
-import logging
-import time
 
-from PySide6.QtCore import QObject, Qt
-from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+def _startup_app_root_early() -> str:
+    """Resolve app data root before importing PySide6/QtWebEngine."""
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        root = os.path.join(local_app_data, "TDrive")
+        os.makedirs(root, exist_ok=True)
+        return root
+    return os.path.dirname(os.path.abspath(__file__))
 
-from qasync import QEventLoop
 
-from core_app.application.system.autostart_manager import (
+configure_startup_graphics(
+    _startup_app_root_early(),
+    sync_registry=("--smoke-test" not in sys.argv[1:]),
+)
+
+# Imports below must run after configure_startup_graphics() sets Qt/Chromium env flags.
+from PySide6.QtCore import QObject, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget  # noqa: E402
+
+from qasync import QEventLoop  # noqa: E402
+
+from core_app.application.system.autostart_manager import (  # noqa: E402
     is_autostart_launch,
     resolve_initial_autostart_setting,
 )
-from core_app.core import logger_config
-from core_app.core.settings_manager import SettingsManager, get_localized_text
-from core_app.core.utils import get_app_data_dir
-from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection
-from core_app.infrastructure.database.main_db.database import DatabaseConnection
-from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
-from core_app.presentation.native_ui.link_handler import (
+from core_app.core import logger_config  # noqa: E402
+from core_app.core.settings_manager import SettingsManager, get_localized_text  # noqa: E402
+from core_app.core.utils import get_app_data_dir  # noqa: E402
+from core_app.infrastructure.database.forward_db.forward_database import ForwardDatabaseConnection  # noqa: E402
+from core_app.infrastructure.database.main_db.database import DatabaseConnection  # noqa: E402
+from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection  # noqa: E402
+from core_app.presentation.native_ui.link_handler import (  # noqa: E402
     ClipboardLinkMonitor,
     SingleInstanceBridge,
     extract_ingest_link_from_argv,
     extract_share_link_from_argv,
     register_windows_url_protocol,
 )
-from core_app.presentation.native_ui.tray_manager import SystemTrayManager
-from core_app.presentation.web_bridge.app_service import TDriveService
-from core_app.presentation.native_ui.windows.login_window import LoginWindow
-from core_app.presentation.native_ui.windows.main_window import MainWindow
-from core_app.presentation.native_ui.windows.splash_screen import SplashScreen
+from core_app.presentation.native_ui.tray_manager import SystemTrayManager  # noqa: E402
+from core_app.presentation.web_bridge.app_service import TDriveService  # noqa: E402
+from core_app.presentation.native_ui.windows.login_window import LoginWindow  # noqa: E402
+from core_app.presentation.native_ui.windows.main_window import MainWindow  # noqa: E402
+from core_app.presentation.native_ui.windows.splash_screen import SplashScreen  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -643,6 +657,10 @@ def main():
             launch_res = service.install_downloaded_update(pending_path)
             if not isinstance(launch_res, dict) or not launch_res.get("success"):
                 logger.error("Post-shutdown update installer launch failed: %s", launch_res)
+    elif service is not None and getattr(service, "_restart_app_after_exit", False):
+        service._restart_app_after_exit = False
+        if not relaunch_application():
+            logger.error("Post-shutdown application relaunch failed.")
 
 
 if __name__ == "__main__":
