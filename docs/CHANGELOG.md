@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-28
+
+### New Features
+- **TDTP Immutable Thumbnail Packs & Schema v5**: Added the immutable binary `TDTP` thumbnail pack subsystem, `thumb_packs` schema v5 migration, unified `thumbnail_cache` BLOB storage with independent 200 MB disk quota and 50 MB memory LRU, and WebP thumbnail MIME handling.
+- **Derived-Data Health Maintenance Service**: Added `HealthMaintenanceService` with leased worker-bot capacity, background pack compaction/GC, database corruption salvage, and reactive single-flight repair hooks.
+
+### Bug Fixes & Stability
+- **Low-Disk Thumbnail Eviction Guard**: Fixed `ThumbnailCacheStore.evict_for_incoming_locked` to commit and run `PRAGMA incremental_vacuum(64)` after each deletion batch and abort after two non-improving rounds instead of wiping all thumbnails.
+- **Off-Loop Pack Validation & Partial Pack Repair**: Combined TDTP pack decoding and Pillow WebP validation inside a single `asyncio.to_thread` call in `PreviewService._download_missing_thumb_packs`, and scheduled reactive `thumbnail` repairs for missing or corrupt entries inside otherwise valid packs.
+- **Batch Thumbnail Cache Efficiency**: Updated `put_thumbnails_batch` to run a single eviction pass with `executemany` upserts and `get_thumbnails_batch` to debounce access-timestamp flushes once per batch.
+- **Cross-Platform CI & Typing Fixes**: Added non-Windows fallback stubs in `win32_frameless.py`, resolved all `mypy` errors across `file_repository.py`, `transfer_database.py`, and `preview_service.py`, and aligned WebP static thumbnail and legacy defrag worker test assertions.
+
+### Refactoring & Architecture
+- **Web Bridge Async Hardening**: Retired legacy blocking sync `@Slot` methods using `_async_call` / `QtEventLoop` across `files_mixin.py` and `transfer_mixin.py`, cleaned unused re-exports from `api_bridge.py`, split event-loop memory state from off-loop SQLite I/O for transfer controls, and updated `docs/ARCHITECTURE.md`.
+- **Core, Cache & Preview Decomposition**: Introduced `BaseCloudSnapshotManager` across Main/Share/Forward metadata managers, extracted `PrioritySemaphore`, `HealthQueryRepository`, `ThumbnailCacheStore`, `PreviewBlobStore`, `DocumentRangeCache`, `TelegramMediaProxyHandler`, `ProgressiveChunkFetcher`, and `ForwardedStreamReader`, introduced `YtDlpDownloadOptions` with URL log redaction, and consolidated legacy `local_thumbs.db` compatibility into `core_app/migrations/thumbnail_compat.py`.
+- **Native UI & Frontend JS Decomposition**: Split `VideoPlayerWidget` into icon, controls, and VLC controller modules, split `MainWindow` into `win32_frameless.py` and `caption_bar.py`, and split `TelegramBrowser` and `SettingsHandler` into focused dialog, ingest, and tab helper scripts while preserving facade compatibility.
+
 ## [2.7.0] - 2026-12-27
 
 ### New Features
