@@ -175,6 +175,8 @@ test('Settings GPU toggle reverts on Cancel and calls restart bridge on Confirm'
         getAttribute: () => 'light',
     };
 
+    loadScript(ctx, 'web/js/modules/settings/settings_transfer_tab.js');
+    loadScript(ctx, 'web/js/modules/settings/settings_ingest_tab.js');
     loadScript(ctx, 'web/js/modules/settings/settings_handler.js');
     const sh = ctx.window.SettingsHandler;
     sh.setupEventListeners({ skipInitialLoad: true });

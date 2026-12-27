@@ -47,6 +47,8 @@ test('zh-TW.json and en-US.json share parity for all new throttle, conflict, and
 
 test('SettingsHandler clamps realtime throttle MB/s and idle seconds accurately', () => {
     const ctx = createBrowserContext();
+    loadScript(ctx, 'web/js/modules/settings/settings_transfer_tab.js', 'SettingsTransferTab');
+    loadScript(ctx, 'web/js/modules/settings/settings_ingest_tab.js', 'SettingsIngestTab');
     loadScript(ctx, 'web/js/modules/settings/settings_handler.js', 'SettingsHandler');
 
     assert.equal(ctx.SettingsHandler._parseRealtimeMbps('2.5'), 2.5);
@@ -718,6 +720,8 @@ test('SettingsHandler.save clamps and persists realtime throttle settings throug
     const idleInput = ctx.document._registerElement('realtime-throttle-idle-input');
     idleInput.value = '0.1';
 
+    loadScript(ctx, 'web/js/modules/settings/settings_transfer_tab.js', 'SettingsTransferTab');
+    loadScript(ctx, 'web/js/modules/settings/settings_ingest_tab.js', 'SettingsIngestTab');
     loadScript(ctx, 'web/js/modules/settings/settings_handler.js', 'SettingsHandler');
     ctx.SettingsHandler.save();
 

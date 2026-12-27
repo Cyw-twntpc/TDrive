@@ -448,6 +448,8 @@ test('SettingsHandler resolves per-path, auto-media-grid, and global view modes 
         FileListHandler: { sortAndRender: () => {} },
     });
     loadScript(ctx, 'web/js/modules/file_system/file_list_view.js');
+    loadScript(ctx, 'web/js/modules/settings/settings_transfer_tab.js');
+    loadScript(ctx, 'web/js/modules/settings/settings_ingest_tab.js');
     loadScript(ctx, 'web/js/modules/settings/settings_handler.js');
     const SH = vm.runInContext('SettingsHandler', ctx);
 

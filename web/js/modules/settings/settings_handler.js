@@ -46,21 +46,15 @@ const SettingsHandler = {
     },
 
     _parseSpeedMbps(raw) {
-        const parsed = parseFloat(raw);
-        if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-        return Math.round(Math.min(1024, parsed) * 100) / 100;
+        return SettingsTransferTab.parseSpeedMbps(raw);
     },
 
     _parseRealtimeMbps(raw) {
-        const parsed = parseFloat(raw);
-        if (!Number.isFinite(parsed) || parsed <= 0) return 1.0;
-        return Math.round(Math.max(0.1, Math.min(1024, parsed)) * 100) / 100;
+        return SettingsTransferTab.parseRealtimeMbps(raw);
     },
 
     _parseIdleSeconds(raw) {
-        const parsed = parseFloat(raw);
-        if (!Number.isFinite(parsed) || parsed <= 0) return 3.0;
-        return Math.round(Math.max(0.5, Math.min(30, parsed)) * 10) / 10;
+        return SettingsTransferTab.parseIdleSeconds(raw);
     },
 
     switchTab(tabId) {
@@ -418,23 +412,7 @@ const SettingsHandler = {
     },
 
     async refreshCacheStats() {
-        const valEl = document.getElementById('settings-cache-size-value');
-        if (!valEl || typeof ApiService === 'undefined' || typeof ApiService.getSystemDiagnostics !== 'function') return;
-        try {
-            const res = await ApiService.getSystemDiagnostics();
-            if (res && res.success) {
-                SettingsHandler._lastDiagnostics = res;
-                const fmt = (n) => (typeof UIManager !== 'undefined' && typeof UIManager.formatBytes === 'function')
-                    ? UIManager.formatBytes(Number(n || 0))
-                    : `${Number(n || 0)} B`;
-                const tpl = SettingsHandler._t('help.diag_cache_sub', 'Previews {preview} · Thumbs {thumb}');
-                valEl.textContent = tpl
-                    .replace('{preview}', fmt(res.preview_cache_bytes))
-                    .replace('{thumb}', fmt(res.thumb_cache_bytes));
-            }
-        } catch (err) {
-            console.debug('Failed refreshing cache stats:', err);
-        }
+        return SettingsTransferTab.refreshCacheStats(SettingsHandler);
     },
 
     _normalizeViewModeScope(value) {
@@ -644,8 +622,6 @@ const SettingsHandler = {
             const viewScopeSelect = document.getElementById('view-mode-scope-select');
             const defaultSortKeySelect = document.getElementById('default-sort-key-select');
             const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
-            const concurrencySelect = document.getElementById('concurrency-select');
-            const cacheLimitSelect = document.getElementById('preview-cache-limit-select');
             const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
             const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
             const minimizeToTrayToggle = document.getElementById('minimize-to-tray-toggle');
@@ -656,14 +632,6 @@ const SettingsHandler = {
             const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
             const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
             const gpuRenderingToggle = document.getElementById('gpu-rendering-enabled-toggle');
-            const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
-            const autoFaststartToggle = document.getElementById('auto-faststart-upload-toggle');
-            const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
-            const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
-            const downloadSpeedInput = document.getElementById('download-speed-limit-input');
-            const realtimeThrottleToggle = document.getElementById('realtime-throttle-enabled-toggle');
-            const realtimeThrottleMbpsInput = document.getElementById('realtime-throttle-mbps-input');
-            const realtimeThrottleIdleInput = document.getElementById('realtime-throttle-idle-input');
 
             if (langSelect && window.i18n) {
                 langSelect.value = settings.language || 'en-US';
@@ -682,17 +650,6 @@ const SettingsHandler = {
             if (viewScopeSelect) viewScopeSelect.value = viewModeScope;
             if (defaultSortKeySelect) defaultSortKeySelect.value = sortKey;
             if (defaultSortOrderSelect) defaultSortOrderSelect.value = sortOrder;
-
-            if (concurrencySelect) {
-                const limit = Math.max(1, Math.min(10, parseInt(settings.maxConcurrentTransfers, 10) || 3));
-                concurrencySelect.value = String(limit);
-            }
-            if (cacheLimitSelect) {
-                const cacheGb = [1, 2, 3, 5, 10].includes(Number(settings.previewCacheLimitGb))
-                    ? Number(settings.previewCacheLimitGb)
-                    : 3;
-                cacheLimitSelect.value = String(cacheGb);
-            }
 
             if (clipboardShareToggle) {
                 clipboardShareToggle.checked = SettingsHandler._boolVal(settings.autoDetectClipboardShare, true);
@@ -751,66 +708,8 @@ const SettingsHandler = {
                 document.documentElement.setAttribute('data-effects-profile', resolvedProfile);
             }
             SettingsHandler._updateGraphicsRuntimeBadge(runtimeInfo, resolvedProfile);
-            if (preventSleepToggle) {
-                preventSleepToggle.checked = SettingsHandler._boolVal(settings.preventSleepDuringTransfer, true);
-            }
-            if (autoFaststartToggle) {
-                autoFaststartToggle.checked = SettingsHandler._boolVal(settings.autoFaststartOnUpload, true);
-            }
-            if (speedLimitEnabledToggle) {
-                speedLimitEnabledToggle.checked = SettingsHandler._boolVal(settings.transferSpeedLimitEnabled, false);
-            }
-            if (uploadSpeedInput) {
-                uploadSpeedInput.value = String(SettingsHandler._parseSpeedMbps(settings.uploadSpeedLimitMbps));
-            }
-            if (downloadSpeedInput) {
-                downloadSpeedInput.value = String(SettingsHandler._parseSpeedMbps(settings.downloadSpeedLimitMbps));
-            }
-            if (realtimeThrottleToggle) {
-                realtimeThrottleToggle.checked = SettingsHandler._boolVal(settings.realtimeDemandThrottleEnabled, true);
-            }
-            if (realtimeThrottleMbpsInput) {
-                realtimeThrottleMbpsInput.value = String(SettingsHandler._parseRealtimeMbps(settings.realtimeDemandThrottleMbps));
-            }
-            if (realtimeThrottleIdleInput) {
-                realtimeThrottleIdleInput.value = String(SettingsHandler._parseIdleSeconds(settings.realtimeDemandIdleSeconds));
-            }
-            const ingestTempInput = document.getElementById('ingest-temp-dir-input');
-            const ingestProxyInput = document.getElementById('ingest-proxy-input');
-            const clipboardMediaToggle = document.getElementById('clipboard-watch-media-toggle');
-            const ytdlpAutoToggle = document.getElementById('ytdlp-autoupdate-toggle');
-            const subtitleModeSelect = document.getElementById('ingest-subtitle-mode-select');
-            if (ingestTempInput) ingestTempInput.value = String(settings.ingestTempDir || '');
-            if (ingestProxyInput) ingestProxyInput.value = String(settings.ingestProxy || '');
-            if (clipboardMediaToggle) {
-                clipboardMediaToggle.checked = SettingsHandler._boolVal(settings.clipboardWatchMediaUrls, false);
-            }
-            if (ytdlpAutoToggle) {
-                ytdlpAutoToggle.checked = SettingsHandler._boolVal(settings.ytdlpAutoUpdate, true);
-            }
-            if (subtitleModeSelect) {
-                subtitleModeSelect.value = ['none', 'embed', 'external_srt'].includes(settings.defaultIngestSubtitleMode)
-                    ? settings.defaultIngestSubtitleMode
-                    : 'none';
-            }
-            const ingestSwitchMap = [
-                ['ingest-include-autosubs-toggle', settings.ingestIncludeAutoSubs, true],
-                ['ingest-embed-metadata-toggle', settings.ingestEmbedMetadata, true],
-                ['ingest-embed-chapters-toggle', settings.ingestEmbedChapters, true],
-                ['ingest-embed-thumbnail-toggle', settings.ingestEmbedThumbnail, true],
-                ['ingest-crop-audio-thumb-toggle', settings.ingestCropAudioThumbnail, true],
-                ['ingest-remove-source-data-toggle', settings.ingestRemoveSourceData, false],
-                ['ingest-sponsorblock-toggle', settings.ingestSponsorBlock, false],
-            ];
-            for (const [elId, val, defVal] of ingestSwitchMap) {
-                const el = document.getElementById(elId);
-                if (el) el.checked = SettingsHandler._boolVal(val, defVal);
-            }
-            const ingestSpeedInput = document.getElementById('ingest-speed-limit-input');
-            if (ingestSpeedInput) {
-                const kbps = Number.parseInt(settings.ingestSpeedLimitKbps, 10);
-                ingestSpeedInput.value = String(Number.isFinite(kbps) && kbps > 0 ? kbps : 0);
-            }
+            SettingsTransferTab.applySettings(settings, SettingsHandler);
+            SettingsIngestTab.applySettings(settings, SettingsHandler);
             SettingsHandler._syncDependentToggleStates();
 
             const useDefault = SettingsHandler._boolVal(settings.useDefaultDownloadPath, false);
@@ -873,8 +772,6 @@ const SettingsHandler = {
         const viewScopeSelect = document.getElementById('view-mode-scope-select');
         const defaultSortKeySelect = document.getElementById('default-sort-key-select');
         const defaultSortOrderSelect = document.getElementById('default-sort-order-select');
-        const concurrencySelect = document.getElementById('concurrency-select');
-        const cacheLimitSelect = document.getElementById('preview-cache-limit-select');
         const clipboardShareToggle = document.getElementById('auto-detect-clipboard-share-toggle');
         const autoUpdateToggle = document.getElementById('auto-check-updates-toggle');
         const minimizeToTrayToggle = document.getElementById('minimize-to-tray-toggle');
@@ -884,19 +781,8 @@ const SettingsHandler = {
         const autoPauseAudioToggle = document.getElementById('auto-pause-audio-toggle');
         const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
         const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
-        const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
-        const autoFaststartToggle = document.getElementById('auto-faststart-upload-toggle');
-        const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
-        const uploadSpeedInput = document.getElementById('upload-speed-limit-input');
-        const downloadSpeedInput = document.getElementById('download-speed-limit-input');
-        const realtimeThrottleToggle = document.getElementById('realtime-throttle-enabled-toggle');
-        const realtimeThrottleMbpsInput = document.getElementById('realtime-throttle-mbps-input');
-        const realtimeThrottleIdleInput = document.getElementById('realtime-throttle-idle-input');
 
         const selectedTheme = themeSelect && themeSelect.value === 'dark' ? 'dark' : 'light';
-        const concurrencyLimit = concurrencySelect
-            ? Math.max(1, Math.min(10, parseInt(concurrencySelect.value, 10) || 3))
-            : 3;
 
         if (window.tdrive_bridge) {
             if (useDefaultToggle) {
@@ -913,13 +799,6 @@ const SettingsHandler = {
             }
             if (defaultSortOrderSelect) {
                 window.tdrive_bridge.save_setting('sortOrder', JSON.stringify(defaultSortOrderSelect.value === 'desc' ? 'desc' : 'asc'));
-            }
-            if (concurrencySelect) {
-                window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(concurrencyLimit));
-            }
-            if (cacheLimitSelect) {
-                const cacheGb = Math.max(1, Math.min(10, parseInt(cacheLimitSelect.value, 10) || 3));
-                window.tdrive_bridge.save_setting('previewCacheLimitGb', JSON.stringify(cacheGb));
             }
             if (clipboardShareToggle) {
                 window.tdrive_bridge.save_setting('autoDetectClipboardShare', JSON.stringify(Boolean(clipboardShareToggle.checked)));
@@ -948,38 +827,7 @@ const SettingsHandler = {
             if (startMinBootToggle) {
                 window.tdrive_bridge.save_setting('startMinimizedOnBoot', JSON.stringify(Boolean(startMinBootToggle.checked)));
             }
-            if (preventSleepToggle) {
-                window.tdrive_bridge.save_setting('preventSleepDuringTransfer', JSON.stringify(Boolean(preventSleepToggle.checked)));
-            }
-            if (autoFaststartToggle) {
-                window.tdrive_bridge.save_setting('autoFaststartOnUpload', JSON.stringify(Boolean(autoFaststartToggle.checked)));
-            }
-            if (speedLimitEnabledToggle) {
-                window.tdrive_bridge.save_setting('transferSpeedLimitEnabled', JSON.stringify(Boolean(speedLimitEnabledToggle.checked)));
-            }
-            if (uploadSpeedInput) {
-                const val = SettingsHandler._parseSpeedMbps(uploadSpeedInput.value);
-                uploadSpeedInput.value = String(val);
-                window.tdrive_bridge.save_setting('uploadSpeedLimitMbps', JSON.stringify(val));
-            }
-            if (downloadSpeedInput) {
-                const val = SettingsHandler._parseSpeedMbps(downloadSpeedInput.value);
-                downloadSpeedInput.value = String(val);
-                window.tdrive_bridge.save_setting('downloadSpeedLimitMbps', JSON.stringify(val));
-            }
-            if (realtimeThrottleToggle) {
-                window.tdrive_bridge.save_setting('realtimeDemandThrottleEnabled', JSON.stringify(Boolean(realtimeThrottleToggle.checked)));
-            }
-            if (realtimeThrottleMbpsInput) {
-                const val = SettingsHandler._parseRealtimeMbps(realtimeThrottleMbpsInput.value);
-                realtimeThrottleMbpsInput.value = String(val);
-                window.tdrive_bridge.save_setting('realtimeDemandThrottleMbps', JSON.stringify(val));
-            }
-            if (realtimeThrottleIdleInput) {
-                const val = SettingsHandler._parseIdleSeconds(realtimeThrottleIdleInput.value);
-                realtimeThrottleIdleInput.value = String(val);
-                window.tdrive_bridge.save_setting('realtimeDemandIdleSeconds', JSON.stringify(val));
-            }
+            SettingsTransferTab.saveSettings(SettingsHandler);
         }
 
         SettingsHandler.applyTheme(selectedTheme);
@@ -1151,24 +999,8 @@ const SettingsHandler = {
             SettingsHandler._notifyAutosaved();
         });
 
-        document.getElementById('concurrency-select')?.addEventListener('change', (e) => {
-            const limit = Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 3));
-            e.target.value = String(limit);
-            if (window.tdrive_bridge) {
-                window.tdrive_bridge.save_setting('maxConcurrentTransfers', JSON.stringify(limit));
-            }
-            SettingsHandler._notifyAutosaved();
-        });
-
-        document.getElementById('preview-cache-limit-select')?.addEventListener('change', (e) => {
-            const limitGb = Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 3));
-            e.target.value = String(limitGb);
-            if (window.tdrive_bridge) {
-                window.tdrive_bridge.save_setting('previewCacheLimitGb', JSON.stringify(limitGb));
-            }
-            SettingsHandler._notifyAutosaved();
-            setTimeout(() => SettingsHandler.refreshCacheStats(), 150);
-        });
+        SettingsTransferTab.setupEventListeners(SettingsHandler);
+        SettingsIngestTab.setupEventListeners(SettingsHandler);
 
         SettingsHandler._bindSwitchSetting('auto-detect-clipboard-share-toggle', 'autoDetectClipboardShare');
         SettingsHandler._bindSwitchSetting('auto-check-updates-toggle', 'autoCheckUpdates');
@@ -1213,103 +1045,6 @@ const SettingsHandler = {
                 SettingsHandler._notifyAutosaved();
             }
         });
-        SettingsHandler._bindSwitchSetting('prevent-sleep-transfer-toggle', 'preventSleepDuringTransfer');
-        SettingsHandler._bindSwitchSetting('auto-faststart-upload-toggle', 'autoFaststartOnUpload');
-        SettingsHandler._bindSwitchSetting('speed-limit-enabled-toggle', 'transferSpeedLimitEnabled', () => {
-            SettingsHandler._syncDependentToggleStates();
-        });
-        SettingsHandler._bindSpeedLimitInput('upload-speed-limit-input', 'uploadSpeedLimitMbps');
-        SettingsHandler._bindSpeedLimitInput('download-speed-limit-input', 'downloadSpeedLimitMbps');
-        SettingsHandler._bindSwitchSetting('realtime-throttle-enabled-toggle', 'realtimeDemandThrottleEnabled', () => {
-            SettingsHandler._syncDependentToggleStates();
-        });
-        document.getElementById('realtime-throttle-mbps-input')?.addEventListener('change', (e) => {
-            const val = SettingsHandler._parseRealtimeMbps(e.target.value);
-            e.target.value = String(val);
-            SettingsHandler.savePreference('realtimeDemandThrottleMbps', val);
-            SettingsHandler._notifyAutosaved();
-        });
-        document.getElementById('realtime-throttle-idle-input')?.addEventListener('change', (e) => {
-            const val = SettingsHandler._parseIdleSeconds(e.target.value);
-            e.target.value = String(val);
-            SettingsHandler.savePreference('realtimeDemandIdleSeconds', val);
-            SettingsHandler._notifyAutosaved();
-        });
-        SettingsHandler._bindSwitchSetting('clipboard-watch-media-toggle', 'clipboardWatchMediaUrls');
-        SettingsHandler._bindSwitchSetting('ytdlp-autoupdate-toggle', 'ytdlpAutoUpdate');
-        document.getElementById('ingest-temp-dir-input')?.addEventListener('change', (e) => {
-            SettingsHandler.savePreference('ingestTempDir', String(e.target.value || '').trim());
-            SettingsHandler._notifyAutosaved();
-        });
-        document.getElementById('ingest-proxy-input')?.addEventListener('change', (e) => {
-            SettingsHandler.savePreference('ingestProxy', String(e.target.value || '').trim());
-            SettingsHandler._notifyAutosaved();
-        });
-        document.getElementById('ingest-subtitle-mode-select')?.addEventListener('change', (e) => {
-            const val = ['none', 'embed', 'external_srt'].includes(e.target.value) ? e.target.value : 'none';
-            SettingsHandler.savePreference('defaultIngestSubtitleMode', val);
-            SettingsHandler._notifyAutosaved();
-        });
-        SettingsHandler._bindSwitchSetting('ingest-include-autosubs-toggle', 'ingestIncludeAutoSubs');
-        SettingsHandler._bindSwitchSetting('ingest-embed-metadata-toggle', 'ingestEmbedMetadata');
-        SettingsHandler._bindSwitchSetting('ingest-embed-chapters-toggle', 'ingestEmbedChapters');
-        SettingsHandler._bindSwitchSetting('ingest-embed-thumbnail-toggle', 'ingestEmbedThumbnail');
-        SettingsHandler._bindSwitchSetting('ingest-crop-audio-thumb-toggle', 'ingestCropAudioThumbnail');
-        SettingsHandler._bindSwitchSetting('ingest-remove-source-data-toggle', 'ingestRemoveSourceData');
-        SettingsHandler._bindSwitchSetting('ingest-sponsorblock-toggle', 'ingestSponsorBlock');
-        document.getElementById('ingest-speed-limit-input')?.addEventListener('change', (e) => {
-            const parsed = Number.parseInt(e.target.value, 10);
-            const clean = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-            e.target.value = String(clean);
-            SettingsHandler.savePreference('ingestSpeedLimitKbps', clean);
-            SettingsHandler._notifyAutosaved();
-        });
-
-        document.getElementById('settings-clear-cache-btn')?.addEventListener('click', async () => {
-            if (typeof ApiService === 'undefined' || typeof ApiService.clearPreviewCache !== 'function') return;
-            const btn = document.getElementById('settings-clear-cache-btn');
-            if (btn) btn.disabled = true;
-            try {
-                const res = await ApiService.clearPreviewCache();
-                if (res && res.success) {
-                    const fmt = (n) => (typeof UIManager !== 'undefined' && typeof UIManager.formatBytes === 'function')
-                        ? UIManager.formatBytes(Number(n || 0))
-                        : `${Number(n || 0)} B`;
-                    const msg = SettingsHandler._t('help.diag_cache_cleared_toast', 'Cleared {count} cached entries ({size})')
-                        .replace('{count}', String(res.cleared_entries || 0))
-                        .replace('{size}', fmt(res.freed_bytes || 0));
-                    ToastManager?.success?.(msg);
-                    await SettingsHandler.refreshCacheStats();
-                } else {
-                    UIManager?.handleBackendError?.(res);
-                }
-            } finally {
-                if (btn) btn.disabled = false;
-            }
-        });
-
-        document.getElementById('settings-force-sync-btn')?.addEventListener('click', async () => {
-            if (typeof ApiService === 'undefined' || typeof ApiService.forceCloudSync !== 'function') return;
-            const btn = document.getElementById('settings-force-sync-btn');
-            if (btn) btn.disabled = true;
-            try {
-                const res = await ApiService.forceCloudSync();
-                if (res && res.success) {
-                    ToastManager?.success?.(SettingsHandler._t('help.diag_sync_ok_toast', 'Cloud database synced'));
-                } else {
-                    UIManager?.handleBackendError?.(res);
-                }
-            } finally {
-                if (btn) btn.disabled = false;
-            }
-        });
-
-        document.getElementById('settings-open-logs-btn')?.addEventListener('click', () => {
-            if (typeof ApiService !== 'undefined' && typeof ApiService.openLogsFolder === 'function') {
-                ApiService.openLogsFolder();
-            }
-        });
-
         if (!SettingsHandler._switchVisualListenerBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
             SettingsHandler._switchVisualListenerBound = true;
             // Sync .is-checked class on every checkbox change to work around Blink :checked sibling invalidation bug
