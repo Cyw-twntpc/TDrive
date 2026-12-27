@@ -218,7 +218,7 @@ class FilesBridgeMixin:
 
     @Slot(str)
     def get_folder_tree_data_async(self, request_id: str):
-        """Load the folder tree off the main thread without acquiring _is_busy."""
+        """Load the folder tree asynchronously on a worker thread via queryResultReady."""
         coro = asyncio.to_thread(self._service.get_folder_tree_data)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
