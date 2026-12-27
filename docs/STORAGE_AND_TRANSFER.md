@@ -41,9 +41,12 @@ Every mutating SQL statement executed through `_execute_write()` is appended to 
 | `DEBOUNCE_DELAY` | `2.0` seconds | Timer delay before syncing low-score mutations. |
 | `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | `5.0s` / `60.0s` | Exponential backoff on failed sync uploads, up to `MAX_RETRY_ATTEMPTS = 5`. |
 
-### `MetadataManager` & `DefragWorker`
+### `MetadataManager`, Immutable WebP Thumbnail Packs & Health Maintenance
 * **`MetadataManager` (`core_app/infrastructure/telegram/metadata_manager.py`):** Coalesces concurrent `_trigger_background_sync()` requests under an `asyncio.Lock` (`_sync_pending`), maintains an LRU cache (`_cache_size = 20`) of decrypted folder map files, and scans rotated storage groups during login to locate the newest snapshot.
-* **`DefragWorker` (`core_app/application/file_system/defrag_worker.py`):** Evaluates folder map fragmentation every `timer_interval = 10800` seconds (3 hours) and after folder mutations, waiting until active transfers are idle before consolidating fragmented cloud map messages.
+* **Immutable Binary Thumbnail Packs (`TDTP`, `core_app/application/file_system/thumbnail/pack_codec.py`, `pack_publisher.py`):** New static thumbnails are encoded as WebP (`quality=75`, `method=4`) and packed into uncompressed immutable `TDTP` binary packs capped at **1 MB** (`[12B header: magic "TDTP", version uint16, flags uint16, entry_count uint32][16B * N sorted directory: file_id uint64, offset uint32, length uint32][raw WebP payloads]`). Pack metadata lives in `main_db.thumb_packs` and per-file spans live in `files.thumb_pack_msg_id`, `thumb_offset`, and `thumb_length` (schema migration v5). Legacy `v2` `folders.thumbs_db_msg_id` packages remain readable and are lazily migrated to WebP packs.
+* **Pack GC & Compaction (`core_app/application/health/`):** Deleting or overwriting pack-backed thumbnails notifies `HealthMaintenanceService.notify_packs_mutated()`. Empty packs (0 live entries) are deleted immediately from Telegram without downloading; packs exceeding **50%** dead bytes are compacted into new <= 1 MB packs, and old Telegram pack messages are deleted only **after** `metadata_manager.sync_db_to_cloud()` confirms success.
+* **`PreviewCacheManager` Unified Thumbnail Tier:** Local thumbnails reside in `local_previews.db`'s `thumbnail_cache` BLOB table with an independent **200 MB** disk quota (never evicted by video/audio/document chunks) and a **50 MB** in-memory LRU. Legacy `local_thumbs.db` files are imported once via `core_app/migrations/thumbnail_compat.py` and renamed to `.migrated.<ts>`.
+* **`DefragWorker` (`core_app/application/file_system/defrag_worker.py`):** Retained only as a legacy fallback when `health_service` is absent; immutable `TDTP` packs are maintained exclusively by `HealthMaintenanceService`.
 
 ---
 
