@@ -442,9 +442,12 @@ class StreamIngestPipeline:
 
             file_id, map_id = await asyncio.to_thread(_commit_main_db)
             if local_thumb_bytes and (has_thumb or is_video_stream):
+                pack_publisher = getattr(self, "pack_publisher", None)
                 thumb_mgr = getattr(getattr(self.upload_strategy, "context", None), "thumb_manager", None)
-                if thumb_mgr is not None:
-                    try:
+                try:
+                    if pack_publisher is not None:
+                        await pack_publisher.enqueue_buffered_thumbnail(file_id, local_thumb_bytes)
+                    elif thumb_mgr is not None:
                         await asyncio.to_thread(thumb_mgr.save_thumbnails, {file_id: local_thumb_bytes})
                         if self.metadata_manager is not None and callable(
                             getattr(self.metadata_manager, "update_folder_thumbnails", None)
@@ -457,15 +460,15 @@ class StreamIngestPipeline:
                                 thumb_mgr,
                                 updated_file_ids=[file_id],
                             )
-                        if is_video_stream and not has_thumb:
-                            def _mark_video_has_thumb() -> None:
-                                with self.main_db.transaction() as conn:
-                                    conn.execute("UPDATE files SET has_thumb = 1 WHERE id = ?", (file_id,))
+                    if is_video_stream and not has_thumb:
+                        def _mark_video_has_thumb() -> None:
+                            with self.main_db.transaction() as conn:
+                                conn.execute("UPDATE files SET has_thumb = 1 WHERE id = ?", (file_id,))
 
-                            await asyncio.to_thread(_mark_video_has_thumb)
-                            has_thumb = True
-                    except Exception as thumb_exc:
-                        logger.warning("Stream ingest local/folder thumbnail sync failed for %s: %s", task_id, thumb_exc)
+                        await asyncio.to_thread(_mark_video_has_thumb)
+                        has_thumb = True
+                except Exception as thumb_exc:
+                    logger.warning("Stream ingest local/pack thumbnail sync failed for %s: %s", task_id, thumb_exc)
             await self.metadata_manager.process_file_transfer(
                 client,
                 self.shared_state.api_id,

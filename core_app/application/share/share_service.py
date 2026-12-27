@@ -492,11 +492,21 @@ class ShareService(ShareRelayMixin, ShareForwardImportMixin):
                         root_items, sharer_name, sharer_avatar_b64, hash_to_file_id, new_thumbs_by_file_id,
                     )
                     tree_materialized = True
-                    for fid, thumbs_dict in folder_thumbs_map.items():
-                        assert self.shared_state.metadata_manager is not None
-                        await self.shared_state.metadata_manager.update_folder_thumbnails(
-                            client, self.shared_state.group_id, fid, thumbs_dict, self.thumb_manager,
-                        )
+                    pack_publisher = getattr(self, "pack_publisher", None)
+                    if pack_publisher is not None and folder_thumbs_map:
+                        imported_thumbs_map: Dict[int, bytes] = {}
+                        for thumbs_dict in folder_thumbs_map.values():
+                            for file_id_key, blob in thumbs_dict.items():
+                                if blob:
+                                    imported_thumbs_map[int(file_id_key)] = bytes(blob)
+                        if imported_thumbs_map:
+                            await pack_publisher.publish_thumbnails(client, imported_thumbs_map)
+                    else:
+                        for fid, thumbs_dict in folder_thumbs_map.items():
+                            assert self.shared_state.metadata_manager is not None
+                            await self.shared_state.metadata_manager.update_folder_thumbnails(
+                                client, self.shared_state.group_id, fid, thumbs_dict, self.thumb_manager,
+                            )
                 finally:
                     self.main_db.sync_manager.set_busy(False)
 

@@ -152,6 +152,7 @@ class StreamBuffer:
         file_size: int,
         *,
         realtime_demand: bool = True,
+        use_health_lease: bool = False,
     ) -> bytes:
         """Stream a byte range directly from a forwarded Telegram channel message."""
         file_size = int(file_size or 0)
@@ -165,7 +166,7 @@ class StreamBuffer:
         if needed <= 0:
             return b""
 
-        candidates = self._select_stream_clients()
+        candidates = self._select_stream_clients(use_health_lease=use_health_lease)
         if not candidates:
             raise ConnectionError("Telegram client not connected")
         client = candidates[0]
@@ -467,17 +468,21 @@ class StreamBuffer:
         forward_key: str | None = None,
         *,
         realtime_demand: bool = True,
+        use_health_lease: bool = False,
     ) -> bytes:
         """
         Reads a range of bytes from the virtual file.
         Serves cached/progressive data first, then downloads missing chunks via Telegram.
         """
         if forward_key:
+            fwd_kwargs: dict[str, Any] = {}
             if not realtime_demand:
-                return await self.read_forwarded(
-                    forward_key, offset, length, file_size, realtime_demand=False
-                )
-            return await self.read_forwarded(forward_key, offset, length, file_size)
+                fwd_kwargs["realtime_demand"] = False
+            if use_health_lease:
+                fwd_kwargs["use_health_lease"] = True
+            return await self.read_forwarded(
+                forward_key, offset, length, file_size, **fwd_kwargs
+            )
         # Guard: DB stores size as REAL, ensure int arithmetic
         file_size = int(file_size)
         offset = int(offset)
@@ -610,6 +615,8 @@ class StreamBuffer:
                 get_chunk_kwargs: dict[str, Any] = {"category": category}
                 if not realtime_demand:
                     get_chunk_kwargs["realtime_demand"] = False
+                if use_health_lease:
+                    get_chunk_kwargs["use_health_lease"] = True
                 download_task = asyncio.create_task(
                     self._get_chunk(file_id, chunk_idx, file_hash, cmap, **get_chunk_kwargs)
                 )
@@ -637,6 +644,8 @@ class StreamBuffer:
                 get_chunk_kwargs = {"category": category}
                 if not realtime_demand:
                     get_chunk_kwargs["realtime_demand"] = False
+                if use_health_lease:
+                    get_chunk_kwargs["use_health_lease"] = True
                 chunk_data = await self._get_chunk(
                     file_id, chunk_idx, file_hash, cmap, **get_chunk_kwargs
                 )
@@ -826,6 +835,7 @@ class StreamBuffer:
         category: str,
         *,
         realtime_demand: bool = True,
+        use_health_lease: bool = False,
     ) -> bytes:
         """Download and decrypt a single chunk across worker-bot/main candidates with Tier-2 disk caching."""
         msg_id = chunk_map.get(chunk_idx + 1)  # Part nums are 1-based in DB
@@ -857,9 +867,11 @@ class StreamBuffer:
                     self._persist_sender_hints_background(file_id, chunk_map)
 
         if target_gid is not None:
-            candidates = self._select_stream_clients_for_chunk(int(target_gid), int(raw_id))
+            candidates = self._select_stream_clients_for_chunk(
+                int(target_gid), int(raw_id), use_health_lease=use_health_lease
+            )
         else:
-            candidates = self._select_stream_clients()
+            candidates = self._select_stream_clients(use_health_lease=use_health_lease)
         if not candidates:
             raise ConnectionError("Telegram client not connected")
 
@@ -1036,6 +1048,7 @@ class StreamBuffer:
         category: str = "video_chunk",
         *,
         realtime_demand: bool = True,
+        use_health_lease: bool = False,
     ) -> bytes:
         cache_key = (file_id, chunk_idx)
 
@@ -1096,14 +1109,14 @@ class StreamBuffer:
                     return disk_bytes
 
             # 3. Download and Decrypt from Telegram
+            dl_kwargs: dict[str, Any] = {}
             if not realtime_demand:
-                decrypted_data = await self._download_chunk_from_candidates(
-                    file_id, chunk_idx, file_hash, chunk_map, category, realtime_demand=False
-                )
-            else:
-                decrypted_data = await self._download_chunk_from_candidates(
-                    file_id, chunk_idx, file_hash, chunk_map, category
-                )
+                dl_kwargs["realtime_demand"] = False
+            if use_health_lease:
+                dl_kwargs["use_health_lease"] = True
+            decrypted_data = await self._download_chunk_from_candidates(
+                file_id, chunk_idx, file_hash, chunk_map, category, **dl_kwargs
+            )
             if progressive_state is not None:
                 progressive_state.set_complete(decrypted_data)
 
@@ -1312,14 +1325,20 @@ class StreamBuffer:
                 while len(prefetched) > prefetched_max:
                     prefetched.popitem(last=False)
 
-    def _select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
-        """Select stream candidate clients for one chunk, preferring its uploader worker bot."""
+    def _select_stream_clients_for_chunk(
+        self, target_gid: int, raw_id: int, *, use_health_lease: bool = False
+    ) -> list:
+        """Select stream candidate clients for one chunk, respecting health lease routing."""
+        if use_health_lease:
+            leased = self._get_usable_health_leased_clients()
+            if leased:
+                return leased
         bot_by_id = self._get_worker_bot_by_id()
         sender_cache = self._get_msg_sender_cache()
         key = (int(target_gid), int(raw_id))
         entry = sender_cache.get(key)
         if entry is None or not bot_by_id:
-            return self._select_stream_clients()
+            return self._select_stream_clients(use_health_lease=use_health_lease)
         sender_cache.move_to_end(key)
         sender_id, is_bot_sender = entry
 
@@ -1347,16 +1366,45 @@ class StreamBuffer:
         if is_bot_sender or (sender_id is not None and main_user_id is not None and sender_id != main_user_id):
             if main_usable:
                 return [main_client]
-            return self._select_stream_clients()
+            return self._select_stream_clients(use_health_lease=use_health_lease)
 
-        return self._select_stream_clients()
+        return self._select_stream_clients(use_health_lease=use_health_lease)
 
-    def _select_stream_clients(self) -> list:
-        """Select up to 3 healthy candidate clients for streaming, preserving main_client fallback."""
+    def _get_usable_health_leased_clients(self) -> list:
+        """Return usable clients currently leased by health maintenance (if any)."""
+        lease = getattr(self.shared_state, "health_client_lease", None)
+        getter = getattr(lease, "get_leased_clients", None)
+        if not callable(getter):
+            return []
+        try:
+            return [c for c in (getter() or ()) if self._is_client_usable(c)]
+        except Exception:
+            return []
+
+    def _select_stream_clients(self, *, use_health_lease: bool = False) -> list:
+        """Select up to 3 healthy candidate clients for streaming, respecting health lease."""
+        if use_health_lease:
+            leased = self._get_usable_health_leased_clients()
+            if leased:
+                return leased[:3]
+
         bot_ordered = []
         raw_pool = getattr(self.shared_state, 'clients_pool', None)
         if isinstance(raw_pool, (list, tuple)):
             worker_bots = [bot for bot in raw_pool if self._is_client_usable(bot)]
+            lease = getattr(self.shared_state, "health_client_lease", None)
+            get_reserved = getattr(lease, "get_reserved_client_ids", None)
+            reserved_ids: frozenset[int] = frozenset()
+            if callable(get_reserved):
+                try:
+                    reserved_ids = frozenset(get_reserved() or ())
+                except Exception:
+                    reserved_ids = frozenset()
+            if reserved_ids:
+                # Normal user playback prefers unreserved workers first to avoid fighting health jobs.
+                unreserved = [bot for bot in worker_bots if id(bot) not in reserved_ids]
+                if unreserved:
+                    worker_bots = unreserved
             if worker_bots:
                 offset = next(self._client_rr_counter) % len(worker_bots)
                 bot_ordered.extend(worker_bots[offset:] + worker_bots[:offset])

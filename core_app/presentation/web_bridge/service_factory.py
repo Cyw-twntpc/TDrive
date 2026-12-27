@@ -9,6 +9,8 @@ from core_app.application.auth.auth_service import AuthService
 from core_app.application.file_system.file_service import FileService
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
 from core_app.application.file_system.thumbnail.manager import ThumbnailManager
+from core_app.application.file_system.thumbnail.pack_publisher import ThumbnailPackPublisher
+from core_app.application.health import HealthClientLeaseManager, HealthMaintenanceService
 from core_app.application.ingest.ingest_service import IngestService
 from core_app.application.preview.audio.player import AudioPlayerManager
 from core_app.application.preview.audio.playlist_manager import PlaylistManager
@@ -51,6 +53,9 @@ class ServiceDependencies:
     forward_metadata_manager: ForwardMetadataManager
     thumb_manager: ThumbnailManager
     preview_cache: PreviewCacheManager
+    health_client_lease: HealthClientLeaseManager
+    pack_publisher: ThumbnailPackPublisher
+    health_service: HealthMaintenanceService
     metadata_port: DefaultMediaChunkMetadataAdapter
     buffer: StreamBuffer
     video_player: VideoStreamer
@@ -95,9 +100,12 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
     forward_metadata_manager = ForwardMetadataManager(forward_db_handler, shared_state)
     shared_state.forward_metadata_manager = forward_metadata_manager
 
-    thumb_manager = ThumbnailManager()
     preview_cache = PreviewCacheManager()
+    thumb_manager = ThumbnailManager(preview_cache=preview_cache)
     metadata_manager.attach_preview_cache(preview_cache)
+    health_client_lease = HealthClientLeaseManager(shared_state)
+    shared_state.health_client_lease = health_client_lease
+    pack_publisher = ThumbnailPackPublisher(db_handler, preview_cache, shared_state)
 
     metadata_port = DefaultMediaChunkMetadataAdapter()
     buffer = StreamBuffer(shared_state, preview_cache=preview_cache, metadata_port=metadata_port)
@@ -117,9 +125,11 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         preview_cache=preview_cache,
         metadata_port=metadata_port,
     )
+    file_service.preview_service.pack_publisher = pack_publisher
     video_player.attach_file_service(file_service)
 
     transfer_service = TransferService(shared_state, thumb_manager, metadata_manager)
+    transfer_service.pack_publisher = pack_publisher
     share_service = ShareService(
         shared_state,
         db_handler,
@@ -127,6 +137,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         share_metadata_manager,
         thumb_manager,
     )
+    share_service.pack_publisher = pack_publisher
     vendor_manager = VendorComponentManager()
     update_manager = UpdateManager()
     ingest_service = IngestService(
@@ -139,6 +150,35 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         metadata_manager=metadata_manager,
         video_streamer=video_player,
     )
+    ingest_service.stream_pipeline.pack_publisher = pack_publisher
+    ingest_service.forward_service.pack_publisher = pack_publisher
+
+    health_service = HealthMaintenanceService(
+        shared_state=shared_state,
+        main_db=db_handler,
+        preview_cache=preview_cache,
+        transfer_db=transfer_service.controller.transfer_db,
+        tg_history_cache=ingest_service.tg_browser_service.history_cache,
+        pack_publisher=pack_publisher,
+        metadata_manager=metadata_manager,
+        stream_buffer=buffer,
+        video_player=video_player,
+        lease_manager=health_client_lease,
+    )
+    shared_state.health_service = health_service
+    pack_publisher._health_notifier = health_service.notify_packs_mutated
+    file_service.preview_service.health_service = health_service
+    transfer_service.health_service = health_service
+
+    def _on_transfer_db_corrupt(exc: BaseException):
+        return health_service.request_reactive_repair(
+            "transfer_db",
+            "transfer_history.db",
+            reason=f"runtime_corruption:{exc}",
+        )
+
+    _on_transfer_db_corrupt._tdrive_loop = resolved_loop  # type: ignore[attr-defined]
+    transfer_service.controller.transfer_db.set_corruption_handler(_on_transfer_db_corrupt)
 
     return ServiceDependencies(
         shared_state=shared_state,
@@ -153,6 +193,9 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         forward_metadata_manager=forward_metadata_manager,
         thumb_manager=thumb_manager,
         preview_cache=preview_cache,
+        health_client_lease=health_client_lease,
+        pack_publisher=pack_publisher,
+        health_service=health_service,
         metadata_port=metadata_port,
         buffer=buffer,
         video_player=video_player,

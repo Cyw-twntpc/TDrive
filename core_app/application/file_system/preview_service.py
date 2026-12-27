@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
+from core_app.application.file_system.thumbnail import pack_codec
 from core_app.application.file_system.thumbnail.video_generator import VideoThumbnailGenerator
 from core_app.application.preview.image.viewer import ImagePreviewer
 from core_app.application.preview.ports import MediaChunkMetadataPort
@@ -33,6 +34,8 @@ class PreviewService:
         buffer=None,
         preview_cache=None,
         metadata_port: Optional[MediaChunkMetadataPort] = None,
+        pack_publisher: Any = None,
+        health_service: Any = None,
     ):
         self.shared_state = shared_state
         self.thumb_manager = thumb_manager
@@ -43,11 +46,138 @@ class PreviewService:
 
             metadata_port = DefaultMediaChunkMetadataAdapter()
         self._metadata_port: MediaChunkMetadataPort = metadata_port
+        self.pack_publisher = pack_publisher
+        self.health_service = health_service
         self.previewer = ImagePreviewer()
         self._active_preview_downloads: Dict[int, asyncio.Future] = {}
         self._active_doc_downloads: Dict[tuple, asyncio.Future] = {}
         self._active_video_preview_downloads: Dict[int, asyncio.Future] = {}
         self.text_previewer = TextPreviewer(self.preview_cache, self.download_full_file)
+
+    def _get_health_service(self) -> Any:
+        """Return the attached HealthMaintenanceService, falling back to shared_state."""
+        return getattr(self, "health_service", None) or getattr(self.shared_state, "health_service", None)
+
+    @staticmethod
+    def _row_field(row: Any, key: str, default: Any = None) -> Any:
+        """Safely read a column from sqlite3.Row or dict stubs."""
+        try:
+            keys = row.keys()
+            if key in keys:
+                return row[key]
+        except Exception:
+            pass
+        if isinstance(row, dict):
+            return row.get(key, default)
+        return default
+
+    @staticmethod
+    def _is_webp_bytes(data: Optional[bytes]) -> bool:
+        """Return True when bytes start with a valid RIFF....WEBP container header."""
+        return bool(data) and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+    def _schedule_pack_repair(self, pack_msg_id: int, reason: str) -> None:
+        """Fire-and-forget reactive thumb_pack repair so folder browsing stays responsive."""
+        health_svc = self._get_health_service()
+        if health_svc is None or not callable(getattr(health_svc, "request_reactive_repair", None)):
+            return
+        coro = health_svc.request_reactive_repair("thumb_pack", int(pack_msg_id), reason=reason)
+        creator = getattr(self.shared_state, "create_background_task", None)
+        if callable(creator):
+            creator(coro)
+            return
+        try:
+            asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            if hasattr(coro, "close"):
+                coro.close()
+
+    async def _download_missing_thumb_packs(
+        self, files_info, missing_file_ids: set[int]
+    ) -> set[int]:
+        """Download unique TDTP packs for missing pack-backed files and warm local cache."""
+        if not missing_file_ids:
+            return set()
+        pack_msg_ids = list(
+            dict.fromkeys(
+                int(pid)
+                for row in files_info
+                if int(row['file_id']) in missing_file_ids
+                for pid in (self._row_field(row, 'thumb_pack_msg_id'),)
+                if pid is not None and int(pid) > 0
+            )
+        )
+        if not pack_msg_ids:
+            return set()
+
+        port = self._get_metadata_port()
+        get_packs = getattr(port, "get_thumb_packs", None)
+        if not callable(get_packs):
+            return set()
+        pack_rows = await asyncio.to_thread(get_packs, pack_msg_ids)
+        found_pack_ids = {int(row['msg_id']) for row in (pack_rows or []) if row['msg_id']}
+        for missing_mid in pack_msg_ids:
+            if missing_mid not in found_pack_ids:
+                self._schedule_pack_repair(missing_mid, "pack_metadata_missing")
+        if not pack_rows:
+            return set()
+        client = await port.ensure_client_connected(self.shared_state)
+        if not client:
+            return set()
+
+        sem = asyncio.Semaphore(4)
+        hydrated_ids: set[int] = set()
+
+        async def _pull_pack(pkg) -> None:
+            msg_id = int(pkg['msg_id'])
+            pack_hash = pkg['pack_hash']
+            g_idx, raw_id = utils.decode_global_msg_id(msg_id)
+            target_gid = self.shared_state.get_telegram_group_id(g_idx)
+            async with sem:
+                payload = await port.download_data_as_bytes(
+                    client, target_gid, [raw_id], pack_hash
+                )
+            if not payload:
+                self._schedule_pack_repair(msg_id, "pack_download_failed")
+                return
+            try:
+                decoded = await asyncio.to_thread(pack_codec.decode_pack_all, payload)
+                valid_entries = {
+                    int(fid): blob
+                    for fid, blob in decoded.items()
+                    if pack_codec.validate_thumbnail_bytes(blob)
+                }
+            except ValueError as exc:
+                logger.warning("Corrupt thumbnail pack %s: %s", msg_id, exc)
+                self._schedule_pack_repair(msg_id, f"pack_decode_failed:{exc}")
+                return
+            if not valid_entries:
+                self._schedule_pack_repair(msg_id, "pack_empty_or_invalid_entries")
+                return
+            if self.preview_cache is not None and callable(
+                getattr(self.preview_cache, "put_thumbnails_batch", None)
+            ):
+                await asyncio.to_thread(
+                    self.preview_cache.put_thumbnails_batch,
+                    valid_entries,
+                    pack_msg_id=msg_id,
+                )
+            elif self.thumb_manager is not None and callable(
+                getattr(self.thumb_manager, "save_thumbnails", None)
+            ):
+                await asyncio.to_thread(self.thumb_manager.save_thumbnails, valid_entries)
+            hydrated_ids.update(valid_entries.keys())
+
+        async with self._realtime_demand("thumb_package"):
+            results = await asyncio.gather(
+                *(_pull_pack(pkg) for pkg in pack_rows), return_exceptions=True
+            )
+        for pkg, res in zip(pack_rows, results):
+            if isinstance(res, Exception):
+                msg_id = int(pkg['msg_id'])
+                logger.warning("Failed downloading thumbnail pack %s: %s", msg_id, res)
+                self._schedule_pack_repair(msg_id, f"pack_fetch_exception:{res}")
+        return hydrated_ids
 
     def _get_metadata_port(self) -> MediaChunkMetadataPort:
         """Return the injected metadata port, lazily creating the default for __new__ stubs."""
@@ -62,6 +192,10 @@ class PreviewService:
     async def get_thumbnails(self, folder_id: int, return_file_id_keys: bool = False) -> Dict[str, Any]:
         """Return base64 thumbnails for a folder, pulling remote thumb packages when missing."""
         try:
+            health_svc = self._get_health_service()
+            if health_svc is not None and callable(getattr(health_svc, "set_priority_folder", None)):
+                health_svc.set_priority_folder(folder_id)
+
             port = self._get_metadata_port()
             files_info = await asyncio.to_thread(port.get_folder_files_for_thumbnails, folder_id)
             if not files_info:
@@ -73,28 +207,41 @@ class PreviewService:
                 id_map.setdefault(row['file_id'], []).append(row['map_id'])
             thumbs = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
 
-            expecting_thumb_file_ids = {row['file_id'] for row in files_info if row['has_thumb'] == 1}
+            expecting_rows = [row for row in files_info if row['has_thumb'] == 1]
+            expecting_thumb_file_ids = {row['file_id'] for row in expecting_rows}
             missing_file_ids = expecting_thumb_file_ids - {int(k) for k in thumbs.keys()}
-            stale_folder_ids = await self._find_stale_thumb_folder_ids(
-                folder_id, [row for row in files_info if row['has_thumb'] == 1]
-            )
-            if missing_file_ids or stale_folder_ids:
+            pack_missing_ids = {
+                int(row['file_id'])
+                for row in expecting_rows
+                if int(row['file_id']) in missing_file_ids
+                and self._row_field(row, 'thumb_pack_msg_id') is not None
+            }
+            legacy_rows = [
+                row for row in expecting_rows if self._row_field(row, 'thumb_pack_msg_id') is None
+            ]
+            legacy_missing_ids = missing_file_ids - pack_missing_ids
+
+            if pack_missing_ids:
+                await self._download_missing_thumb_packs(expecting_rows, pack_missing_ids)
+
+            stale_folder_ids = await self._find_stale_thumb_folder_ids(folder_id, legacy_rows)
+            if legacy_missing_ids or stale_folder_ids:
                 await self._download_missing_thumb_packages(
                     folder_id,
-                    files_info,
-                    missing_file_ids,
+                    legacy_rows,
+                    legacy_missing_ids,
                     extra_folder_ids=stale_folder_ids,
                 )
-                if stale_folder_ids:
-                    refreshed = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
-                    if refreshed:
-                        thumbs.update(refreshed)
-                else:
-                    newly_fetched = await asyncio.to_thread(
-                        self.thumb_manager.get_thumbnails, list(missing_file_ids)
-                    )
-                    if newly_fetched:
-                        thumbs.update(newly_fetched)
+            if stale_folder_ids:
+                refreshed = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
+                if refreshed:
+                    thumbs.update(refreshed)
+            elif missing_file_ids:
+                newly_fetched = await asyncio.to_thread(
+                    self.thumb_manager.get_thumbnails, list(missing_file_ids)
+                )
+                if newly_fetched:
+                    thumbs.update(newly_fetched)
 
             mapped = thumbs if return_file_id_keys else self._map_thumbnails_to_map_ids(thumbs, id_map)
             logger.debug(f"PreviewService returning {len(mapped)} thumbnails for {folder_id} (Mapped IDs)")
@@ -105,6 +252,10 @@ class PreviewService:
 
     async def prepare_folder_thumbnail_map_ids(self, folder_id: int) -> Dict[int, int]:
         """Ensure folder thumbnails are cached on disk and return {map_id: content_id} without base64."""
+        health_svc = self._get_health_service()
+        if health_svc is not None and callable(getattr(health_svc, "set_priority_folder", None)):
+            health_svc.set_priority_folder(folder_id)
+
         port = self._get_metadata_port()
         files_info = await asyncio.to_thread(
             port.get_folder_files_for_thumbnails, folder_id, only_with_thumb=True
@@ -115,19 +266,33 @@ class PreviewService:
         file_ids = [row['file_id'] for row in files_info]
         existing_ids = await asyncio.to_thread(self.thumb_manager.get_existing_file_ids, file_ids)
         missing_file_ids = set(file_ids) - existing_ids
-        stale_folder_ids = await self._find_stale_thumb_folder_ids(folder_id, files_info)
-        if missing_file_ids or stale_folder_ids:
+        pack_missing_ids = {
+            int(row['file_id'])
+            for row in files_info
+            if int(row['file_id']) in missing_file_ids
+            and self._row_field(row, 'thumb_pack_msg_id') is not None
+        }
+        legacy_rows = [
+            row for row in files_info if self._row_field(row, 'thumb_pack_msg_id') is None
+        ]
+        legacy_missing_ids = missing_file_ids - pack_missing_ids
+
+        if pack_missing_ids:
+            await self._download_missing_thumb_packs(files_info, pack_missing_ids)
+
+        stale_folder_ids = await self._find_stale_thumb_folder_ids(folder_id, legacy_rows)
+        if legacy_missing_ids or stale_folder_ids:
             await self._download_missing_thumb_packages(
                 folder_id,
-                files_info,
-                missing_file_ids,
+                legacy_rows,
+                legacy_missing_ids,
                 extra_folder_ids=stale_folder_ids,
             )
-            if missing_file_ids:
-                newly_existing = await asyncio.to_thread(
-                    self.thumb_manager.get_existing_file_ids, list(missing_file_ids)
-                )
-                existing_ids |= newly_existing
+        if missing_file_ids:
+            newly_existing = await asyncio.to_thread(
+                self.thumb_manager.get_existing_file_ids, list(missing_file_ids)
+            )
+            existing_ids |= newly_existing
 
         return {
             int(row['map_id']): int(row['file_id'])
@@ -434,7 +599,7 @@ class PreviewService:
             logger.error(f"Error fetching preview bytes: {e}", exc_info=True)
             return None
 
-    async def get_video_preview_bytes(self, map_id: int) -> Optional[bytes]:
+    async def get_video_preview_bytes(self, map_id: int, *, _allow_repair: bool = True) -> Optional[bytes]:
         """Resolve Animated WebP video preview bytes from Tier-2 disk cache or Telegram without full-file fallback."""
         try:
             info = await asyncio.to_thread(self._get_file_preview_info_sync, map_id)
@@ -443,12 +608,21 @@ class PreviewService:
 
             content_id = int(info['content_id'])
             file_hash = info['file_hash']
+            health_svc = self._get_health_service()
             if self.preview_cache:
                 cached = await asyncio.to_thread(
                     self.preview_cache.get, content_id, file_hash, ('video_preview',)
                 )
                 if cached and cached.get('data'):
-                    return cached['data']
+                    cached_bytes = bytes(cached['data'])
+                    if self._is_webp_bytes(cached_bytes):
+                        return cached_bytes
+                    if _allow_repair and health_svc is not None:
+                        await health_svc.request_reactive_repair(
+                            "video_preview", content_id, reason="cached_video_preview_invalid_webp"
+                        )
+                        return await self.get_video_preview_bytes(map_id, _allow_repair=False)
+                    return None
 
             while content_id in self._active_video_preview_downloads:
                 existing_fut = self._active_video_preview_downloads[content_id]
@@ -479,25 +653,25 @@ class PreviewService:
                     data = await port.download_data_as_bytes(
                         client, target_gid, [raw_id], info['preview_hash']
                     )
-                if data:
+                if data and self._is_webp_bytes(bytes(data)):
+                    raw_webp = bytes(data)
                     if self.preview_cache:
                         await asyncio.to_thread(
                             self.preview_cache.put,
                             content_id,
-                            data,
+                            raw_webp,
                             'video_preview',
                             file_hash,
-                            len(data),
+                            len(raw_webp),
                             None,
                             False,
                         )
                     if not download_future.done():
-                        download_future.set_result(data)
-                    return bytes(data)
+                        download_future.set_result(raw_webp)
+                    return raw_webp
 
                 if not download_future.done():
                     download_future.set_result(None)
-                return None
             except asyncio.CancelledError:
                 if not download_future.done():
                     download_future.set_exception(
@@ -511,6 +685,15 @@ class PreviewService:
             finally:
                 if self._active_video_preview_downloads.get(content_id) is download_future:
                     self._active_video_preview_downloads.pop(content_id, None)
+
+            if _allow_repair and health_svc is not None and callable(
+                getattr(health_svc, "request_reactive_repair", None)
+            ):
+                await health_svc.request_reactive_repair(
+                    "video_preview", content_id, reason="video_preview_missing_or_corrupt"
+                )
+                return await self.get_video_preview_bytes(map_id, _allow_repair=False)
+            return None
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -536,7 +719,8 @@ class PreviewService:
             if info.get('in_shared_zone'):
                 return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
 
-            if self.shared_state.metadata_manager is None:
+            pack_publisher = getattr(self, "pack_publisher", None)
+            if pack_publisher is None and self.shared_state.metadata_manager is None:
                 return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
             client = await port.ensure_client_connected(self.shared_state)
@@ -570,14 +754,20 @@ class PreviewService:
 
             await asyncio.to_thread(self.thumb_manager.save_thumbnails, {content_id: thumb_bytes})
             try:
-                synced = await self.shared_state.metadata_manager.update_folder_thumbnails(
-                    client,
-                    self.shared_state.group_id,
-                    target_folder_id,
-                    {content_id: thumb_bytes},
-                    self.thumb_manager,
-                    updated_file_ids=[content_id],
-                )
+                if pack_publisher is not None:
+                    persisted = await pack_publisher.publish_thumbnails(
+                        client, {content_id: thumb_bytes}
+                    )
+                    synced = content_id in persisted
+                else:
+                    synced = await self.shared_state.metadata_manager.update_folder_thumbnails(
+                        client,
+                        self.shared_state.group_id,
+                        target_folder_id,
+                        {content_id: thumb_bytes},
+                        self.thumb_manager,
+                        updated_file_ids=[content_id],
+                    )
             except asyncio.CancelledError:
                 _rollback_local_thumb_sync()
                 raise
@@ -600,7 +790,7 @@ class PreviewService:
                 await asyncio.to_thread(_rollback_local_thumb_sync)
                 return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
-            if int(info.get('has_thumb') or 0) == 0:
+            if pack_publisher is None and int(info.get('has_thumb') or 0) == 0:
                 await asyncio.to_thread(port.mark_file_has_thumb, content_id)
 
             return {
@@ -734,17 +924,21 @@ class PreviewService:
             await asyncio.to_thread(self.thumb_manager.delete_thumbnails, orphan_ids)
 
     def evict_idle_memory_caches(self, max_idle_seconds: float = 300.0) -> int:
-        """Evict idle image and text entries from in-memory caches after inactivity."""
+        """Evict idle image, text, and thumbnail entries from in-memory caches after inactivity."""
         evicted = 0
         if getattr(self, 'previewer', None) and hasattr(self.previewer, 'evict_idle'):
             evicted += self.previewer.evict_idle(max_idle_seconds)
         if getattr(self, 'text_previewer', None) and hasattr(self.text_previewer, 'evict_idle'):
             evicted += self.text_previewer.evict_idle(max_idle_seconds)
+        if self.preview_cache and hasattr(self.preview_cache, 'evict_idle_thumbnail_memory'):
+            evicted += self.preview_cache.evict_idle_thumbnail_memory(max_idle_seconds)
         return evicted
 
     def clear_memory_caches(self) -> None:
-        """Release all in-memory preview caches on logout or shutdown."""
+        """Release all in-memory preview and thumbnail caches on logout or shutdown."""
         if getattr(self, 'previewer', None):
             self.previewer.clear_cache()
         if getattr(self, 'text_previewer', None):
             self.text_previewer.clear_cache()
+        if self.preview_cache and hasattr(self.preview_cache, 'clear_thumbnail_memory_cache'):
+            self.preview_cache.clear_thumbnail_memory_cache()

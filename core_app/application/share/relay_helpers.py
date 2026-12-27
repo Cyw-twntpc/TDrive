@@ -98,10 +98,71 @@ class ShareRelayMixin:
         missing_ids = set(file_ids) - {int(k) for k in thumbs.keys() if str(k).isdigit()}
 
         if missing_ids:
+            def _load_missing_pack_map():
+                pack_map: Dict[int, int] = {}
+                with self.main_db.locked_connection() as conn:
+                    cur = conn.cursor()
+                    id_list = list(missing_ids)
+                    for i in range(0, len(id_list), 900):
+                        batch = id_list[i:i + 900]
+                        placeholders = ",".join("?" for _ in batch)
+                        try:
+                            cur.execute(
+                                f"SELECT id, thumb_pack_msg_id FROM files "
+                                f"WHERE id IN ({placeholders}) AND thumb_pack_msg_id IS NOT NULL",
+                                batch,
+                            )
+                        except Exception:
+                            return {}
+                        for row in cur.fetchall():
+                            pack_map[int(row["id"])] = int(row["thumb_pack_msg_id"])
+                return pack_map
+
+            file_to_pack = await asyncio.to_thread(_load_missing_pack_map)
+            pack_ids = list(dict.fromkeys(file_to_pack.values()))
+            if pack_ids:
+                from core_app.application.file_system.thumbnail import pack_codec
+
+                def _load_packs_info():
+                    with self.main_db.locked_connection() as conn:
+                        cur = conn.cursor()
+                        placeholders = ",".join("?" for _ in pack_ids)
+                        cur.execute(
+                            f"SELECT msg_id, pack_hash FROM thumb_packs WHERE msg_id IN ({placeholders})",
+                            pack_ids,
+                        )
+                        return cur.fetchall()
+
+                pack_rows = await asyncio.to_thread(_load_packs_info)
+                sem = asyncio.Semaphore(4)
+
+                async def _pull_pack(pkg):
+                    g_idx, raw_id = mod.utils.decode_global_msg_id(int(pkg["msg_id"]))
+                    target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                    async with sem:
+                        payload = await mod.telegram_comms.download_data_as_bytes(
+                            client, target_gid, [raw_id], pkg["pack_hash"]
+                        )
+                    if payload:
+                        decoded = await asyncio.to_thread(pack_codec.decode_pack_all, payload)
+                        if decoded:
+                            await asyncio.to_thread(self.thumb_manager.save_thumbnails, decoded)
+
+                pack_tasks = [_pull_pack(pkg) for pkg in pack_rows if pkg["msg_id"]]
+                if pack_tasks:
+                    await asyncio.gather(*pack_tasks, return_exceptions=True)
+                    newly_packed = await asyncio.to_thread(
+                        self.thumb_manager.get_thumbnails, list(file_to_pack.keys())
+                    )
+                    if newly_packed:
+                        thumbs.update(newly_packed)
+                        missing_ids -= {int(k) for k in newly_packed.keys() if str(k).isdigit()}
+
+            legacy_missing_ids = {fid for fid in missing_ids if fid not in file_to_pack}
             needed_folders = {
                 info.get("thumb_src_folder_id") or info.get("folder_id")
                 for info in unique_files.values()
-                if info["file_id"] in missing_ids and (info.get("thumb_src_folder_id") or info.get("folder_id"))
+                if info["file_id"] in legacy_missing_ids and (info.get("thumb_src_folder_id") or info.get("folder_id"))
             }
             if needed_folders:
                 def _load_folder_thumbs_info():
@@ -134,7 +195,7 @@ class ShareRelayMixin:
                 ]
                 if pull_tasks:
                     await asyncio.gather(*pull_tasks, return_exceptions=True)
-                    newly_fetched = await asyncio.to_thread(self.thumb_manager.get_thumbnails, list(missing_ids))
+                    newly_fetched = await asyncio.to_thread(self.thumb_manager.get_thumbnails, list(legacy_missing_ids))
                     if newly_fetched:
                         thumbs.update(newly_fetched)
 

@@ -162,6 +162,50 @@ class TestPhase2DefragAndRepoSafety:
         delete_client.delete_messages.assert_awaited_once()
         thumb_mgr.set_folder_thumbs_version.assert_called_once_with(folder_id, encode_global_msg_id(1, 555))
 
+    @pytest.mark.asyncio
+    async def test_update_folder_thumbnails_aborts_when_existing_cloud_package_download_fails(self, in_memory_db):
+        """Must not overwrite/delete cloud thumbs.db with a partial package if download fails."""
+        db = in_memory_db.main_db
+        conn = db._get_conn()
+        root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name='TDrive'").fetchone()[0]
+        folder_id = FolderRepository(db).add_folder(root_id, "ExistingThumbs")
+        old_msg_id = encode_global_msg_id(1, 444)
+        conn.execute(
+            "UPDATE folders SET thumbs_db_msg_id = ?, thumbs_db_hash = ? WHERE id = ?",
+            (old_msg_id, "oldhash", folder_id),
+        )
+        conn.commit()
+
+        state = SharedState()
+        state.active_group_index = 1
+        state.group_id_map = {1: -100123}
+        mgr = MetadataManager(db, state)
+        thumb_mgr = MagicMock()
+        thumb_mgr.has_db.return_value = False
+        thumb_mgr.update_thumbs_db.return_value = b"partial-sqlite-bytes"
+        client = MagicMock()
+        client.delete_messages = AsyncMock()
+
+        with (
+            patch(
+                "core_app.infrastructure.telegram.telegram_comms.download_data_as_bytes",
+                AsyncMock(return_value=None),
+            ),
+            patch(
+                "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                AsyncMock(return_value=[("thumbs.db", 555)]),
+            ) as mock_upload,
+        ):
+            result = await mgr.update_folder_thumbnails(client, -100123, folder_id, {1: b"jpg"}, thumb_mgr)
+
+        assert result is False
+        mock_upload.assert_not_awaited()
+        client.delete_messages.assert_not_awaited()
+        thumb_mgr.update_thumbs_db.assert_not_called()
+        thumb_mgr.set_folder_thumbs_version.assert_not_called()
+        still_old = conn.execute("SELECT thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,)).fetchone()[0]
+        assert still_old == old_msg_id
+
     def test_repo_guards_cycles_root_and_surviving_thumb_refs(self, in_memory_db):
         db = in_memory_db.main_db
         conn = db._get_conn()

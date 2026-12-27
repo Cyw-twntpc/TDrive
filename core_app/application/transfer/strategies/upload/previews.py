@@ -27,7 +27,7 @@ class UploadPreviewsMixin:
 
     @staticmethod
     def _encode_external_thumbnail(raw_bytes: bytes) -> Optional[bytes]:
-        """Validate and normalize external source thumbnail bytes into a bounded JPEG thumbnail."""
+        """Validate and normalize external source thumbnail bytes into a bounded WebP thumbnail."""
         if not raw_bytes:
             return None
         import io
@@ -35,11 +35,16 @@ class UploadPreviewsMixin:
 
         try:
             with Image.open(io.BytesIO(raw_bytes)) as img:
-                img = img.convert("RGB")
-                img.thumbnail((480, 480), Image.Resampling.LANCZOS)
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+                    rgb.paste(rgba, mask=rgba.split()[3])
+                else:
+                    rgb = img.convert("RGB")
+                rgb.thumbnail((480, 480), Image.Resampling.LANCZOS)
                 out = io.BytesIO()
-                img.save(out, format="JPEG", quality=80, optimize=True)
-                return out.getvalue()
+                rgb.save(out, format="WEBP", quality=75, method=4)
+                return out.getvalue() or None
         except Exception as exc:
             logger.debug(f"Invalid external thumbnail bytes ignored: {exc}")
             return None
@@ -142,29 +147,100 @@ class UploadPreviewsMixin:
                 )
         return thumb_bytes, preview_msg_id, preview_hash
 
+    async def _load_task_thumbnails_with_repair(self, main_task_ids: List[str]) -> list[tuple[str, list[dict]]]:
+        """Read task_thumbnails with one reactive transfer_db repair retry on corruption."""
+        from core_app.infrastructure.database.transfer_db.transfer_database import (
+            TransferDatabaseConnection,
+        )
+
+        loop = asyncio.get_running_loop()
+
+        def _load() -> list[tuple[str, list[dict]]]:
+            loaded: list[tuple[str, list[dict]]] = []
+            for tid in main_task_ids:
+                rows = self.context.controller.queue_repo.get_task_thumbnails(tid)
+                if rows:
+                    loaded.append((tid, rows))
+            return loaded
+
+        try:
+            return await loop.run_in_executor(None, _load)
+        except Exception as exc:
+            if not TransferDatabaseConnection.is_corruption_error(exc):
+                raise
+            health_svc = getattr(self.context, "health_service", None) or getattr(
+                getattr(self.context, "shared_state", None), "health_service", None
+            )
+            if health_svc is not None and callable(getattr(health_svc, "request_reactive_repair", None)):
+                await health_svc.request_reactive_repair(
+                    "transfer_db", "transfer_history.db", reason="task_thumbnails_read_corrupt"
+                )
+            else:
+                await loop.run_in_executor(
+                    None, self.context.controller.queue_repo.db.quarantine_and_salvage
+                )
+            return await loop.run_in_executor(None, _load)
+
     async def _finalize_thumbnails(self, client, main_task_id: str):
-        """Persist queued thumbnails for a single upload task into target folders."""
+        """Persist queued thumbnails for a single upload task into packs or legacy folders."""
         try:
             loop = asyncio.get_running_loop()
             logger.debug(f"Processing thumbnails for task {main_task_id}...")
-            thumbs = await loop.run_in_executor(
-                None, self.context.controller.queue_repo.get_task_thumbnails, main_task_id
-            )
+            task_thumbs = await self._load_task_thumbnails_with_repair([main_task_id])
+            if not task_thumbs:
+                return
+            thumbs = task_thumbs[0][1]
 
-            if thumbs:
-                thumbs_by_folder: Dict[int, Dict[int, bytes]] = defaultdict(dict)
+            pack_publisher = getattr(self.context, "pack_publisher", None)
+            if pack_publisher is not None:
+                all_thumbs_map: Dict[int, bytes] = {}
                 for item in thumbs:
-                    thumbs_by_folder[item['target_folder_id']][item['file_id']] = item['thumbnail_blob']
+                    blob = item.get('thumbnail_blob')
+                    if not blob:
+                        continue
+                    fid = int(item['file_id'])
+                    raw = bytes(blob)
+                    is_webp = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+                    all_thumbs_map[fid] = raw if is_webp else (self._encode_external_thumbnail(raw) or raw)
+                if not all_thumbs_map:
+                    await loop.run_in_executor(
+                        None, self.context.controller.queue_repo.delete_task_thumbnails, main_task_id
+                    )
+                    return
+                persisted = await pack_publisher.publish_thumbnails(client, all_thumbs_map)
+                if all(fid in persisted for fid in all_thumbs_map):
+                    await loop.run_in_executor(
+                        None, self.context.controller.queue_repo.delete_task_thumbnails, main_task_id
+                    )
+                else:
+                    # Delete only rows whose file_id was durably registered inside a pack.
+                    await loop.run_in_executor(
+                        None, self._delete_persisted_task_thumb_rows, [main_task_id], set(persisted.keys())
+                    )
+                return
 
-                for f_id, new_thumbs_map in thumbs_by_folder.items():
-                    await self.context.metadata_manager.update_folder_thumbnails(
-                        client,
-                        self.context.shared_state.group_id,
+            thumbs_by_folder: Dict[int, Dict[int, bytes]] = defaultdict(dict)
+            for item in thumbs:
+                thumbs_by_folder[item['target_folder_id']][item['file_id']] = item['thumbnail_blob']
+
+            all_ok = True
+            for f_id, new_thumbs_map in thumbs_by_folder.items():
+                ok = await self.context.metadata_manager.update_folder_thumbnails(
+                    client,
+                    self.context.shared_state.group_id,
+                    f_id,
+                    new_thumbs_map,
+                    self.context.thumb_manager,
+                )
+                if ok is False:
+                    all_ok = False
+                    logger.warning(
+                        "Retaining queued thumbnails for task %s: cloud update returned False for folder %s.",
+                        main_task_id,
                         f_id,
-                        new_thumbs_map,
-                        self.context.thumb_manager,
                     )
 
+            if all_ok:
                 await loop.run_in_executor(
                     None, self.context.controller.queue_repo.delete_task_thumbnails, main_task_id
                 )
@@ -172,23 +248,63 @@ class UploadPreviewsMixin:
         except Exception as e:
             logger.error(f"Error during thumbnail DB sync for task {main_task_id}: {e}", exc_info=True)
 
+    def _delete_persisted_task_thumb_rows(self, main_task_ids: List[str], persisted_fids: set[int]) -> None:
+        """Delete only task_thumbnails rows whose file_id succeeded in pack publishing."""
+        if not main_task_ids or not persisted_fids:
+            return
+        queue_repo = self.context.controller.queue_repo
+        delete_by_ids = getattr(queue_repo, "delete_task_thumbnails_by_ids", None)
+        get_all = getattr(queue_repo, "get_all_task_thumbnails", None)
+        if not callable(delete_by_ids) or not callable(get_all):
+            return
+        tid_set = set(main_task_ids)
+        row_ids = [
+            int(row["id"])
+            for row in get_all()
+            if row.get("task_id") in tid_set and int(row.get("file_id") or 0) in persisted_fids
+        ]
+        if row_ids:
+            delete_by_ids(row_ids)
+
     async def _finalize_thumbnails_batch(self, client, main_task_ids: List[str]) -> None:
-        """Merge pending thumbnails across tasks by target folder and update folders concurrently."""
+        """Flatten pending thumbnails across tasks into immutable packs (or legacy folders)."""
         if not main_task_ids:
             return
         try:
             loop = asyncio.get_running_loop()
-
-            def _load_all_thumbs():
-                loaded: list[tuple[str, list[dict]]] = []
-                for tid in main_task_ids:
-                    rows = self.context.controller.queue_repo.get_task_thumbnails(tid)
-                    if rows:
-                        loaded.append((tid, rows))
-                return loaded
-
-            task_thumbs = await loop.run_in_executor(None, _load_all_thumbs)
+            task_thumbs = await self._load_task_thumbnails_with_repair(main_task_ids)
             if not task_thumbs:
+                return
+
+            pack_publisher = getattr(self.context, "pack_publisher", None)
+            if pack_publisher is not None:
+                all_thumbs_map: Dict[int, bytes] = {}
+                fids_by_task: Dict[str, set[int]] = {}
+                for tid, rows in task_thumbs:
+                    fids: set[int] = set()
+                    for item in rows:
+                        blob = item.get('thumbnail_blob')
+                        if not blob:
+                            continue
+                        fid = int(item['file_id'])
+                        raw = bytes(blob)
+                        is_webp = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+                        all_thumbs_map[fid] = raw if is_webp else (self._encode_external_thumbnail(raw) or raw)
+                        fids.add(fid)
+                    fids_by_task[tid] = fids
+                persisted = await pack_publisher.publish_thumbnails(client, all_thumbs_map) if all_thumbs_map else {}
+                persisted_fids = set(persisted.keys())
+                fully_done = [tid for tid, fids in fids_by_task.items() if fids.issubset(persisted_fids)]
+                partially_done = [tid for tid, fids in fids_by_task.items() if tid not in fully_done and (fids & persisted_fids)]
+
+                def _cleanup_rows() -> None:
+                    for tid in fully_done:
+                        self.context.controller.queue_repo.delete_task_thumbnails(tid)
+                    if partially_done:
+                        self._delete_persisted_task_thumb_rows(partially_done, persisted_fids)
+
+                if fully_done or partially_done:
+                    await loop.run_in_executor(None, _cleanup_rows)
                 return
 
             thumbs_by_folder: Dict[int, Dict[int, bytes]] = defaultdict(dict)
@@ -205,7 +321,7 @@ class UploadPreviewsMixin:
 
             async def _update_folder(f_id: int, new_thumbs_map: dict):
                 async with sem:
-                    await self.context.metadata_manager.update_folder_thumbnails(
+                    return await self.context.metadata_manager.update_folder_thumbnails(
                         client,
                         self.context.shared_state.group_id,
                         f_id,
@@ -223,6 +339,12 @@ class UploadPreviewsMixin:
                 if isinstance(res, BaseException):
                     failed_folders.add(f_id)
                     logger.error(f"Error updating folder thumbnails for folder {f_id}: {res}")
+                elif res is False:
+                    failed_folders.add(f_id)
+                    logger.warning(
+                        "Retaining queued thumbnails for folder %s: cloud update returned False.",
+                        f_id,
+                    )
 
             succeeded_task_ids = [
                 tid for tid, f_ids in folders_by_task.items() if f_ids.isdisjoint(failed_folders)

@@ -211,7 +211,7 @@ const TrashHandler = {
                     const endIndex = Math.min(currentIndex + BATCH_SIZE, entries.length);
                     for (let i = currentIndex; i < endIndex; i++) {
                         const [fileId, b64] = entries[i];
-                        const src = `data:image/jpeg;base64,${b64}`;
+                        const src = `data:${b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg'};base64,${b64}`;
                         
                         const listItem = elementMap.get(String(fileId));
                         const listImg = listItem ? listItem.querySelector('.list-thumb-img') : null;

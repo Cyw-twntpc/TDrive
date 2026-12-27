@@ -490,6 +490,7 @@ class VideoStreamer:
                 extra_read_kwargs["readahead"] = False
             if is_background:
                 extra_read_kwargs["realtime_demand"] = False
+                extra_read_kwargs["use_health_lease"] = True
 
             while remaining > 0:
                 if self._is_request_closing(request):
@@ -575,8 +576,17 @@ class VideoStreamer:
             cache[map_id] = (now, info)
         return info
 
+    @staticmethod
+    def _has_valid_thumb_magic(raw_bytes: bytes | None) -> bool:
+        """Quick magic check for cached JPEG/WebP/PNG thumbnail payloads."""
+        if not raw_bytes:
+            return False
+        if raw_bytes.startswith(b"\xff\xd8\xff") or raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        return len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
+
     async def handle_thumb(self, request: web.Request):
-        """Serve raw JPEG thumbnail bytes for map_id with ETag revalidation support."""
+        """Serve raw WebP/JPEG thumbnail bytes for map_id with ETag revalidation support."""
         token = request.query.get('token') or ''
         if not hmac.compare_digest(token, self.session_token):
             return web.Response(status=403, text="Forbidden")
@@ -589,7 +599,33 @@ class VideoStreamer:
             file_info = await self._get_file_info(map_id)
             if not file_info:
                 return web.Response(status=404, text="Thumbnail not found")
-            raw_bytes = await asyncio.to_thread(thumb_mgr.get_thumbnail_bytes, int(file_info['content_id']))
+            content_id = int(file_info['content_id'])
+            raw_bytes = await asyncio.to_thread(thumb_mgr.get_thumbnail_bytes, content_id)
+            if not raw_bytes or not self._has_valid_thumb_magic(raw_bytes):
+                health_svc = (
+                    getattr(fs, 'health_service', None)
+                    or getattr(getattr(fs, 'preview_service', None), 'health_service', None)
+                    or getattr(getattr(fs, 'shared_state', None), 'health_service', None)
+                )
+                if health_svc is not None and callable(getattr(health_svc, 'request_reactive_repair', None)):
+                    from core_app.migrations import IMAGE_THUMBNAIL_EXTENSIONS, VIDEO_THUMBNAIL_EXTENSIONS
+
+                    ext = os.path.splitext(str(file_info.get('name') or ''))[1].lower()
+                    supported = IMAGE_THUMBNAIL_EXTENSIONS | VIDEO_THUMBNAIL_EXTENSIONS | {'.pdf'}
+                    state_store = getattr(health_svc, 'state_store', None)
+                    skipped = bool(
+                        state_store is not None
+                        and callable(getattr(state_store, 'is_item_skipped', None))
+                        and state_store.is_item_skipped("thumbnail", file_info.get('hash') or '', time.time())
+                    )
+                    if ext in supported and not skipped:
+                        await health_svc.request_reactive_repair(
+                            "thumbnail",
+                            content_id,
+                            reason="http_thumb_miss_or_corrupt",
+                            timeout=15.0,
+                        )
+                        raw_bytes = await asyncio.to_thread(thumb_mgr.get_thumbnail_bytes, content_id)
             if not raw_bytes:
                 return web.Response(status=404, text="Thumbnail not cached")
             etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:32]}"'
@@ -604,7 +640,7 @@ class VideoStreamer:
             return web.Response(
                 status=200,
                 body=raw_bytes,
-                headers={'Content-Type': 'image/jpeg', **headers},
+                headers={'Content-Type': self._detect_image_mime(raw_bytes), **headers},
             )
         except Exception as e:
             logger.error(f"HTTP thumbnail error: {e}", exc_info=True)

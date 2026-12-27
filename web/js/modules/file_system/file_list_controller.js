@@ -428,7 +428,7 @@ const FileListHandler = {
         if (!itemEl || !b64OrUrl) return;
         const src = (b64OrUrl.startsWith('http://') || b64OrUrl.startsWith('https://') || b64OrUrl.startsWith('data:'))
             ? b64OrUrl
-            : `data:image/jpeg;base64,${b64OrUrl}`;
+            : `data:${b64OrUrl.startsWith('UklGR') ? 'image/webp' : 'image/jpeg'};base64,${b64OrUrl}`;
 
         const applyToSlot = (imgEl, iconEl) => {
             if (!imgEl) return;

@@ -512,6 +512,10 @@ class LifecycleServiceMixin:
             ):
                 net_mon_coro.close()
 
+        health_svc = getattr(self, "health_service", None)
+        if health_svc is not None and callable(getattr(health_svc, "start", None)):
+            health_svc.start()
+
         # Schedule idempotent v2.3.0 compatibility repairs (orphaned thumbnails + active video backfill).
         existing_compat = getattr(self, "_v230_compat_repair_task", None)
         if not (isinstance(existing_compat, asyncio.Future) and not existing_compat.done()):
@@ -741,6 +745,13 @@ class LifecycleServiceMixin:
             if getattr(self, "update_manager", None):
                 self.update_manager.cancel_download()
 
+            health_svc = getattr(self, "health_service", None)
+            if health_svc is not None and callable(getattr(health_svc, "stop", None)):
+                try:
+                    await health_svc.stop()
+                except Exception as exc:
+                    logger.warning(f"Failed stopping health maintenance service during shutdown: {exc}")
+
             needs_db_sync_before = self._has_unsynced_db_changes()
             needs_share_db_sync_before = self._has_unsynced_share_db_changes()
             needs_forward_db_sync_before = self._has_unsynced_forward_db_changes()
@@ -885,6 +896,13 @@ class LifecycleServiceMixin:
             if getattr(self, "update_manager", None):
                 self.update_manager.cancel_download()
 
+            health_svc = getattr(self, "health_service", None)
+            if health_svc is not None and callable(getattr(health_svc, "stop", None)):
+                try:
+                    await health_svc.stop()
+                except Exception as exc:
+                    logger.warning(f"Failed stopping health maintenance service during logout: {exc}")
+
             needs_db_sync = self._has_unsynced_db_changes()
             needs_share_db_sync = self._has_unsynced_share_db_changes()
             needs_forward_db_sync = self._has_unsynced_forward_db_changes()
@@ -982,6 +1000,21 @@ class LifecycleServiceMixin:
 
             if getattr(self, "_share_service", None) and hasattr(self._share_service, "reset_caches"):
                 self._share_service.reset_caches()
+
+            health_svc = getattr(self, "health_service", None)
+            if health_svc is not None:
+                state_store = getattr(health_svc, "state_store", None)
+                if state_store is not None:
+                    try:
+                        state_store.reset()
+                        state_path = getattr(state_store, "state_path", None)
+                        if state_path is not None and state_path.is_file():
+                            state_path.unlink()
+                    except Exception as exc:
+                        logger.debug("Failed clearing health_state.json during logout: %s", exc)
+                lease_mgr = getattr(health_svc, "lease_manager", None)
+                if lease_mgr is not None and callable(getattr(lease_mgr, "release_all", None)):
+                    lease_mgr.release_all()
 
             TransferDatabaseConnection.close_all()
 

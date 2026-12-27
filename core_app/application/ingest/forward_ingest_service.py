@@ -88,6 +88,13 @@ class ForwardIngestService:
                         )
 
         await asyncio.to_thread(_mark_has_thumb)
+        pack_publisher = getattr(self, "pack_publisher", None)
+        if pack_publisher is not None:
+            try:
+                await pack_publisher.enqueue_buffered_thumbnail(int(file_id), thumb_bytes)
+            except Exception as exc:
+                logger.debug("Failed buffering forwarded thumbnail pack for file_id=%s: %s", file_id, exc)
+            return
         meta_mgr = self.metadata_manager or getattr(self.shared_state, "metadata_manager", None)
         group_id = getattr(self.shared_state, "group_id", None)
         if (

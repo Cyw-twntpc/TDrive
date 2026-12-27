@@ -45,8 +45,11 @@ class DefragWorker:
         logger.info("DefragWorker stopped.")
 
     def evaluate_folders(self, folder_ids: list[int]):
-        """Evaluates folders for fragmentation and adds them to queue if needed."""
+        """Evaluates legacy folder packages for fragmentation (no-op when health service handles packs)."""
         if not self.is_running:
+            return
+        if getattr(self.shared_state, "health_service", None) is not None:
+            # Immutable thumb packs are compacted by HealthMaintenanceService, not folder thumbs.db rewrites.
             return
             
         # Filter out None and remove duplicates

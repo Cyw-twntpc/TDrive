@@ -313,6 +313,7 @@ class TestP24BridgeTimeoutAndP3Fixes:
         ctx.metadata_manager.sync_db_to_cloud = AsyncMock()
         ctx.metadata_manager.update_folder_thumbnails = AsyncMock()
         ctx.thumb_manager = MagicMock()
+        ctx.pack_publisher = None
 
         strategy = UploadStrategy(ctx)
         missing_file = str(tmp_path / "does_not_exist.bin")
@@ -352,6 +353,30 @@ class TestP24BridgeTimeoutAndP3Fixes:
         merged_map = ctx.metadata_manager.update_folder_thumbnails.await_args.args[3]
         assert merged_map == {101: b"a", 102: b"b"}
         assert ctx.controller.queue_repo.delete_task_thumbnails.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_finalize_thumbnails_retains_queue_rows_when_cloud_update_returns_false(self):
+        ctx = MagicMock()
+        ctx.shared_state.group_id = -100123
+        ctx.thumb_manager = MagicMock()
+        ctx.pack_publisher = None
+        ctx.controller.queue_repo = MagicMock()
+        ctx.controller.queue_repo.get_task_thumbnails.return_value = [
+            {"target_folder_id": 10, "file_id": 101, "thumbnail_blob": b"a"}
+        ]
+        ctx.metadata_manager.update_folder_thumbnails = AsyncMock(return_value=False)
+
+        strategy = UploadStrategy(ctx)
+        await strategy._finalize_thumbnails(MagicMock(), "t_single")
+        ctx.controller.queue_repo.delete_task_thumbnails.assert_not_called()
+
+        ctx.controller.queue_repo.get_task_thumbnails.side_effect = [
+            [{"target_folder_id": 10, "file_id": 101, "thumbnail_blob": b"a"}],
+            [{"target_folder_id": 20, "file_id": 102, "thumbnail_blob": b"b"}],
+        ]
+        ctx.metadata_manager.update_folder_thumbnails = AsyncMock(side_effect=[False, True])
+        await strategy._finalize_thumbnails_batch(MagicMock(), ["t_fail", "t_ok"])
+        ctx.controller.queue_repo.delete_task_thumbnails.assert_called_once_with("t_ok")
 
     @pytest.mark.asyncio
     async def test_share_rollback_reraises_cancelled_and_bot_manager_skips_bad_token(self):

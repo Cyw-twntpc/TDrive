@@ -160,6 +160,22 @@ class TrashService:
             )
             if fwd_keys:
                 await self._purge_unreferenced_forward_media(client, fwd_keys, log_prefix)
+
+            affected_pack_ids = list(
+                dict.fromkeys(
+                    int(pid)
+                    for res in deletion_results
+                    for pid in (res.get('affected_thumb_pack_ids') or [])
+                    if pid is not None and int(pid) > 0
+                )
+            )
+            if affected_pack_ids:
+                health_svc = getattr(self.shared_state, "health_service", None)
+                if health_svc is not None and callable(getattr(health_svc, "notify_packs_mutated", None)):
+                    try:
+                        health_svc.notify_packs_mutated(affected_pack_ids)
+                    except Exception as exc:
+                        logger.debug("%s: failed notifying health service of mutated packs: %s", log_prefix, exc)
         finally:
             await self._invalidate_caches_cb(deletion_results)
 

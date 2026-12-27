@@ -132,18 +132,18 @@ class TestImagePreviewerAndLRUCache:
         small_path = _create_image(tmp_path / "small.png", 320, 240)
         assert previewer.generate(small_path) is None
         prev, thumb = ImagePreviewer.generate_preview_and_thumbnail(small_path)
-        assert prev is None and thumb and thumb.startswith(b"\xff\xd8\xff")
+        assert prev is None and thumb and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
 
         mid_path = _create_image(tmp_path / "mid.png", 800, 600)
         prev_m, thumb_m = ImagePreviewer.generate_preview_and_thumbnail(mid_path)
-        assert prev_m is None and thumb_m and thumb_m.startswith(b"\xff\xd8\xff")
+        assert prev_m is None and thumb_m and thumb_m[:4] == b"RIFF" and thumb_m[8:12] == b"WEBP"
 
         large_path = _create_image(tmp_path / "large.png", 2400, 1400)
         gen = previewer.generate(large_path)
         assert gen and gen.startswith(b"\xff\xd8\xff")
         prev_l, thumb_l = ImagePreviewer.generate_preview_and_thumbnail(large_path)
         assert prev_l and prev_l.startswith(b"\xff\xd8\xff")
-        assert thumb_l and thumb_l.startswith(b"\xff\xd8\xff")
+        assert thumb_l and thumb_l[:4] == b"RIFF" and thumb_l[8:12] == b"WEBP"
 
         # Exception paths & corrupt bytes branch (pure Pillow)
         corrupt_path = tmp_path / "corrupt.png"
@@ -154,7 +154,7 @@ class TestImagePreviewerAndLRUCache:
         alpha_path = tmp_path / "alpha.png"
         Image.new("RGBA", (800, 600), (10, 20, 30, 0)).save(alpha_path)
         p_alpha, t_alpha = ImagePreviewer.generate_preview_and_thumbnail(str(alpha_path))
-        assert p_alpha is None and t_alpha and t_alpha.startswith(b"\xff\xd8\xff")
+        assert p_alpha is None and t_alpha and t_alpha[:4] == b"RIFF" and t_alpha[8:12] == b"WEBP"
         import io
 
         with Image.open(io.BytesIO(t_alpha)) as im_alpha:
@@ -183,13 +183,13 @@ class TestDocumentPreviewer:
     def test_generate_pdf_preview_small_large_password_and_empty(self, tmp_path):
         small_pdf = _create_pdf(tmp_path / "small.pdf", pages=2)
         prev, thumb, h = generate_pdf_preview(small_pdf, ".pdf", include_source_hash=True)
-        assert prev is None and thumb.startswith(b"\xff\xd8\xff") and h
+        assert prev is None and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP" and h
 
         big_pdf = _create_pdf(tmp_path / "big.pdf", pages=12)
         with patch("core_app.application.preview.document.viewer.os.path.getsize", return_value=9 * 1024 * 1024):
             prev_big, thumb_big, h_empty = generate_pdf_preview(big_pdf, ".pdf", include_source_hash=False)
         assert prev_big and prev_big.startswith(b"%PDF")
-        assert thumb_big.startswith(b"\xff\xd8\xff") and h_empty == ""
+        assert thumb_big[:4] == b"RIFF" and thumb_big[8:12] == b"WEBP" and h_empty == ""
 
         fake_pw = MagicMock(needs_pass=True)
         with patch.object(fitz, "open", return_value=fake_pw):
@@ -647,12 +647,13 @@ class TestVideoPreviewBytesAndRefresh:
 
         # Tier-2 cache hit returns cached bytes and skips Telegram entirely.
         pc.reset_mock()
-        pc.get.return_value = {"data": b"CACHED_WEBP"}
+        cached_webp = b"RIFF\x0c\x00\x00\x00WEBPCACHED"
+        pc.get.return_value = {"data": cached_webp}
         with patch(
             "core_app.infrastructure.media_metadata_adapter.utils.ensure_client_connected",
             AsyncMock(),
         ) as mock_ensure:
-            assert await svc.get_video_preview_bytes(map_id) == b"CACHED_WEBP"
+            assert await svc.get_video_preview_bytes(map_id) == cached_webp
             mock_ensure.assert_not_awaited()
         pc.get.assert_called_once_with(content_id, "h_clip", ("video_preview",))
         pc.put.assert_not_called()
@@ -663,10 +664,11 @@ class TestVideoPreviewBytesAndRefresh:
         fake_client = MagicMock()
         fake_client.is_connected.return_value = True
         snapshots = []
+        downloaded_webp = b"RIFF\x0c\x00\x00\x00WEBPDATA"
 
         async def _fake_download(client, group_id, ids, file_hash):
             snapshots.append((group_id, list(ids), file_hash, content_id in svc._active_video_preview_downloads))
-            return b"WEBP_DATA"
+            return downloaded_webp
 
         with (
             patch(
@@ -679,10 +681,10 @@ class TestVideoPreviewBytesAndRefresh:
             ) as mock_dl,
         ):
             result = await svc.get_video_preview_bytes(map_id)
-        assert result == b"WEBP_DATA"
+        assert result == downloaded_webp
         assert snapshots == [(-100111, [55], "ph_clip", True)]
         mock_dl.assert_awaited_once()
-        pc.put.assert_called_once_with(content_id, b"WEBP_DATA", "video_preview", "h_clip", 9, None, False)
+        pc.put.assert_called_once_with(content_id, downloaded_webp, "video_preview", "h_clip", len(downloaded_webp), None, False)
         assert content_id not in svc._active_video_preview_downloads
 
         # Disconnected client and empty download return None without caching.
