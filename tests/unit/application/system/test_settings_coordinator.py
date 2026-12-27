@@ -39,6 +39,7 @@ class _FakeSettingsManager:
             "autoDetectClipboardShare": True,
             "clipboardWatchMediaUrls": False,
             "autoStartOnBoot": True,
+            "gpuRenderingEnabled": True,
             "ingestProxy": "  http://127.0.0.1:7890  ",
             "previewCacheLimitGb": 3,
             "maxConcurrentTransfers": 3,
@@ -72,8 +73,10 @@ def test_pure_normalizers():
 
     assert normalize_theme("dark") == "dark"
     assert normalize_theme("sepia") == "light"
-    assert normalize_language("") == "zh-TW"
+    assert normalize_language("") == "en-US"
+    assert normalize_language("invalid-XX") == "en-US"
     assert normalize_language("en-US") == "en-US"
+    assert normalize_language("ja-JP") == "ja-JP"
     assert normalize_ingest_proxy("  socks5://127.0.0.1:1080  ") == "socks5://127.0.0.1:1080"
     assert normalize_view_mode_scope("global") == "global"
     assert normalize_view_mode_scope("per_path") == "per_path"
@@ -94,7 +97,12 @@ def test_save_setting_declarative_specs_and_unknown_key():
     svc = MagicMock()
     coord = SettingsCoordinator(mgr, svc)
 
-    with patch("core_app.application.system.settings_coordinator.autostart_manager.set_autostart_enabled") as mock_auto:
+    with (
+        patch("core_app.application.system.settings_coordinator.autostart_manager.set_autostart_enabled") as mock_auto,
+        patch(
+            "core_app.application.system.settings_coordinator.graphics_mode_manager.apply_windows_gpu_preference"
+        ) as mock_gpu_pref,
+    ):
         res_theme = coord.save_setting("theme", '"dark"')
         assert res_theme.value == "dark"
         assert res_theme.ui_signals == {"theme_changed": "dark"}
@@ -134,6 +142,10 @@ def test_save_setting_declarative_specs_and_unknown_key():
         coord.save_setting("autoStartOnBoot", "true")
         mock_auto.assert_called_once_with(True)
 
+        coord.save_setting("gpuRenderingEnabled", "false")
+        assert mgr.get("gpuRenderingEnabled") is False
+        mock_gpu_pref.assert_called_once_with(True)
+
         coord.save_setting("minimizeToTrayOnClose", "true")
         assert mgr.get("minimizeToTrayOnClose") is True
 
@@ -149,11 +161,17 @@ def test_restore_defaults_returns_all_signals_and_dispatches_runtime():
     svc = MagicMock()
     coord = SettingsCoordinator(mgr, svc)
 
-    with patch("core_app.application.system.settings_coordinator.autostart_manager.set_autostart_enabled") as mock_auto:
+    with (
+        patch("core_app.application.system.settings_coordinator.autostart_manager.set_autostart_enabled") as mock_auto,
+        patch(
+            "core_app.application.system.settings_coordinator.graphics_mode_manager.apply_windows_gpu_preference"
+        ) as mock_gpu_pref,
+    ):
         result = coord.restore_defaults()
 
     assert mgr.restore_called is True
     mock_auto.assert_called_once_with(True)
+    mock_gpu_pref.assert_called_once_with(False)
     svc.apply_default_runtime_settings.assert_called_once()
     assert result.ingest_proxy == "http://127.0.0.1:7890"
     assert result.ui_signals == {

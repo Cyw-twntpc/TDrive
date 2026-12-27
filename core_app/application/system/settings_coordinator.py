@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import json
 from typing import Any, Callable, Dict, Optional
 
-from core_app.application.system import autostart_manager
+from core_app.application.system import autostart_manager, graphics_mode_manager
 from core_app.application.transfer.rate_limiter import (
     clamp_realtime_idle_seconds,
     clamp_realtime_throttle_mbps,
@@ -46,9 +46,27 @@ def normalize_theme(value: Any) -> str:
     return "dark" if value == "dark" else "light"
 
 
+SUPPORTED_LANGUAGES = frozenset(
+    {
+        "zh-TW",
+        "zh-CN",
+        "en-US",
+        "ja-JP",
+        "ko-KR",
+        "de-DE",
+        "fr-FR",
+        "es-ES",
+        "pt-PT",
+        "ru-RU",
+        "hi-IN",
+    }
+)
+
+
 def normalize_language(value: Any) -> str:
-    """Normalize UI language code, defaulting empty values to 'zh-TW'."""
-    return str(value or "zh-TW")
+    """Normalize UI language code against supported locales, defaulting to 'en-US'."""
+    lang = str(value or "en-US").strip()
+    return lang if lang in SUPPORTED_LANGUAGES else "en-US"
 
 
 def normalize_ingest_proxy(value: Any) -> str:
@@ -171,10 +189,15 @@ _SETTING_SPECS: Dict[str, SettingSpec] = {
         normalizer=normalize_bool,
         runtime_applier=lambda _svc, v: autostart_manager.set_autostart_enabled(v),
     ),
+    "gpuRenderingEnabled": SettingSpec(
+        normalizer=normalize_bool,
+        runtime_applier=lambda _svc, v: graphics_mode_manager.apply_windows_gpu_preference(not v),
+    ),
     "language": SettingSpec(
         normalizer=normalize_language,
         ui_signal="language_changed",
     ),
+    "languageExplicit": SettingSpec(normalizer=normalize_bool),
     "ingestProxy": SettingSpec(
         normalizer=normalize_ingest_proxy,
         ui_signal="ingest_proxy_changed",
@@ -226,6 +249,9 @@ class SettingsCoordinator:
         """Restore default settings, sync autostart/runtime services, and return UI dispatch data."""
         self._settings_manager.restore_defaults()
         autostart_manager.set_autostart_enabled(bool(self._settings_manager.get("autoStartOnBoot", True)))
+        graphics_mode_manager.apply_windows_gpu_preference(
+            not bool(self._settings_manager.get("gpuRenderingEnabled", True))
+        )
         proxy_str = normalize_ingest_proxy(self._settings_manager.get("ingestProxy", ""))
         self._service.apply_default_runtime_settings(
             preview_cache_limit_gb=int(self._settings_manager.get("previewCacheLimitGb", 3) or 3),
@@ -240,7 +266,7 @@ class SettingsCoordinator:
         )
         ui_signals = {
             "theme_changed": self._settings_manager.get("theme", "light"),
-            "language_changed": self._settings_manager.get("language", "zh-TW"),
+            "language_changed": self._settings_manager.get("language", "en-US"),
             "clipboard_monitor_toggled": bool(self._settings_manager.get("autoDetectClipboardShare", True)),
             "clipboard_media_watch_toggled": bool(self._settings_manager.get("clipboardWatchMediaUrls", False)),
             "ingest_proxy_changed": proxy_str,

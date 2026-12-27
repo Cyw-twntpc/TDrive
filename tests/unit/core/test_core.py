@@ -169,7 +169,8 @@ class TestErrors:
 class TestSettingsManager:
     def test_default_settings(self, tmp_path):
         mgr = SettingsManager(settings_dir=str(tmp_path), settings_filename="settings.json")
-        assert mgr.get("language") == "zh-TW"
+        assert mgr.get("language") == "en-US"
+        assert mgr.get("languageExplicit") is False
         assert mgr.get("theme") == "light"
         assert mgr.get("useDefaultDownloadPath") is False
         assert mgr.get("maxConcurrentTransfers") == 3

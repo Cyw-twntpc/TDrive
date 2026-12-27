@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="vendor/highlightjs/github.min.css?v=11.11.1">
     <link rel="stylesheet" href="css/style.css?v=11">
     <link rel="stylesheet" href="css/themes/_dark.css?v=2">
+    <link rel="stylesheet" href="css/themes/_igpu_effects.css?v=1">
     <script defer src="vendor/highlightjs/highlight.min.js?v=11.11.1"></script>
     <script type="text/javascript" src="js/qwebchannel.js?v=6"></script>
     <script type="text/javascript" src="js/core/bridge_bootstrap.js?v=1"></script>
@@ -1072,7 +1073,16 @@
                                 </div>
                                 <select id="language-select">
                                     <option value="zh-TW">繁體中文</option>
+                                    <option value="zh-CN">简体中文</option>
                                     <option value="en-US">English</option>
+                                    <option value="ja-JP">日本語</option>
+                                    <option value="ko-KR">한국어</option>
+                                    <option value="de-DE">Deutsch</option>
+                                    <option value="fr-FR">Français</option>
+                                    <option value="es-ES">Español</option>
+                                    <option value="pt-PT">Português</option>
+                                    <option value="ru-RU">Русский</option>
+                                    <option value="hi-IN">हिन्दी</option>
                                 </select>
                             </div>
                             <div class="setting-item">
@@ -1220,6 +1230,25 @@
                                 </div>
                                 <label class="switch is-checked">
                                     <input type="checkbox" id="auto-detect-clipboard-share-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_graphics_rendering"></div>
+                        <div class="settings-card">
+                            <div class="setting-item" id="gpu-rendering-setting-row">
+                                <div class="setting-meta">
+                                    <div class="settings-label-row">
+                                        <label for="gpu-rendering-enabled-toggle" data-i18n="dialog.settings_gpu_rendering"></label>
+                                        <span id="graphics-runtime-badge" class="settings-runtime-badge hidden"></span>
+                                    </div>
+                                    <span class="setting-desc" data-i18n="dialog.settings_gpu_rendering_desc"></span>
+                                </div>
+                                <label class="switch is-checked">
+                                    <input type="checkbox" id="gpu-rendering-enabled-toggle" checked>
                                     <span class="slider round"></span>
                                 </label>
                             </div>
@@ -2359,8 +2388,23 @@
                     <span data-i18n="onboarding.lang_label"></span>
                 </span>
                 <div id="onboarding-lang-switcher" class="onboarding-lang-switcher" role="group" aria-label="Language">
-                    <button type="button" class="onboarding-lang-btn" data-onboarding-lang="zh-TW" aria-pressed="true">繁體中文</button>
-                    <button type="button" class="onboarding-lang-btn" data-onboarding-lang="en-US" aria-pressed="false">English</button>
+                    <button type="button" id="onboarding-lang-trigger" class="onboarding-lang-trigger" aria-haspopup="listbox" aria-expanded="false">
+                        <span id="onboarding-lang-current" class="onboarding-lang-current">English</span>
+                        <i class="fas fa-chevron-down onboarding-lang-caret" aria-hidden="true"></i>
+                    </button>
+                    <div id="onboarding-lang-menu" class="onboarding-lang-menu" role="listbox" aria-label="Language">
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="zh-TW" aria-pressed="false">繁體中文</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="zh-CN" aria-pressed="false">简体中文</button>
+                        <button type="button" class="onboarding-lang-btn active" data-onboarding-lang="en-US" aria-pressed="true">English</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="ja-JP" aria-pressed="false">日本語</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="ko-KR" aria-pressed="false">한국어</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="de-DE" aria-pressed="false">Deutsch</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="fr-FR" aria-pressed="false">Français</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="es-ES" aria-pressed="false">Español</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="pt-PT" aria-pressed="false">Português</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="ru-RU" aria-pressed="false">Русский</button>
+                        <button type="button" class="onboarding-lang-btn" data-onboarding-lang="hi-IN" aria-pressed="false">हिन्दी</button>
+                    </div>
                 </div>
             </div>
             <div id="onboarding-tip-box" class="onboarding-tip-box hidden">
@@ -2419,6 +2463,7 @@
     <script type="text/javascript" src="js/modules/system/component_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/update_controller.js?v=1"></script>
     <script type="text/javascript" src="js/modules/system/system_manager.js?v=5"></script>
+    <script type="text/javascript" src="js/modules/system/frame_drop_monitor.js?v=1"></script>
     <script type="text/javascript" src="js/modules/telegram/telegram_media_viewer.js?v=2"></script>
     <script type="text/javascript" src="js/modules/telegram/telegram_message_renderer.js?v=2"></script>
     <script type="text/javascript" src="js/modules/telegram/telegram_browser.js?v=3"></script>

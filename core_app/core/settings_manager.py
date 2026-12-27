@@ -20,7 +20,8 @@ class SettingsManager:
     """Manages application settings stored in a physical JSON file."""
     
     DEFAULT_SETTINGS = {
-        "language": "zh-TW",
+        "language": "en-US",
+        "languageExplicit": False,
         "theme": "light",
         "defaultDownloadPath": "",
         "useDefaultDownloadPath": False,
@@ -42,6 +43,7 @@ class SettingsManager:
         "confirmExitOnActiveTransfer": True,
         "autoStartOnBoot": True,
         "startMinimizedOnBoot": True,
+        "gpuRenderingEnabled": True,
         "previewCacheLimitGb": 3,
         "skippedUpdateVersion": "",
         "onboardingCompleted": False,
@@ -268,14 +270,14 @@ def _get_cached_active_language() -> str:
             ):
                 return _ACTIVE_LANG_CACHE[3]
 
-        lang = manager.get("language", "zh-TW") or "zh-TW"
+        lang = manager.get("language", "en-US") or "en-US"
         stat_after = os.stat(settings_path)
         with _CACHE_LOCK:
             _ACTIVE_LANG_CACHE = (settings_path, stat_after.st_mtime_ns, stat_after.st_size, lang)
         return lang
     except Exception as e:
         logger.warning(f"Failed to read language setting: {e}")
-        return "zh-TW"
+        return "en-US"
 
 
 def _load_locale_json(locale_path: Path) -> Optional[Dict[str, Any]]:
@@ -305,6 +307,8 @@ def get_localized_text(key: str, fallback: str = "", locale_dir: Optional[str] =
 
     base_dir = Path(locale_dir) if locale_dir else get_resource_path("web/locales")
     candidates = [base_dir / f"{lang}.json"]
+    if lang != "en-US":
+        candidates.append(base_dir / "en-US.json")
     if lang != "zh-TW":
         candidates.append(base_dir / "zh-TW.json")
 

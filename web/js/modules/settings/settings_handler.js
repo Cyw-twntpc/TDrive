@@ -11,6 +11,8 @@ const SettingsHandler = {
     _openSelectEl: null,
     _openTriggerEl: null,
     _selectGlobalListenersBound: false,
+    _lastGraphicsRuntimeInfo: null,
+    _graphicsHighlightTimer: null,
 
     savePreference(key, value) {
         if (window.tdrive_bridge && typeof window.tdrive_bridge.save_setting === 'function') {
@@ -28,8 +30,12 @@ const SettingsHandler = {
 
     _t(key, fallback = '') {
         if (typeof window.t === 'function') {
-            const val = window.t(key);
-            if (val && val !== key) return val;
+            try {
+                const val = window.t(key);
+                if (val && val !== key) return val;
+            } catch (_err) {
+                return fallback;
+            }
         }
         return fallback;
     },
@@ -79,6 +85,51 @@ const SettingsHandler = {
                 SystemManager.renderSettingsVersion();
             } else if (typeof SystemManager.refreshSettingsComponents === 'function') {
                 SystemManager.refreshSettingsComponents();
+            }
+        }
+    },
+
+    _updateGraphicsRuntimeBadge(runtimeInfo = SettingsHandler._lastGraphicsRuntimeInfo, resolvedProfile = null) {
+        const badgeEl = document.getElementById('graphics-runtime-badge');
+        if (!badgeEl) return;
+        const info = runtimeInfo || null;
+        if (info) {
+            SettingsHandler._lastGraphicsRuntimeInfo = info;
+        }
+        const backend = info?.active_backend
+            || (resolvedProfile === 'igpu' ? 'igpu' : 'dgpu');
+        badgeEl.classList.remove('hidden', 'badge-gpu', 'badge-igpu', 'badge-cpu');
+        if (backend === 'cpu') {
+            badgeEl.classList.add('badge-cpu');
+            badgeEl.textContent = SettingsHandler._t('dialog.graphics_mode_cpu', '目前：CPU 渲染模式');
+        } else if (backend === 'igpu' || resolvedProfile === 'igpu') {
+            badgeEl.classList.add('badge-igpu');
+            badgeEl.textContent = SettingsHandler._t('dialog.graphics_mode_igpu', '目前：內顯模式');
+        } else {
+            badgeEl.classList.add('badge-gpu');
+            badgeEl.textContent = SettingsHandler._t('dialog.graphics_mode_gpu', '目前：GPU 模式');
+        }
+    },
+
+    openToGraphicsSetting() {
+        const popover = document.getElementById('settings-popover');
+        if (popover && popover.classList) {
+            popover.classList.remove('hidden');
+        }
+        SettingsHandler.switchTab('system');
+        const row = document.getElementById('gpu-rendering-setting-row');
+        if (row) {
+            if (typeof row.scrollIntoView === 'function') {
+                row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+            if (row.classList) {
+                row.classList.remove('setting-highlight-pulse');
+                void row.offsetHeight;
+                row.classList.add('setting-highlight-pulse');
+                clearTimeout(SettingsHandler._graphicsHighlightTimer);
+                SettingsHandler._graphicsHighlightTimer = setTimeout(() => {
+                    row.classList.remove('setting-highlight-pulse');
+                }, 2300);
             }
         }
     },
@@ -604,6 +655,7 @@ const SettingsHandler = {
             const autoPauseAudioToggle = document.getElementById('auto-pause-audio-toggle');
             const autoStartToggle = document.getElementById('auto-start-on-boot-toggle');
             const startMinBootToggle = document.getElementById('start-minimized-boot-toggle');
+            const gpuRenderingToggle = document.getElementById('gpu-rendering-enabled-toggle');
             const preventSleepToggle = document.getElementById('prevent-sleep-transfer-toggle');
             const autoFaststartToggle = document.getElementById('auto-faststart-upload-toggle');
             const speedLimitEnabledToggle = document.getElementById('speed-limit-enabled-toggle');
@@ -614,7 +666,7 @@ const SettingsHandler = {
             const realtimeThrottleIdleInput = document.getElementById('realtime-throttle-idle-input');
 
             if (langSelect && window.i18n) {
-                langSelect.value = settings.language || 'zh-TW';
+                langSelect.value = settings.language || 'en-US';
             }
             if (themeSelect) {
                 themeSelect.value = settings.theme === 'dark' ? 'dark' : 'light';
@@ -669,6 +721,36 @@ const SettingsHandler = {
             if (startMinBootToggle) {
                 startMinBootToggle.checked = SettingsHandler._boolVal(settings.startMinimizedOnBoot, true);
             }
+            const gpuRenderingEnabled = SettingsHandler._boolVal(settings.gpuRenderingEnabled, true);
+            if (gpuRenderingToggle) {
+                gpuRenderingToggle.checked = gpuRenderingEnabled;
+            }
+            let runtimeInfo = {
+                gpu_rendering_enabled: gpuRenderingEnabled,
+                active_backend: gpuRenderingEnabled ? 'dgpu' : 'igpu',
+                effects_profile: gpuRenderingEnabled ? 'gpu' : 'igpu',
+            };
+            if (window.tdrive_bridge && typeof window.tdrive_bridge.get_graphics_runtime_info === 'function') {
+                try {
+                    const infoStr = await new Promise((resolve) => window.tdrive_bridge.get_graphics_runtime_info(resolve));
+                    const parsed = typeof infoStr === 'string' ? JSON.parse(infoStr) : infoStr;
+                    if (parsed && typeof parsed === 'object') {
+                        runtimeInfo = parsed;
+                    }
+                } catch (err) {
+                    console.warn('Failed to query graphics runtime info:', err);
+                }
+            }
+            let resolvedProfile = runtimeInfo.effects_profile === 'igpu' ? 'igpu' : 'gpu';
+            if (typeof FrameDropMonitor !== 'undefined' && typeof FrameDropMonitor.applyRuntimeInfo === 'function') {
+                const applied = FrameDropMonitor.applyRuntimeInfo(runtimeInfo);
+                if (applied && applied.profile) {
+                    resolvedProfile = applied.profile;
+                }
+            } else if (typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.setAttribute === 'function') {
+                document.documentElement.setAttribute('data-effects-profile', resolvedProfile);
+            }
+            SettingsHandler._updateGraphicsRuntimeBadge(runtimeInfo, resolvedProfile);
             if (preventSleepToggle) {
                 preventSleepToggle.checked = SettingsHandler._boolVal(settings.preventSleepDuringTransfer, true);
             }
@@ -996,6 +1078,10 @@ const SettingsHandler = {
                 langSelect.value = window.i18n.locale;
                 SettingsHandler._syncSelectVisuals();
             }
+            if (SettingsHandler._lastGraphicsRuntimeInfo) {
+                const resolved = document.documentElement?.getAttribute?.('data-effects-profile') || null;
+                SettingsHandler._updateGraphicsRuntimeBadge(SettingsHandler._lastGraphicsRuntimeInfo, resolved);
+            }
         });
 
         const themeSelect = document.getElementById('theme-select');
@@ -1097,6 +1183,36 @@ const SettingsHandler = {
             SettingsHandler._syncDependentToggleStates();
         });
         SettingsHandler._bindSwitchSetting('start-minimized-boot-toggle', 'startMinimizedOnBoot');
+        document.getElementById('gpu-rendering-enabled-toggle')?.addEventListener('change', async (e) => {
+            const toggleEl = e.target;
+            const nextEnabled = Boolean(toggleEl.checked);
+            const prevEnabled = !nextEnabled;
+            const title = SettingsHandler._t('dialog.gpu_restart_confirm_title', '重新啟動以套用渲染模式');
+            const message = nextEnabled
+                ? SettingsHandler._t(
+                    'dialog.gpu_restart_confirm_to_gpu',
+                    '開啟獨立顯卡硬體渲染後，TDrive 將立即重新啟動並恢復標準 GPU 渲染模式（進行中的傳輸與播放將會中斷）。確定要立即重新啟動嗎？',
+                )
+                : SettingsHandler._t(
+                    'dialog.gpu_restart_confirm_to_igpu',
+                    '關閉獨立顯卡硬體渲染後，TDrive 將立即重新啟動並切換至內顯／省電渲染模式（進行中的傳輸與播放將會中斷）。確定要立即重新啟動嗎？',
+                );
+            let confirmed = true;
+            if (typeof UIModals !== 'undefined' && typeof UIModals.showConfirm === 'function') {
+                confirmed = await UIModals.showConfirm(title, message, 'btn-primary');
+            }
+            if (!confirmed) {
+                toggleEl.checked = prevEnabled;
+                SettingsHandler._syncSwitchVisuals();
+                return;
+            }
+            if (window.tdrive_bridge && typeof window.tdrive_bridge.set_gpu_rendering_and_restart === 'function') {
+                window.tdrive_bridge.set_gpu_rendering_and_restart(nextEnabled);
+            } else if (window.tdrive_bridge && typeof window.tdrive_bridge.save_setting === 'function') {
+                SettingsHandler.savePreference('gpuRenderingEnabled', nextEnabled);
+                SettingsHandler._notifyAutosaved();
+            }
+        });
         SettingsHandler._bindSwitchSetting('prevent-sleep-transfer-toggle', 'preventSleepDuringTransfer');
         SettingsHandler._bindSwitchSetting('auto-faststart-upload-toggle', 'autoFaststartOnUpload');
         SettingsHandler._bindSwitchSetting('speed-limit-enabled-toggle', 'transferSpeedLimitEnabled', () => {
@@ -1267,7 +1383,7 @@ const SettingsHandler = {
             window.tdrive_bridge.restore_default_settings();
             SettingsHandler.applyTheme('light');
 
-            let defaultLang = 'zh-TW';
+            let defaultLang = 'en-US';
             if (typeof window.tdrive_bridge.get_settings === 'function') {
                 try {
                     const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
