@@ -331,6 +331,19 @@ class TestTelegramCommsBackoffAndRetries:
         assert bad_calls == 1
 
     @pytest.mark.asyncio
+    async def test_retry_with_backoff_aborts_immediately_on_disconnected_client_error(self):
+        attempts = 0
+
+        async def send_while_disconnected():
+            nonlocal attempts
+            attempts += 1
+            raise ConnectionError("Cannot send requests while disconnected")
+
+        with pytest.raises(ConnectionError, match="Cannot send requests while disconnected"):
+            await telegram_comms._retry_with_backoff(send_while_disconnected, max_retries=5, base_delay=0.01)
+        assert attempts == 1
+
+    @pytest.mark.asyncio
     async def test_upload_data_as_file_progress_monotonic_across_chunks(self):
         from core_app.infrastructure.local_fs import file_processor as fp
 

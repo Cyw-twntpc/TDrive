@@ -86,6 +86,10 @@ class MetadataManager:
             logger.debug("Skipping background sync: Not logged in.")
             return None
 
+        if utils.is_client_disconnected(self.shared_state.client):
+            logger.info("Deferring background DB sync: Telegram client is disconnected.")
+            return None
+
         if self._lock.locked():
             self._sync_pending = True
             logger.debug("Coalescing background sync: previous sync already in progress.")
@@ -98,6 +102,9 @@ class MetadataManager:
                 aid = self.shared_state.api_id
                 if gid is None or aid is None:
                     return False
+                if utils.is_client_disconnected(self.shared_state.client):
+                    logger.info("Deferring background DB sync: Telegram client disconnected.")
+                    return None
                 logger.debug("Executing adaptive background sync...")
                 ok = await self.sync_db_to_cloud(
                     self.shared_state.client,
@@ -105,6 +112,8 @@ class MetadataManager:
                     aid
                 )
                 if ok is False:
+                    if utils.is_client_disconnected(self.shared_state.client):
+                        return None
                     return False
                 if not self._sync_pending:
                     break
@@ -393,12 +402,19 @@ class MetadataManager:
         Drains any coalesced _sync_pending flag before releasing the lock.
         Returns True on successful upload, False on integrity failure or upload error.
         """
+        if utils.is_client_disconnected(client):
+            logger.warning("Skipping DB cloud sync: Telegram client is disconnected.")
+            return False
+
         async with self._lock:
             try:
                 sync_mgr = getattr(self.db, 'sync_manager', None)
 
                 while True:
                     self._sync_pending = False
+                    if utils.is_client_disconnected(client):
+                        logger.warning("Skipping DB cloud sync: Telegram client is disconnected.")
+                        return False
                     sync_seq = getattr(sync_mgr, '_change_seq', None) if sync_mgr is not None else None
 
                     def _dump_and_encrypt():
@@ -476,6 +492,12 @@ class MetadataManager:
                         break
                 return True
 
+            except ConnectionError as e:
+                if utils.is_client_disconnected(client) or "cannot send requests while disconnected" in str(e).lower():
+                    logger.warning("Deferred DB cloud sync: Telegram client disconnected (%s).", e)
+                else:
+                    logger.error(f"Failed to sync DB to cloud: {e}", exc_info=True)
+                return False
             except Exception as e:
                 logger.error(f"Failed to sync DB to cloud: {e}", exc_info=True)
                 return False

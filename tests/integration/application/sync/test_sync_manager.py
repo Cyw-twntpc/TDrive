@@ -120,3 +120,34 @@ class TestSyncManagerE2E:
         await asyncio.sleep(0.1)
 
         assert self.sm.has_pending_changes() is True
+
+    async def test_flush_pending_resumes_deferred_or_exhausted_sync_on_reconnect(self):
+        loop = asyncio.get_running_loop()
+        online = {"flag": False}
+        calls = 0
+
+        async def online_gated_sync():
+            nonlocal calls
+            calls += 1
+            if not online["flag"]:
+                return None  # Deferred while offline
+            return True
+
+        self.sm.set_callback(online_gated_sync, loop)
+        assert self.sm.flush_pending() is False
+
+        self.sm.add_change(score_delta=SyncManager.SCORE_THRESHOLD_IMMEDIATE)
+        await asyncio.sleep(0.05)
+        assert calls == 1
+        assert self.sm.has_pending_changes() is True
+        assert self.sm._retry_timer is None
+
+        # Simulate exhausted retry counter before reconnect
+        self.sm._retry_count = self.sm.MAX_RETRY_ATTEMPTS
+        online["flag"] = True
+        assert self.sm.flush_pending() is True
+        await asyncio.sleep(0.1)
+
+        assert calls == 2
+        assert self.sm.has_pending_changes() is False
+        assert self.sm._retry_count == 0

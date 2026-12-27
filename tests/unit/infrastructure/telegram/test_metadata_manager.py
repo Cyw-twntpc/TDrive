@@ -218,3 +218,77 @@ class TestMetadataManagerMultiGroup:
         mock_add.assert_called_with(1)
         assert not (tmp_path / "wal.bin").exists()
         assert any(p.name.startswith("wal.bin.corrupt.") for p in tmp_path.iterdir())
+
+    @pytest.mark.asyncio
+    async def test_disconnected_client_defers_background_sync_without_wal_rotation_or_error_spam(
+        self, in_memory_db, caplog
+    ):
+        import logging
+        from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
+        from core_app.infrastructure.telegram.forward_metadata_manager import ForwardMetadataManager
+
+        main_db = in_memory_db["main_db"]
+        share_db = in_memory_db["share_db"]
+        fwd_db = in_memory_db["forward_db"]
+
+        shared_state = SharedState(loop=asyncio.get_running_loop())
+        shared_state.api_id = 123456
+        shared_state.group_id = -100111
+        shared_state.is_logged_in = True
+
+        disconnected_client = MagicMock()
+        disconnected_client.is_connected = MagicMock(return_value=False)
+        disconnected_client.send_file = AsyncMock(
+            side_effect=ConnectionError("Cannot send requests while disconnected")
+        )
+        shared_state.client = disconnected_client
+
+        mm = MetadataManager(main_db, shared_state)
+        smm = ShareMetadataManager(share_db, shared_state)
+        fmm = ForwardMetadataManager(fwd_db, shared_state)
+
+        epoch_before = main_db._get_conn().execute("PRAGMA user_version").fetchone()[0]
+        with caplog.at_level(logging.WARNING):
+            # Background triggers return None so SyncManager defers instead of running 5 offline retries.
+            assert await mm._trigger_background_sync() is None
+            assert await smm._trigger_background_sync() is None
+            assert await fmm._trigger_background_sync() is None
+
+            # Direct sync_db_to_cloud short-circuits before WAL rotation / upload and emits WARNING (no ERROR).
+            assert await mm.sync_db_to_cloud(disconnected_client, -100111, 123456) is False
+            assert await smm.sync_db_to_cloud(disconnected_client, -100111, 123456) is False
+            assert await fmm.sync_db_to_cloud(disconnected_client, -100111, 123456) is False
+
+        epoch_after = main_db._get_conn().execute("PRAGMA user_version").fetchone()[0]
+        assert epoch_after == epoch_before
+        disconnected_client.send_file.assert_not_awaited()
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_mid_upload_disconnect_logs_warning_and_defers_retry(self, in_memory_db, caplog):
+        import logging
+
+        main_db = in_memory_db["main_db"]
+        shared_state = SharedState(loop=asyncio.get_running_loop())
+        shared_state.api_id = 123456
+        shared_state.group_id = -100111
+        shared_state.is_logged_in = True
+
+        state = {"connected": True}
+        client = MagicMock()
+        client.is_connected = MagicMock(side_effect=lambda: state["connected"])
+
+        async def _drop_during_upload(*args, **kwargs):
+            state["connected"] = False
+            raise ConnectionError("Cannot send requests while disconnected")
+
+        client.send_file = AsyncMock(side_effect=_drop_during_upload)
+        shared_state.client = client
+
+        mm = MetadataManager(main_db, shared_state)
+        with caplog.at_level(logging.WARNING, logger="core_app.infrastructure.telegram.metadata_manager"):
+            res = await mm._trigger_background_sync()
+
+        assert res is None
+        assert any(r.levelno == logging.WARNING and "disconnected" in r.getMessage().lower() for r in caplog.records)
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)

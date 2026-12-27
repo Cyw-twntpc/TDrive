@@ -136,6 +136,25 @@ class SyncManager:
         with self._lock:
             return [f for f in self._active_sync_futures if not f.done()]
 
+    def flush_pending(self) -> bool:
+        """Reset retry state and immediately trigger sync when unsynced changes are pending."""
+        with self._lock:
+            if not (self._dirty or self._score > 0):
+                return False
+            if any(not f.done() for f in self._active_sync_futures):
+                return False
+            if self._busy_count > 0:
+                if self._score == 0:
+                    self._score = 1
+                return False
+            self._retry_count = 0
+            if self._score == 0:
+                self._score = 1
+            if not (self._sync_callback and self._loop):
+                return False
+            self._trigger_sync_now()
+            return True
+
     def _on_sync_done(self, fut, dispatched_score: int, trigger_seq: int) -> None:
         """Handle sync Future outcome and schedule exponential backoff retries on failure."""
         with self._lock:

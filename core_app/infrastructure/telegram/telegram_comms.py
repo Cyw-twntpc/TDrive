@@ -88,6 +88,11 @@ async def _retry_with_backoff(
             logger.warning(f"FloodWaitError: Sleeping for {e.seconds} seconds.")
             await asyncio.sleep(e.seconds)
         except RETRIABLE_EXCEPTIONS as e: 
+            # Do not retry synchronously-failing disconnected Telethon sender calls;
+            # a disconnected client cannot recover without an explicit reconnect.
+            if isinstance(e, ConnectionError) and "cannot send requests while disconnected" in str(e).lower():
+                logger.warning(f"Aborting retry: Telegram client is disconnected ({e}).")
+                raise
             attempt += 1
             if attempt > max_retries:
                 logger.error(f"Operation failed after {max_retries} attempts: {e}")

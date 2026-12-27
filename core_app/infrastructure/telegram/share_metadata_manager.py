@@ -9,6 +9,7 @@ import time
 from typing import Optional, TYPE_CHECKING
 
 from core_app.core import crypto_handler as cr
+from core_app.core import utils
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.migrations import decrypt_with_migrations
@@ -49,6 +50,10 @@ class ShareMetadataManager:
             logger.debug("Skipping share DB background sync: not logged in.")
             return None
 
+        if utils.is_client_disconnected(self.shared_state.client):
+            logger.info("Deferring share DB background sync: Telegram client is disconnected.")
+            return None
+
         if self._lock.locked():
             self._sync_pending = True
             logger.debug("Coalescing share DB background sync: previous sync in progress.")
@@ -61,12 +66,17 @@ class ShareMetadataManager:
                 aid = self.shared_state.api_id
                 if gid is None or aid is None:
                     return False
+                if utils.is_client_disconnected(self.shared_state.client):
+                    logger.info("Deferring share DB background sync: Telegram client disconnected.")
+                    return None
                 ok = await self.sync_db_to_cloud(
                     self.shared_state.client,
                     gid,
                     aid,
                 )
                 if ok is False:
+                    if utils.is_client_disconnected(self.shared_state.client):
+                        return None
                     return False
                 if not self._sync_pending:
                     break
@@ -279,6 +289,9 @@ class ShareMetadataManager:
         """Dump, compress, encrypt, and upload share DB snapshot to the user's storage group."""
         if not client or not group_id or not api_id:
             return False
+        if utils.is_client_disconnected(client):
+            logger.warning("Skipping share DB cloud sync: Telegram client is disconnected.")
+            return False
 
         async with self._lock:
             try:
@@ -286,6 +299,9 @@ class ShareMetadataManager:
 
                 while True:
                     self._sync_pending = False
+                    if utils.is_client_disconnected(client):
+                        logger.warning("Skipping share DB cloud sync: Telegram client is disconnected.")
+                        return False
                     sync_seq = getattr(sync_mgr, "_change_seq", None) if sync_mgr is not None else None
 
                     def _dump_and_encrypt():
@@ -355,6 +371,12 @@ class ShareMetadataManager:
                     if not getattr(self, "_sync_pending", False):
                         break
                 return True
+            except ConnectionError as exc:
+                if utils.is_client_disconnected(client) or "cannot send requests while disconnected" in str(exc).lower():
+                    logger.warning("Deferred share DB cloud sync: Telegram client disconnected (%s).", exc)
+                else:
+                    logger.error(f"Failed to sync share DB to cloud: {exc}", exc_info=True)
+                return False
             except Exception as exc:
                 logger.error(f"Failed to sync share DB to cloud: {exc}", exc_info=True)
                 return False

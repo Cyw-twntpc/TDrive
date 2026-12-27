@@ -19,6 +19,8 @@ class SyncManagerPort(Protocol):
 
     def add_change(self, score_delta: int = 1) -> None: ...
 
+    def flush_pending(self) -> bool: ...
+
     def get_active_sync_futures(self) -> List: ...
 
     def stop(self) -> None: ...
@@ -65,6 +67,9 @@ class NoOpSyncManager:
             self._score += score_delta
             self._change_seq += 1
             self._dirty = True
+
+    def flush_pending(self) -> bool:
+        return False
 
     def get_active_sync_futures(self) -> List:
         return []
