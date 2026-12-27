@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.8.1] - 2026-12-28
+
+### Bug Fixes & Stability
+- **Health-Leased Owner-Bot Routing & Duplicate RPC Guard**: Respected `sender_cache` when `use_health_lease` is active in `ProgressiveChunkFetcher.select_stream_clients_for_chunk()` so worker bots do not query messages sent by other bots (preventing `no message returned` / empty chunk failover loops during background streaming). Scoped missing-message tracking inside the retry policy so immediate encrypted fallback after `download_chunk_progressive()` skips a duplicate `get_messages` RPC, and added `client=` to the missing-message warning log.
+- **Video Sub-Block Backfill Sender Routing**: Updated `_download_raw_chunk_for_backfill()` in `core_app/migrations/video_subblock_compat.py` to probe chunk metadata once via `main_client`, route directly to the owning worker bot or `main_client` (reusing `prefetched_msg`), and return `None` immediately when a message is missing instead of probing blind worker bots.
+
 ## [2.8.0] - 2026-12-28
 
 ### New Features
