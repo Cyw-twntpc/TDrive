@@ -1,7 +1,5 @@
-import collections
 import logging
 import asyncio
-import math
 import sqlite3
 from core_app.core.settings_manager import SettingsManager
 import time
@@ -14,6 +12,7 @@ if TYPE_CHECKING:
     from core_app.application.file_system.thumbnail.manager import ThumbnailManager
     from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 
+from core_app.application.transfer.priority_semaphore import PrioritySemaphore
 from core_app.application.transfer.transfer_controller import TransferController
 from core_app.application.transfer.rate_limiter import (
     AsyncRateLimiter,
@@ -44,117 +43,6 @@ MIN_CONCURRENCY = 1
 MAX_CONCURRENCY = 10
 
 
-class PrioritySemaphore(asyncio.Semaphore):
-    """Asyncio semaphore allowing waiting TDrive tasks to be reordered and resized dynamically."""
-
-    def __init__(self, value: int = 1):
-        super().__init__(value)
-        self._limit = max(1, int(value))
-        self._in_use = 0
-        self._value = self._limit
-        self._next_seq: int = 0
-
-    def _sort_waiters(self) -> None:
-        """Sort pending waiters: manual rank first, then descending progress ratio, then FIFO seq."""
-        if not self._waiters:
-            return
-        waiters_list = list(self._waiters)
-
-        def _waiter_key(fut: Any) -> tuple[int, float, int]:
-            manual_rank = getattr(fut, "_tdrive_manual_rank", None)
-            seq = int(getattr(fut, "_tdrive_seq", 0))
-            if manual_rank is not None:
-                return (0, float(manual_rank), seq)
-            ratio = float(getattr(fut, "_tdrive_progress_ratio", 0.0))
-            return (1, -ratio, seq)
-
-        waiters_list.sort(key=_waiter_key)
-        self._waiters = collections.deque(waiters_list)
-
-    def locked(self):
-        return self._in_use >= self._limit or (
-            self._waiters is not None and any(not w.done() for w in self._waiters)
-        )
-
-    def _wake_up_next(self):
-        if not self._waiters:
-            return
-        while self._waiters and self._in_use < self._limit:
-            fut = self._waiters.popleft()
-            if not fut.done():
-                self._in_use += 1
-                self._value = max(0, self._limit - self._in_use)
-                fut.set_result(True)
-
-    async def acquire(self):
-        if not self.locked():
-            self._in_use += 1
-            self._value = max(0, self._limit - self._in_use)
-            return True
-
-        if self._waiters is None:
-            self._waiters = collections.deque()
-        # asyncio.Semaphore inherits _LoopBoundMixin._get_loop at runtime (omitted from typeshed).
-        fut = self._get_loop().create_future()  # type: ignore[attr-defined]
-        current_task = asyncio.current_task()
-        fut._tdrive_main_task_id = getattr(current_task, "_tdrive_main_task_id", None) if current_task else None
-        raw_ratio = getattr(current_task, "_tdrive_progress_ratio", 0.0) if current_task else 0.0
-        try:
-            parsed_ratio = float(raw_ratio)
-            progress_ratio = parsed_ratio if math.isfinite(parsed_ratio) else 0.0
-        except (TypeError, ValueError):
-            progress_ratio = 0.0
-        progress_ratio = max(0.0, min(1.0, progress_ratio))
-        fut._tdrive_progress_ratio = progress_ratio
-        fut._tdrive_seq = self._next_seq
-        self._next_seq += 1
-        fut._tdrive_manual_rank = None
-        has_manual_rank = any(getattr(w, "_tdrive_manual_rank", None) is not None for w in self._waiters)
-        self._waiters.append(fut)
-        if progress_ratio > 0.0 or has_manual_rank:
-            self._sort_waiters()
-
-        try:
-            await fut
-        except asyncio.CancelledError:
-            if self._waiters and fut in self._waiters:
-                self._waiters.remove(fut)
-            elif not fut.cancelled() and fut.done():
-                self._in_use = max(0, self._in_use - 1)
-                self._value = max(0, self._limit - self._in_use)
-                self._wake_up_next()
-            raise
-        finally:
-            if self._waiters and fut in self._waiters:
-                self._waiters.remove(fut)
-
-        self._wake_up_next()
-        return True
-
-    def release(self):
-        self._in_use = max(0, self._in_use - 1)
-        self._value = max(0, self._limit - self._in_use)
-        self._wake_up_next()
-
-    def set_limit(self, new_limit: int) -> None:
-        """Dynamically adjust the maximum concurrent permits without background drain tasks."""
-        self._limit = max(1, int(new_limit))
-        self._value = max(0, self._limit - self._in_use)
-        self._wake_up_next()
-
-    def reorder_waiters(self, ordered_task_ids: list[str]) -> int:
-        """Reorder pending waiter futures to prioritize the supplied task IDs."""
-        if not self._waiters or not ordered_task_ids:
-            return 0
-        rank = {tid: idx for idx, tid in enumerate(ordered_task_ids)}
-        fallback_rank = len(rank)
-        for fut in self._waiters:
-            tid = getattr(fut, "_tdrive_main_task_id", None)
-            fut._tdrive_manual_rank = rank.get(tid, fallback_rank) if tid is not None else fallback_rank  # type: ignore[attr-defined]
-        self._sort_waiters()
-        return len(self._waiters)
-
-
 def _clamp_concurrency_limit(value: Any, default: int = DEFAULT_CONCURRENCY) -> int:
     """Normalize concurrency setting to a safe integer range [1, 10]."""
     try:
@@ -165,24 +53,38 @@ def _clamp_concurrency_limit(value: Any, default: int = DEFAULT_CONCURRENCY) -> 
 
 
 class TransferService:
-    def __init__(self, shared_state: 'SharedState', thumb_manager: 'ThumbnailManager', metadata_manager: 'MetadataManager'):
+    def __init__(
+        self,
+        shared_state: 'SharedState',
+        thumb_manager: 'ThumbnailManager',
+        metadata_manager: 'MetadataManager',
+        *,
+        db: Optional[DatabaseConnection] = None,
+        file_repo: Optional[FileRepository] = None,
+        folder_repo: Optional[FolderRepository] = None,
+        trash_repo: Optional[TrashRepository] = None,
+        controller: Optional[TransferController] = None,
+        watcher: Optional[FileStatusWatcher] = None,
+        settings_manager: Optional[SettingsManager] = None,
+        sleep_inhibitor: Optional[SleepInhibitor] = None,
+    ):
         self.shared_state = shared_state
-        self.db = DatabaseConnection()
-        self.file_repo = FileRepository(self.db)
-        self.folder_repo = FolderRepository(self.db)
-        self.trash_repo = TrashRepository(self.db)
+        self.db = db if db is not None else DatabaseConnection()
+        self.file_repo = file_repo if file_repo is not None else FileRepository(self.db)
+        self.folder_repo = folder_repo if folder_repo is not None else FolderRepository(self.db)
+        self.trash_repo = trash_repo if trash_repo is not None else TrashRepository(self.db)
 
         self.metadata_manager = metadata_manager
-        self.controller = TransferController()
+        self.controller = controller if controller is not None else TransferController()
         # FileStatusWatcher calls FolderRepository methods despite stale DatabaseConnection type hint.
-        self.watcher = FileStatusWatcher(
+        self.watcher = watcher if watcher is not None else FileStatusWatcher(
             self.shared_state.loop,
             self.folder_repo,  # type: ignore[arg-type]
             status_change_callback=lambda x: None,
         )
         self.thumb_manager = thumb_manager
-        
-        settings = SettingsManager()
+
+        settings = settings_manager if settings_manager is not None else SettingsManager()
         self.concurrency_limit = _clamp_concurrency_limit(
             settings.get("maxConcurrentTransfers", DEFAULT_CONCURRENCY)
         )
@@ -207,7 +109,7 @@ class TransferService:
             idle_seconds=settings.get("realtimeDemandIdleSeconds", DEFAULT_REALTIME_IDLE_SECONDS),
         )
         self.shared_state.realtime_demand_controller = self.realtime_demand_controller
-        self.sleep_inhibitor = SleepInhibitor(
+        self.sleep_inhibitor = sleep_inhibitor if sleep_inhibitor is not None else SleepInhibitor(
             enabled=bool(settings.get("preventSleepDuringTransfer", True))
         )
         # Tracking active sub-tasks for cancellation
@@ -525,6 +427,43 @@ class TransferService:
 
         return {"success": True}
 
+    async def cancel_transfer_async(self, task_id: str) -> Dict[str, Any]:
+        """Cancel a transfer keeping in-memory state on the event loop and DB I/O off-loop."""
+        if not hasattr(self, "_cancelled_task_ids") or self._cancelled_task_ids is None:
+            self._cancelled_task_ids = set()
+        self._cancelled_task_ids.add(task_id)
+        if hasattr(self, "_network_paused_task_ids") and isinstance(self._network_paused_task_ids, set):
+            self._network_paused_task_ids.discard(task_id)
+
+        await self.pause_transfer_async(task_id)
+
+        self.watcher.remove_watch(task_id)
+        if task_id in self._active_sub_tasks:
+            del self._active_sub_tasks[task_id]
+        self.sync_sleep_inhibition()
+
+        def _remove_from_db():
+            ctrl = self.controller
+            info = ctrl.get_task(task_id)
+            if info:
+                info["created_artifacts"] = ctrl.get_created_artifacts(task_id)
+            ctrl.remove_task(task_id)
+            return info
+
+        task_info = await asyncio.to_thread(_remove_from_db)
+
+        if task_info:
+            coro = self._cleanup_task_data(task_info)
+            if self.shared_state and getattr(self.shared_state, "loop", None) and self.shared_state.loop.is_running():
+                self.shared_state.create_background_task(coro)
+            else:
+                try:
+                    coro.close()
+                except Exception as e:
+                    logger.debug(f"Failed to close unscheduled cleanup coroutine: {e}")
+
+        return {"success": True}
+
     async def _cleanup_task_data(self, task_info: Dict[str, Any]):
         task_type = task_info.get('type')
         try:
@@ -601,6 +540,67 @@ class TransferService:
                     ctrl.queue_repo.pause_active_sub_tasks(task_id)
 
         logger.debug(f"Task {task_id} marked as paused (Sub-tasks cancelled: {len(sub_tasks)}).")
+
+    async def pause_transfer_async(
+        self,
+        task_id: str,
+        *,
+        error_code: str = "",
+        preserve_network_pause_flag: bool = False,
+    ) -> None:
+        """Pause a transfer keeping in-memory cancellation on-loop and SQLite writes off-loop."""
+        if not preserve_network_pause_flag and isinstance(getattr(self, "_network_paused_task_ids", None), set):
+            self._network_paused_task_ids.discard(task_id)
+
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None:
+            def _mark_paused_db():
+                try:
+                    if error_code:
+                        try:
+                            ctrl.mark_paused(task_id, error_code=error_code)
+                        except TypeError:
+                            ctrl.mark_paused(task_id)
+                    else:
+                        ctrl.mark_paused(task_id)
+                except Exception as e:
+                    logger.debug(f"Failed to mark task {task_id} paused in DB: {e}")
+
+            await asyncio.to_thread(_mark_paused_db)
+
+        loop = getattr(self.shared_state, "loop", None)
+        loop_running = bool(loop and loop.is_running())
+
+        active_tasks = getattr(self.shared_state, "active_tasks", None) or {}
+        task = active_tasks.get(task_id)
+        if task and not task.done():
+            task.cancel()
+
+        sub_tasks = self._active_sub_tasks.get(task_id, set()).copy()
+        for sub_id in sub_tasks:
+            sub_task = active_tasks.get(sub_id)
+            if sub_task and not sub_task.done():
+                sub_task.cancel()
+
+        if task_id in self._active_sub_tasks:
+            self._active_sub_tasks[task_id].clear()
+        if hasattr(self, "sync_sleep_inhibition"):
+            self.sync_sleep_inhibition()
+
+        if ctrl is not None:
+            if loop_running:
+                coro = ctrl.pause_all_sub_tasks(task_id)
+                self.shared_state.create_background_task(coro)
+            else:
+                def _pause_subs_db():
+                    try:
+                        ctrl.queue_repo.pause_active_sub_tasks(task_id)
+                    except Exception as e:
+                        logger.debug(f"Failed to pause active sub-tasks for {task_id}: {e}")
+
+                await asyncio.to_thread(_pause_subs_db)
+
+        logger.debug(f"Task {task_id} marked as paused asynchronously (Sub-tasks cancelled: {len(sub_tasks)}).")
 
     def pause_for_network_disconnect(
         self,
@@ -1040,10 +1040,111 @@ class TransferService:
             logger.info(f"Reconciled {reconciled} stale already-uploaded task(s) to completed.")
         return reconciled
 
+    def _snapshot_active_task_ids(self) -> set[str]:
+        """Collect task IDs that currently have active sub-tasks or running asyncio tasks."""
+        active_ids: set[str] = {tid for tid, subs in self._active_sub_tasks.items() if subs}
+        active_tasks = getattr(self.shared_state, "active_tasks", None) or {}
+        for tid, task in active_tasks.items():
+            if task and not task.done():
+                active_ids.add(tid)
+        return active_ids
+
+    def _reconcile_completed_uploads_db(
+        self,
+        all_tasks: Dict[str, Dict],
+        active_task_ids: set[str],
+    ) -> tuple[int, list[tuple[str, Any, str]]]:
+        """Reconcile stale already-persisted uploads in DB without touching event-loop watcher state."""
+        reconciled = 0
+        watches_to_add: list[tuple[str, Any, str]] = []
+        uploads = all_tasks.get("uploads") or {}
+        if not uploads:
+            return 0, watches_to_add
+
+        repo = getattr(self.controller, "queue_repo", None)
+        artifacts_grouped = None
+        if repo is not None and callable(getattr(type(repo), "get_all_created_artifacts_grouped", None)):
+            artifacts_grouped = repo.get_all_created_artifacts_grouped()
+
+        for task_id, info in uploads.items():
+            status = info.get("status")
+            if status in ("completed", "failed", "cancelled"):
+                continue
+            if task_id in active_task_ids:
+                continue
+
+            if artifacts_grouped is not None:
+                artifacts = artifacts_grouped.get(task_id, [])
+            else:
+                artifacts = self.controller.get_created_artifacts(task_id)
+            has_file_artifact = isinstance(artifacts, list) and any(
+                isinstance(a, dict) and a.get("artifact_type") == "file" for a in artifacts
+            )
+
+            if not info.get("is_folder"):
+                if self._is_upload_persisted_in_main_db(
+                    task_id,
+                    info.get("file_path"),
+                    info.get("parent_id"),
+                    info.get("total_size") or 0,
+                    info.get("file_hash"),
+                    info.get("transferred_parts") or [],
+                    has_file_artifact,
+                ):
+                    self.controller.mark_sub_task_completed(task_id, task_id)
+                    info["status"] = "completed"
+                    watches_to_add.append((task_id, info.get("parent_id"), "remote"))
+                    reconciled += 1
+            else:
+                child_tasks = info.get("child_tasks") or {}
+                if not child_tasks:
+                    continue
+                all_children_completed = True
+                for sub_id, sub_data in child_tasks.items():
+                    if sub_data.get("status") == "completed":
+                        continue
+                    if self._is_upload_persisted_in_main_db(
+                        task_id,
+                        sub_data.get("file_path"),
+                        sub_data.get("parent_id"),
+                        sub_data.get("total_size") or 0,
+                        sub_data.get("file_hash"),
+                        sub_data.get("transferred_parts") or [],
+                        has_file_artifact,
+                    ):
+                        self.controller.mark_sub_task_completed(task_id, sub_id)
+                        sub_data["status"] = "completed"
+                        reconciled += 1
+                    else:
+                        all_children_completed = False
+                if all_children_completed:
+                    self.controller.mark_sub_task_completed(task_id, task_id)
+                    info["status"] = "completed"
+                    if info.get("parent_id") is not None:
+                        watches_to_add.append((task_id, info.get("parent_id"), "remote"))
+
+        if reconciled > 0:
+            logger.info(f"Reconciled {reconciled} stale already-uploaded task(s) to completed.")
+        return reconciled, watches_to_add
+
     def get_incomplete_transfers(self) -> Dict[str, Dict]:
         """Reconcile any already-persisted stale uploads before returning transfer DB state."""
         all_tasks = self.controller.get_incomplete_transfers()
         self.reconcile_completed_uploads(all_tasks=all_tasks)
+        return all_tasks
+
+    async def get_incomplete_transfers_async(self) -> Dict[str, Dict]:
+        """Fetch incomplete transfers off-loop and apply watcher updates back on the event loop."""
+        active_ids = self._snapshot_active_task_ids()
+
+        def _fetch_and_reconcile():
+            all_tasks = self.controller.get_incomplete_transfers()
+            _reconciled, watches_to_add = self._reconcile_completed_uploads_db(all_tasks, active_ids)
+            return all_tasks, watches_to_add
+
+        all_tasks, watches_to_add = await asyncio.to_thread(_fetch_and_reconcile)
+        for tid, parent_id, watch_type in watches_to_add:
+            self.watcher.add_watch(tid, parent_id, watch_type)
         return all_tasks
 
     def set_concurrency_limit(self, limit: int):

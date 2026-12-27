@@ -15,6 +15,9 @@ from core_app.migrations import decrypt_with_migrations
 class DefaultMediaChunkMetadataAdapter:
     """Bridges preview and stream buffer services to SQLite, Telethon, and crypto helpers."""
 
+    def __init__(self, db_handler: Optional[DatabaseConnection] = None):
+        self._db = db_handler
+
     def get_folder_files_for_thumbnails(self, folder_id: int, *, only_with_thumb: bool = False) -> list[Any]:
         db = DatabaseConnection()
         with db.locked_connection() as conn:
@@ -260,6 +263,11 @@ class DefaultMediaChunkMetadataAdapter:
                 "name": row[3],
                 "forward_key": row[4],
             }
+
+    def get_active_stream_file_info(self, map_id: int) -> Optional[Dict[str, Any]]:
+        """Look up active stream/thumbnail metadata for a map_id via FileRepository."""
+        db = self._db if self._db is not None else DatabaseConnection()
+        return FileRepository(db).get_active_stream_file_info(map_id)
 
     def get_file_map_msg_info(self, map_id: int) -> Any:
         db = DatabaseConnection()

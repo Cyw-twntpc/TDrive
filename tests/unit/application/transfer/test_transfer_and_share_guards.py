@@ -226,25 +226,13 @@ class TestP2OfflineLocalOpsAndDbBoundaries:
 
 
 class TestP24BridgeTimeoutAndP3Fixes:
-    def test_bridge_wait_for_async_timeout_releases_busy_and_returns_timeout(self):
+    def test_bridge_retired_sync_wait_primitives(self):
         loop = asyncio.new_event_loop()
         try:
             bridge = Bridge(tdrive_service=MagicMock(), loop=loop, attach_runtime_callbacks=False)
-
-            async def _hang():
-                await asyncio.sleep(5.0)
-                return {"success": True}
-
-            with pytest.raises(asyncio.TimeoutError):
-                bridge._wait_for_async(_hang(), timeout=0.05)
-            assert bridge._is_busy is False
-
-            with patch.object(
-                bridge, "_wait_for_async", wraps=lambda c: Bridge._wait_for_async(bridge, c, timeout=0.05)
-            ):
-                res = bridge._async_call(_hang())
-            assert res == {"success": False, "error_code": ErrorCode.TIMEOUT}
-            assert bridge._is_busy is False
+            assert not hasattr(bridge, "_wait_for_async")
+            assert not hasattr(bridge, "_async_call")
+            assert not hasattr(bridge, "_is_busy")
         finally:
             loop.close()
 

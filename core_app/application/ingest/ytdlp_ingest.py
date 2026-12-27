@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -30,6 +31,63 @@ from core_app.core.errors import ErrorCode
 from core_app.core.settings_manager import SettingsManager
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class YtDlpDownloadOptions:
+    """Structured download and post-processing options for YtDlpIngestPipeline.download_and_mux."""
+
+    task_id: str
+    url: str
+    format_id: str = "bestvideo+bestaudio/best"
+    vcodec: str = "avc1"
+    acodec: str = "mp4a"
+    estimated_bytes: int = 0
+    subtitle_mode: str = "none"
+    subtitle_langs: List[str] = field(default_factory=list)
+    proxy: str = ""
+    cookies: List[Dict[str, Any]] = field(default_factory=list)
+    headers: Optional[Dict[str, str]] = None
+    stage_callback: Optional[Callable[[str, str], None]] = None
+    output_stem: Optional[str] = None
+    track_mode: str = "av"
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+    playlist_position: Optional[int] = None
+    requires_playlist_items: bool = False
+    time_frame: Optional[Tuple[float, float]] = None
+    split_chapters: bool = False
+    include_auto_subs: Optional[bool] = None
+    embed_metadata: Optional[bool] = None
+    embed_chapters: Optional[bool] = None
+    embed_thumbnail: Optional[bool] = None
+    crop_audio_thumbnail: Optional[bool] = None
+    remove_source_data: Optional[bool] = None
+    sponsorblock: Optional[bool] = None
+    speed_limit_kbps: Optional[int] = None
+
+
+@dataclass
+class _ResolvedDownloadPlan:
+    """Normalized track, container, codec, and SettingsManager-resolved flags for a yt-dlp run."""
+
+    mode: str
+    vc_lower: str
+    is_audio_only: bool
+    effective_sub_mode: str
+    subs: List[str]
+    container: str
+    resolved_format_id: str
+    is_youtube: bool
+    eff_auto_subs: bool
+    eff_embed_meta: bool
+    eff_embed_chap: bool
+    eff_embed_thumb: bool
+    eff_crop_thumb: bool
+    eff_remove_src: bool
+    eff_sponsorblock: bool
+    eff_speed_limit: int
+    safe_stem: str
+
 
 _MP4_VCODECS = ("avc1", "h264", "h.264", "hevc", "hvc1", "hev1", "h265")
 _MP4_ACODECS = ("mp4a", "aac", "mp3")
@@ -331,7 +389,7 @@ class YtDlpIngestPipeline:
                 logger.warning(
                     "yt-dlp metadata parse timed out after %.1fs for %s",
                     self.METADATA_PARSE_TIMEOUT_SEC,
-                    url,
+                    utils.sanitize_url_for_log(url),
                 )
                 return {"success": False, "error_code": ErrorCode.INGEST_PARSE_FAILED, "detail": "timeout"}
 
@@ -342,7 +400,7 @@ class YtDlpIngestPipeline:
         try:
             raw = json.loads(stdout_txt)
         except (ValueError, TypeError) as exc:
-            logger.warning("yt-dlp metadata JSON decode failed for %s: %s", url, exc)
+            logger.warning("yt-dlp metadata JSON decode failed for %s: %s", utils.sanitize_url_for_log(url), exc)
             return {"success": False, "error_code": ErrorCode.INGEST_PARSE_FAILED, "detail": str(exc)}
         entries_raw = raw.get("entries")
         is_playlist = isinstance(entries_raw, list) and len(entries_raw) > 0
@@ -449,7 +507,11 @@ class YtDlpIngestPipeline:
                     return data if len(data) <= 5 * 1024 * 1024 else None
                 return None
         except Exception as exc:
-            logger.debug("Thumbnail prefetch skipped for %s: %s", thumb_url, exc)
+            logger.debug(
+                "Thumbnail prefetch skipped for %s: %s",
+                utils.sanitize_url_for_log(str(thumb_url)),
+                exc,
+            )
             return None
         finally:
             if owns_session:
@@ -504,10 +566,231 @@ class YtDlpIngestPipeline:
             return val.strip().lower() not in ("false", "0", "no", "")
         return bool(val)
 
+    def _resolve_download_options(self, options: YtDlpDownloadOptions) -> _ResolvedDownloadPlan:
+        """Resolve track mode, container, YouTube codec rules, and tri-state settings overrides."""
+        mode = str(options.track_mode or "av").strip().lower()
+        if mode not in ("av", "audio", "video"):
+            mode = "av"
+
+        vc_lower = str(options.vcodec or "").strip().lower()
+        ac_lower = str(options.acodec or "").strip().lower()
+        is_audio_only = (mode == "audio") or (vc_lower == "none" and ac_lower not in ("", "none"))
+
+        effective_sub_mode = options.subtitle_mode if (mode == "av" and not is_audio_only) else "none"
+        subs = list(options.subtitle_langs or []) if effective_sub_mode in ("embed", "external_srt") else []
+        embed_multi = effective_sub_mode == "embed" and len(subs) > 1
+
+        if is_audio_only:
+            container = ""
+            default_format_id = "bestaudio[ext=m4a]/bestaudio/best"
+        elif mode == "video":
+            container = self.select_container(options.vcodec, "none", embed_multi_lang_subs=False)
+            default_format_id = "bestvideo/best"
+        else:
+            container = self.select_container(options.vcodec, options.acodec, embed_multi_lang_subs=embed_multi)
+            default_format_id = "bestvideo+bestaudio/best"
+
+        resolved_format_id = str(options.format_id or "").strip() or default_format_id
+        host = (urlparse(str(options.url)).hostname or "").lower()
+        is_youtube = "youtube" in host or "youtu.be" in host
+        if (
+            sys.platform == "win32"
+            and is_youtube
+            and mode == "av"
+            and container == "mp4"
+            and resolved_format_id == "bestvideo+bestaudio/best"
+        ):
+            resolved_format_id = "bestvideo+(bestaudio[acodec!=opus]/bestaudio)/best"
+
+        def _bool_opt(override: Optional[bool], key: str, default: bool) -> bool:
+            return self._setting_bool(key, default) if override is None else bool(override)
+
+        if options.speed_limit_kbps is None:
+            try:
+                eff_speed_limit = int(self.settings_manager.get("ingestSpeedLimitKbps", 0) or 0)
+            except (TypeError, ValueError):
+                eff_speed_limit = 0
+        else:
+            eff_speed_limit = int(options.speed_limit_kbps or 0)
+
+        safe_stem = ""
+        if options.output_stem:
+            safe_stem = (
+                "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in str(options.output_stem))
+                .strip()
+                .strip(".")[:120]
+            )
+
+        return _ResolvedDownloadPlan(
+            mode=mode,
+            vc_lower=vc_lower,
+            is_audio_only=is_audio_only,
+            effective_sub_mode=effective_sub_mode,
+            subs=subs,
+            container=container,
+            resolved_format_id=resolved_format_id,
+            is_youtube=is_youtube,
+            eff_auto_subs=_bool_opt(options.include_auto_subs, "ingestIncludeAutoSubs", True),
+            eff_embed_meta=_bool_opt(options.embed_metadata, "ingestEmbedMetadata", True),
+            eff_embed_chap=_bool_opt(options.embed_chapters, "ingestEmbedChapters", True),
+            eff_embed_thumb=_bool_opt(options.embed_thumbnail, "ingestEmbedThumbnail", True),
+            eff_crop_thumb=_bool_opt(options.crop_audio_thumbnail, "ingestCropAudioThumbnail", True),
+            eff_remove_src=_bool_opt(options.remove_source_data, "ingestRemoveSourceData", False),
+            eff_sponsorblock=_bool_opt(options.sponsorblock, "ingestSponsorBlock", False),
+            eff_speed_limit=eff_speed_limit,
+            safe_stem=safe_stem,
+        )
+
+    def _build_ytdlp_cmd(
+        self,
+        ytdlp_path: str,
+        ffmpeg_path: str,
+        options: YtDlpDownloadOptions,
+        plan: _ResolvedDownloadPlan,
+        output_tpl: str,
+        *,
+        has_partial: bool,
+        cookie_cfg_path: Optional[Path],
+    ) -> List[str]:
+        """Construct the full yt-dlp CLI invocation for a resolved download plan."""
+        cmd = self._build_ytdlp_base_cmd(
+            ytdlp_path,
+            proxy=options.proxy,
+            cookie_cfg_path=cookie_cfg_path,
+            headers=options.headers,
+        )
+        cmd.extend([
+            "--progress", "--newline", "--progress-delta", "0.75",
+            "--progress-template", YTDLP_PROGRESS_TEMPLATE,
+            "--print", "after_move:filepath",
+            "-t", "sleep",
+            "--concurrent-fragments", "4",
+            "--no-mtime",
+            "--no-force-overwrites" if has_partial else "--force-overwrites",
+            "--ffmpeg-location", str(Path(ffmpeg_path).parent),
+            "-f", plan.resolved_format_id,
+        ])
+        if options.requires_playlist_items and options.playlist_position and int(options.playlist_position) > 0:
+            cmd.extend(["--playlist-items", str(int(options.playlist_position))])
+        elif self._should_prefer_single_video(options.url):
+            cmd.append("--no-playlist")
+        if not plan.is_audio_only and plan.container:
+            cmd.extend(["--merge-output-format", plan.container])
+        cmd.extend(["-o", output_tpl])
+        if options.split_chapters:
+            chap_stem = plan.safe_stem or "%(title).120B"
+            cmd.extend([
+                "--split-chapters",
+                "-o", f"chapter:{chap_stem} - %(section_number)03d.%(ext)s",
+                "--postprocessor-args", "SplitChapters:-map_metadata 0 -map_chapters -1",
+            ])
+        if options.time_frame and len(options.time_frame) == 2:
+            try:
+                t_start, t_end = float(options.time_frame[0]), float(options.time_frame[1])
+                if t_end > t_start >= 0.0:
+                    cmd.extend(["--download-sections", f"*{t_start:.3f}-{t_end:.3f}"])
+            except (TypeError, ValueError):
+                pass
+        if plan.subs and plan.effective_sub_mode in ("embed", "external_srt"):
+            cmd.extend([
+                "--write-subs", "--sub-langs", ",".join(plan.subs) + ",-live_chat",
+                "--sub-format", "srt/best", "--convert-subs", "srt",
+            ])
+            if plan.is_youtube:
+                cmd.extend(["--sleep-subtitles", "30"])
+            if plan.eff_auto_subs:
+                cmd.append("--write-auto-subs")
+            cmd.extend(["--plugin-dir", str(ensure_srt_fix_plugin_dir()), "--use-postprocessor", "srt_fix"])
+            if plan.effective_sub_mode == "embed":
+                cmd.extend(["--embed-subs", "--compat-options", "no-keep-subs"])
+        if plan.eff_embed_meta:
+            cmd.append("--embed-metadata")
+        if plan.eff_embed_chap:
+            cmd.append("--embed-chapters")
+        if plan.eff_embed_thumb:
+            cmd.extend(["--embed-thumbnail", "--convert-thumbnails", "jpg"])
+            if plan.is_audio_only and plan.eff_crop_thumb:
+                cmd.extend([
+                    "--postprocessor-args",
+                    "ThumbnailsConvertor+ffmpeg_o:-vf crop='min(iw,ih)':'min(iw,ih)'",
+                ])
+        if plan.eff_sponsorblock:
+            cmd.extend(["--sponsorblock-remove", "default"])
+        if plan.eff_speed_limit > 0:
+            cmd.extend(["--limit-rate", f"{plan.eff_speed_limit}K"])
+        cmd.append(str(options.url))
+        return cmd
+
+    async def _remux_output_if_needed(
+        self,
+        ffmpeg_path: str,
+        task_id: str,
+        task_dir: Path,
+        primary_file: Path,
+        plan: _ResolvedDownloadPlan,
+        stage_callback: Optional[Callable[[str, str], None]],
+        log_tail: str,
+    ) -> Tuple[Optional[Path], str, Optional[Dict[str, Any]]]:
+        """Losslessly remux non-MP4 downloads into MP4 when required by the resolved plan."""
+        if plan.is_audio_only:
+            return primary_file, (primary_file.suffix.lstrip(".").lower() or "m4a"), None
+        keep_native_auto = (
+            plan.mode == "av"
+            and plan.resolved_format_id.startswith("bestvideo")
+            and plan.vc_lower in ("", "auto")
+            and primary_file.suffix.lower() in (".mkv", ".webm")
+        )
+        if keep_native_auto:
+            return primary_file, primary_file.suffix.lstrip(".").lower(), None
+        if stage_callback and plan.container == "mp4":
+            stage_callback("muxing", "Packaging... may take several minutes")
+        if plan.container == "mp4" and primary_file.suffix.lower() != ".mp4":
+            muxed_out = primary_file.with_suffix(".mp4")
+            mux_cmd = self.build_ffmpeg_mux_command(
+                ffmpeg_path, [str(primary_file)], str(muxed_out), container="mp4"
+            )
+            mrc, _mout, merr = await self._run_subprocess_streaming(mux_cmd, cwd=task_dir)
+            if mrc != 0 or not muxed_out.is_file():
+                logger.warning("FFmpeg lossless mux failed for %s: %s", task_id, merr)
+                return None, plan.container, {
+                    "success": False,
+                    "error_code": ErrorCode.TASK_FAILED,
+                    "detail": merr,
+                    "log_tail": (log_tail + "\n" + merr).strip(),
+                }
+            return muxed_out, plan.container, None
+        return primary_file, plan.container, None
+
+    async def _postprocess_outputs(
+        self,
+        ffmpeg_path: str,
+        task_dir: Path,
+        final_paths: List[Path],
+        options: YtDlpDownloadOptions,
+        plan: _ResolvedDownloadPlan,
+    ) -> Tuple[List[Path], List[Path]]:
+        """Apply final output rename, optional metadata stripping, and external SRT cleanup."""
+        if plan.safe_stem and not options.split_chapters:
+            single_path = final_paths[0]
+            desired_path = single_path.with_name(f"{plan.safe_stem}{single_path.suffix}")
+            if single_path != desired_path and single_path.exists():
+                if desired_path.exists():
+                    desired_path.unlink()
+                single_path.rename(desired_path)
+                final_paths = [desired_path]
+        if plan.eff_remove_src:
+            for mpath in final_paths:
+                await self._strip_source_metadata_inplace(ffmpeg_path, mpath, cwd=task_dir)
+        srt_files = [p for p in task_dir.iterdir() if p.is_file() and p.suffix.lower() == ".srt"]
+        if plan.effective_sub_mode == "external_srt":
+            for srt_path in srt_files:
+                clean_srt_file(srt_path)
+        return final_paths, srt_files
+
     async def download_and_mux(
         self,
-        task_id: str,
-        url: str,
+        task_id: str = "",
+        url: str = "",
         format_id: str = "bestvideo+bestaudio/best",
         vcodec: str = "avc1",
         acodec: str = "mp4a",
@@ -533,15 +816,30 @@ class YtDlpIngestPipeline:
         remove_source_data: Optional[bool] = None,
         sponsorblock: Optional[bool] = None,
         speed_limit_kbps: Optional[int] = None,
+        *,
+        options: Optional[YtDlpDownloadOptions] = None,
     ) -> Dict[str, Any]:
         """Download media to <ingestTempDir>/<task_id>/ with live progress and lossless FFmpeg muxing."""
+        opts = options or YtDlpDownloadOptions(
+            task_id=task_id, url=url, format_id=format_id, vcodec=vcodec, acodec=acodec,
+            estimated_bytes=estimated_bytes, subtitle_mode=subtitle_mode,
+            subtitle_langs=list(subtitle_langs or []), proxy=proxy, cookies=list(cookies or []),
+            headers=headers, stage_callback=stage_callback, output_stem=output_stem,
+            track_mode=track_mode, progress_callback=progress_callback,
+            playlist_position=playlist_position, requires_playlist_items=requires_playlist_items,
+            time_frame=time_frame, split_chapters=split_chapters,
+            include_auto_subs=include_auto_subs, embed_metadata=embed_metadata,
+            embed_chapters=embed_chapters, embed_thumbnail=embed_thumbnail,
+            crop_audio_thumbnail=crop_audio_thumbnail, remove_source_data=remove_source_data,
+            sponsorblock=sponsorblock, speed_limit_kbps=speed_limit_kbps,
+        )
         ytdlp_path = self.ytdlp_manager.get_ytdlp_path()
         ffmpeg_path = self.get_ffmpeg_exe()
         if not ytdlp_path or not ffmpeg_path:
             return {"success": False, "error_code": ErrorCode.COMPONENT_MISSING}
 
-        task_dir = self.resolve_temp_root() / str(task_id)
-        ok_space, free_b, req_b = self.check_free_space(estimated_bytes, self.resolve_temp_root())
+        task_dir = self.resolve_temp_root() / str(opts.task_id)
+        ok_space, free_b, req_b = self.check_free_space(opts.estimated_bytes, self.resolve_temp_root())
         if not ok_space:
             return {
                 "success": False,
@@ -551,95 +849,15 @@ class YtDlpIngestPipeline:
             }
 
         task_dir.mkdir(parents=True, exist_ok=True)
-        mode = str(track_mode or "av").strip().lower()
-        if mode not in ("av", "audio", "video"):
-            mode = "av"
+        plan = self._resolve_download_options(opts)
+        if opts.stage_callback:
+            opts.stage_callback("fetching", "Downloading media tracks...")
 
-        vc_lower = str(vcodec or "").strip().lower()
-        ac_lower = str(acodec or "").strip().lower()
-        is_audio_only = (mode == "audio") or (vc_lower == "none" and ac_lower not in ("", "none"))
-
-        effective_sub_mode = subtitle_mode if (mode == "av" and not is_audio_only) else "none"
-        subs = list(subtitle_langs or []) if effective_sub_mode in ("embed", "external_srt") else []
-        embed_multi = effective_sub_mode == "embed" and len(subs) > 1
-
-        if is_audio_only:
-            container = ""
-            default_format_id = "bestaudio[ext=m4a]/bestaudio/best"
-        elif mode == "video":
-            container = self.select_container(vcodec, "none", embed_multi_lang_subs=False)
-            default_format_id = "bestvideo/best"
-        else:
-            container = self.select_container(vcodec, acodec, embed_multi_lang_subs=embed_multi)
-            default_format_id = "bestvideo+bestaudio/best"
-
-        resolved_format_id = str(format_id or "").strip() or default_format_id
-        host = (urlparse(str(url)).hostname or "").lower()
-        is_youtube = "youtube" in host or "youtu.be" in host
-        if (
-            sys.platform == "win32"
-            and is_youtube
-            and mode == "av"
-            and container == "mp4"
-            and resolved_format_id == "bestvideo+bestaudio/best"
-        ):
-            resolved_format_id = "bestvideo+(bestaudio[acodec!=opus]/bestaudio)/best"
-
-        eff_auto_subs = (
-            self._setting_bool("ingestIncludeAutoSubs", True)
-            if include_auto_subs is None
-            else bool(include_auto_subs)
+        output_tpl = (
+            str(task_dir / f"{plan.safe_stem}.%(ext)s")
+            if plan.safe_stem
+            else str(task_dir / "%(title).120B.%(ext)s")
         )
-        eff_embed_meta = (
-            self._setting_bool("ingestEmbedMetadata", True)
-            if embed_metadata is None
-            else bool(embed_metadata)
-        )
-        eff_embed_chap = (
-            self._setting_bool("ingestEmbedChapters", True)
-            if embed_chapters is None
-            else bool(embed_chapters)
-        )
-        eff_embed_thumb = (
-            self._setting_bool("ingestEmbedThumbnail", True)
-            if embed_thumbnail is None
-            else bool(embed_thumbnail)
-        )
-        eff_crop_thumb = (
-            self._setting_bool("ingestCropAudioThumbnail", True)
-            if crop_audio_thumbnail is None
-            else bool(crop_audio_thumbnail)
-        )
-        eff_remove_src = (
-            self._setting_bool("ingestRemoveSourceData", False)
-            if remove_source_data is None
-            else bool(remove_source_data)
-        )
-        eff_sponsorblock = (
-            self._setting_bool("ingestSponsorBlock", False)
-            if sponsorblock is None
-            else bool(sponsorblock)
-        )
-        if speed_limit_kbps is None:
-            try:
-                eff_speed_limit = int(self.settings_manager.get("ingestSpeedLimitKbps", 0) or 0)
-            except (TypeError, ValueError):
-                eff_speed_limit = 0
-        else:
-            eff_speed_limit = int(speed_limit_kbps or 0)
-
-        if stage_callback:
-            stage_callback("fetching", "Downloading media tracks...")
-
-        safe_stem = ""
-        if output_stem:
-            safe_stem = (
-                "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in str(output_stem))
-                .strip()
-                .strip(".")[:120]
-            )
-        output_tpl = str(task_dir / f"{safe_stem}.%(ext)s") if safe_stem else str(task_dir / "%(title).120B.%(ext)s")
-
         has_partial = self.has_partial_download_files(task_dir)
         log_lines: List[str] = []
 
@@ -647,107 +865,24 @@ class YtDlpIngestPipeline:
             log_lines.append(raw_line)
             if len(log_lines) > 120:
                 del log_lines[: len(log_lines) - 120]
-            if progress_callback is None:
-                return
-            evt = parse_ytdlp_progress_line(raw_line)
-            if evt is not None:
-                progress_callback(evt)
+            if opts.progress_callback is not None:
+                evt = parse_ytdlp_progress_line(raw_line)
+                if evt is not None:
+                    opts.progress_callback(evt)
 
-        with EphemeralCookieFile(cookies or []) as cookie_ctx:
-            cmd = self._build_ytdlp_base_cmd(
-                ytdlp_path,
-                proxy=proxy,
-                cookie_cfg_path=cookie_ctx.config_path,
-                headers=headers,
+        with EphemeralCookieFile(opts.cookies or []) as cookie_ctx:
+            cmd = self._build_ytdlp_cmd(
+                ytdlp_path, ffmpeg_path, opts, plan, output_tpl,
+                has_partial=has_partial, cookie_cfg_path=cookie_ctx.config_path,
             )
-            cmd.extend([
-                "--progress",
-                "--newline",
-                "--progress-delta",
-                "0.75",
-                "--progress-template",
-                YTDLP_PROGRESS_TEMPLATE,
-                "--print",
-                "after_move:filepath",
-                "-t",
-                "sleep",
-                "--concurrent-fragments",
-                "4",
-                "--no-mtime",
-                "--no-force-overwrites" if has_partial else "--force-overwrites",
-                "--ffmpeg-location",
-                str(Path(ffmpeg_path).parent),
-                "-f",
-                resolved_format_id,
-            ])
-            if requires_playlist_items and playlist_position and int(playlist_position) > 0:
-                cmd.extend(["--playlist-items", str(int(playlist_position))])
-            elif self._should_prefer_single_video(url):
-                cmd.append("--no-playlist")
-            if not is_audio_only and container:
-                cmd.extend(["--merge-output-format", container])
-            cmd.extend(["-o", output_tpl])
-            if split_chapters:
-                chap_stem = safe_stem or "%(title).120B"
-                cmd.extend([
-                    "--split-chapters",
-                    "-o",
-                    f"chapter:{chap_stem} - %(section_number)03d.%(ext)s",
-                    "--postprocessor-args",
-                    "SplitChapters:-map_metadata 0 -map_chapters -1",
-                ])
-            if time_frame and len(time_frame) == 2:
-                try:
-                    t_start, t_end = float(time_frame[0]), float(time_frame[1])
-                    if t_end > t_start >= 0.0:
-                        cmd.extend(["--download-sections", f"*{t_start:.3f}-{t_end:.3f}"])
-                except (TypeError, ValueError):
-                    pass
-            if subs and effective_sub_mode in ("embed", "external_srt"):
-                cmd.extend([
-                    "--write-subs",
-                    "--sub-langs",
-                    ",".join(subs) + ",-live_chat",
-                    "--sub-format",
-                    "srt/best",
-                    "--convert-subs",
-                    "srt",
-                ])
-                if is_youtube:
-                    cmd.extend(["--sleep-subtitles", "30"])
-                if eff_auto_subs:
-                    cmd.append("--write-auto-subs")
-                plugin_root = ensure_srt_fix_plugin_dir()
-                cmd.extend(["--plugin-dir", str(plugin_root), "--use-postprocessor", "srt_fix"])
-                if effective_sub_mode == "embed":
-                    cmd.extend(["--embed-subs", "--compat-options", "no-keep-subs"])
-            if eff_embed_meta:
-                cmd.append("--embed-metadata")
-            if eff_embed_chap:
-                cmd.append("--embed-chapters")
-            if eff_embed_thumb:
-                cmd.extend(["--embed-thumbnail", "--convert-thumbnails", "jpg"])
-                if is_audio_only and eff_crop_thumb:
-                    cmd.extend([
-                        "--postprocessor-args",
-                        "ThumbnailsConvertor+ffmpeg_o:-vf crop='min(iw,ih)':'min(iw,ih)'",
-                    ])
-            if eff_sponsorblock:
-                cmd.extend(["--sponsorblock-remove", "default"])
-            if eff_speed_limit > 0:
-                cmd.extend(["--limit-rate", f"{eff_speed_limit}K"])
-            cmd.append(str(url))
-
             rc, stdout_txt, stderr_txt = await self._run_subprocess_streaming(
-                cmd,
-                cwd=task_dir,
-                line_callback=_on_line,
+                cmd, cwd=task_dir, line_callback=_on_line,
             )
 
         log_tail = "\n".join(log_lines[-80:] if log_lines else (stderr_txt or "").splitlines()[-80:])
         if rc != 0:
             # Preserve .part files on failure so retry can resume without re-downloading.
-            logger.warning("yt-dlp download failed for %s (rc=%s): %s", task_id, rc, stderr_txt.strip())
+            logger.warning("yt-dlp download failed for %s (rc=%s): %s", opts.task_id, rc, stderr_txt.strip())
             return {
                 "success": False,
                 "error_code": ErrorCode.TASK_FAILED,
@@ -755,7 +890,6 @@ class YtDlpIngestPipeline:
                 "log_tail": log_tail,
             }
 
-        stdout_lines = (stdout_txt or "").splitlines()
         all_media_files = sorted(
             [p for p in task_dir.iterdir() if p.is_file() and not p.name.endswith(_SKIP_EXTS)],
             key=lambda p: p.name,
@@ -763,75 +897,31 @@ class YtDlpIngestPipeline:
         if not all_media_files:
             return {"success": False, "error_code": ErrorCode.TASK_FAILED, "log_tail": log_tail}
 
-        if split_chapters:
+        if opts.split_chapters:
             final_paths = list(all_media_files)
-            primary_file = final_paths[0]
+            result_container = final_paths[0].suffix.lstrip(".").lower() or (plan.container or "mp4")
         else:
-            printed_path = extract_after_move_filepath(stdout_lines, root_dir=task_dir)
-            if printed_path is not None and printed_path.is_file():
-                primary_file = printed_path
-            else:
-                primary_file = max(all_media_files, key=lambda p: p.stat().st_size)
-            final_paths = [primary_file]
-
-        result_container = container
-        if is_audio_only:
-            result_container = primary_file.suffix.lstrip(".").lower() or "m4a"
-        elif split_chapters:
-            result_container = primary_file.suffix.lstrip(".").lower() or (container or "mp4")
-        else:
-            keep_native_auto = (
-                mode == "av"
-                and resolved_format_id.startswith("bestvideo")
-                and vc_lower in ("", "auto")
-                and primary_file.suffix.lower() in (".mkv", ".webm")
+            printed_path = extract_after_move_filepath((stdout_txt or "").splitlines(), root_dir=task_dir)
+            primary_file = (
+                printed_path
+                if (printed_path is not None and printed_path.is_file())
+                else max(all_media_files, key=lambda p: p.stat().st_size)
             )
-            if keep_native_auto:
-                result_container = primary_file.suffix.lstrip(".").lower()
-            else:
-                if stage_callback and container == "mp4":
-                    stage_callback("muxing", "Packaging... may take several minutes")
-                if container == "mp4" and primary_file.suffix.lower() != ".mp4":
-                    muxed_out = primary_file.with_suffix(".mp4")
-                    mux_cmd = self.build_ffmpeg_mux_command(
-                        ffmpeg_path, [str(primary_file)], str(muxed_out), container="mp4"
-                    )
-                    mrc, _mout, merr = await self._run_subprocess_streaming(mux_cmd, cwd=task_dir)
-                    if mrc != 0 or not muxed_out.is_file():
-                        logger.warning("FFmpeg lossless mux failed for %s: %s", task_id, merr)
-                        return {
-                            "success": False,
-                            "error_code": ErrorCode.TASK_FAILED,
-                            "detail": merr,
-                            "log_tail": (log_tail + "\n" + merr).strip(),
-                        }
-                    final_paths = [muxed_out]
+            remuxed, result_container, err_payload = await self._remux_output_if_needed(
+                ffmpeg_path, opts.task_id, task_dir, primary_file, plan, opts.stage_callback, log_tail
+            )
+            if err_payload is not None or remuxed is None:
+                return err_payload or {"success": False, "error_code": ErrorCode.TASK_FAILED, "log_tail": log_tail}
+            final_paths = [remuxed]
 
-        if safe_stem and not split_chapters:
-            single_path = final_paths[0]
-            desired_path = single_path.with_name(f"{safe_stem}{single_path.suffix}")
-            if single_path != desired_path and single_path.exists():
-                if desired_path.exists():
-                    desired_path.unlink()
-                single_path.rename(desired_path)
-                final_paths = [desired_path]
-
-        if eff_remove_src:
-            for mpath in final_paths:
-                await self._strip_source_metadata_inplace(ffmpeg_path, mpath, cwd=task_dir)
-
-        srt_files = [p for p in task_dir.iterdir() if p.is_file() and p.suffix.lower() == ".srt"]
-        if effective_sub_mode == "external_srt":
-            for srt_path in srt_files:
-                clean_srt_file(srt_path)
-
+        final_paths, srt_files = await self._postprocess_outputs(ffmpeg_path, task_dir, final_paths, opts, plan)
         return {
             "success": True,
             "task_dir": str(task_dir),
             "output_path": str(final_paths[0]),
             "output_paths": [str(p) for p in final_paths],
             "container": result_container,
-            "external_srt_paths": [str(p) for p in srt_files] if effective_sub_mode == "external_srt" else [],
+            "external_srt_paths": [str(p) for p in srt_files] if plan.effective_sub_mode == "external_srt" else [],
             "log_tail": log_tail,
         }
 

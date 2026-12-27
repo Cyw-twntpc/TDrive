@@ -18,9 +18,8 @@ from core_app.application.health.client_lease import HealthClientLeaseManager
 from core_app.application.health.state_store import HealthStateStore
 from core_app.core import utils
 from core_app.core.logger_config import get_health_logger
-from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
-from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
-from core_app.migrations import IMAGE_THUMBNAIL_EXTENSIONS, VIDEO_THUMBNAIL_EXTENSIONS
+from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
+from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -29,33 +28,6 @@ _PRIORITY_PACK_GC_EMPTY = 1
 _PRIORITY_L1_LOCAL_DB = 2
 _PRIORITY_L2_CURRENT_FOLDER = 3
 _PRIORITY_L2_SCHEDULED = 4
-
-_ACTIVE_FILES_CTE = """
-WITH RECURSIVE
-trashed_folders(id) AS (
-    SELECT id FROM folders WHERE parent_id IS NULL AND name = 'Recycle Bin'
-    UNION
-    SELECT item_id FROM trash_metadata WHERE item_type = 'folder'
-    UNION
-    SELECT fd.id FROM folders fd JOIN trashed_folders tf ON fd.parent_id = tf.id
-),
-shared_folders(id) AS (
-    SELECT id FROM folders WHERE folder_type = ?
-    UNION ALL
-    SELECT fd.id FROM folders fd JOIN shared_folders sf ON fd.parent_id = sf.id
-)
-"""
-
-_ACTIVE_FILES_FILTER = """
-m.folder_id NOT IN (SELECT id FROM trashed_folders)
-AND m.folder_id NOT IN (SELECT id FROM shared_folders)
-AND NOT EXISTS (
-    SELECT 1 FROM trash_metadata tm WHERE tm.item_type = 'file' AND tm.item_id = m.id
-)
-AND NOT EXISTS (
-    SELECT 1 FROM trash_metadata tm WHERE tm.item_type = 'folder' AND tm.item_id = m.folder_id
-)
-"""
 
 
 def _is_client_connected(client: Any) -> bool:
@@ -95,6 +67,7 @@ class HealthMaintenanceService:
         *,
         lease_manager: Optional[HealthClientLeaseManager] = None,
         state_store: Optional[HealthStateStore] = None,
+        health_query_repo: Optional[HealthQueryRepository] = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db
@@ -107,6 +80,7 @@ class HealthMaintenanceService:
         self.video_player = video_player
         self.lease_manager = lease_manager or HealthClientLeaseManager(shared_state)
         self.state_store = state_store or HealthStateStore()
+        self._health_query_repo = health_query_repo or HealthQueryRepository(main_db)
         self._health_logger = get_health_logger()
 
         self._priority_folder_id: Optional[int] = None
@@ -406,8 +380,7 @@ class HealthMaintenanceService:
         has_deferred_deletes = bool(self.state_store.get_pending_deferred_msg_deletes())
         pending = self.state_store.pop_pending_packs(limit=50)
         if not pending:
-            file_repo = FileRepository(self.main_db)
-            all_packs = await asyncio.to_thread(file_repo.compute_pack_liveness, None)
+            all_packs = await asyncio.to_thread(self._health_query_repo.compute_pack_liveness, None)
             pending = [
                 int(p["msg_id"])
                 for p in all_packs
@@ -451,16 +424,6 @@ class HealthMaintenanceService:
                 self._enqueue(_PRIORITY_PACK_GC_EMPTY, "pack_gc")
         return result
 
-    @staticmethod
-    def _build_ext_like_clause(extensions: Sequence[str] | frozenset[str] | set[str]) -> tuple[str, list[str]]:
-        """Build a parameterized SQL suffix predicate for case-insensitive extension matching."""
-        sorted_exts = sorted(str(ext).lower() for ext in extensions if ext)
-        if not sorted_exts:
-            return "", []
-        clauses = " OR ".join("LOWER(m.name) LIKE ?" for _ in sorted_exts)
-        params = [f"%{ext}" for ext in sorted_exts]
-        return f"AND ({clauses})", params
-
     def _query_l2_candidates(
         self,
         category: str,
@@ -469,42 +432,10 @@ class HealthMaintenanceService:
         *,
         folder_id: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        """Query only unverified/non-compliant active files (excluding Shared Zone and Trash)."""
-        folder_clause = "AND m.folder_id = ?" if folder_id is not None else "AND f.id > ?"
-        folder_param = int(folder_id) if folder_id is not None else int(cursor_file_id)
-        ext_clause = ""
-        ext_params: list[str] = []
-        if category == "legacy_thumb":
-            condition = "COALESCE(f.has_thumb, 0) = 1 AND f.thumb_pack_msg_id IS NULL"
-        elif category == "missing_thumb":
-            condition = "COALESCE(f.has_thumb, 0) = 0 AND f.thumb_pack_msg_id IS NULL"
-            ext_clause, ext_params = self._build_ext_like_clause(
-                IMAGE_THUMBNAIL_EXTENSIONS | VIDEO_THUMBNAIL_EXTENSIONS | {".pdf"}
-            )
-        else:
-            condition = "f.forward_key IS NULL AND (f.preview_msg_id IS NULL OR COALESCE(f.preview_ver, 0) < 2)"
-            ext_clause, ext_params = self._build_ext_like_clause(VIDEO_THUMBNAIL_EXTENSIONS)
-
-        sql = f"""
-        {_ACTIVE_FILES_CTE}
-        SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-               f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-               f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
-        FROM files f
-        JOIN file_folder_map m ON m.file_id = f.id
-        WHERE f.size > 0
-          AND {condition}
-          {ext_clause}
-          AND {_ACTIVE_FILES_FILTER}
-          {folder_clause}
-        GROUP BY f.id
-        ORDER BY f.id ASC
-        LIMIT ?
-        """
-        params: list[Any] = [FOLDER_TYPE_SHARED_ROOT, *ext_params, folder_param, int(limit)]
-        with self.main_db.locked_connection() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [dict(row) for row in rows]
+        """Query only unverified/non-compliant active files via HealthQueryRepository."""
+        return self._health_query_repo.query_l2_candidates(
+            category, cursor_file_id, limit, folder_id=folder_id
+        )
 
     def _query_l2_candidates_by_hashes(
         self,
@@ -512,44 +443,8 @@ class HealthMaintenanceService:
         hashes: set[str],
         limit: int,
     ) -> list[dict[str, Any]]:
-        """Query specific active files matching due retry_backoff hashes below the watermark."""
-        clean_hashes = sorted(h for h in hashes if h)[: max(0, int(limit))]
-        if not clean_hashes:
-            return []
-        if category == "missing_thumb":
-            condition = "COALESCE(f.has_thumb, 0) = 0 AND f.thumb_pack_msg_id IS NULL"
-            ext_clause, ext_params = self._build_ext_like_clause(
-                IMAGE_THUMBNAIL_EXTENSIONS | VIDEO_THUMBNAIL_EXTENSIONS | {".pdf"}
-            )
-        else:
-            condition = "f.forward_key IS NULL AND (f.preview_msg_id IS NULL OR COALESCE(f.preview_ver, 0) < 2)"
-            ext_clause, ext_params = self._build_ext_like_clause(VIDEO_THUMBNAIL_EXTENSIONS)
-
-        results: list[dict[str, Any]] = []
-        with self.main_db.locked_connection() as conn:
-            for i in range(0, len(clean_hashes), 900):
-                batch = clean_hashes[i:i + 900]
-                placeholders = ",".join("?" for _ in batch)
-                sql = f"""
-                {_ACTIVE_FILES_CTE}
-                SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-                       f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-                       f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
-                FROM files f
-                JOIN file_folder_map m ON m.file_id = f.id
-                WHERE f.size > 0
-                  AND {condition}
-                  {ext_clause}
-                  AND f.hash IN ({placeholders})
-                  AND {_ACTIVE_FILES_FILTER}
-                GROUP BY f.id
-                ORDER BY f.id ASC
-                """
-                rows = conn.execute(sql, [FOLDER_TYPE_SHARED_ROOT, *ext_params, *batch]).fetchall()
-                results.extend(dict(row) for row in rows)
-                if len(results) >= limit:
-                    break
-        return results[:limit]
+        """Query specific active files matching due retry_backoff hashes via HealthQueryRepository."""
+        return self._health_query_repo.query_l2_candidates_by_hashes(category, hashes, limit)
 
     @staticmethod
     def _filter_unskipped_rows(
@@ -564,19 +459,7 @@ class HealthMaintenanceService:
 
     def _query_single_file_row(self, content_id: int) -> Optional[dict[str, Any]]:
         """Load one active file row by content_id for reactive repair."""
-        sql = f"""
-        {_ACTIVE_FILES_CTE}
-        SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-               f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-               f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
-        FROM files f
-        JOIN file_folder_map m ON m.file_id = f.id
-        WHERE f.id = ? AND {_ACTIVE_FILES_FILTER}
-        LIMIT 1
-        """
-        with self.main_db.locked_connection() as conn:
-            row = conn.execute(sql, (FOLDER_TYPE_SHARED_ROOT, int(content_id))).fetchone()
-        return dict(row) if row else None
+        return self._health_query_repo.query_single_active_file(content_id)
 
     async def _run_l2_media_slice(self, *, folder_id: Optional[int]) -> None:
         """Execute one bounded L2 slice across legacy upgrades, missing thumbs, and video previews."""
@@ -835,17 +718,4 @@ class HealthMaintenanceService:
 
     def _query_files_in_pack(self, pack_msg_id: int) -> list[dict[str, Any]]:
         """Load active file metadata rows referencing a broken thumb_pack_msg_id."""
-        sql = f"""
-        {_ACTIVE_FILES_CTE}
-        SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-               f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-               f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
-        FROM files f
-        JOIN file_folder_map m ON m.file_id = f.id
-        WHERE f.thumb_pack_msg_id = ? AND {_ACTIVE_FILES_FILTER}
-        GROUP BY f.id
-        ORDER BY f.id ASC
-        """
-        with self.main_db.locked_connection() as conn:
-            rows = conn.execute(sql, (FOLDER_TYPE_SHARED_ROOT, int(pack_msg_id))).fetchall()
-        return [dict(row) for row in rows]
+        return self._health_query_repo.query_active_files_in_pack(pack_msg_id)

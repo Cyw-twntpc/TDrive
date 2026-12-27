@@ -7,7 +7,6 @@ import asyncio
 import io
 import itertools
 import re
-import time
 import sqlite3
 from typing import Any, Dict, List, OrderedDict, Optional
 from collections import OrderedDict as SysOrderedDict, defaultdict
@@ -16,6 +15,7 @@ from core_app.core import utils
 from core_app.core import crypto_handler as cr
 from core_app.migrations import decrypt_with_migrations
 from core_app.infrastructure.telegram import telegram_comms
+from core_app.infrastructure.telegram.base_snapshot_manager import BaseCloudSnapshotManager
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
@@ -27,38 +27,36 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-class MetadataManager:
+
+class MetadataManager(BaseCloudSnapshotManager):
     """
     Manages the lifecycle of the in-memory database and Cloud Map Files.
     Acts as a high-level facade for DB operations involving cloud data.
     """
 
+    SNAPSHOT_TAG = "#tdrive_db_snapshot"
+    ALLOWED_TABLES = frozenset(
+        {"folders", "files", "file_folder_map", "trash_metadata", "worker_bots", "storage_groups"}
+    )
+    SNAPSHOT_FILENAME_PREFIX = "tdrive_snapshot"
+    DB_LABEL = "DB"
+    _USE_RETRY_BACKOFF = False
+    _RERAISE_SQL_RESTORE_ERROR = True
+
     _map_rr_counter = itertools.count()
-    
+
     def __init__(self, db_handler: DatabaseConnection, shared_state: 'SharedState'):
-        self.db = db_handler
-        self.shared_state = shared_state
+        super().__init__(db_handler, shared_state)
         self.folder_repo = FolderRepository(self.db)
         self.file_repo = FileRepository(self.db)
         self.trash_repo = TrashRepository(self.db)
         # LRU Cache for Map Files: { msg_id: { "file_id": [chunks...] } }
         self._map_cache: OrderedDict[int, Dict] = SysOrderedDict()
         self._cache_size = 20
-        self._lock = asyncio.Lock()
-        self._sync_pending = False
         # Optional local encrypted map/sender cache wired after construction.
         self._preview_cache = None
-        
         # Folder-level locks for map file updates
         self._folder_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._last_snapshot_msg_id: Optional[int] = None
-        self._last_snapshot_group_id: Optional[int] = None
-        self._clutter_cleaned = False
-        
-        # Setup SyncManager callback
-        # SyncManager is initialized in DatabaseConnection
-        if hasattr(self.db, 'sync_manager'):
-             self.db.sync_manager.set_callback(self._trigger_background_sync, self.shared_state.loop)
 
     def attach_preview_cache(self, preview_cache) -> None:
         """Attach a PreviewCacheManager-like instance for persistent map/sender cache lookups."""
@@ -75,79 +73,9 @@ class MetadataManager:
     def reset_state(self) -> None:
         """Clear cached cloud maps and snapshot pointers (used during logout isolation)."""
         self._map_cache.clear()
-        self._last_snapshot_msg_id = None
-        self._last_snapshot_group_id = None
-        self._clutter_cleaned = False
-        self._sync_pending = False
+        super().reset_state()
 
-    async def _trigger_background_sync(self) -> bool | None:
-        """Callback for SyncManager to trigger DB upload, coalescing concurrent triggers."""
-        if not self.shared_state.is_logged_in or not self.shared_state.client:
-            logger.debug("Skipping background sync: Not logged in.")
-            return None
-
-        if utils.is_client_disconnected(self.shared_state.client):
-            logger.info("Deferring background DB sync: Telegram client is disconnected.")
-            return None
-
-        if self._lock.locked():
-            self._sync_pending = True
-            logger.debug("Coalescing background sync: previous sync already in progress.")
-            return None
-
-        try:
-            while True:
-                self._sync_pending = False
-                gid = self.shared_state.group_id
-                aid = self.shared_state.api_id
-                if gid is None or aid is None:
-                    return False
-                if utils.is_client_disconnected(self.shared_state.client):
-                    logger.info("Deferring background DB sync: Telegram client disconnected.")
-                    return None
-                logger.debug("Executing adaptive background sync...")
-                ok = await self.sync_db_to_cloud(
-                    self.shared_state.client,
-                    gid,
-                    aid
-                )
-                if ok is False:
-                    if utils.is_client_disconnected(self.shared_state.client):
-                        return None
-                    return False
-                if not self._sync_pending:
-                    break
-            return True
-        except Exception as e:
-            logger.error(f"Background sync failed: {e}")
-            return False
-
-    # --- Database Snapshot Management ---
-
-    async def initialize_db(self, client, group_id: int | list[int] | None = None, api_id: int | None = None) -> bool:
-        """Download and restore the latest DB snapshot across storage groups, then replay pending ops."""
-        try:
-            if api_id is None and hasattr(self, 'shared_state') and self.shared_state:
-                api_id = getattr(self.shared_state, 'api_id', None)
-
-            unique_group_ids = await self._collect_storage_group_ids(group_id)
-            logger.info(f"Searching {len(unique_group_ids)} unique storage groups for DB snapshot")
-
-            snapshot_msg, selected_group_id = await self._find_latest_snapshot_message(client, unique_group_ids)
-            conn = self.db._get_conn()
-
-            if snapshot_msg:
-                restored = await self._restore_db_from_snapshot(snapshot_msg, selected_group_id, api_id, conn)
-                if not restored:
-                    return False
-            else:
-                logger.info("No remote DB snapshot found. Starting with fresh in-memory DB.")
-
-            await asyncio.to_thread(self._replay_pending_transactions, conn)
-            return True
-        except Exception as e:
-            logger.error(f"Error initializing DB: {e}", exc_info=True)
-            return False
+    # --- Database Snapshot Hook Overrides ---
 
     def _record_group_mapping(self, idx: Any, tg_id: int) -> None:
         """Persist storage group index -> Telegram chat ID mapping into shared_state."""
@@ -155,6 +83,9 @@ class MetadataManager:
             if not hasattr(self.shared_state, 'group_id_map') or self.shared_state.group_id_map is None:
                 self.shared_state.group_id_map = {}
             self.shared_state.group_id_map[idx] = tg_id
+
+    async def _collect_group_ids_async(self, group_id: int | list[int] | None) -> list[int]:
+        return await self._collect_storage_group_ids(group_id)
 
     async def _collect_storage_group_ids(self, group_id: int | list[int] | None) -> list[int]:
         """Gather candidate storage group IDs from args, Telegram discovery, and shared_state."""
@@ -170,7 +101,11 @@ class MetadataManager:
         elif isinstance(group_id, int):
             group_ids_to_search.append(group_id)
 
-        existing_map = getattr(self.shared_state, 'group_id_map', None) if hasattr(self, 'shared_state') and self.shared_state else None
+        existing_map = (
+            getattr(self.shared_state, 'group_id_map', None)
+            if hasattr(self, 'shared_state') and self.shared_state
+            else None
+        )
         if existing_map:
             group_ids_to_search.extend(existing_map.values())
         else:
@@ -191,110 +126,31 @@ class MetadataManager:
                 unique_group_ids.append(gid)
         return unique_group_ids
 
-    async def _find_latest_snapshot_message(self, client, group_ids: list[int]):
-        """Scan candidate storage groups for #tdrive_db_snapshot messages and pick the newest."""
-        def _extract_msg_date(msg) -> float:
-            d = getattr(msg, 'date', None)
-            if d is None:
-                return 0.0
-            if hasattr(d, 'timestamp'):
-                return d.timestamp()
-            try:
-                return float(d)
-            except (ValueError, TypeError):
-                return 0.0
+    def _post_binary_restore_locked(self, conn: sqlite3.Connection) -> None:
+        self.db._create_tables()
+        self.db._seed_default_data()
+        self.db._create_triggers()
+        self.db.rebuild_search_index()
 
-        scan_results = await asyncio.gather(
-            *(self._find_snapshot_in_group(client, gid) for gid in group_ids),
-            return_exceptions=True,
-        )
-        candidate_snapshots = [
-            (res, gid)
-            for gid, res in zip(group_ids, scan_results)
-            if res and not isinstance(res, Exception)
-        ]
+    def _drop_objects_before_sql_restore(self, conn: sqlite3.Connection) -> None:
+        cursor = conn.cursor()
+        for obj_type in ("trigger", "view"):
+            cursor.execute(f"SELECT name FROM sqlite_master WHERE type='{obj_type}'")
+            for row in cursor.fetchall():
+                cursor.execute(f"DROP {obj_type.upper()} IF EXISTS {row[0]}")
+        super()._drop_objects_before_sql_restore(conn)
 
-        if not candidate_snapshots:
-            return None, None
-        snapshot_msg, selected_group_id = max(candidate_snapshots, key=lambda pair: _extract_msg_date(pair[0]))
-        logger.info(f"Selected snapshot from group {selected_group_id} (latest date)")
-        return snapshot_msg, selected_group_id
+    def _post_sql_restore_locked(self, conn: sqlite3.Connection) -> None:
+        self.db._seed_default_data()
+        self.db._create_triggers()
+        self.db.rebuild_search_index()
 
-    async def _find_snapshot_in_group(self, client, gid: int):
-        """Locate the most recent #tdrive_db_snapshot message within a single storage group."""
-        try:
-            iter_res = client.iter_messages(gid, limit=50)
-            if hasattr(iter_res, '__aiter__'):
-                async for message in iter_res:
-                    if message and getattr(message, 'text', None) and '#tdrive_db_snapshot' in str(message.text):
-                        return message
-            elif isinstance(iter_res, (list, tuple)):
-                for message in iter_res:
-                    if message and getattr(message, 'text', None) and '#tdrive_db_snapshot' in str(message.text):
-                        return message
-        except Exception as iter_err:
-            logger.debug(f"iter_messages failed for group {gid}: {iter_err}")
-
-        try:
-            get_msg_res = client.get_messages(gid, limit=1, search='#tdrive_db_snapshot')
-            messages = await get_msg_res if (asyncio.iscoroutine(get_msg_res) or hasattr(get_msg_res, '__await__')) else get_msg_res
-            if isinstance(messages, (list, tuple)) and len(messages) > 0 and messages[0]:
-                return messages[0]
-        except Exception as search_err:
-            logger.debug(f"get_messages search failed for group {gid}: {search_err}")
-        return None
-
-    async def _restore_db_from_snapshot(self, snapshot_msg, selected_group_id: int, api_id: int | None, conn) -> bool:
-        """Download, decrypt, and import SQL statements from a Telegram DB snapshot message."""
-        logger.info(f"Found DB snapshot (ID: {snapshot_msg.id}). Downloading...")
-
-        dl_res = snapshot_msg.download_media(file=bytes) if hasattr(snapshot_msg, 'download_media') else None
-        if dl_res is not None:
-            encrypted_bytes = await dl_res if (asyncio.iscoroutine(dl_res) or hasattr(dl_res, '__await__')) else dl_res
-        else:
-            encrypted_bytes = None
-
-        if not encrypted_bytes:
-            logger.error("Snapshot download failed (empty).")
-            return False
-
-        key = cr.generate_key_from_api_id(str(api_id))
-        def _decrypt_and_restore():
-            decrypted_gzip = decrypt_with_migrations(encrypted_bytes, key, "cloud_db", str(api_id))
-            raw_bytes = gzip.decompress(decrypted_gzip)
-            if raw_bytes.startswith(b"SQLite format 3\x00"):
-                temp_conn = sqlite3.connect(":memory:")
-                try:
-                    temp_conn.deserialize(raw_bytes)
-                    with self.db._db_lock:
-                        conn.execute("PRAGMA foreign_keys = OFF")
-                        try:
-                            temp_conn.backup(conn)
-                            self.db._create_tables()
-                            self.db._seed_default_data()
-                            self.db._create_triggers()
-                            self.db.rebuild_search_index()
-                        finally:
-                            conn.execute("PRAGMA foreign_keys = ON")
-                finally:
-                    temp_conn.close()
-            else:
-                sql_dump = raw_bytes.decode('utf-8')
-                self._apply_snapshot_sql(conn, sql_dump)
-
-        try:
-            await asyncio.to_thread(_decrypt_and_restore)
-        except Exception as e:
-            logger.error(f"Failed to decrypt/restore snapshot: {e}", exc_info=True)
-            self._last_snapshot_msg_id = None
-            self._last_snapshot_group_id = None
-            with self.db._db_lock:
-                self.db._init_db()
-            return False
-
-        self._last_snapshot_msg_id = snapshot_msg.id
-        self._last_snapshot_group_id = selected_group_id
-        return True
+    def _prepare_snapshot_temp_conn(self, temp_conn: sqlite3.Connection) -> None:
+        """Strip FTS5 shadow tables/triggers and VACUUM outside _db_lock to shrink snapshot ~65%."""
+        for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
+            temp_conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        temp_conn.execute("DROP TABLE IF EXISTS search_index")
+        temp_conn.execute("VACUUM")
 
     @staticmethod
     def _execute_snapshot_insert(conn: sqlite3.Connection, table_name: str, stmt: str) -> None:
@@ -320,187 +176,6 @@ class MetadataManager:
             col_list = ", ".join(f'"{row[1]}"' for row in table_cols[:supplied_vals])
             rewritten = f"{positional.group(1)} ({col_list}) {positional.group(2)}"
             conn.execute(rewritten)
-
-    def _apply_snapshot_sql(self, conn, sql_dump: str) -> None:
-        """Reset schema and replay INSERT statements into allowed core tables from decrypted dump."""
-        allowed_tables = {'folders', 'files', 'file_folder_map', 'trash_metadata', 'worker_bots', 'storage_groups'}
-        with self.db._db_lock:
-            try:
-                conn.execute("PRAGMA foreign_keys = OFF")
-                cursor = conn.cursor()
-                for obj_type in ("trigger", "view"):
-                    cursor.execute(f"SELECT name FROM sqlite_master WHERE type='{obj_type}'")
-                    for row in cursor.fetchall():
-                        cursor.execute(f"DROP {obj_type.upper()} IF EXISTS {row[0]}")
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-                for table in cursor.fetchall():
-                    cursor.execute(f"DROP TABLE IF EXISTS {table[0]}")
-
-                self.db._create_tables()
-
-                statements: list[str] = []
-                current_stmt: list[str] = []
-                for line in sql_dump.replace('\r\n', '\n').split('\n'):
-                    if not line.strip() and not current_stmt:
-                        continue
-                    current_stmt.append(line)
-                    stmt_str = '\n'.join(current_stmt)
-                    if sqlite3.complete_statement(stmt_str):
-                        statements.append(stmt_str)
-                        current_stmt = []
-
-                for statement in statements:
-                    stmt = statement.strip()
-                    if stmt.upper().startswith("INSERT INTO"):
-                        try:
-                            parts = stmt.split()
-                            if len(parts) > 2:
-                                table_name = parts[2].split('(')[0].strip('"').strip("'").lower()
-                                if table_name in allowed_tables:
-                                    self._execute_snapshot_insert(conn, table_name, stmt)
-                        except Exception as e:
-                            logger.warning(f"Skipping problematic INSERT: {e}")
-
-                self.db._seed_default_data()
-                self.db._create_triggers()
-                self.db.rebuild_search_index()
-                logger.info("Database successfully restored from snapshot.")
-            except Exception as restore_err:
-                logger.error(f"SQL execution failed during restoration: {restore_err}", exc_info=True)
-                self.db._init_db()
-                raise
-            finally:
-                try:
-                    conn.execute("PRAGMA foreign_keys = ON")
-                except sqlite3.Error:
-                    pass
-
-    def _replay_pending_transactions(self, conn) -> None:
-        """Replay pending WAL operations, quarantine corrupt logs, and flag SyncManager if records replayed."""
-        if not hasattr(self.db, 'transaction_logger'):
-            return
-        txn_logger = self.db.transaction_logger
-        try:
-            with self.db._db_lock:
-                txn_logger.replay(conn)
-            if getattr(txn_logger, 'last_replay_count', 0) > 0 and getattr(self.db, 'sync_manager', None):
-                self.db.sync_manager.add_change(1)
-            if getattr(txn_logger, 'last_replay_had_corruption', False) and hasattr(txn_logger, 'quarantine_corrupt_logs'):
-                txn_logger.quarantine_corrupt_logs()
-        except Exception as log_err:
-            logger.error(f"Transaction log replay failed: {log_err}")
-            if "malformed" in str(log_err) or "corrupt" in str(log_err):
-                logger.warning("Quarantining corrupt transaction log files.")
-                if hasattr(txn_logger, 'quarantine_corrupt_logs'):
-                    txn_logger.quarantine_corrupt_logs()
-                else:
-                    txn_logger.clear()
-
-    async def sync_db_to_cloud(self, client, group_id: int, api_id: int) -> bool:
-        """
-        Dumps in-memory DB, compresses, encrypts, and uploads.
-        Drains any coalesced _sync_pending flag before releasing the lock.
-        Returns True on successful upload, False on integrity failure or upload error.
-        """
-        if utils.is_client_disconnected(client):
-            logger.warning("Skipping DB cloud sync: Telegram client is disconnected.")
-            return False
-
-        async with self._lock:
-            try:
-                sync_mgr = getattr(self.db, 'sync_manager', None)
-
-                while True:
-                    self._sync_pending = False
-                    if utils.is_client_disconnected(client):
-                        logger.warning("Skipping DB cloud sync: Telegram client is disconnected.")
-                        return False
-                    sync_seq = getattr(sync_mgr, '_change_seq', None) if sync_mgr is not None else None
-
-                    def _dump_and_encrypt():
-                        # 0. Pre-Sync Integrity Check inside worker thread
-                        if hasattr(self.db, 'run_integrity_check') and not self.db.run_integrity_check():
-                            return None
-
-                        temp_conn = sqlite3.connect(":memory:")
-                        try:
-                            with self.db._db_lock:
-                                if getattr(self.db, '_connection', None) is None:
-                                    return None
-                                conn = self.db._get_conn()
-                                epoch_row = conn.execute("PRAGMA user_version").fetchone()
-                                next_epoch = (int(epoch_row[0]) if epoch_row else 0) + 1
-                                conn.execute(f"PRAGMA user_version = {next_epoch}")
-                                if conn.in_transaction:
-                                    conn.commit()
-                                if hasattr(self.db, 'transaction_logger'):
-                                    self.db.transaction_logger.rotate(epoch=next_epoch)
-                                conn.backup(temp_conn)
-
-                            # Strip FTS5 shadow tables/triggers and VACUUM outside _db_lock to shrink snapshot ~65%
-                            for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
-                                temp_conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-                            temp_conn.execute("DROP TABLE IF EXISTS search_index")
-                            temp_conn.execute("VACUUM")
-                            raw_db_bytes = temp_conn.serialize()
-                        finally:
-                            temp_conn.close()
-
-                        compressed_data = gzip.compress(raw_db_bytes, compresslevel=3)
-                        key = cr.generate_key_from_api_id(str(api_id))
-                        return cr.encrypt(compressed_data, key)
-
-                    loop = asyncio.get_running_loop()
-                    encrypted_data = await loop.run_in_executor(None, _dump_and_encrypt)
-                    if encrypted_data is None:
-                        logger.error("DB integrity check failed. Aborting cloud sync.")
-                        return False
-
-                    # 4. Upload
-                    caption = "#tdrive_db_snapshot"
-                    timestamp = int(time.time())
-                    file_obj = io.BytesIO(encrypted_data)
-                    file_obj.name = f"tdrive_snapshot_{timestamp}.bin"
-
-                    msg = await client.send_file(group_id, file=file_obj, caption=caption)
-                    logger.info(f"Database snapshot uploaded (Msg ID: {msg.id}).")
-
-                    # 5. Clear Log: Remove the backed-up log since it's now in cloud
-                    if hasattr(self.db, 'transaction_logger'):
-                        await asyncio.to_thread(self.db.transaction_logger.clear)
-                    if sync_mgr is not None and hasattr(sync_mgr, 'mark_synced'):
-                        sync_mgr.mark_synced(sync_seq)
-
-                    # Cleanup old snapshots reliably using in-memory tracker across storage groups
-                    try:
-                        prev_group_id = self._last_snapshot_group_id or group_id
-                        if self._last_snapshot_msg_id and (prev_group_id != group_id or self._last_snapshot_msg_id != msg.id):
-                            await client.delete_messages(prev_group_id, [self._last_snapshot_msg_id])
-                        self._last_snapshot_msg_id = msg.id
-                        self._last_snapshot_group_id = group_id
-
-                        if not self._clutter_cleaned:
-                            self._clutter_cleaned = True
-                            old_msgs = await client.get_messages(group_id, limit=10, search='#tdrive_db_snapshot')
-                            ids_to_del = [m.id for m in (old_msgs or []) if m.id != msg.id]
-                            if ids_to_del:
-                                await client.delete_messages(group_id, ids_to_del)
-                    except Exception:
-                        logger.warning("Failed to clean up old database snapshots.", exc_info=True)
-
-                    if not getattr(self, '_sync_pending', False):
-                        break
-                return True
-
-            except ConnectionError as e:
-                if utils.is_client_disconnected(client) or "cannot send requests while disconnected" in str(e).lower():
-                    logger.warning("Deferred DB cloud sync: Telegram client disconnected (%s).", e)
-                else:
-                    logger.error(f"Failed to sync DB to cloud: {e}", exc_info=True)
-                return False
-            except Exception as e:
-                logger.error(f"Failed to sync DB to cloud: {e}", exc_info=True)
-                return False
 
     # --- Map File Management ---
 

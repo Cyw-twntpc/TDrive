@@ -476,6 +476,26 @@ def check_path_exists(path: str) -> bool:
     return os.path.exists(path)
 
 
+def sanitize_url_for_log(url: str) -> str:
+    """Strip credentials, query parameters, and fragments before emitting URLs to logs."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parsed = urlsplit(str(url or ""))
+        if not parsed.scheme or not parsed.netloc:
+            return "<redacted-url>"
+        hostname = parsed.hostname
+        if not hostname:
+            return "<redacted-url>"
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        port = parsed.port
+        safe_netloc = f"{host_display}:{port}" if port is not None else host_display
+        sanitized = urlunsplit((parsed.scheme, safe_netloc, parsed.path, "", ""))
+        return sanitized or "<redacted-url>"
+    except ValueError:
+        return "<redacted-url>"
+
+
 def get_resource_path(relative_path: Union[str, Path]) -> Path:
     """Resolve an application resource path across source runs and PyInstaller bundles."""
     meipass = getattr(sys, "_MEIPASS", None)

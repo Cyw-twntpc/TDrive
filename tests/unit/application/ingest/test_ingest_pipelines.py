@@ -2156,3 +2156,27 @@ class TestUploadReviewFixes:
         img_mock.assert_not_called()
         vid_mock.assert_not_called()
         pdf_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_thumbnail_prefetch_redacts_url_credentials_and_query_tokens(self, caplog):
+        import logging
+        from core_app.core.utils import sanitize_url_for_log
+
+        assert sanitize_url_for_log("https://user:secret@cdn.example.com:8443/thumb.jpg?token=abc123#frag") == (
+            "https://cdn.example.com:8443/thumb.jpg"
+        )
+        assert sanitize_url_for_log("not-a-valid-url") == "<redacted-url>"
+
+        pipeline = YtDlpIngestPipeline(MagicMock())
+        fake_session = MagicMock()
+        fake_session.get = MagicMock(side_effect=RuntimeError("boom"))
+        with caplog.at_level(logging.DEBUG, logger="core_app.application.ingest.ytdlp_ingest"):
+            result = await pipeline.download_thumbnail_bytes(
+                "https://alice:hunter2@media.example.com/img.webp?sig=TOPSECRET",
+                session=fake_session,
+            )
+        assert result is None
+        log_text = caplog.text
+        assert "https://media.example.com/img.webp" in log_text
+        assert "TOPSECRET" not in log_text
+        assert "hunter2" not in log_text

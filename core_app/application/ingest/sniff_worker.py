@@ -4,11 +4,12 @@ import asyncio
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse
 
 import aiohttp
 
 from core_app.application.ingest.proxy_utils import create_aiohttp_session, http_proxy_kwargs
+from core_app.core.utils import sanitize_url_for_log as _sanitize_url_for_log
 
 logger = logging.getLogger(__name__)
 
@@ -25,24 +26,6 @@ _DRM_HLS_SESSION_KEY_RE = re.compile(r"#EXT-X-SESSION-KEY:", re.IGNORECASE)
 _DRM_DASH_PROTECTION_RE = re.compile(r"<ContentProtection\b", re.IGNORECASE)
 
 MAX_MANIFEST_INSPECT_BYTES = 64 * 1024
-
-
-def _sanitize_url_for_log(url: str) -> str:
-    """Strip credentials, query parameters, and fragments before emitting URLs to logs."""
-    try:
-        parsed = urlsplit(str(url or ""))
-        if not parsed.scheme or not parsed.netloc:
-            return "<redacted-url>"
-        hostname = parsed.hostname
-        if not hostname:
-            return "<redacted-url>"
-        host_display = f"[{hostname}]" if ":" in hostname else hostname
-        port = parsed.port
-        safe_netloc = f"{host_display}:{port}" if port is not None else host_display
-        sanitized = urlunsplit((parsed.scheme, safe_netloc, parsed.path, "", ""))
-        return sanitized or "<redacted-url>"
-    except ValueError:
-        return "<redacted-url>"
 
 
 class SniffWorker:

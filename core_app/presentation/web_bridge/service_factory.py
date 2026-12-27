@@ -110,7 +110,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
     metadata_port = DefaultMediaChunkMetadataAdapter()
     buffer = StreamBuffer(shared_state, preview_cache=preview_cache, metadata_port=metadata_port)
 
-    video_player = VideoStreamer(buffer, db_handler)
+    video_player = VideoStreamer(buffer, db_handler, metadata_port=metadata_port)
     audio_player = AudioPlayerManager(timer_factory=create_qt_polling_timer)
     playlist_manager = PlaylistManager(
         db_handler=db_handler,
@@ -128,7 +128,15 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
     file_service.preview_service.pack_publisher = pack_publisher
     video_player.attach_file_service(file_service)
 
-    transfer_service = TransferService(shared_state, thumb_manager, metadata_manager)
+    transfer_service = TransferService(
+        shared_state,
+        thumb_manager,
+        metadata_manager,
+        db=db_handler,
+        file_repo=file_repo,
+        folder_repo=folder_repo,
+        trash_repo=trash_repo,
+    )
     transfer_service.pack_publisher = pack_publisher
     share_service = ShareService(
         shared_state,
@@ -153,6 +161,9 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
     ingest_service.stream_pipeline.pack_publisher = pack_publisher
     ingest_service.forward_service.pack_publisher = pack_publisher
 
+    from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
+
+    health_query_repo = HealthQueryRepository(db_handler, file_repo=file_repo)
     health_service = HealthMaintenanceService(
         shared_state=shared_state,
         main_db=db_handler,
@@ -164,6 +175,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         stream_buffer=buffer,
         video_player=video_player,
         lease_manager=health_client_lease,
+        health_query_repo=health_query_repo,
     )
     shared_state.health_service = health_service
     pack_publisher._health_notifier = health_service.notify_packs_mutated
