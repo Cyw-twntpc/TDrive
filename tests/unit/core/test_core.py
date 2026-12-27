@@ -446,6 +446,107 @@ class TestUtils:
         assert emitter.call_args_list[0][0] == ("lost",)
         assert emitter.call_args_list[-1][0] == ("restored",)
 
+    def test_is_client_disconnected_handles_real_states_and_mocks(self):
+        from core_app.core.utils import is_client_disconnected
+
+        assert is_client_disconnected(None) is True
+
+        disc_client = MagicMock()
+        disc_client.is_connected = MagicMock(return_value=False)
+        assert is_client_disconnected(disc_client) is True
+
+        conn_client = MagicMock()
+        conn_client.is_connected = MagicMock(return_value=True)
+        assert is_client_disconnected(conn_client) is False
+
+        # Unconfigured MagicMock / AsyncMock test doubles must not falsely trip disconnect guards.
+        assert is_client_disconnected(MagicMock()) is False
+        assert is_client_disconnected(AsyncMock()) is False
+
+    @pytest.mark.asyncio
+    async def test_safe_disconnect_client_cancels_inflight_mtprotosender_reconnect(self, caplog):
+        import collections
+        import logging
+        from telethon.network.mtprotosender import MTProtoSender
+        from core_app.core.utils import safe_disconnect_client
+
+        sender = MTProtoSender(
+            auth_key=None,
+            loggers=collections.defaultdict(logging.getLogger),
+            retries=5,
+            delay=0.05,
+            auto_reconnect=True,
+        )
+        reconnect_entered = asyncio.Event()
+
+        class FakeConnection:
+            async def disconnect(self):
+                reconnect_entered.set()
+                # Hold open slightly so safe_disconnect_client races with _reconnect()
+                await asyncio.sleep(0.05)
+
+            async def connect(self, timeout=None):
+                raise AssertionError("_connection.connect should never run after safe_disconnect_client")
+
+        sender._connection = FakeConnection()
+        sender._user_connected = True
+
+        # Trigger Telethon's untracked background _reconnect() task exactly as _recv_loop does
+        sender._start_reconnect(ConnectionResetError("peer reset"))
+        await asyncio.wait_for(reconnect_entered.wait(), timeout=1.0)
+
+        fake_client = MagicMock()
+        fake_client._sender = sender
+        fake_client._borrowed_senders = {}
+        fake_client.disconnect = AsyncMock(side_effect=sender.disconnect)
+
+        with caplog.at_level(logging.ERROR, logger="telethon.network.mtprotosender"):
+            await safe_disconnect_client(fake_client, timeout=2.0)
+            await asyncio.sleep(0.08)
+
+        fake_client.disconnect.assert_awaited_once()
+        assert sender._auto_reconnect is False
+        assert sender._user_connected is False
+        assert sender._connection is None
+        assert not any(
+            "NoneType" in r.getMessage() or "Unexpected exception reconnecting" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_ensure_client_connected_flushes_pending_db_syncs_after_reconnect(self):
+        state = SharedState()
+        old_client = AsyncMock()
+        old_client.is_connected = MagicMock(return_value=False)
+        state.client = old_client
+        state.api_id = 12345
+        state.api_hash = "hash123"
+        state.connection_emitter = MagicMock()
+
+        main_sync = MagicMock()
+        main_sync.flush_pending = MagicMock(return_value=True)
+        share_sync = MagicMock()
+        share_sync.flush_pending = MagicMock(return_value=False)
+        fwd_sync = MagicMock()
+        fwd_sync.flush_pending = MagicMock(return_value=True)
+
+        state.metadata_manager = MagicMock(db=MagicMock(sync_manager=main_sync))
+        state.share_metadata_manager = MagicMock(db=MagicMock(sync_manager=share_sync))
+        state.forward_metadata_manager = MagicMock(db=MagicMock(sync_manager=fwd_sync))
+
+        mock_new_client = AsyncMock()
+        mock_new_client.is_connected = MagicMock(return_value=True)
+        mock_new_client.connect = AsyncMock(return_value=True)
+        mock_new_client.is_user_authorized = AsyncMock(return_value=True)
+
+        with patch("core_app.core.utils.TelegramClient", return_value=mock_new_client):
+            res = await ensure_client_connected(state)
+
+        assert res is mock_new_client
+        main_sync.flush_pending.assert_called_once()
+        share_sync.flush_pending.assert_called_once()
+        fwd_sync.flush_pending.assert_called_once()
+
 
 class TestLocalizationHelper:
     def test_get_localized_text_respects_language_and_fallback(self):

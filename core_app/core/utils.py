@@ -108,6 +108,133 @@ def _client_is_connected(client) -> bool:
     return bool(res)
 
 
+def is_client_disconnected(client) -> bool:
+    """Return True when client is None or explicitly reports is_connected() is False.
+
+    Unconfigured AsyncMock/MagicMock clients whose is_connected() does not return False
+    are treated as not explicitly disconnected so unit test doubles remain compatible.
+    """
+    if not client:
+        return True
+    is_conn_fn = getattr(client, "is_connected", None)
+    if not callable(is_conn_fn):
+        return False
+    res = is_conn_fn()
+    if inspect.iscoroutine(res):
+        res.close()
+        return False
+    return res is False
+
+
+def _collect_mtproto_senders(client) -> list:
+    """Return real Telethon MTProtoSender instances owned by client (main and borrowed)."""
+    from telethon.network.mtprotosender import MTProtoSender
+
+    senders = []
+    seen: set[int] = set()
+    main_sender = getattr(client, "_sender", None)
+    if isinstance(main_sender, MTProtoSender):
+        senders.append(main_sender)
+        seen.add(id(main_sender))
+    borrowed = getattr(client, "_borrowed_senders", None)
+    if isinstance(borrowed, dict):
+        for entry in list(borrowed.values()):
+            cand = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
+            if isinstance(cand, MTProtoSender) and id(cand) not in seen:
+                senders.append(cand)
+                seen.add(id(cand))
+    return senders
+
+
+async def safe_disconnect_client(
+    client,
+    *,
+    timeout: Optional[float] = None,
+    reconnect_cancel_timeout: float = 1.0,
+) -> None:
+    """Cancel any untracked Telethon MTProtoSender._reconnect task before disconnecting.
+
+    Telethon's MTProtoSender._start_reconnect() spawns an untracked _reconnect() task
+    that MTProtoSender._disconnect() never cancels, so concurrent client.disconnect()
+    clears _connection while _reconnect() retries _connection.connect().
+    """
+    if not client:
+        return
+
+    senders = _collect_mtproto_senders(client)
+    if senders:
+        sender_ids = {id(s) for s in senders}
+        for sender in senders:
+            # Stop new or further automatic reconnect attempts before teardown.
+            sender._auto_reconnect = False
+            sender._user_connected = False
+
+        try:
+            loop = asyncio.get_running_loop()
+            current_task = asyncio.current_task(loop)
+        except RuntimeError:
+            loop = None
+            current_task = None
+
+        if loop is not None:
+            reconnect_tasks = []
+            for task in asyncio.all_tasks(loop):
+                if task is current_task or task.done():
+                    continue
+                coro = task.get_coro()
+                if getattr(coro, "__qualname__", "") != "MTProtoSender._reconnect":
+                    continue
+                frame = getattr(coro, "cr_frame", None)
+                if frame is not None and id(frame.f_locals.get("self")) in sender_ids:
+                    reconnect_tasks.append(task)
+
+            if reconnect_tasks:
+                for task in reconnect_tasks:
+                    task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*reconnect_tasks, return_exceptions=True),
+                        timeout=reconnect_cancel_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.debug("Timed out cancelling in-flight MTProtoSender._reconnect task(s).")
+
+        for sender in senders:
+            sender._reconnecting = False
+
+    disc_fn = getattr(client, "disconnect", None)
+    if not callable(disc_fn):
+        return
+    disc_res = disc_fn()
+    if inspect.isawaitable(disc_res):
+        if timeout is not None:
+            await asyncio.wait_for(disc_res, timeout=timeout)
+        else:
+            await disc_res
+
+
+def _flush_pending_db_syncs(shared_state: Optional['SharedState']) -> int:
+    """Trigger flush_pending() on DB SyncManagers attached to shared_state after reconnect."""
+    if shared_state is None:
+        return 0
+    flushed = 0
+    for attr in ("metadata_manager", "share_metadata_manager", "forward_metadata_manager"):
+        mgr = getattr(shared_state, attr, None)
+        db_obj = getattr(mgr, "db", None) if mgr is not None else None
+        sync_mgr = getattr(db_obj, "sync_manager", None) if db_obj is not None else None
+        flush_fn = getattr(sync_mgr, "flush_pending", None) if sync_mgr is not None else None
+        if callable(flush_fn):
+            try:
+                res = flush_fn()
+                if inspect.iscoroutine(res):
+                    res.close()
+                elif res:
+                    flushed += 1
+            except Exception as exc:
+                logger.warning("Failed flushing pending DB sync for %s: %s", attr, exc)
+    return flushed
+
+
 _NETWORK_ERRNOS = frozenset(
     {
         10050,  # WSAENETDOWN
@@ -260,7 +387,7 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
             try:
                 if shared_state.client:
                     try:
-                        await shared_state.client.disconnect()
+                        await safe_disconnect_client(shared_state.client)
                     except Exception as e:
                         logger.warning(f"Error disconnecting old client: {e}")
 
@@ -275,10 +402,11 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
 
                     if shared_state.connection_emitter:
                         shared_state.connection_emitter('restored')
+                    _flush_pending_db_syncs(shared_state)
                     return new_client
                 logger.error("Reconnection failed: user authorization is invalid. Re-login is required.")
                 try:
-                    await new_client.disconnect()
+                    await safe_disconnect_client(new_client)
                 except Exception as disc_err:
                     logger.debug(f"Failed disconnecting unauthorized reconnect client: {disc_err}")
                 break
@@ -286,7 +414,7 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
             except Exception as e:
                 if new_client is not None:
                     try:
-                        await new_client.disconnect()
+                        await safe_disconnect_client(new_client)
                     except Exception as disc_err:
                         logger.debug(f"Failed disconnecting failed reconnect client: {disc_err}")
                 logger.error(f"Telegram reconnection attempt failed: {e}. Retrying in {retry_delay} seconds...")
