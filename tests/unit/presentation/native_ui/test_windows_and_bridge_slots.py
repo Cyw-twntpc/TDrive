@@ -25,16 +25,11 @@ class TestApiBridge:
         assert bridge is not None
         assert bridge._service == web_bridge.service
 
-    def test_bridge_busy_reentrancy_prevention(self, web_bridge):
+    def test_bridge_retired_sync_primitives(self, web_bridge):
         bridge = web_bridge.bridge
-        bridge._is_busy = True
-
-        async def dummy_coro():
-            return {"success": True}
-
-        res = bridge._async_call(dummy_coro())
-        assert res == {"success": False, "error_code": ErrorCode.BUSY}
-        bridge._is_busy = False
+        assert not hasattr(bridge, "_is_busy")
+        assert not hasattr(bridge, "_async_call")
+        assert not hasattr(bridge, "_wait_for_async")
 
     def test_bridge_slots_settings(self, web_bridge):
         bridge = web_bridge.bridge
@@ -59,49 +54,76 @@ class TestApiBridge:
         assert len(tree) >= 1
 
         root_id = tree[0]["id"]
-        # Add folder via repository directly to get ID
         folder_repo = web_bridge.service.folder_repo
         new_folder_id = folder_repo.add_folder(root_id, "BridgeTestFolder")
         assert new_folder_id is not None
 
-        # Test rename_item
-        res_rename = bridge.rename_item(new_folder_id, "RenamedBridgeFolder", "folder")
-        assert res_rename.get("success") is True
+        results = {}
 
-        # Test move_items
-        res_move = bridge.move_items([{"id": new_folder_id, "type": "folder"}], root_id)
-        assert res_move.get("success") is True
+        def _capture(payload):
+            if isinstance(payload, dict) and payload.get("request_id"):
+                results[payload["request_id"]] = payload.get("data")
 
-        # Test delete_items
-        res_del = bridge.delete_items([{"id": new_folder_id, "type": "folder"}])
-        assert res_del.get("success") is True
+        bridge.queryResultReady.connect(_capture)
+        try:
+            async_loop = web_bridge.shared_state.loop
 
-        # Test get_trash_items
-        trash = bridge.get_trash_items()
-        assert "folders" in trash or "files" in trash
+            def _wait_req(req_id):
+                if async_loop is not None and not async_loop.is_running():
+                    async def _drain():
+                        for _ in range(200):
+                            if req_id in results:
+                                return
+                            await asyncio.sleep(0.01)
+                    async_loop.run_until_complete(_drain())
+
+            bridge.rename_item_async(new_folder_id, "RenamedBridgeFolder", "folder", "rn")
+            _wait_req("rn")
+            assert results.get("rn", {}).get("success") is True
+
+            bridge.move_items_async([{"id": new_folder_id, "type": "folder"}], root_id, "mv")
+            _wait_req("mv")
+            assert results.get("mv", {}).get("success") is True
+
+            bridge.delete_items_async([{"id": new_folder_id, "type": "folder"}], "dl")
+            _wait_req("dl")
+            assert results.get("dl", {}).get("success") is True
+
+            bridge.get_trash_items_async("tr")
+            _wait_req("tr")
+            trash = results.get("tr", {})
+            assert "folders" in trash or "files" in trash
+        finally:
+            bridge.queryResultReady.disconnect(_capture)
 
     @pytest.mark.asyncio
     async def test_bridge_slots_transfer(self, web_bridge):
         running_loop = asyncio.get_running_loop()
         web_bridge.shared_state.loop = running_loop
         bridge = web_bridge.bridge
+        results = {}
 
-        # Test cancel_transfer slot
-        res_cancel = bridge.cancel_transfer("non_existent_task")
-        assert res_cancel == {"success": True}
+        def _capture(payload):
+            if isinstance(payload, dict) and payload.get("request_id"):
+                results[payload["request_id"]] = payload.get("data")
 
-        # Test pause_transfer slot
-        res_pause = bridge.pause_transfer("non_existent_task")
-        assert res_pause == {"success": True}
+        bridge.queryResultReady.connect(_capture)
+        try:
+            bridge.cancel_transfer_async("non_existent_task", "c1")
+            bridge.pause_transfer_async("non_existent_task", "p1")
+            bridge.resume_transfer_async("non_existent_task", "r1")
+            bridge.remove_transfer_history_async("non_existent_task", "rm1")
+            for _ in range(100):
+                if {"c1", "p1", "r1", "rm1"}.issubset(results.keys()):
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            bridge.queryResultReady.disconnect(_capture)
 
-        # Test resume_transfer slot
-        res_resume = bridge.resume_transfer("non_existent_task")
-        assert res_resume == {"success": True}
-        await asyncio.sleep(0.05)
-
-        # Test remove_transfer_history slot
-        res_remove = bridge.remove_transfer_history("non_existent_task")
-        assert res_remove == {"success": True}
+        assert results.get("c1") == {"success": True}
+        assert results.get("p1") == {"success": True}
+        assert results.get("r1") == {"success": True}
+        assert results.get("rm1") == {"success": True}
 
     def test_bridge_notify_logout_complete_emits_signal(self, web_bridge):
         bridge = web_bridge.bridge
@@ -120,20 +142,7 @@ class TestApiBridge:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
 
-            # 1. Busy rejection closes unstarted coroutine
-            bridge._is_busy = True
-            try:
-                res_busy = bridge._wait_for_async(sample_coro())
-                assert res_busy == {"success": False, "error_code": ErrorCode.BUSY}
-            finally:
-                bridge._is_busy = False
-
-            # 2. Failed task scheduling when loop is reported running without current thread loop
-            with patch.object(bridge._loop, "is_running", return_value=True):
-                res_fail = bridge._async_call(sample_coro())
-            assert res_fail == {"success": False, "error_code": ErrorCode.ASYNC_CALL_FAILED}
-
-            # 3. Cancelled background task closes wrapped unstarted coroutine when drained
+            # Cancelled background task closes wrapped unstarted coroutine when drained
             bridge._run_background_task(sample_coro(), None, "req-cancel")
             pending = list(web_bridge.shared_state.background_tasks)
             assert len(pending) >= 1
@@ -608,14 +617,32 @@ class TestNativeWindows:
                     bridge.restore_default_settings()
                 assert transfer_service.concurrency_limit == 3
 
-            with patch.object(
-                web_bridge.service, "reorder_queued_tasks", return_value={"success": True, "reordered": 2}
-            ) as mock_reorder:
-                res = bridge.reorder_transfers(json.dumps(["t2", "t1"]))
-                assert res == {"success": True, "reordered": 2}
-                mock_reorder.assert_called_once_with(["t2", "t1"])
+            results = {}
 
-            assert bridge.reorder_transfers("{bad-json") == {"success": False, "reordered": 0}
+            def _capture(payload):
+                if isinstance(payload, dict) and payload.get("request_id"):
+                    results[payload["request_id"]] = payload.get("data")
+
+            bridge.queryResultReady.connect(_capture)
+            try:
+                with patch.object(
+                    web_bridge.service, "reorder_queued_tasks", return_value={"success": True, "reordered": 2}
+                ) as mock_reorder:
+                    bridge.reorder_transfers_async(json.dumps(["t2", "t1"]), "ro_ok")
+                    bridge.reorder_transfers_async("{bad-json", "ro_bad")
+                    async_loop = web_bridge.shared_state.loop
+                    if async_loop is not None and not async_loop.is_running():
+                        async def _drain():
+                            for _ in range(100):
+                                if {"ro_ok", "ro_bad"}.issubset(results.keys()):
+                                    return
+                                await asyncio.sleep(0.01)
+                        async_loop.run_until_complete(_drain())
+                    assert results.get("ro_ok") == {"success": True, "reordered": 2}
+                    mock_reorder.assert_called_once_with(["t2", "t1"])
+                    assert results.get("ro_bad") == {"success": False, "reordered": 0}
+            finally:
+                bridge.queryResultReady.disconnect(_capture)
         finally:
             transfer_service.concurrency_limit = orig_limit
 
@@ -1313,17 +1340,15 @@ class TestNativeWindows:
                 login_win.closeEvent(QCloseEvent())
                 assert login_win.bridge._detached is True
 
-            # 2. Bridge.detach cancels pending bg/sync tasks and clears service emitters
+            # 2. Bridge.detach cancels pending bg tasks and clears service emitters
             bridge = Bridge(web_bridge.service, loop)
             web_bridge.service._shared_state.connection_emitter = bridge.connection_status_changed.emit
             pending_task = asyncio.create_task(asyncio.sleep(60))
-            sync_task = asyncio.create_task(asyncio.sleep(60))
             bridge._active_bg_tasks["req_1"] = pending_task
-            bridge._active_sync_tasks.add(sync_task)
 
             assert bridge.cancel_request("req_1") is True
             bridge.detach()
-            await asyncio.gather(pending_task, sync_task, return_exceptions=True)
+            await asyncio.gather(pending_task, return_exceptions=True)
 
             assert bridge._detached is True
             assert web_bridge.service._shared_state.connection_emitter is None
