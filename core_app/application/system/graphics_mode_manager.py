@@ -149,6 +149,9 @@ def _classify_adapters(raw_adapters: Sequence[Dict[str, Any]]) -> GraphicsHardwa
 
 def _enumerate_windows_dxgi_adapters() -> List[Dict[str, object]]:
     """Enumerate DXGI adapters via dxgi.dll without importing Qt or third-party packages."""
+    if sys.platform != "win32":
+        return []
+
     class _GUID(ctypes.Structure):
         _fields_ = [
             ("Data1", ctypes.c_uint32),
