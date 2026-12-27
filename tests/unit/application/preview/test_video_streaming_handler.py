@@ -617,12 +617,14 @@ async def test_seed_file_info_serves_head_without_db_query():
     req = _make_request(file_id=42)
     req.method = "HEAD"
 
-    with patch("core_app.application.preview.video.player.FileRepository") as mock_repo:
-        resp = await streamer.handle_stream(req)
+    mock_port = MagicMock()
+    streamer._metadata_port = mock_port
+
+    resp = await streamer.handle_stream(req)
 
     assert resp.status == 200
     assert resp.headers["Content-Length"] == "1024"
-    mock_repo.assert_not_called()
+    mock_port.get_active_stream_file_info.assert_not_called()
     streamer.buffer.read.assert_not_awaited()
 
 
