@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-27
+
+### New Features
+- **11-Language UI & Auto-Detection**: Expanded localization to 11 languages (`en-US`, `zh-TW`, `zh-CN`, `ja-JP`, `ko-KR`, `de-DE`, `fr-FR`, `es-ES`, `pt-PT`, `ru-RU`, `hi-IN`) with `en-US` as the default locale, country-based initial auto-detection (`languageExplicit` tracking), dropdown language switchers in login and onboarding, full locale parity checks, and updated `TDrive.spec` bundle rules.
+- **GPU / iGPU Rendering Mode & Frame-Drop Monitor**: Added DXGI adapter detection and Windows HKCU GPU preference management (`graphics_mode_manager.py`), a dedicated balanced iGPU CSS effects suite (`_igpu_effects.css`), an idle-aware sustained frame-drop detector (`frame_drop_monitor.js`) with a one-time Settings toast reminder, and a Settings toggle with confirmation and clean relaunch.
+- **Telegram Browser Redesign & Bidirectional Paging**: Redesigned `#page-telegram` with scroll anchor stabilization, an improved file modal, unread message boundaries (`unread_after_msg_id`), media dimensions, and bidirectional paging (`min_id`).
+- **Batch Rename Modal & Per-Path View Modes**: Added an atomic `batch_rename_files` database operation, a batch rename modal, `viewModeScope`, and per-account `folderViewModes` persistence.
+- **Native Video Player Enhancements**: Added light/dark theme synchronization, lock-hide controls, context menu, subtitle file/folder lookup queries, and matching localization strings.
+- **Transfer Prioritization & Seamless Folder Merging**: Prioritized in-progress transfer tasks and enabled seamless folder merging with hash checks across uploads, moves, and external drops.
+- **480px Animated WebP Hover Previews**: Upgraded video animated WebP previews to 480px with a `files.preview_ver` migration and compatibility backfill, and centered fixed-size hover preview cards on grid items with smooth transitions.
+
+### Bug Fixes & Stability
+- **Disconnected Sync & Safe Telethon Shutdown**: Added `is_client_disconnected()` and `safe_disconnect_client()` to cancel untracked `MTProtoSender._reconnect()` tasks, retained strong references for keepalive ping tasks, deferred cloud DB sync while disconnected, aborted `_retry_with_backoff()` on disconnect errors, and flushed pending DB syncs on reconnect.
+- **Corrupt Thumbnail DB Recovery**: Quarantined and rebuilt corrupt `local_thumbs.db` files on initialization while salvaging intact rows from backups.
+- **Clean Update Installer Launch**: Disposed WebEngine before exiting and launched prepared update installers after the Qt event loop finishes shutting down.
+- **File List & Toolbar UI Fixes**: Formatted sidebar transfer speed, included subfolder sizes in totals, fixed sort icons, and anchored the floating selection toolbar inside the main content viewport.
+
+### Build & CI
+- **GitHub Actions Node.js 24 Upgrade**: Upgraded CI and release workflow actions to Node.js 24 compatible releases.
+- **Cross-Platform Typing & Test Alignment**: Guarded DXGI `ctypes` helpers for non-Windows `mypy` checks and aligned packaging, locale, and timestamp test assertions with the 11-locale `en-US` default.
+
 ## [2.6.0] - 2026-12-26
 
 ### New Features
