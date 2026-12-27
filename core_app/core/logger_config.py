@@ -1,4 +1,5 @@
 import logging
+import logging.handlers
 import os
 import datetime
 import glob
@@ -10,6 +11,11 @@ from core_app.core.utils import get_logs_dir
 
 LOG_DIR: Optional[str] = None
 MAX_LOG_FILES = 5
+HEALTH_LOG_FILENAME = "health.json.log"
+HEALTH_LOG_MAX_BYTES = 5 * 1024 * 1024
+HEALTH_LOG_BACKUP_COUNT = 3
+_HEALTH_LOGGER_NAME = "tdrive.health"
+_HEALTH_LOGGER_LOCK = threading.Lock()
 _ACTIVE_DEBUG_LOG_PATH: Optional[str] = None
 
 
@@ -48,6 +54,78 @@ def get_active_log_path() -> Optional[str]:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
     return candidates[0][1]
+
+
+def _is_health_handler(handler: logging.Handler) -> bool:
+    """Return True when the handler is the dedicated health log rotating handler."""
+    return bool(getattr(handler, "_tdrive_health_handler", False))
+
+
+def get_health_logger() -> logging.Logger:
+    """Return the dedicated JSON health logger writing to ``health.json.log``."""
+    logger = logging.getLogger(_HEALTH_LOGGER_NAME)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    target_path = os.path.abspath(os.path.join(resolve_log_dir(), HEALTH_LOG_FILENAME))
+
+    with _HEALTH_LOGGER_LOCK:
+        matching_handlers = []
+        for handler in list(logger.handlers):
+            if _is_health_handler(handler):
+                handler_path = getattr(handler, "baseFilename", None)
+                if handler_path and os.path.abspath(handler_path) == target_path:
+                    matching_handlers.append(handler)
+                else:
+                    logger.removeHandler(handler)
+                    try:
+                        handler.close()
+                    except Exception:
+                        pass
+            else:
+                # Keep the health logger isolated from foreign handlers.
+                logger.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+
+        # Drop duplicate matching handlers so calls never duplicate log lines.
+        if len(matching_handlers) > 1:
+            for extra in matching_handlers[1:]:
+                logger.removeHandler(extra)
+                try:
+                    extra.close()
+                except Exception:
+                    pass
+            matching_handlers = matching_handlers[:1]
+
+        if not matching_handlers:
+            log_dir = os.path.dirname(target_path)
+            os.makedirs(log_dir, exist_ok=True)
+            handler = logging.handlers.RotatingFileHandler(
+                target_path,
+                maxBytes=HEALTH_LOG_MAX_BYTES,
+                backupCount=HEALTH_LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            handler.setFormatter(JSONFormatter())
+            handler.setLevel(logging.DEBUG)
+            setattr(handler, "_tdrive_health_handler", True)
+            logger.addHandler(handler)
+    return logger
+
+
+def reset_health_logger() -> None:
+    """Close and remove all handlers of the dedicated health logger (test teardown)."""
+    logger = logging.getLogger(_HEALTH_LOGGER_NAME)
+    with _HEALTH_LOGGER_LOCK:
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
+        logger.propagate = False
 
 
 class JSONFormatter(logging.Formatter):
@@ -89,7 +167,12 @@ def setup_logging():
     os.makedirs(log_dir, exist_ok=True)
 
     try:
-        existing_logs = sorted(glob.glob(os.path.join(log_dir, 'tdrive_*.log')))
+        # The dedicated rotating health log (health.json.log*) is excluded from MAX_LOG_FILES.
+        existing_logs = [
+            path for path in sorted(glob.glob(os.path.join(log_dir, 'tdrive_*.log')))
+            if os.path.basename(path) != HEALTH_LOG_FILENAME
+            and not os.path.basename(path).startswith(f"{HEALTH_LOG_FILENAME}.")
+        ]
         if len(existing_logs) >= MAX_LOG_FILES:
             logs_to_delete = existing_logs[:len(existing_logs) - MAX_LOG_FILES + 1]
             for old_log in logs_to_delete:

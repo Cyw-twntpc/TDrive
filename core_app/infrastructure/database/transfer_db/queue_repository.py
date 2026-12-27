@@ -10,6 +10,19 @@ class QueueRepository:
     def __init__(self, db: TransferDatabaseConnection):
         self.db = db
 
+    def _call_with_repair(self, op):
+        """Run a DB operation and retry once after coordinated corruption repair."""
+        try:
+            return op()
+        except Exception as exc:
+            if not self.db.is_corruption_error(exc):
+                raise
+            handler = getattr(self.db, "handle_corruption", None)
+            repaired = handler(exc) if callable(handler) else False
+            if not repaired:
+                raise
+            return op()
+
     def add_created_artifact(self, task_id: str, artifact_type: str, db_id: int):
         with self.db.locked_connection() as conn:
             try:
@@ -41,44 +54,60 @@ class QueueRepository:
                 conn.execute('UPDATE sub_tasks SET stage = ? WHERE sub_task_id = ?', (stage, sub_task_id))
 
     def add_task_thumbnail(self, task_id: str, folder_id: int, file_id: int, thumb_blob: bytes):
-        with self.db.locked_connection() as conn:
-            try:
+        def _op():
+            with self.db.locked_connection() as conn:
                 with conn:
-                    conn.execute('\n                INSERT INTO task_thumbnails (task_id, target_folder_id, file_id, thumbnail_blob)\n                VALUES (?, ?, ?, ?)\n                ', (task_id, folder_id, file_id, thumb_blob))
-            except Exception as e:
-                logger.error(f'Error adding task thumbnail: {e}')
+                    conn.execute(
+                        '\n                INSERT INTO task_thumbnails (task_id, target_folder_id, file_id, thumbnail_blob)\n                VALUES (?, ?, ?, ?)\n                ',
+                        (task_id, folder_id, file_id, thumb_blob),
+                    )
+        try:
+            self._call_with_repair(_op)
+        except Exception as e:
+            logger.error(f'Error adding task thumbnail: {e}')
 
     def get_task_thumbnails(self, task_id: str) -> List[Dict[str, Any]]:
-        with self.db.locked_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('SELECT task_id, target_folder_id, file_id, thumbnail_blob FROM task_thumbnails WHERE task_id = ?', (task_id,))
-            return [dict(row) for row in cursor.fetchall()]
+        def _op():
+            with self.db.locked_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'SELECT task_id, target_folder_id, file_id, thumbnail_blob FROM task_thumbnails WHERE task_id = ?',
+                    (task_id,),
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        return self._call_with_repair(_op)
 
     def delete_task_thumbnails(self, task_id: str):
-        with self.db.locked_connection() as conn:
-            with conn:
-                conn.execute('DELETE FROM task_thumbnails WHERE task_id = ?', (task_id,))
+        def _op():
+            with self.db.locked_connection() as conn:
+                with conn:
+                    conn.execute('DELETE FROM task_thumbnails WHERE task_id = ?', (task_id,))
+        self._call_with_repair(_op)
 
     def get_all_task_thumbnails(self) -> List[Dict[str, Any]]:
         """Return all pending thumbnail blobs persisted in task_thumbnails ordered by row ID."""
-        with self.db.locked_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                'SELECT id, task_id, target_folder_id, file_id, thumbnail_blob FROM task_thumbnails ORDER BY id'
-            )
-            return [dict(row) for row in cursor.fetchall()]
+        def _op():
+            with self.db.locked_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'SELECT id, task_id, target_folder_id, file_id, thumbnail_blob FROM task_thumbnails ORDER BY id'
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        return self._call_with_repair(_op)
 
     def delete_task_thumbnails_by_ids(self, row_ids: List[int]) -> None:
         """Delete specific task_thumbnails rows by primary key in safe SQLite batches."""
         clean_ids = [int(rid) for rid in row_ids if rid is not None]
         if not clean_ids:
             return
-        with self.db.locked_connection() as conn:
-            with conn:
-                for i in range(0, len(clean_ids), 900):
-                    batch = clean_ids[i:i + 900]
-                    placeholders = ','.join('?' for _ in batch)
-                    conn.execute(f'DELETE FROM task_thumbnails WHERE id IN ({placeholders})', batch)
+        def _op():
+            with self.db.locked_connection() as conn:
+                with conn:
+                    for i in range(0, len(clean_ids), 900):
+                        batch = clean_ids[i:i + 900]
+                        placeholders = ','.join('?' for _ in batch)
+                        conn.execute(f'DELETE FROM task_thumbnails WHERE id IN ({placeholders})', batch)
+        self._call_with_repair(_op)
 
     def get_traffic_by_date(self, date_str: str) -> int:
         with self.db.locked_connection() as conn:
@@ -161,9 +190,11 @@ class QueueRepository:
                     )
 
     def update_sub_task_status(self, sub_task_id: str, status: str):
-        with self.db.locked_connection() as conn:
-            with conn:
-                conn.execute('UPDATE sub_tasks SET status = ? WHERE sub_task_id = ?', (status, sub_task_id))
+        def _op():
+            with self.db.locked_connection() as conn:
+                with conn:
+                    conn.execute('UPDATE sub_tasks SET status = ? WHERE sub_task_id = ?', (status, sub_task_id))
+        self._call_with_repair(_op)
 
     def mark_task_transferring(self, main_task_id: str, sub_task_id: str, updated_at: float) -> None:
         """Atomically promote queued/pending main and sub tasks to transferring without overwriting terminal states."""
@@ -233,25 +264,27 @@ class QueueRepository:
         part_hash: Optional[str] = None,
     ):
         """Atomically record a chunk part while ensuring terminal or paused statuses never regress."""
-        with self.db.locked_connection() as conn:
-            with conn:
-                conn.execute(
-                    'INSERT OR REPLACE INTO task_progress (sub_task_id, part_num, message_id, part_hash) VALUES (?, ?, ?, ?)',
-                    (sub_task_id, part_num, message_id, part_hash),
-                )
-                conn.execute(
-                    """
-                    UPDATE main_tasks
-                    SET status = CASE WHEN status = 'queued' THEN 'transferring' ELSE status END,
-                        updated_at = ?
-                    WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'paused')
-                    """,
-                    (updated_at, main_task_id),
-                )
-                conn.execute(
-                    "UPDATE sub_tasks SET status = 'transferring' WHERE sub_task_id = ? AND status IN ('queued', 'pending')",
-                    (sub_task_id,),
-                )
+        def _op():
+            with self.db.locked_connection() as conn:
+                with conn:
+                    conn.execute(
+                        'INSERT OR REPLACE INTO task_progress (sub_task_id, part_num, message_id, part_hash) VALUES (?, ?, ?, ?)',
+                        (sub_task_id, part_num, message_id, part_hash),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE main_tasks
+                        SET status = CASE WHEN status = 'queued' THEN 'transferring' ELSE status END,
+                            updated_at = ?
+                        WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'paused')
+                        """,
+                        (updated_at, main_task_id),
+                    )
+                    conn.execute(
+                        "UPDATE sub_tasks SET status = 'transferring' WHERE sub_task_id = ? AND status IN ('queued', 'pending')",
+                        (sub_task_id,),
+                    )
+        self._call_with_repair(_op)
 
     def clear_progress_parts(self, sub_task_id: str) -> None:
         """Delete persisted chunk progress rows for sub_task_id when partial data must be reset."""
@@ -300,9 +333,9 @@ class QueueRepository:
         return None
 
     def get_all_tasks(self) -> Dict[str, Dict[str, Any]]:
-        result: Dict[str, Dict[str, Any]] = {'uploads': {}, 'downloads': {}}
-        with self.db.locked_connection() as conn:
-            try:
+        def _op() -> Dict[str, Dict[str, Any]]:
+            result: Dict[str, Dict[str, Any]] = {'uploads': {}, 'downloads': {}}
+            with self.db.locked_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('SELECT * FROM main_tasks')
                 main_rows = cursor.fetchall()
@@ -364,10 +397,12 @@ class QueueRepository:
                     target['transferred_parts'].append(row['part_num'])
                     if 'split_files_info' in target and row['message_id']:
                         target['split_files_info'].append([row['part_num'], row['message_id'], row['part_hash']])
-            except Exception as e:
-                logger.error(f'Error loading tasks from DB: {e}')
-                return {'uploads': {}, 'downloads': {}}
-        return result
+            return result
+        try:
+            return self._call_with_repair(_op)
+        except Exception as e:
+            logger.error(f'Error loading tasks from DB: {e}')
+            return {'uploads': {}, 'downloads': {}}
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self.db.locked_connection() as conn:
@@ -432,14 +467,19 @@ class QueueRepository:
                 return repair_v230_stalled_transfer_queue(conn.cursor())
 
     def get_active_uploads(self, parent_id: int) -> List[Dict[str, Any]]:
-        with self.db.locked_connection() as conn:
-            try:
+        def _op() -> List[Dict[str, Any]]:
+            with self.db.locked_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute("\n                SELECT sub_task_id as task_id, local_path, total_size \n                FROM sub_tasks \n                WHERE remote_id = ? AND status = 'transferring'\n            ", (parent_id,))
+                cursor.execute(
+                    "\n                SELECT sub_task_id as task_id, local_path, total_size \n                FROM sub_tasks \n                WHERE remote_id = ? AND status = 'transferring'\n            ",
+                    (parent_id,),
+                )
                 return [dict(row) for row in cursor.fetchall()]
-            except Exception as e:
-                logger.error(f'Error getting active uploads for folder {parent_id}: {e}')
-                return []
+        try:
+            return self._call_with_repair(_op)
+        except Exception as e:
+            logger.error(f'Error getting active uploads for folder {parent_id}: {e}')
+            return []
 
     def pause_active_sub_tasks(self, main_task_id: str):
         with self.db.locked_connection() as conn:

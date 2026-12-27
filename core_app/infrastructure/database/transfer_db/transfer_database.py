@@ -3,11 +3,13 @@ import sqlite3
 import os
 import logging
 import threading
+import time
 from typing import Dict
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
-_POOL_LOCK = threading.Lock()
+_POOL_LOCK = threading.RLock()
 _DB_POOL: Dict[str, tuple] = {}
 _MAX_POOLED_DBS = 16
 
@@ -40,8 +42,28 @@ class TransferDatabaseConnection:
                         self._conn = conn
                         self._lock = lock
                         return
-                    except sqlite3.Error:
-                        pass
+                    except sqlite3.Error as exc:
+                        if self.is_corruption_error(exc):
+                            logger.error(
+                                "Pooled transfer DB '%s' failed health probe with corruption: %s",
+                                self._abs_db_path,
+                                exc,
+                            )
+                            try:
+                                from core_app.core.logger_config import get_health_logger
+
+                                get_health_logger().warning(
+                                    "event=transfer_db_corrupt_detected path=%s error=%s",
+                                    self._abs_db_path,
+                                    exc,
+                                )
+                            except Exception:
+                                pass
+                            self._conn = conn
+                            self._lock = lock
+                            _DB_POOL.pop(self._abs_db_path, None)
+                            self.quarantine_and_salvage()
+                            return
                 try:
                     conn.close()
                 except sqlite3.Error:
@@ -62,12 +84,23 @@ class TransferDatabaseConnection:
             self._conn = conn
             self._lock = lock
             self._init_db_on_conn(conn)
-            _DB_POOL[self._abs_db_path] = (conn, lock)
+            # A corruption repair inside _init_db_on_conn may have replaced self._conn
+            # with a fresh healthy connection and already registered it in the pool.
+            if self._conn is conn:
+                _DB_POOL[self._abs_db_path] = (conn, lock)
 
     @contextlib.contextmanager
     def locked_connection(self):
-        """Acquire the per-DB RLock and yield the persistent pooled connection."""
-        with self._lock:
+        """Acquire the per-DB RLock and yield the current pooled connection."""
+        with _POOL_LOCK:
+            entry = _DB_POOL.get(self._abs_db_path)
+            if entry is not None:
+                pooled_conn, pooled_lock = entry
+                if pooled_conn is not self._conn or pooled_lock is not self._lock:
+                    self._conn = pooled_conn
+                    self._lock = pooled_lock
+            lock = self._lock
+        with lock:
             yield self._conn
 
     def _get_conn(self):
@@ -98,8 +131,277 @@ class TransferDatabaseConnection:
             migrate_transfer_db(cursor)
             conn.commit()
         except Exception as e:
+            if self.is_corruption_error(e) and not getattr(self, "_quarantine_in_progress", False):
+                logger.error(f'Failed to initialize transfer DB due to corruption: {e}')
+                try:
+                    from core_app.core.logger_config import get_health_logger
+
+                    get_health_logger().error(
+                        "event=transfer_db_init_corruption path=%s error=%s",
+                        self._abs_db_path,
+                        e,
+                    )
+                except Exception:
+                    pass
+                self.quarantine_and_salvage()
+                return
             logger.error(f'Failed to initialize transfer DB: {e}')
             raise
+
+    def set_corruption_handler(self, callback) -> None:
+        """Register an optional reactive corruption repair callback (sync or async)."""
+        self._corruption_handler = callback
+
+    def handle_corruption(self, exc: BaseException) -> bool:
+        """Coordinate single-flight corruption repair via callback or local salvage."""
+        if not self.is_corruption_error(exc) or getattr(self, "_quarantine_in_progress", False):
+            return False
+        handler = getattr(self, "_corruption_handler", None)
+        if callable(handler):
+            try:
+                import asyncio
+                import inspect
+
+                maybe = handler(exc)
+                if inspect.isawaitable(maybe):
+                    loop = getattr(handler, "_tdrive_loop", None)
+                    try:
+                        running_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        running_loop = None
+                    if loop is not None and loop.is_running() and running_loop is not loop:
+                        fut = asyncio.run_coroutine_threadsafe(maybe, loop)
+                        res = fut.result(timeout=30.0)
+                        return bool(res.get("success")) if isinstance(res, dict) else bool(res)
+                    if inspect.iscoroutine(maybe):
+                        maybe.close()
+                    self.quarantine_and_salvage()
+                    return True
+                return bool(maybe.get("success")) if isinstance(maybe, dict) else bool(maybe)
+            except Exception as cb_exc:
+                logger.warning("Transfer DB corruption handler failed; falling back to local salvage: %s", cb_exc)
+        self.quarantine_and_salvage()
+        return True
+
+    @staticmethod
+    def is_corruption_error(exc: BaseException) -> bool:
+        """Return True when a sqlite3.DatabaseError indicates corruption or a non-DB file."""
+        if not isinstance(exc, sqlite3.DatabaseError):
+            return False
+        msg = str(exc).lower()
+        return any(token in msg for token in ("malformed", "not a database", "corrupt"))
+
+    def quick_check(self) -> tuple[bool, str]:
+        """Run SQLite PRAGMA quick_check on the pooled connection under lock."""
+        with self._lock:
+            try:
+                row = self._conn.execute('PRAGMA quick_check').fetchone()
+                detail = str(row[0]) if row and row[0] is not None else ""
+                return (detail.lower() == "ok", detail or "empty")
+            except sqlite3.DatabaseError as exc:
+                return (False, str(exc))
+
+    @staticmethod
+    def _empty_salvage_stats() -> dict[str, int]:
+        """Return zeroed per-table salvage counters."""
+        stats: dict[str, int] = {}
+        for table in (
+            "main_tasks",
+            "sub_tasks",
+            "task_progress",
+            "created_artifacts",
+            "task_thumbnails",
+            "traffic_stats",
+            "ingest_history",
+        ):
+            stats[f"{table}_salvaged"] = 0
+            stats[f"{table}_skipped"] = 0
+        stats["total_salvaged"] = 0
+        stats["total_skipped"] = 0
+        return stats
+
+    def _quarantine_db_files_locked(self) -> str | None:
+        """Move the broken DB file and WAL/SHM sidecars aside; caller holds locks."""
+        timestamp = int(time.time())
+        quarantined_path: str | None = None
+        for suffix in ("", "-wal", "-shm"):
+            src = f"{self._abs_db_path}{suffix}"
+            if not os.path.exists(src):
+                continue
+            dst = f"{self._abs_db_path}.corrupt.{timestamp}{suffix}"
+            try:
+                os.replace(src, dst)
+                if suffix == "":
+                    quarantined_path = dst
+            except OSError as move_exc:
+                logger.warning("Failed to quarantine transfer DB file %s: %s", src, move_exc)
+                try:
+                    os.remove(src)
+                except OSError:
+                    pass
+        return quarantined_path
+
+    @staticmethod
+    def _salvage_row_allowed(
+        table: str,
+        row: sqlite3.Row,
+        main_ids: set[str],
+        sub_ids: set[str],
+    ) -> bool:
+        """Enforce parent-before-child FK ordering while salvaging quarantined rows."""
+        if table == "sub_tasks":
+            return str(row["main_task_id"]) in main_ids
+        if table == "task_progress":
+            return str(row["sub_task_id"]) in sub_ids
+        if table in ("created_artifacts", "task_thumbnails"):
+            return str(row["task_id"]) in main_ids
+        return True
+
+    def _salvage_quarantined_db(
+        self,
+        quarantined_path: str,
+        fresh_conn: sqlite3.Connection,
+    ) -> dict[str, int]:
+        """Copy intact rows from a quarantined DB into the fresh schema in FK order."""
+        stats = self._empty_salvage_stats()
+        table_keys: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("main_tasks", ("task_id",)),
+            ("sub_tasks", ("sub_task_id",)),
+            ("task_progress", ("sub_task_id", "part_num")),
+            ("created_artifacts", ("id",)),
+            ("task_thumbnails", ("id",)),
+            ("traffic_stats", ("date",)),
+            ("ingest_history", ("id",)),
+        )
+        active_statuses = frozenset({"queued", "pending", "transferring"})
+        main_ids: set[str] = set()
+        sub_ids: set[str] = set()
+        src_conn: sqlite3.Connection | None = None
+        uri_path = quote(os.path.abspath(quarantined_path).replace("\\", "/"), safe="/:")
+        try:
+            src_conn = sqlite3.connect(f"file:{uri_path}?mode=ro&immutable=1", uri=True)
+            src_conn.row_factory = sqlite3.Row
+            for table, pk_cols in table_keys:
+                try:
+                    pk_sql = ", ".join(pk_cols)
+                    keys = [
+                        tuple(row[col] for col in pk_cols)
+                        for row in src_conn.execute(f"SELECT {pk_sql} FROM {table}").fetchall()
+                    ]
+                except sqlite3.DatabaseError:
+                    continue
+                for key in keys:
+                    try:
+                        where_sql = " AND ".join(f"{col} = ?" for col in pk_cols)
+                        row = src_conn.execute(
+                            f"SELECT * FROM {table} WHERE {where_sql}",
+                            key,
+                        ).fetchone()
+                        if row is None or not self._salvage_row_allowed(table, row, main_ids, sub_ids):
+                            stats[f"{table}_skipped"] += 1
+                            continue
+                        values = dict(row)
+                        if table in ("main_tasks", "sub_tasks"):
+                            status = values.get("status")
+                            if isinstance(status, str) and status.lower() in active_statuses:
+                                values["status"] = "paused"
+                        target_columns = list(self.SCHEMA_DEFINITION[table]["columns"].keys())
+                        insert_cols = [col for col in target_columns if col in values]
+                        cols_sql = ", ".join(insert_cols)
+                        placeholders = ", ".join("?" for _ in insert_cols)
+                        cursor = fresh_conn.execute(
+                            f"INSERT OR IGNORE INTO {table} ({cols_sql}) VALUES ({placeholders})",
+                            tuple(values[col] for col in insert_cols),
+                        )
+                        if cursor.rowcount and cursor.rowcount > 0:
+                            stats[f"{table}_salvaged"] += 1
+                            if table == "main_tasks":
+                                main_ids.add(str(row["task_id"]))
+                            elif table == "sub_tasks":
+                                sub_ids.add(str(row["sub_task_id"]))
+                        else:
+                            stats[f"{table}_skipped"] += 1
+                    except (sqlite3.DatabaseError, KeyError, TypeError, ValueError):
+                        stats[f"{table}_skipped"] += 1
+        except sqlite3.DatabaseError as exc:
+            logger.warning("Failed opening quarantined transfer DB '%s': %s", quarantined_path, exc)
+        finally:
+            if src_conn is not None:
+                try:
+                    src_conn.close()
+                except sqlite3.Error:
+                    pass
+            fresh_conn.commit()
+        stats["total_salvaged"] = sum(
+            value for key, value in stats.items() if key.endswith("_salvaged") and key != "total_salvaged"
+        )
+        stats["total_skipped"] = sum(
+            value for key, value in stats.items() if key.endswith("_skipped") and key != "total_skipped"
+        )
+        return stats
+
+    def quarantine_and_salvage(self) -> dict[str, int]:
+        """Quarantine a corrupted transfer DB, rebuild schema, and salvage intact rows."""
+        stats = self._empty_salvage_stats()
+        if str(self.db_path) == ":memory:":
+            return stats
+        with _POOL_LOCK:
+            old_lock = getattr(self, "_lock", None)
+            lock_acquired = False
+            if old_lock is not None:
+                old_lock.acquire()
+                lock_acquired = True
+            try:
+                pool_entry = _DB_POOL.pop(self._abs_db_path, None)
+                conns_to_close = []
+                if pool_entry is not None and pool_entry[0] is not None:
+                    conns_to_close.append(pool_entry[0])
+                current_conn = getattr(self, "_conn", None)
+                if current_conn is not None and all(current_conn is not c for c in conns_to_close):
+                    conns_to_close.append(current_conn)
+                for conn in conns_to_close:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                self._conn = None
+
+                quarantined_path = self._quarantine_db_files_locked()
+                os.makedirs(os.path.dirname(self._abs_db_path), exist_ok=True)
+                fresh_conn = self._open_configured_conn()
+                fresh_lock = threading.RLock()
+                self._conn = fresh_conn
+                self._lock = fresh_lock
+                self._quarantine_in_progress = True
+                try:
+                    self._init_db_on_conn(fresh_conn)
+                finally:
+                    self._quarantine_in_progress = False
+                _DB_POOL[self._abs_db_path] = (fresh_conn, fresh_lock)
+
+                if quarantined_path and os.path.isfile(quarantined_path):
+                    try:
+                        stats = self._salvage_quarantined_db(quarantined_path, fresh_conn)
+                    except Exception as salvage_exc:
+                        logger.error("Unexpected error salvaging transfer DB '%s': %s", quarantined_path, salvage_exc)
+                    try:
+                        os.replace(quarantined_path, f"{quarantined_path}.recovered")
+                    except OSError as rename_exc:
+                        logger.debug("Could not mark quarantined transfer DB as recovered: %s", rename_exc)
+                try:
+                    from core_app.core.logger_config import get_health_logger
+
+                    get_health_logger().warning(
+                        "event=transfer_db_quarantine_salvaged path=%s stats=%s",
+                        self._abs_db_path,
+                        stats,
+                    )
+                except Exception:
+                    pass
+                return stats
+            finally:
+                if lock_acquired and old_lock is not None:
+                    old_lock.release()
 
     @classmethod
     def close_all(cls):

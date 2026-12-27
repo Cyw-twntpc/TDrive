@@ -19,7 +19,8 @@ class TrashRepository(BaseRepository):
             cursor = conn.cursor()
                 
             cursor.execute("""
-                SELECT m.folder_id, m.file_id, f.size, f.preview_msg_id, f.map_msg_id, f.forward_key
+                SELECT m.folder_id, m.file_id, f.size, f.preview_msg_id, f.map_msg_id, f.forward_key,
+                       f.thumb_pack_msg_id
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id = ?
@@ -55,6 +56,8 @@ class TrashRepository(BaseRepository):
 
             if not still_referenced:
                 result["orphan"] = True
+                if map_info['thumb_pack_msg_id'] is not None:
+                    result["affected_thumb_pack_ids"] = [int(map_info['thumb_pack_msg_id'])]
                 if map_info['preview_msg_id']:
                     result['msg_ids_to_delete'].append(map_info['preview_msg_id'])
                 
@@ -125,7 +128,8 @@ class TrashRepository(BaseRepository):
                     cursor.execute(f"SELECT id FROM file_folder_map WHERE folder_id IN ({f_ph})", batch)
                     map_ids.extend(row['id'] for row in cursor.fetchall())
                     cursor.execute(
-                        f"SELECT m.file_id, f.size, f.preview_msg_id, f.map_msg_id, f.forward_key "
+                        f"SELECT m.file_id, f.size, f.preview_msg_id, f.map_msg_id, f.forward_key, "
+                        f"f.thumb_pack_msg_id "
                         f"FROM file_folder_map m JOIN files f ON m.file_id = f.id "
                         f"WHERE m.folder_id IN ({f_ph})",
                         batch,
@@ -217,6 +221,8 @@ class TrashRepository(BaseRepository):
                     }
                     if finfo['preview_msg_id']:
                         res['msg_ids_to_delete'].append(finfo['preview_msg_id'])
+                    if finfo['thumb_pack_msg_id'] is not None:
+                        res['affected_thumb_pack_ids'] = [int(finfo['thumb_pack_msg_id'])]
                     results.append(res)
 
                 # Delete folders (reverse BFS order deletes leaves first) and descendant trash_metadata
@@ -284,9 +290,12 @@ class TrashRepository(BaseRepository):
                     cursor.execute("SELECT file_id FROM file_folder_map WHERE id = ?", (item_id,))
                     f_id = cursor.fetchone()['file_id']
                     
-                    cursor.execute("SELECT thumb_src_folder_id FROM files WHERE id = ?", (f_id,))
-                    curr_src = cursor.fetchone()['thumb_src_folder_id']
-                    if curr_src is None:
+                    cursor.execute(
+                        "SELECT thumb_src_folder_id, thumb_pack_msg_id FROM files WHERE id = ?",
+                        (f_id,),
+                    )
+                    src_row = cursor.fetchone()
+                    if src_row['thumb_src_folder_id'] is None and src_row['thumb_pack_msg_id'] is None:
                         self._execute_write(cursor, "UPDATE files SET thumb_src_folder_id = ? WHERE id = ?", (info['parent_id'], f_id), score=1)
                                    
                 self._update_folder_size_recursively(cursor, info['parent_id'], -info['total_size'])

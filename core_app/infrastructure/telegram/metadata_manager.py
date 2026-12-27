@@ -974,6 +974,14 @@ class MetadataManager:
                         )
                         if old_db_bytes:
                             await asyncio.to_thread(thumb_manager.load_thumbs_db_from_bytes, folder_id, old_db_bytes)
+                        else:
+                            # Abort rather than uploading a partial package that drops existing cloud thumbnails.
+                            logger.warning(
+                                "Aborting thumbs.db update for folder %s: failed to download existing cloud package %s.",
+                                folder_id,
+                                db_info['thumbs_db_msg_id'],
+                            )
+                            return False
 
                 logger.debug(f"Updating thumbs.db for folder {folder_id} with {len(new_thumbs_map)} new items.")
                 

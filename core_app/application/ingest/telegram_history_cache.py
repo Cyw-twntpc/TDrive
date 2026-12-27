@@ -290,6 +290,62 @@ class TelegramHistoryCache:
                 self._recover_from_db_error(exc)
                 return {"cleared_entries": 0, "freed_bytes": 0}
 
+    def quick_check(self) -> tuple[bool, str]:
+        """Run SQLite PRAGMA quick_check without creating a DB file that does not exist yet."""
+        with self._lock:
+            try:
+                if self._conn is None and not self.db_path.exists():
+                    return True, "ok"
+                conn = self._ensure_conn()
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                detail = str(row[0]) if row and row[0] is not None else ""
+                return (detail.lower() == "ok", detail or "empty")
+            except sqlite3.DatabaseError as exc:
+                return False, str(exc)
+
+    def quarantine_and_rebuild(self) -> bool:
+        """Close the cache, move corrupt DB files to .corrupt.<ts>, and recreate an empty schema."""
+        with self._lock:
+            path = self.db_path
+            if str(path) == ":memory:":
+                return False
+            had_files = any(Path(f"{path}{suffix}").exists() for suffix in ("", "-wal", "-shm"))
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception as exc:
+                    logger.debug("Error closing Telegram history cache during quarantine: %s", exc)
+                self._conn = None
+            if not had_files:
+                return False
+            timestamp = int(time.time())
+            for suffix in ("", "-wal", "-shm"):
+                src = Path(f"{path}{suffix}")
+                if not src.exists():
+                    continue
+                dst = Path(f"{path}.corrupt.{timestamp}{suffix}")
+                try:
+                    os.replace(src, dst)
+                except OSError as exc:
+                    logger.warning("Failed quarantining Telegram cache file %s: %s", src, exc)
+                    try:
+                        src.unlink()
+                    except OSError:
+                        pass
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = self._open_and_init(path)
+            try:
+                from core_app.core.logger_config import get_health_logger
+
+                get_health_logger().warning(
+                    "event=tg_history_cache_quarantined path=%s backup_suffix=.corrupt.%s",
+                    str(path),
+                    timestamp,
+                )
+            except Exception:
+                pass
+            return True
+
     def get_total_size(self) -> int:
         """Return the on-disk cache database size in bytes (including WAL if present)."""
         total = 0

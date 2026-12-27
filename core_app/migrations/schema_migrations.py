@@ -25,6 +25,32 @@ def _migrate_main_add_files_preview_ver(cursor: sqlite3.Cursor) -> None:
         cursor.execute("ALTER TABLE files ADD COLUMN preview_ver INTEGER DEFAULT NULL")
 
 
+def _migrate_main_add_thumb_packs(cursor: sqlite3.Cursor) -> None:
+    """Idempotently add thumb_packs table, files pack pointers, and partial pack index."""
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS thumb_packs (
+            msg_id INTEGER PRIMARY KEY,
+            pack_hash TEXT NOT NULL,
+            total_entries INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
+    if "thumb_pack_msg_id" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN thumb_pack_msg_id INTEGER DEFAULT NULL")
+    if "thumb_offset" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN thumb_offset INTEGER DEFAULT NULL")
+    if "thumb_length" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN thumb_length INTEGER DEFAULT NULL")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_files_thumb_pack "
+        "ON files(thumb_pack_msg_id) WHERE thumb_pack_msg_id IS NOT NULL"
+    )
+
+
 # Clean v2 baseline: all pre-v2 (v1) column additions have been retired.
 # Future v3+ schema migrations must be appended here as idempotent SchemaMigration steps.
 MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
@@ -37,6 +63,11 @@ MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
         version=4,
         name="main_add_files_preview_ver",
         apply=_migrate_main_add_files_preview_ver,
+    ),
+    SchemaMigration(
+        version=5,
+        name="main_add_thumb_packs",
+        apply=_migrate_main_add_thumb_packs,
     ),
 )
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()

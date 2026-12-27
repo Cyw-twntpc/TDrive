@@ -22,7 +22,8 @@ class DefaultMediaChunkMetadataAdapter:
             if only_with_thumb:
                 cur.execute(
                     """
-                    SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb
+                    SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb,
+                           f.thumb_pack_msg_id, f.thumb_offset, f.thumb_length
                     FROM file_folder_map m
                     JOIN files f ON m.file_id = f.id
                     WHERE m.folder_id = ? AND f.has_thumb = 1
@@ -32,7 +33,8 @@ class DefaultMediaChunkMetadataAdapter:
             else:
                 cur.execute(
                     """
-                    SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb
+                    SELECT m.id as map_id, m.file_id, f.thumb_src_folder_id, f.has_thumb,
+                           f.thumb_pack_msg_id, f.thumb_offset, f.thumb_length
                     FROM file_folder_map m
                     JOIN files f ON m.file_id = f.id
                     WHERE m.folder_id = ?
@@ -70,6 +72,25 @@ class DefaultMediaChunkMetadataAdapter:
                 placeholders = ",".join("?" for _ in batch)
                 cur.execute(
                     f"SELECT id, thumbs_db_msg_id, thumbs_db_hash FROM folders WHERE id IN ({placeholders})",
+                    batch,
+                )
+                rows.extend(cur.fetchall())
+        return rows
+
+    def get_thumb_packs(self, pack_msg_ids: list[int]) -> list[Any]:
+        """Return thumb_packs metadata rows for the requested pack message IDs."""
+        if not pack_msg_ids:
+            return []
+        db = DatabaseConnection()
+        rows: list[Any] = []
+        with db.locked_connection() as conn:
+            cur = conn.cursor()
+            for i in range(0, len(pack_msg_ids), 900):
+                batch = pack_msg_ids[i : i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cur.execute(
+                    f"SELECT msg_id, pack_hash, total_entries, total_bytes "
+                    f"FROM thumb_packs WHERE msg_id IN ({placeholders})",
                     batch,
                 )
                 rows.extend(cur.fetchall())
@@ -133,6 +154,7 @@ class DefaultMediaChunkMetadataAdapter:
                 )
                 SELECT f.id as content_id, m.folder_id, m.name, f.size,
                        f.thumb_src_folder_id, COALESCE(f.has_thumb, 0) as has_thumb,
+                       f.thumb_pack_msg_id,
                        EXISTS (
                            SELECT 1 FROM ancestors a
                            WHERE a.folder_type = ?
@@ -165,6 +187,7 @@ class DefaultMediaChunkMetadataAdapter:
                 "size": row["size"],
                 "thumb_src_folder_id": row["thumb_src_folder_id"],
                 "has_thumb": row["has_thumb"],
+                "thumb_pack_msg_id": row["thumb_pack_msg_id"],
                 "in_shared_zone": bool(row["in_shared_zone"]),
             }
 

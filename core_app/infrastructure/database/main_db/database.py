@@ -91,7 +91,21 @@ class DatabaseConnection(InMemorySqliteMixin):
             preview_ver INTEGER DEFAULT NULL,
             map_msg_id INTEGER,
             thumb_src_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
-            has_thumb BOOLEAN DEFAULT 0
+            has_thumb BOOLEAN DEFAULT 0,
+            thumb_pack_msg_id INTEGER DEFAULT NULL,
+            thumb_offset INTEGER DEFAULT NULL,
+            thumb_length INTEGER DEFAULT NULL
+        )
+        ''')
+
+        # Immutable thumbnail pack registry
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS thumb_packs (
+            msg_id INTEGER PRIMARY KEY,
+            pack_hash TEXT NOT NULL,
+            total_entries INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            created_at REAL NOT NULL
         )
         ''')
 
@@ -147,6 +161,7 @@ class DatabaseConnection(InMemorySqliteMixin):
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_storage_groups_active ON storage_groups(is_active);')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_ffm_file_id ON file_folder_map(file_id);')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_files_thumb_src ON files(thumb_src_folder_id) WHERE thumb_src_folder_id IS NOT NULL;')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_files_thumb_pack ON files(thumb_pack_msg_id) WHERE thumb_pack_msg_id IS NOT NULL;')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_trash_date ON trash_metadata(trashed_date);')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_trash_type_item ON trash_metadata(item_type, item_id);')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_folders_type ON folders(folder_type);')

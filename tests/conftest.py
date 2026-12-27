@@ -194,14 +194,14 @@ def isolated_user_data_paths():
 
     orig_thumb_init = ThumbnailManager.__init__
 
-    def patched_thumb_init(self, db_path="./file/user_data/local_thumbs.db"):
+    def patched_thumb_init(self, db_path="./file/user_data/local_thumbs.db", *args, **kwargs):
         if db_path in (
             "./file/user_data/local_thumbs.db",
             "file/user_data/local_thumbs.db",
             os.path.abspath("./file/user_data/local_thumbs.db"),
         ):
             db_path = os.path.join(temp_user_data_dir, "local_thumbs.db")
-        orig_thumb_init(self, db_path=db_path)
+        orig_thumb_init(self, db_path=db_path, *args, **kwargs)
 
     mp.setattr(ThumbnailManager, "__init__", patched_thumb_init)
 
@@ -376,31 +376,24 @@ def isolated_user_data_paths():
 @pytest.fixture(scope="session", autouse=True)
 def backup_and_restore_guard():
     """
-    Autouse pytest session fixture for backup and restore guard.
-    - Pre-test: Creates a ZIP backup of d:\\python_project\\TDrive\\file and records SHA-256 hash manifest.
-    - Post-test: Re-computes SHA-256 hash manifest. If any mismatch or modification is detected,
-      automatically extracts the ZIP backup to restore file/ to initial exact state, and emits warning.
+    Autouse pytest session fixture that detects unexpected changes to d:\\python_project\\TDrive\\file.
+    - Pre-test: Records SHA-256 hash manifest of file/ without copying or mutating it.
+    - Post-test: Re-computes SHA-256 hash manifest and warns if any file changed.
+      Never overwrites or deletes file/ automatically, because a concurrently running source-mode
+      TDrive instance writes live SQLite WAL files there and file-by-file restores corrupt them.
     """
     file_dir = os.path.join(PROJECT_ROOT, "file")
 
-    # 1. Pre-test SHA-256 manifest (skip ZIP backup on clean CI checkouts without file/)
+    # 1. Pre-test SHA-256 manifest (read-only check; empty on clean CI checkouts without file/)
     file_existed = os.path.exists(file_dir)
     pre_manifest = _compute_manifest(file_dir) if file_existed else {}
 
-    # 2. Create ZIP backup in a temporary file only when file/ exists
-    temp_dir = None
-    backup_zip_path = None
-    if file_existed:
-        temp_dir = tempfile.mkdtemp(prefix="tdrive_file_guard_")
-        backup_zip_path = os.path.join(temp_dir, "file_backup.zip")
-        _create_zip_backup(file_dir, backup_zip_path)
-
     yield
 
-    # 3. Post-test SHA-256 manifest check
+    # 2. Post-test SHA-256 manifest check
     post_manifest = _compute_manifest(file_dir)
 
-    # 4. Mismatch detection
+    # 3. Mismatch detection
     modified_files = []
     for rel_path, post_hash in post_manifest.items():
         if rel_path not in pre_manifest:
@@ -416,22 +409,10 @@ def backup_and_restore_guard():
         msg = (
             f"[backup_and_restore_guard] Mismatch detected in 'file/' directory post-test execution!\n"
             f"List of modified/added/deleted files: {modified_files}\n"
-            f"Restoring 'file/' directory from ZIP backup..."
+            f"Skipping automatic restore to avoid corrupting live SQLite WAL files; inspect manually if unexpected."
         )
         warnings.warn(msg, UserWarning)
         logger.warning(msg)
-
-        if backup_zip_path:
-            _restore_from_zip_backup(file_dir, backup_zip_path)
-        elif os.path.exists(file_dir):
-            shutil.rmtree(file_dir, ignore_errors=True)
-
-    # Cleanup temp backup directory
-    if temp_dir:
-        try:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        except Exception as e:
-            logger.error(f"Failed to remove temp backup directory {temp_dir}: {e}")
 
 
 @pytest.fixture(autouse=True)
@@ -443,6 +424,7 @@ def _cleanup_test_log_file_handlers():
     root_logger = logging.getLogger()
     existing_handlers = set(root_logger.handlers)
     yield
+    logger_config.reset_health_logger()
     for handler in list(root_logger.handlers):
         if handler not in existing_handlers and isinstance(handler, logging.FileHandler):
             removed_path = getattr(handler, "baseFilename", None)

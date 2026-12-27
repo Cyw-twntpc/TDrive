@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 from core_app.core import errors
 from core_app.core.settings_manager import get_localized_text
 from .base_repository import BaseRepository
@@ -142,7 +142,10 @@ class FileRepository(BaseRepository):
                  preview_msg_id: int | None = None, preview_hash: str | None = None,
                  map_msg_id: int | None = None, has_thumb: bool = False,
                  forward_key: str | None = None, conflict_policy: str = "fail",
-                 preview_ver: int | None = None):
+                 preview_ver: int | None = None,
+                 thumb_pack_msg_id: int | None = None,
+                 thumb_offset: int | None = None,
+                 thumb_length: int | None = None):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
@@ -181,20 +184,26 @@ class FileRepository(BaseRepository):
                         raise ValueError("file_hash and size are required when creating new file content.")
                     
                     self._execute_write(cursor,
-                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver), score=1
+                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver, "
+                        "thumb_pack_msg_id, thumb_offset, thumb_length) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver,
+                         thumb_pack_msg_id, thumb_offset, thumb_length), score=1
                     )
                     target_file_id = cursor.lastrowid
                 else:
                     cursor.execute(
-                        "SELECT size, COALESCE(has_thumb, 0) AS has_thumb, thumb_src_folder_id FROM files WHERE id = ?",
+                        "SELECT size, COALESCE(has_thumb, 0) AS has_thumb, thumb_src_folder_id, thumb_pack_msg_id FROM files WHERE id = ?",
                         (target_file_id,),
                     )
                     row = cursor.fetchone()
                     target_size = row['size']
-                    # Preserve cross-device thumbnail lookup when linking an existing file into a new folder.
-                    if row['has_thumb'] == 1 and row['thumb_src_folder_id'] is None:
+                    # Preserve cross-device thumbnail lookup when linking an existing legacy file into a new folder.
+                    if (
+                        row['has_thumb'] == 1
+                        and row['thumb_src_folder_id'] is None
+                        and row['thumb_pack_msg_id'] is None
+                    ):
                         cursor.execute(
                             """
                             SELECT m.folder_id
@@ -495,11 +504,14 @@ class FileRepository(BaseRepository):
                     score=5,
                 )
 
-                # Mark source folder so thumbnails don't break during move gap
-                # ONLY update if it's NULL (meaning this is the first move since the package was created)
-                cursor.execute("SELECT thumb_src_folder_id FROM files WHERE id = ?", (info['file_id'],))
-                curr_src = cursor.fetchone()['thumb_src_folder_id']
-                if curr_src is None:
+                # Mark source folder so legacy folder thumbnails don't break during move gap.
+                # Pack-backed files are location-independent and never set thumb_src_folder_id.
+                cursor.execute(
+                    "SELECT thumb_src_folder_id, thumb_pack_msg_id FROM files WHERE id = ?",
+                    (info['file_id'],),
+                )
+                src_row = cursor.fetchone()
+                if src_row['thumb_src_folder_id'] is None and src_row['thumb_pack_msg_id'] is None:
                     self._execute_write(cursor, "UPDATE files SET thumb_src_folder_id = ? WHERE id = ?", (old_parent_id, info['file_id']), score=1)
 
                 self._update_folder_size_recursively(cursor, old_parent_id, -info['size'])
@@ -509,6 +521,213 @@ class FileRepository(BaseRepository):
     def update_file_preview_info(self, file_id: int, msg_id: int, hash_val: str):
         with self.db.transaction() as conn:
             self._execute_write(conn, "UPDATE files SET preview_msg_id = ?, preview_hash = ? WHERE id = ?", (msg_id, hash_val, file_id), score=1)
+
+    def register_thumb_pack(
+        self,
+        msg_id: int,
+        pack_hash: str,
+        total_entries: int,
+        total_bytes: int,
+        file_spans: Mapping[int, tuple[int, int]],
+    ) -> list[int]:
+        """Register an immutable thumbnail pack and point files at their entry spans.
+
+        Returns previously referenced pack message IDs that may now have dead space.
+        """
+        old_pack_ids: list[int] = []
+        seen_old: set[int] = set()
+        normalized_spans = {
+            int(fid): (int(offset), int(length))
+            for fid, (offset, length) in (file_spans or {}).items()
+        }
+        with self.db.batch_write():
+            with self.db.transaction() as conn:
+                cursor = conn.cursor()
+                self._execute_write(
+                    cursor,
+                    "INSERT OR REPLACE INTO thumb_packs "
+                    "(msg_id, pack_hash, total_entries, total_bytes, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (int(msg_id), str(pack_hash), int(total_entries), int(total_bytes), time.time()),
+                    score=1,
+                )
+                fid_list = list(normalized_spans.keys())
+                for i in range(0, len(fid_list), 900):
+                    batch = fid_list[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cursor.execute(
+                        f"SELECT id, thumb_pack_msg_id FROM files WHERE id IN ({placeholders})",
+                        batch,
+                    )
+                    for row in cursor.fetchall():
+                        prev_pack = row["thumb_pack_msg_id"]
+                        if prev_pack is not None and int(prev_pack) != int(msg_id):
+                            prev_int = int(prev_pack)
+                            if prev_int not in seen_old:
+                                seen_old.add(prev_int)
+                                old_pack_ids.append(prev_int)
+                for fid, (offset, length) in normalized_spans.items():
+                    self._execute_write(
+                        cursor,
+                        "UPDATE files SET thumb_pack_msg_id = ?, thumb_offset = ?, thumb_length = ?, "
+                        "has_thumb = 1, thumb_src_folder_id = NULL WHERE id = ?",
+                        (int(msg_id), offset, length, fid),
+                        score=1,
+                    )
+        return old_pack_ids
+
+    def get_thumb_pack_info(self, pack_msg_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        """Return thumb_packs metadata keyed by msg_id for the requested pack IDs."""
+        ids = [int(mid) for mid in (pack_msg_ids or [])]
+        if not ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            for i in range(0, len(ids), 900):
+                batch = ids[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cursor.execute(
+                    f"SELECT msg_id, pack_hash, total_entries, total_bytes, created_at "
+                    f"FROM thumb_packs WHERE msg_id IN ({placeholders})",
+                    batch,
+                )
+                for row in cursor.fetchall():
+                    result[int(row["msg_id"])] = {
+                        "msg_id": int(row["msg_id"]),
+                        "pack_hash": row["pack_hash"],
+                        "total_entries": int(row["total_entries"]),
+                        "total_bytes": int(row["total_bytes"]),
+                        "created_at": float(row["created_at"]),
+                    }
+        return result
+
+    def compute_pack_liveness(
+        self, pack_msg_ids: Optional[Sequence[int]] = None
+    ) -> list[dict[str, Any]]:
+        """Compute live/dead byte ratios for packs (all packs when pack_msg_ids is None)."""
+        if pack_msg_ids is not None:
+            ids = [int(mid) for mid in pack_msg_ids]
+            if not ids:
+                return []
+            batches = [ids[i:i + 900] for i in range(0, len(ids), 900)]
+        else:
+            batches = [None]
+        results: list[dict[str, Any]] = []
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            for batch in batches:
+                if batch is None:
+                    cursor.execute(
+                        "SELECT p.msg_id, p.pack_hash, p.total_entries, p.total_bytes, "
+                        "COUNT(f.id) AS live_entries, "
+                        "COALESCE(SUM(COALESCE(f.thumb_length, 0)), 0) AS live_bytes "
+                        "FROM thumb_packs p LEFT JOIN files f ON f.thumb_pack_msg_id = p.msg_id "
+                        "GROUP BY p.msg_id, p.pack_hash, p.total_entries, p.total_bytes "
+                        "ORDER BY p.msg_id ASC"
+                    )
+                else:
+                    placeholders = ",".join("?" for _ in batch)
+                    cursor.execute(
+                        f"SELECT p.msg_id, p.pack_hash, p.total_entries, p.total_bytes, "
+                        f"COUNT(f.id) AS live_entries, "
+                        f"COALESCE(SUM(COALESCE(f.thumb_length, 0)), 0) AS live_bytes "
+                        f"FROM thumb_packs p LEFT JOIN files f ON f.thumb_pack_msg_id = p.msg_id "
+                        f"WHERE p.msg_id IN ({placeholders}) "
+                        f"GROUP BY p.msg_id, p.pack_hash, p.total_entries, p.total_bytes "
+                        f"ORDER BY p.msg_id ASC",
+                        batch,
+                    )
+                for row in cursor.fetchall():
+                    total_bytes = int(row["total_bytes"] or 0)
+                    live_entries = int(row["live_entries"] or 0)
+                    live_bytes = int(row["live_bytes"] or 0)
+                    if live_entries == 0 or total_bytes <= 0:
+                        dead_ratio = 1.0
+                    else:
+                        dead_ratio = 1.0 - (live_bytes / total_bytes)
+                    results.append({
+                        "msg_id": int(row["msg_id"]),
+                        "pack_hash": row["pack_hash"],
+                        "total_entries": int(row["total_entries"]),
+                        "total_bytes": total_bytes,
+                        "live_entries": live_entries,
+                        "live_bytes": live_bytes,
+                        "dead_ratio": dead_ratio,
+                    })
+        results.sort(key=lambda item: item["msg_id"])
+        return results
+
+    def delete_thumb_packs(self, pack_msg_ids: Sequence[int]) -> int:
+        """Delete thumb_packs rows that are no longer referenced by any file."""
+        ids = [int(mid) for mid in (pack_msg_ids or [])]
+        if not ids:
+            return 0
+        deleted = 0
+        with self.db.batch_write():
+            with self.db.transaction() as conn:
+                cursor = conn.cursor()
+                for i in range(0, len(ids), 900):
+                    batch = ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    self._execute_write(
+                        cursor,
+                        f"DELETE FROM thumb_packs WHERE msg_id IN ({placeholders}) "
+                        "AND NOT EXISTS (SELECT 1 FROM files WHERE files.thumb_pack_msg_id = thumb_packs.msg_id)",
+                        batch,
+                        score=1,
+                    )
+                    deleted += int(cursor.rowcount or 0)
+        return deleted
+
+    def clear_legacy_folder_thumbs_if_migrated(self, folder_ids: Sequence[int]) -> list[int]:
+        """Clear legacy folder thumbs metadata once no file relies on the folder package."""
+        ids = [int(fid) for fid in (folder_ids or [])]
+        if not ids:
+            return []
+        cleared_msg_ids: list[int] = []
+        with self.db.batch_write():
+            with self.db.transaction() as conn:
+                cursor = conn.cursor()
+                for i in range(0, len(ids), 900):
+                    batch = ids[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    cursor.execute(
+                        f"SELECT id, thumbs_db_msg_id FROM folders "
+                        f"WHERE id IN ({placeholders}) AND thumbs_db_msg_id IS NOT NULL",
+                        batch,
+                    )
+                    folder_rows = cursor.fetchall()
+                    for folder_row in folder_rows:
+                        folder_id = int(folder_row["id"])
+                        legacy_msg_id = folder_row["thumbs_db_msg_id"]
+                        cursor.execute(
+                            """
+                            SELECT 1 FROM files f
+                            WHERE COALESCE(f.has_thumb, 0) = 1
+                              AND f.thumb_pack_msg_id IS NULL
+                              AND (
+                                  f.thumb_src_folder_id = ?
+                                  OR EXISTS (
+                                      SELECT 1 FROM file_folder_map m
+                                      WHERE m.file_id = f.id AND m.folder_id = ?
+                                  )
+                              )
+                            LIMIT 1
+                            """,
+                            (folder_id, folder_id),
+                        )
+                        if cursor.fetchone() is not None:
+                            continue
+                        self._execute_write(
+                            cursor,
+                            "UPDATE folders SET thumbs_db_msg_id = NULL, thumbs_db_hash = NULL WHERE id = ?",
+                            (folder_id,),
+                            score=1,
+                        )
+                        if legacy_msg_id is not None:
+                            cleared_msg_ids.append(int(legacy_msg_id))
+        return cleared_msg_ids
 
     def search_db_items(
         self,
