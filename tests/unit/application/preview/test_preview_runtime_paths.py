@@ -684,7 +684,9 @@ class TestVideoPreviewBytesAndRefresh:
         assert result == downloaded_webp
         assert snapshots == [(-100111, [55], "ph_clip", True)]
         mock_dl.assert_awaited_once()
-        pc.put.assert_called_once_with(content_id, downloaded_webp, "video_preview", "h_clip", len(downloaded_webp), None, False)
+        pc.put.assert_called_once_with(
+            content_id, downloaded_webp, "video_preview", "h_clip", len(downloaded_webp), None, False
+        )
         assert content_id not in svc._active_video_preview_downloads
 
         # Disconnected client and empty download return None without caching.

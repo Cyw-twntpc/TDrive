@@ -70,11 +70,13 @@ class TestApiBridge:
 
             def _wait_req(req_id):
                 if async_loop is not None and not async_loop.is_running():
+
                     async def _drain():
                         for _ in range(200):
                             if req_id in results:
                                 return
                             await asyncio.sleep(0.01)
+
                     async_loop.run_until_complete(_drain())
 
             bridge.rename_item_async(new_folder_id, "RenamedBridgeFolder", "folder", "rn")
@@ -632,11 +634,13 @@ class TestNativeWindows:
                     bridge.reorder_transfers_async("{bad-json", "ro_bad")
                     async_loop = web_bridge.shared_state.loop
                     if async_loop is not None and not async_loop.is_running():
+
                         async def _drain():
                             for _ in range(100):
                                 if {"ro_ok", "ro_bad"}.issubset(results.keys()):
                                     return
                                 await asyncio.sleep(0.01)
+
                         async_loop.run_until_complete(_drain())
                     assert results.get("ro_ok") == {"success": True, "reordered": 2}
                     mock_reorder.assert_called_once_with(["t2", "t1"])

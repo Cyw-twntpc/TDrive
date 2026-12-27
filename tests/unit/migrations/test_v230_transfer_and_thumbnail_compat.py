@@ -1925,9 +1925,7 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             thumb_mgr.close()
 
     @pytest.mark.asyncio
-    async def test_video_preview_backfill_does_not_mark_has_thumb_without_thumbnail_bytes(
-        self, in_memory_db, tmp_path
-    ):
+    async def test_video_preview_backfill_does_not_mark_has_thumb_without_thumbnail_bytes(self, in_memory_db, tmp_path):
         """A video whose WebP preview succeeds without a static cover must keep has_thumb=0."""
         from core_app.core import utils
 
@@ -1963,9 +1961,7 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
                     new=AsyncMock(),
                 ),
             ):
-                stats = await backfill_legacy_video_thumbs_and_previews(
-                    main_db, thumb_mgr, mm, stream_buf, vp, state
-                )
+                stats = await backfill_legacy_video_thumbs_and_previews(main_db, thumb_mgr, mm, stream_buf, vp, state)
                 assert stats["upgraded"] == 1
                 fid_dedup, _ = _insert_file_row(main_db, 1, "no_cover_dedup.mp4", size=4096, has_thumb=0)
                 dedup_ok = await backfill_dedup_video_preview_if_missing(
@@ -2044,17 +2040,19 @@ class TestMigrationV5ThumbPacksAndLegacyReader:
 
         tdb = TransferDatabaseConnection(str(tmp_path / "orphan_pack_tdb.db"))
         queue_repo = QueueRepository(tdb)
-        queue_repo.create_main_task({
-            "task_id": "t_pack",
-            "type": "upload",
-            "is_folder": False,
-            "status": "completed",
-            "total_size": 1024,
-            "created_at": 1.0,
-            "updated_at": 1.0,
-            "local_path": "photo.jpg",
-            "remote_id": 1,
-        })
+        queue_repo.create_main_task(
+            {
+                "task_id": "t_pack",
+                "type": "upload",
+                "is_folder": False,
+                "status": "completed",
+                "total_size": 1024,
+                "created_at": 1.0,
+                "updated_at": 1.0,
+                "local_path": "photo.jpg",
+                "remote_id": 1,
+            }
+        )
         queue_repo.add_task_thumbnail("t_pack", 1, fid_img, _make_jpeg_bytes((40, 120, 200)))
 
         counts = _count_pending_health_media_items(main_db, queue_repo)

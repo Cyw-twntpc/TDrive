@@ -336,10 +336,28 @@ async def test_disguised_extension_marked_non_media_without_retry(in_memory_db, 
             new=AsyncMock(return_value=b"this is actually plain text"),
         ):
             first = await media_repair_executor.repair_missing_thumbnails_batch(
-                main_db, preview_cache, publisher, None, None, state, [state.client], [row], store, logger_config.get_health_logger()
+                main_db,
+                preview_cache,
+                publisher,
+                None,
+                None,
+                state,
+                [state.client],
+                [row],
+                store,
+                logger_config.get_health_logger(),
             )
             second = await media_repair_executor.repair_missing_thumbnails_batch(
-                main_db, preview_cache, publisher, None, None, state, [state.client], [row], store, logger_config.get_health_logger()
+                main_db,
+                preview_cache,
+                publisher,
+                None,
+                None,
+                state,
+                [state.client],
+                [row],
+                store,
+                logger_config.get_health_logger(),
             )
         assert first["non_media"] == 1
         assert second["skipped"] == 1
@@ -855,7 +873,10 @@ async def test_flush_buffer_preserves_mid_upload_overwrite_and_syncs_on_stop(in_
         )
         svc.start()
         with (
-            patch("core_app.infrastructure.telegram.telegram_comms.upload_data_as_file", new=AsyncMock(return_value=[(1, 802)])),
+            patch(
+                "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                new=AsyncMock(return_value=[(1, 802)]),
+            ),
             patch("core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed", new=AsyncMock()),
         ):
             await svc.stop()

@@ -101,5 +101,7 @@ def test_classify_media_decode_failure_disguised_vs_transient():
 
     # Empty data and network/IO exceptions remain transient (never non_media).
     assert pack_codec.classify_media_decode_failure(b"", ".jpg") is False
-    assert pack_codec.classify_media_decode_failure(b"\xff\xd8\xff\xe0\x00\x10JFIF", ".jpg", TimeoutError("net")) is False
+    assert (
+        pack_codec.classify_media_decode_failure(b"\xff\xd8\xff\xe0\x00\x10JFIF", ".jpg", TimeoutError("net")) is False
+    )
     assert pack_codec.classify_media_decode_failure(b"\x00\x01\x02\x03", ".mp4", ConnectionError("drop")) is False
