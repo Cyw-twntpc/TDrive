@@ -366,7 +366,7 @@ async def test_logout_resets_db_and_relogin_reopens_caches(qapp):
         with patch.object(service._auth_service, "initialize_drive", AsyncMock(return_value={"success": False})):
             await service.perform_post_login_initialization()
 
-        assert service.thumb_manager.conn is not None
+        assert service.thumb_manager._preview_cache is service._preview_cache
         assert service._preview_cache._closed is False
         assert service.db_handler.sync_manager._sync_callback is not None
     finally:

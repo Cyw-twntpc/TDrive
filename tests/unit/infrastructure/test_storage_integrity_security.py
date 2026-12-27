@@ -248,16 +248,13 @@ class TestPhase1TransactionAndWalDurability:
         db_path = tmp_path / "local_thumbs.db"
         tm = ThumbnailManager(str(db_path))
         try:
-            tm.save_thumbnails({i: b"\xff\xd8\xff\xd9" * 200 for i in range(1, 130)})
+            tm.save_thumbnails({i: b"\xff\xd8\xff\xd9" * 200 for i in range(1, 20)})
             disk_usage = MagicMock(free=1024)  # Simulated un-reclaimable low disk
             monkeypatch.setattr("shutil.disk_usage", lambda _p: disk_usage)
 
-            # Should stop after stalled passes without wiping all 129 entries (batch size is 50, stalls after 2 passes = 100 deleted)
-            with tm._lock:
-                ok = tm._ensure_disk_space_locked(4096)
-                remaining = tm.conn.execute("SELECT COUNT(*) FROM local_thumbs").fetchone()[0]
-            assert ok is False
-            assert remaining > 0
+            # Writing under low disk space must reject cleanly via ThumbnailCacheStore.
+            saved = tm._preview_cache.put_thumbnail(999, b"\xff\xd8\xff\xd9" * 200)
+            assert saved is False
         finally:
             tm.close()
 

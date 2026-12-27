@@ -1702,3 +1702,248 @@ async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
         "video_preview_backfill": video_preview_stats,
         "video_subblock_backfill": subblock_stats,
     }
+
+
+# --- Legacy local_thumbs.db Quarantine, Salvage & Compatibility Hooks ---
+
+
+def is_sqlite_corruption_error(exc: BaseException) -> bool:
+    """Return True when a sqlite3.DatabaseError indicates a corrupt or non-SQLite cache file."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).lower()
+    return any(token in msg for token in ("malformed", "not a database", "corrupt"))
+
+
+def load_legacy_folder_versions_best_effort(db_path: str) -> Dict[int, int]:
+    """Read folder sync markers from legacy local_thumbs.db before it is renamed."""
+    versions: Dict[int, int] = {}
+    if not db_path or db_path == ":memory:" or not os.path.isfile(db_path):
+        return versions
+    src_conn: Optional[sqlite3.Connection] = None
+    try:
+        src_conn = sqlite3.connect(db_path, timeout=5)
+        rows = src_conn.execute("SELECT folder_id, thumbs_db_msg_id FROM folder_thumbs_sync").fetchall()
+        for fid, mid in rows:
+            versions[int(fid)] = int(mid)
+    except sqlite3.Error:
+        pass
+    finally:
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except sqlite3.Error:
+                pass
+    return versions
+
+
+def sync_legacy_thumbnails_to_preview_cache(conn: Optional[sqlite3.Connection], preview_cache: Any) -> None:
+    """Copy rows salvaged into legacy local_thumbs into the unified thumbnail cache."""
+    if not conn or preview_cache is None:
+        return
+    try:
+        rows = conn.execute("SELECT file_id, thumb_data FROM local_thumbs").fetchall()
+        batch = {int(fid): bytes(blob) for fid, blob in rows if blob}
+        if batch:
+            preview_cache.put_thumbnails_batch(batch)
+    except Exception as exc:
+        logger.debug("Legacy thumbnail sync to preview cache skipped: %s", exc)
+
+
+def quarantine_corrupt_legacy_thumbs_db(db_path: str) -> Optional[str]:
+    """Quarantine corrupt legacy local_thumbs.db files and return the main backup path."""
+    if not db_path or db_path == ":memory:":
+        return None
+    timestamp = int(time.time())
+    main_backup_path: Optional[str] = None
+    for suffix in ("", "-wal", "-shm"):
+        src = f"{db_path}{suffix}"
+        if not os.path.exists(src):
+            continue
+        dst = f"{db_path}.corrupt.{timestamp}{suffix}"
+        try:
+            os.replace(src, dst)
+            logger.warning("Quarantined corrupt thumbnail cache file: %s -> %s", src, dst)
+            if suffix == "":
+                main_backup_path = dst
+        except OSError as move_exc:
+            logger.warning("Failed to quarantine %s (%s); removing instead.", src, move_exc)
+            try:
+                os.remove(src)
+            except OSError as remove_exc:
+                logger.error("Failed to remove corrupt thumbnail cache file %s: %s", src, remove_exc)
+    return main_backup_path
+
+
+def find_unrecovered_corrupt_legacy_thumbs_backup(db_path: str) -> Optional[str]:
+    """Return the newest unrecovered '<db>.corrupt.<ts>' backup path in the cache directory, if any."""
+    if not db_path or db_path == ":memory:":
+        return None
+    cache_dir = os.path.dirname(os.path.abspath(db_path))
+    prefix = f"{os.path.basename(db_path)}.corrupt."
+    if not os.path.isdir(cache_dir):
+        return None
+    candidates: list[tuple[float, str]] = []
+    try:
+        for entry in os.listdir(cache_dir):
+            if not entry.startswith(prefix) or entry.endswith(("-wal", "-shm", ".recovered")):
+                continue
+            full_path = os.path.join(cache_dir, entry)
+            if not os.path.isfile(full_path):
+                continue
+            try:
+                mtime = os.path.getmtime(full_path)
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, full_path))
+    except OSError as exc:
+        logger.debug("Failed scanning for corrupt thumbnail backups in '%s': %s", cache_dir, exc)
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[-1][1]
+
+
+def salvage_from_corrupt_legacy_thumbs_db(
+    conn: Optional[sqlite3.Connection], corrupt_db_path: str
+) -> tuple[int, int]:
+    """Salvage readable thumbnails and sync markers row-by-row from a quarantined legacy DB.
+
+    Returns (salvaged_count, total_cached_bytes).
+    """
+    if not conn or not corrupt_db_path or not os.path.isfile(corrupt_db_path):
+        return 0, 0
+    salvaged = 0
+    skipped = 0
+    total_bytes = 0
+    src_conn: Optional[sqlite3.Connection] = None
+    try:
+        src_conn = sqlite3.connect(f"file:{corrupt_db_path}?mode=ro&immutable=1", uri=True)
+        try:
+            file_ids = [int(row[0]) for row in src_conn.execute("SELECT file_id FROM local_thumbs").fetchall()]
+        except sqlite3.DatabaseError as scan_exc:
+            logger.warning("Cannot scan file_ids from corrupt thumbnail DB '%s': %s", corrupt_db_path, scan_exc)
+            file_ids = []
+
+        for fid in file_ids:
+            try:
+                row = src_conn.execute(
+                    "SELECT thumb_data, last_accessed_at FROM local_thumbs WHERE file_id = ?",
+                    (fid,),
+                ).fetchone()
+                if row is None or not row[0]:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO local_thumbs (file_id, thumb_data, last_accessed_at) VALUES (?, ?, ?)",
+                    (fid, row[0], row[1]),
+                )
+                salvaged += 1
+            except sqlite3.DatabaseError:
+                skipped += 1
+
+        try:
+            sync_rows = src_conn.execute("SELECT folder_id, thumbs_db_msg_id FROM folder_thumbs_sync").fetchall()
+            if sync_rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO folder_thumbs_sync (folder_id, thumbs_db_msg_id) VALUES (?, ?)",
+                    [(int(r[0]), int(r[1])) for r in sync_rows],
+                )
+        except sqlite3.DatabaseError as sync_exc:
+            logger.debug("Skipped folder_thumbs_sync salvage from '%s': %s", corrupt_db_path, sync_exc)
+
+        total_bytes = int(
+            conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
+        )
+        conn.commit()
+        logger.info("Salvaged %d thumbnails (skipped %d corrupt rows) from '%s'.", salvaged, skipped, corrupt_db_path)
+    except sqlite3.DatabaseError as open_exc:
+        logger.warning("Failed opening corrupt thumbnail backup '%s' for salvage: %s", corrupt_db_path, open_exc)
+    finally:
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except sqlite3.Error:
+                pass
+
+    recovered_path = f"{corrupt_db_path}.recovered"
+    try:
+        os.replace(corrupt_db_path, recovered_path)
+    except OSError as rename_exc:
+        logger.debug("Could not mark corrupt thumbnail backup as recovered (%s): %s", corrupt_db_path, rename_exc)
+    return salvaged, total_bytes
+
+
+def open_and_init_legacy_thumbs_db(db_path: str) -> tuple[sqlite3.Connection, int]:
+    """Open legacy local_thumbs.db and ensure compatibility tables exist.
+
+    Returns (connection, total_cached_bytes).
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS local_thumbs (
+                file_id INTEGER PRIMARY KEY,
+                thumb_data BLOB,
+                last_accessed_at REAL DEFAULT (julianday('now'))
+            )
+            """
+        )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(local_thumbs)").fetchall()}
+        if "last_accessed_at" not in cols:
+            conn.execute("ALTER TABLE local_thumbs ADD COLUMN last_accessed_at REAL")
+            conn.execute("UPDATE local_thumbs SET last_accessed_at = julianday('now') WHERE last_accessed_at IS NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_local_thumbs_last_accessed ON local_thumbs(last_accessed_at)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS folder_thumbs_sync (
+                folder_id INTEGER PRIMARY KEY,
+                thumbs_db_msg_id INTEGER NOT NULL
+            )
+            """
+        )
+        total_bytes = int(
+            conn.execute("SELECT COALESCE(SUM(LENGTH(thumb_data)), 0) FROM local_thumbs").fetchone()[0]
+        )
+        conn.commit()
+        return conn, total_bytes
+    except BaseException:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        raise
+
+
+def build_legacy_thumbs_package_bytes(raw_thumbs: Dict[int, bytes]) -> Optional[bytes]:
+    """Serialize thumbnail bytes into a legacy SQLite thumbs.db package."""
+    temp_conn: Optional[sqlite3.Connection] = None
+    try:
+        temp_conn = sqlite3.connect(":memory:")
+        temp_conn.execute(
+            """
+            CREATE TABLE thumbnails (
+                file_id INTEGER PRIMARY KEY,
+                thumb_data BLOB
+            )
+            """
+        )
+        rows = [(int(fid), sqlite3.Binary(blob)) for fid, blob in raw_thumbs.items() if blob]
+        temp_conn.executemany("INSERT INTO thumbnails (file_id, thumb_data) VALUES (?, ?)", rows)
+        temp_conn.commit()
+        return temp_conn.serialize()
+    except Exception as exc:
+        logger.error("Failed to build legacy thumbs package bytes: %s", exc)
+        return None
+    finally:
+        if temp_conn is not None:
+            try:
+                temp_conn.close()
+            except sqlite3.Error:
+                pass
