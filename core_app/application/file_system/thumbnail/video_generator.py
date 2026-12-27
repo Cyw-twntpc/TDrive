@@ -68,14 +68,14 @@ def _resolve_managed_ffprobe_exe(ffmpeg_exe: str) -> Optional[str]:
 
 
 def _encode_rgb_frame_fallback(rgb_frame) -> Optional[bytes]:
-    """Fallback JPEG thumbnail encoder using Pillow when Qt QImage encoding returns None."""
+    """Fallback WebP thumbnail encoder using Pillow when Qt QImage encoding returns None."""
     try:
         from PIL import Image
 
         with Image.fromarray(rgb_frame, mode="RGB") as img:
             img.thumbnail((400, 400), Image.Resampling.LANCZOS)
             out = io.BytesIO()
-            img.save(out, format="JPEG", quality=80, optimize=True)
+            img.save(out, format="WEBP", quality=75, method=4)
             data = out.getvalue()
             return data if data else None
     except Exception as exc:
@@ -84,7 +84,7 @@ def _encode_rgb_frame_fallback(rgb_frame) -> Optional[bytes]:
 
 
 def _encode_rgb_thumbnail(rgb_frame) -> Optional[bytes]:
-    """Encode an RGB numpy frame into a 400px JPEG thumbnail using QImage with Pillow fallback."""
+    """Encode an RGB numpy frame into a 400px WebP thumbnail using QImage with Pillow fallback."""
     h, w, ch = rgb_frame.shape
     bytes_per_line = ch * w
     # Detach QImage from the OpenCV numpy buffer via .copy() before scaling/saving.
@@ -168,8 +168,24 @@ def _encode_animated_webp(rgb_frames: list, max_width: int = PREVIEW_STRIP_MAX_W
         return None
 
 
+def _convert_jpeg_bytes_to_webp(jpeg_bytes: bytes) -> Optional[bytes]:
+    """Transcode an FFmpeg MJPEG frame into a 400px-class WebP thumbnail."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(jpeg_bytes)) as img:
+            rgb = img.convert("RGB")
+            out = io.BytesIO()
+            rgb.save(out, format="WEBP", quality=75, method=4)
+            data = out.getvalue()
+            return data if data else None
+    except Exception as exc:
+        logger.debug("FFmpeg frame WebP transcode failed: %s", exc)
+        return None
+
+
 def _capture_ffmpeg_frame(source: str, exe: str, seek_sec: str, max_dim: int, timeout: int) -> Optional[bytes]:
-    """Extract a single JPEG frame from source using managed FFmpeg at the given seek timestamp."""
+    """Extract a single frame with managed FFmpeg and return WebP thumbnail bytes."""
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     cmd = [
         str(exe),
@@ -192,7 +208,7 @@ def _capture_ffmpeg_frame(source: str, exe: str, seek_sec: str, max_dim: int, ti
             creationflags=creationflags,
         )
         if proc.returncode == 0 and proc.stdout and proc.stdout.startswith(b"\xff\xd8"):
-            return proc.stdout
+            return _convert_jpeg_bytes_to_webp(proc.stdout)
     except subprocess.TimeoutExpired:
         logger.warning(
             "FFmpeg thumbnail extraction timed out for %s (ss=%s)",
@@ -298,7 +314,7 @@ def _generate_with_ffmpeg(
     deadline: Optional[float] = None,
     _probed_duration_out: Optional[list[Optional[float]]] = None,
 ) -> Optional[bytes]:
-    """Extract a 400px JPEG thumbnail using managed FFmpeg when OpenCV cannot decode the video."""
+    """Extract a 400px WebP thumbnail using managed FFmpeg when OpenCV cannot decode the video."""
     exe = ffmpeg_path or _resolve_managed_ffmpeg_exe()
     if not exe or not os.path.isfile(exe):
         return None

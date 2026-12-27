@@ -448,7 +448,7 @@ class TestThumbnailRootCauseFixes:
             ) as mock_run,
         ):
             res = VideoThumbnailGenerator.generate(str(tmp_path / "hevc.mkv"))
-        assert res == fake_jpg
+        assert res is not None and res[:4] == b"RIFF" and res[8:12] == b"WEBP"
         calls = [c.args[0] for c in mock_run.call_args_list]
         assert any("-frames:v" in cmd and "pipe:1" in cmd for cmd in calls)
 
@@ -468,13 +468,13 @@ class TestUploadAndImageThumbnailAuditFixes:
         Image.new("RGBA", (600, 600), (255, 0, 0, 0)).save(p)
 
         _prev, thumb = ImagePreviewer.generate_preview_and_thumbnail(str(p))
-        assert thumb is not None and thumb.startswith(b"\xff\xd8")
+        assert thumb is not None and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
         im = Image.open(io.BytesIO(thumb))
         r, g, b = im.getpixel((10, 10))
         assert r >= 250 and g >= 250 and b >= 250
 
         thumb2 = ImageThumbnailGenerator.generate(str(p))
-        assert thumb2 is not None and thumb2.startswith(b"\xff\xd8")
+        assert thumb2 is not None and thumb2[:4] == b"RIFF" and thumb2[8:12] == b"WEBP"
         im2 = Image.open(io.BytesIO(thumb2))
         r2, g2, b2 = im2.getpixel((10, 10))
         assert r2 >= 250 and g2 >= 250 and b2 >= 250
@@ -491,7 +491,7 @@ class TestUploadAndImageThumbnailAuditFixes:
 
         prev, thumb = ImagePreviewer.generate_preview_and_thumbnail(str(p))
         assert prev is not None and prev.startswith(b"\xff\xd8")
-        assert thumb is not None and thumb.startswith(b"\xff\xd8")
+        assert thumb is not None and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
         im = Image.open(io.BytesIO(thumb))
         r, g, b = im.getpixel((10, 10))
         assert r >= 250 and g >= 250 and b >= 250
@@ -1757,7 +1757,7 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             thumb_out, preview_out, doc_task = await mixin._generate_upload_previews(
                 str(video_file), external_thumb_bytes=ext_thumb, external_only=False
             )
-            assert thumb_out is not None and thumb_out.startswith(b"\xff\xd8")
+            assert thumb_out is not None and thumb_out[:4] == b"RIFF" and thumb_out[8:12] == b"WEBP"
             assert preview_out == fake_webp
             assert doc_task is None
             mock_gen.assert_called_once_with(str(video_file))
@@ -1923,3 +1923,167 @@ class TestPass1LegacyVideoDeferralAndRangeFallback:
             assert r_sf[1] == VIDEO_PREVIEW_SPEC_VERSION
         finally:
             thumb_mgr.close()
+
+    @pytest.mark.asyncio
+    async def test_video_preview_backfill_does_not_mark_has_thumb_without_thumbnail_bytes(
+        self, in_memory_db, tmp_path
+    ):
+        """A video whose WebP preview succeeds without a static cover must keep has_thumb=0."""
+        from core_app.core import utils
+
+        main_db = in_memory_db.main_db
+        fid_legacy, _ = _insert_file_row(main_db, 1, "no_cover_legacy.mp4", size=4096, has_thumb=0)
+        state = _make_legacy_video_state()
+        thumb_mgr = ThumbnailManager(str(tmp_path / "no_cover_thumbs.db"))
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock(return_value=True)
+        mm.sync_db_to_cloud = AsyncMock()
+        stream_buf = MagicMock()
+        vp = MagicMock()
+        vp.runner = object()
+        vp.port = 12345
+        vp.get_stream_url.return_value = "http://127.0.0.1:12345/stream/1?token=t"
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBP\x00\x00\x00\x00\x00\x00\x00\x00"
+        local_video = tmp_path / "no_cover_dedup.mp4"
+        local_video.write_bytes(b"video")
+        try:
+            with (
+                patch.object(
+                    VideoThumbnailGenerator,
+                    "generate_with_preview",
+                    return_value=(None, webp_bytes),
+                ),
+                patch("core_app.core.crypto_handler.hash_bytes", return_value="phash"),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                    new=AsyncMock(side_effect=[[(1, 701)], [(1, 702)]]),
+                ),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+                    new=AsyncMock(),
+                ),
+            ):
+                stats = await backfill_legacy_video_thumbs_and_previews(
+                    main_db, thumb_mgr, mm, stream_buf, vp, state
+                )
+                assert stats["upgraded"] == 1
+                fid_dedup, _ = _insert_file_row(main_db, 1, "no_cover_dedup.mp4", size=4096, has_thumb=0)
+                dedup_ok = await backfill_dedup_video_preview_if_missing(
+                    main_db,
+                    thumb_mgr,
+                    mm,
+                    MagicMock(),
+                    state.client,
+                    state,
+                    "t_dedup",
+                    1,
+                    fid_dedup,
+                    str(local_video),
+                )
+                assert dedup_ok is True
+
+            with main_db.locked_connection() as conn:
+                row_legacy = conn.execute(
+                    "SELECT has_thumb, preview_msg_id FROM files WHERE id = ?", (fid_legacy,)
+                ).fetchone()
+                row_dedup = conn.execute(
+                    "SELECT has_thumb, preview_msg_id FROM files WHERE id = ?", (fid_dedup,)
+                ).fetchone()
+            assert int(row_legacy["has_thumb"] or 0) == 0
+            assert row_legacy["preview_msg_id"] == utils.encode_global_msg_id(1, 701)
+            assert int(row_dedup["has_thumb"] or 0) == 0
+            assert row_dedup["preview_msg_id"] == utils.encode_global_msg_id(1, 702)
+            assert thumb_mgr.get_existing_file_ids([fid_legacy, fid_dedup]) == set()
+        finally:
+            thumb_mgr.close()
+
+
+class TestMigrationV5ThumbPacksAndLegacyReader:
+    def test_migration_v5_idempotent_on_v2_snapshot(self):
+        import sqlite3
+        from core_app.migrations.schema_migrations import migrate_main_db
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, hash TEXT, size REAL, preview_msg_id INTEGER, "
+            "preview_hash TEXT, map_msg_id INTEGER, has_thumb INTEGER, thumb_src_folder_id INTEGER)"
+        )
+        cur = conn.cursor()
+        migrate_main_db(cur)
+        migrate_main_db(cur)
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(files)").fetchall()}
+        assert {"thumb_pack_msg_id", "thumb_offset", "thumb_length"}.issubset(cols)
+        tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "thumb_packs" in tables
+        conn.close()
+
+    def test_read_legacy_folder_thumbs_package(self):
+        import sqlite3
+        from core_app.migrations import read_legacy_folder_thumbs_package
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE thumbnails (file_id INTEGER PRIMARY KEY, thumb_data BLOB)")
+        conn.execute("INSERT INTO thumbnails (file_id, thumb_data) VALUES (1, X'0102'), (2, X'')")
+        conn.commit()
+        raw = conn.serialize()
+        conn.close()
+
+        assert read_legacy_folder_thumbs_package(raw) == {1: b"\x01\x02"}
+        assert read_legacy_folder_thumbs_package(b"not sqlite") == {}
+
+    @pytest.mark.asyncio
+    async def test_recover_orphaned_task_thumbnails_uses_pack_publisher(self, in_memory_db, tmp_path):
+        from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
+        from core_app.infrastructure.database.transfer_db.transfer_database import TransferDatabaseConnection
+        from core_app.migrations.thumbnail_compat import _count_pending_health_media_items
+
+        main_db = in_memory_db.main_db
+        fid_img, _ = _insert_file_row(main_db, 1, "photo.jpg", size=1024, has_thumb=0)
+        _insert_file_row(main_db, 1, "clip.mp4", size=4096, has_thumb=0)
+        _insert_file_row(main_db, 1, "notes.txt", size=256, has_thumb=0)
+
+        tdb = TransferDatabaseConnection(str(tmp_path / "orphan_pack_tdb.db"))
+        queue_repo = QueueRepository(tdb)
+        queue_repo.create_main_task({
+            "task_id": "t_pack",
+            "type": "upload",
+            "is_folder": False,
+            "status": "completed",
+            "total_size": 1024,
+            "created_at": 1.0,
+            "updated_at": 1.0,
+            "local_path": "photo.jpg",
+            "remote_id": 1,
+        })
+        queue_repo.add_task_thumbnail("t_pack", 1, fid_img, _make_jpeg_bytes((40, 120, 200)))
+
+        counts = _count_pending_health_media_items(main_db, queue_repo)
+        assert counts["missing_video_previews"] == 1
+        assert counts["pending_orphan_task_thumbnails"] == 1
+
+        thumb_mgr = ThumbnailManager(str(tmp_path / "orphan_pack_thumbs.db"))
+        mm = MagicMock()
+        mm.update_folder_thumbnails = AsyncMock()
+        pack_publisher = MagicMock()
+        pack_publisher.publish_thumbnails = AsyncMock(return_value={fid_img: 9999})
+        state = _make_legacy_video_state()
+        try:
+            stats = await recover_orphaned_task_thumbnails(
+                queue_repo,
+                main_db,
+                thumb_mgr,
+                mm,
+                state.client,
+                state,
+                None,
+                pack_publisher=pack_publisher,
+            )
+            assert stats["recovered_files"] == 1
+            pack_publisher.publish_thumbnails.assert_awaited_once()
+            published_map = pack_publisher.publish_thumbnails.await_args.args[1]
+            assert published_map[fid_img][:4] == b"RIFF" and published_map[fid_img][8:12] == b"WEBP"
+            mm.update_folder_thumbnails.assert_not_awaited()
+            assert queue_repo.get_all_task_thumbnails() == []
+        finally:
+            thumb_mgr.close()
+            TransferDatabaseConnection.close_all()

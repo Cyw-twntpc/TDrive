@@ -122,7 +122,9 @@ class TestGeneratePdfPreview:
         mock_page = MagicMock()
         mock_page.rect.width = 200
         mock_pix = MagicMock()
-        mock_pix.tobytes.return_value = b"jpeg-bytes"
+        mock_pix.width = 2
+        mock_pix.height = 2
+        mock_pix.samples = b"\xff\x00\x00" * 4
         mock_page.get_pixmap.return_value = mock_pix
 
         mock_doc = MagicMock()
@@ -139,7 +141,7 @@ class TestGeneratePdfPreview:
 
         mock_hash.assert_called_once_with(str(pdf_file))
         assert preview_bytes is None
-        assert thumb_bytes == b"jpeg-bytes"
+        assert thumb_bytes is not None and thumb_bytes[:4] == b"RIFF" and thumb_bytes[8:12] == b"WEBP"
         assert source_hash == "stream_sha256"
 
     def test_generate_pdf_preview_rejects_encrypted_empty_and_zero_width(self, tmp_path):
@@ -167,7 +169,9 @@ class TestGeneratePdfPreview:
         zero_w_page = MagicMock()
         zero_w_page.rect.width = 0
         zero_w_pix = MagicMock()
-        zero_w_pix.tobytes.return_value = b"thumb-ok"
+        zero_w_pix.width = 2
+        zero_w_pix.height = 2
+        zero_w_pix.samples = b"\x00\xff\x00" * 4
         zero_w_page.get_pixmap.return_value = zero_w_pix
         zero_w_doc = MagicMock()
         zero_w_doc.needs_pass = False
@@ -176,7 +180,7 @@ class TestGeneratePdfPreview:
         with patch("fitz.open", return_value=zero_w_doc):
             preview_bytes, thumb_bytes, _ = generate_pdf_preview(str(pdf_file), ".pdf", include_source_hash=False)
         assert preview_bytes is None
-        assert thumb_bytes == b"thumb-ok"
+        assert thumb_bytes is not None and thumb_bytes[:4] == b"RIFF" and thumb_bytes[8:12] == b"WEBP"
 
 
 class TestDocumentPreviewerOfficeAndFallback:

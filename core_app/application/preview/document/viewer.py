@@ -20,10 +20,13 @@ SOFFICE_TIMEOUT_SECONDS = 90
 
 
 def generate_pdf_preview(file_path: str, ext: str, include_source_hash: bool = True) -> tuple:
-    """Generate 10-page PDF preview + thumbnail from a document file.
-    Returns (preview_pdf_bytes, thumbnail_jpg_bytes, source_hash).
+    """Generate 10-page PDF preview + WebP thumbnail from a document file.
+    Returns (preview_pdf_bytes, thumbnail_webp_bytes, source_hash).
     If file size < 8MB, preview_pdf_bytes will be None to signal bypass."""
+    import io
+
     import fitz
+    from PIL import Image
     
     doc = None
     try:
@@ -48,7 +51,17 @@ def generate_pdf_preview(file_path: str, ext: str, include_source_hash: bool = T
         scale = 400.0 / page_width
         mat = fitz.Matrix(scale, scale)
         pix = page.get_pixmap(matrix=mat)
-        thumb_bytes = pix.tobytes('jpeg')
+        if pix.n == 4:
+            rgba_img = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+            rgb_img = Image.new("RGB", rgba_img.size, (255, 255, 255))
+            rgb_img.paste(rgba_img, mask=rgba_img.split()[3])
+        elif pix.n == 1:
+            rgb_img = Image.frombytes("L", (pix.width, pix.height), pix.samples).convert("RGB")
+        else:
+            rgb_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        out = io.BytesIO()
+        rgb_img.save(out, format="WEBP", quality=75, method=4)
+        thumb_bytes = out.getvalue()
         
         source_hash = crypto_handler.hash_data(file_path) if include_source_hash else ""
 

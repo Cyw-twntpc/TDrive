@@ -1,12 +1,15 @@
 """Compatibility recovery and active thumbnail backfill for v2.3.0 uploaded videos."""
 
 import asyncio
+import glob
 import logging
 import os
+import sqlite3
 import tempfile
+import time
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Set
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -140,11 +143,13 @@ async def recover_orphaned_task_thumbnails(
     client: Any,
     shared_state: Any,
     refresh_callback: Optional[Callable[[List[int]], Any]] = None,
+    *,
+    pack_publisher: Any = None,
 ) -> Dict[str, int]:
-    """Flush pending v2.3.0 ``task_thumbnails`` blobs into local cache and cloud ``thumbs.db``.
+    """Flush pending v2.3.0 ``task_thumbnails`` blobs into TDTP packs (or legacy ``thumbs.db``).
 
     Stale rows whose target ``file_id`` no longer exists in ``main_db.files`` are purged.
-    Rows belonging to a folder whose cloud upload fails are retained for retry on the next run.
+    Rows whose cloud publish fails are retained for retry on the next run.
     """
     rows = await asyncio.to_thread(_load_pending_task_thumbnails, queue_repo)
     if not rows:
@@ -173,8 +178,69 @@ async def recover_orphaned_task_thumbnails(
     if stale_row_ids:
         await asyncio.to_thread(_delete_task_thumbnails_by_ids, queue_repo, stale_row_ids)
 
+    if pack_publisher is not None and blobs_by_folder:
+        flat_thumbs: Dict[int, bytes] = {}
+        row_ids_by_fid: Dict[int, List[int]] = defaultdict(list)
+        for row in rows:
+            row_id = row.get("id")
+            fid = row.get("file_id")
+            folder_id = row.get("target_folder_id")
+            blob = row.get("thumbnail_blob")
+            if fid is None or folder_id is None or not blob or int(fid) not in existing_fids:
+                continue
+            int_fid = int(fid)
+            flat_thumbs[int_fid] = bytes(blob)
+            if row_id is not None:
+                row_ids_by_fid[int_fid].append(int(row_id))
+
+        recovered_files = 0
+        updated_folder_ids: List[int] = []
+        failed_folders = 0
+        if flat_thumbs and _is_client_connected(client):
+            try:
+                from core_app.application.health._common import ensure_webp_thumbnail
+
+                webp_map: Dict[int, bytes] = {}
+                for fid_key, raw_blob in flat_thumbs.items():
+                    converted = await asyncio.to_thread(ensure_webp_thumbnail, raw_blob)
+                    if converted:
+                        webp_map[fid_key] = converted
+                persisted = await pack_publisher.publish_thumbnails(client, webp_map) if webp_map else {}
+                persisted_row_ids = [
+                    rid for fid_key in persisted for rid in row_ids_by_fid.get(fid_key, [])
+                ]
+                if persisted_row_ids:
+                    await asyncio.to_thread(_delete_task_thumbnails_by_ids, queue_repo, persisted_row_ids)
+                recovered_files = len(persisted)
+                updated_folder_ids = [
+                    folder_id
+                    for folder_id, tmap in blobs_by_folder.items()
+                    if any(fid_key in persisted for fid_key in tmap)
+                ]
+                failed_folders = sum(
+                    1
+                    for folder_id, tmap in blobs_by_folder.items()
+                    if any(fid_key not in persisted for fid_key in tmap)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed_folders = len(blobs_by_folder)
+                logger.warning("Failed recovering orphaned thumbnails into TDTP packs: %s", exc)
+        if updated_folder_ids and callable(refresh_callback):
+            try:
+                refresh_callback(updated_folder_ids)
+            except Exception as exc:
+                logger.debug("Folder refresh callback failed after thumbnail recovery: %s", exc)
+        return {
+            "recovered_files": recovered_files,
+            "updated_folders": len(updated_folder_ids),
+            "purged_stale": len(stale_row_ids),
+            "failed_folders": failed_folders,
+        }
+
     recovered_files = 0
-    updated_folder_ids: List[int] = []
+    updated_folder_ids = []
     failed_folders = 0
     group_id = getattr(shared_state, "group_id", None)
 
@@ -965,23 +1031,33 @@ async def backfill_legacy_video_thumbs_and_previews(
                         fid,
                     )
 
-            def _update_video_row(preview_msg_id, preview_hash, file_id, mark_spec_only: bool):
+            def _update_video_row(
+                preview_msg_id,
+                preview_hash,
+                file_id,
+                mark_spec_only: bool,
+                has_new_thumb: bool,
+            ):
                 with main_db.batch_write():
                     with main_db.transaction() as conn:
                         cur = conn.cursor()
                         params: tuple[Any, ...]
+                        thumb_clause = ", has_thumb = 1" if has_new_thumb else ""
                         if preview_msg_id is not None:
                             params = (preview_msg_id, preview_hash, VIDEO_PREVIEW_SPEC_VERSION, file_id)
                             sql = (
-                                "UPDATE files SET preview_msg_id = ?, preview_hash = ?, preview_ver = ?, has_thumb = 1 "
-                                "WHERE id = ?"
+                                "UPDATE files SET preview_msg_id = ?, preview_hash = ?, preview_ver = ?"
+                                f"{thumb_clause} WHERE id = ?"
                             )
                         elif mark_spec_only:
                             params = (VIDEO_PREVIEW_SPEC_VERSION, file_id)
-                            sql = "UPDATE files SET preview_ver = ?, has_thumb = 1 WHERE id = ?"
+                            sql = f"UPDATE files SET preview_ver = ?{thumb_clause} WHERE id = ?"
                         else:
                             params = (preview_msg_id, preview_hash, file_id)
-                            sql = "UPDATE files SET preview_msg_id = ?, preview_hash = ?, has_thumb = 1 WHERE id = ?"
+                            sql = (
+                                "UPDATE files SET preview_msg_id = ?, preview_hash = ?"
+                                f"{thumb_clause} WHERE id = ?"
+                            )
                         if hasattr(main_db, "_execute_write"):
                             main_db._execute_write(cur, sql, params, score=2)
                         else:
@@ -995,7 +1071,12 @@ async def backfill_legacy_video_thumbs_and_previews(
                 and old_preview_msg_id is not None
             )
             db_changed = await asyncio.to_thread(
-                _update_video_row, new_preview_msg_id, new_preview_hash, fid, mark_spec_only
+                _update_video_row,
+                new_preview_msg_id,
+                new_preview_hash,
+                fid,
+                mark_spec_only,
+                bool(thumb_bytes),
             )
             if db_changed:
                 updated_any_db = True
@@ -1181,13 +1262,15 @@ async def backfill_dedup_video_preview_if_missing(
         )
 
         def _update_row():
+            # Only set has_thumb=1 when a static thumbnail was actually extracted and saved.
+            thumb_clause = "has_thumb = 1, " if thumb_bytes else ""
             with main_db.batch_write():
                 with main_db.transaction() as conn:
                     cur = conn.cursor()
                     params: tuple[Any, ...]
                     if mark_spec_ver:
                         sql = (
-                            "UPDATE files SET has_thumb = 1, "
+                            f"UPDATE files SET {thumb_clause}"
                             "preview_msg_id = COALESCE(?, preview_msg_id), "
                             "preview_hash = COALESCE(?, preview_hash), "
                             "preview_ver = ? WHERE id = ?"
@@ -1195,7 +1278,7 @@ async def backfill_dedup_video_preview_if_missing(
                         params = (new_preview_msg_id, new_preview_hash, VIDEO_PREVIEW_SPEC_VERSION, existing_file_id)
                     else:
                         sql = (
-                            "UPDATE files SET has_thumb = 1, "
+                            f"UPDATE files SET {thumb_clause}"
                             "preview_msg_id = COALESCE(?, preview_msg_id), "
                             "preview_hash = COALESCE(?, preview_hash) WHERE id = ?"
                         )
@@ -1218,13 +1301,283 @@ async def backfill_dedup_video_preview_if_missing(
         return False
 
 
+def read_legacy_folder_thumbs_package(db_bytes: bytes) -> dict[int, bytes]:
+    """Decode a legacy in-memory SQLite thumbs.db package into {file_id: raw_bytes}."""
+    if not isinstance(db_bytes, (bytes, bytearray, memoryview)) or len(db_bytes) == 0:
+        return {}
+    temp_conn: Optional[sqlite3.Connection] = None
+    try:
+        temp_conn = sqlite3.connect(":memory:")
+        temp_conn.deserialize(bytes(db_bytes))
+        rows = temp_conn.execute("SELECT file_id, thumb_data FROM thumbnails").fetchall()
+        result: dict[int, bytes] = {}
+        for fid, blob in rows:
+            if blob is None:
+                continue
+            raw = bytes(blob)
+            if raw:
+                result[int(fid)] = raw
+        return result
+    except (sqlite3.DatabaseError, ValueError, TypeError, OverflowError) as exc:
+        logger.debug("Invalid legacy folder thumbs package ignored: %s", exc)
+        return {}
+    finally:
+        if temp_conn is not None:
+            try:
+                temp_conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _rename_legacy_thumbs_db(legacy_db_path: str) -> None:
+    """Rename legacy local_thumbs.db and its WAL/SHM sidecars to .migrated.<ts>."""
+    timestamp = int(time.time())
+    for suffix in ("", "-wal", "-shm"):
+        src = f"{legacy_db_path}{suffix}"
+        if not os.path.exists(src):
+            continue
+        dst = f"{legacy_db_path}.migrated.{timestamp}{suffix}"
+        try:
+            os.replace(src, dst)
+        except OSError as exc:
+            logger.warning("Failed to rename migrated legacy thumbnail DB %s: %s", src, exc)
+
+
+def migrate_local_thumbs_db_to_preview_cache(legacy_db_path: str, preview_cache: Any) -> dict[str, int]:
+    """One-time import of legacy local_thumbs.db rows into PreviewCacheManager.thumbnail_cache."""
+    stats = {"migrated": 0, "skipped": 0}
+    if not legacy_db_path or not os.path.isfile(legacy_db_path):
+        return stats
+    if os.path.exists(f"{legacy_db_path}.migrated") or glob.glob(f"{legacy_db_path}.migrated.*"):
+        return stats
+    if preview_cache is None:
+        return stats
+
+    uri_path = quote(os.path.abspath(legacy_db_path).replace("\\", "/"), safe="/:")
+    src_conn: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            # Open normally in read-only mode first so uncheckpointed -wal pages are read.
+            src_conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+            key_rows = src_conn.execute("SELECT file_id FROM local_thumbs").fetchall()
+        except sqlite3.DatabaseError as first_exc:
+            if src_conn is not None:
+                try:
+                    src_conn.close()
+                except sqlite3.Error:
+                    pass
+                src_conn = None
+            try:
+                src_conn = sqlite3.connect(f"file:{uri_path}?mode=ro&immutable=1", uri=True)
+                key_rows = src_conn.execute("SELECT file_id FROM local_thumbs").fetchall()
+                logger.warning(
+                    "Legacy local_thumbs.db required immutable salvage fallback (%s).", first_exc
+                )
+            except sqlite3.DatabaseError as exc:
+                logger.warning("Legacy local_thumbs.db is unreadable (%s); quarantining empty source.", exc)
+                key_rows = []
+                stats["skipped"] += 1
+        file_ids = []
+        for row in key_rows:
+            try:
+                file_ids.append(int(row[0]))
+            except (TypeError, ValueError):
+                stats["skipped"] += 1
+
+        pending_batch: dict[int, bytes] = {}
+
+        def _flush_batch() -> None:
+            if not pending_batch:
+                return
+            try:
+                saved = int(preview_cache.put_thumbnails_batch(dict(pending_batch)) or 0)
+                stats["migrated"] += saved
+            except Exception as exc:
+                logger.warning("Legacy thumbnail batch import failed (%d rows skipped): %s", len(pending_batch), exc)
+                stats["skipped"] += len(pending_batch)
+            pending_batch.clear()
+
+        for fid in file_ids:
+            try:
+                row = src_conn.execute(
+                    "SELECT thumb_data FROM local_thumbs WHERE file_id = ?", (fid,)
+                ).fetchone() if src_conn is not None else None
+            except sqlite3.DatabaseError:
+                stats["skipped"] += 1
+                continue
+            if row is None or not row[0]:
+                stats["skipped"] += 1
+                continue
+            pending_batch[fid] = bytes(row[0])
+            if len(pending_batch) >= 200:
+                _flush_batch()
+        _flush_batch()
+    finally:
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except sqlite3.Error:
+                pass
+        _rename_legacy_thumbs_db(legacy_db_path)
+    return stats
+
+
+def _count_pending_health_media_items(main_db: Any, queue_repo: Any = None) -> Dict[str, int]:
+    """Count active legacy/missing thumbnail, video preview, and orphan task thumbnail rows."""
+    counts = {
+        "legacy_or_missing_thumbnails": 0,
+        "missing_video_previews": 0,
+        "pending_orphan_task_thumbnails": 0,
+    }
+    if queue_repo is not None:
+        try:
+            counts["pending_orphan_task_thumbnails"] = len(_load_pending_task_thumbnails(queue_repo))
+        except Exception as exc:
+            logger.debug("Pending orphan task thumbnail count skipped: %s", exc)
+    try:
+        with main_db.locked_connection() as conn:
+            cur = conn.cursor()
+            base_from = """
+                FROM file_folder_map m
+                JOIN files f ON m.file_id = f.id
+                JOIN folders fd ON m.folder_id = fd.id
+                WHERE f.size > 0
+                  AND fd.name != 'Recycle Bin'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trash_metadata tm
+                      WHERE tm.item_id = m.id AND tm.item_type = 'file'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trash_metadata tm
+                      WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
+                  )
+            """
+            cur.execute(
+                f"""
+                SELECT COUNT(DISTINCT f.id) {base_from}
+                  AND f.forward_key IS NULL
+                  AND (
+                      COALESCE(f.has_thumb, 0) = 0
+                      OR (COALESCE(f.has_thumb, 0) = 1 AND f.thumb_pack_msg_id IS NULL)
+                  )
+                """
+            )
+            counts["legacy_or_missing_thumbnails"] = int(cur.fetchone()[0] or 0)
+            sorted_video_exts = sorted(VIDEO_THUMBNAIL_EXTENSIONS)
+            video_like = " OR ".join("LOWER(m.name) LIKE ?" for _ in sorted_video_exts)
+            video_params = [f"%{ext}" for ext in sorted_video_exts]
+            cur.execute(
+                f"""
+                SELECT COUNT(DISTINCT f.id) {base_from}
+                  AND f.forward_key IS NULL
+                  AND (f.preview_msg_id IS NULL OR COALESCE(f.preview_ver, 0) < 2)
+                  AND ({video_like})
+                """,
+                video_params,
+            )
+            counts["missing_video_previews"] = int(cur.fetchone()[0] or 0)
+    except sqlite3.Error as exc:
+        logger.debug("Pending health media count skipped: %s", exc)
+    return counts
+
+
+async def _run_v230_health_handoff(
+    service: Any,
+    health_service: Any,
+    shared_state: Any,
+    main_db: Any,
+) -> Dict[str, Any]:
+    """Structural/version repairs only; hand thumbnail and video media work to health service."""
+    repaired_dedup_links = await asyncio.to_thread(repair_cross_folder_dedup_thumb_links, main_db)
+
+    thumb_manager = getattr(service, "thumb_manager", None)
+    metadata_manager = getattr(service, "metadata_manager", None)
+    pack_publisher = getattr(service, "pack_publisher", None)
+    transfer_service = getattr(service, "_transfer_service", None)
+    client = getattr(shared_state, "client", None) if shared_state is not None else None
+    queue_repo = getattr(getattr(transfer_service, "controller", None), "queue_repo", None)
+    refresh_cb = getattr(transfer_service, "_trigger_folder_refresh", None)
+    pending_counts = await asyncio.to_thread(_count_pending_health_media_items, main_db, queue_repo)
+    recovery_stats: Dict[str, int] = {
+        "recovered_files": 0,
+        "updated_folders": 0,
+        "purged_stale": 0,
+        "failed_folders": 0,
+    }
+    if queue_repo is not None and thumb_manager is not None and main_db is not None:
+        try:
+            recovery_stats = await recover_orphaned_task_thumbnails(
+                queue_repo,
+                main_db,
+                thumb_manager,
+                metadata_manager,
+                client,
+                shared_state,
+                refresh_cb,
+                pack_publisher=pack_publisher,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Orphaned task thumbnail recovery failed during health handoff: %s", exc)
+
+    scheduler_error: Optional[str] = None
+    try:
+        health_service.schedule_post_login_pass()
+    except Exception as exc:
+        scheduler_error = str(exc)
+        logger.warning("Health service post-login handoff scheduling failed: %s", exc)
+
+    subblock_stats = {
+        "scanned": 0,
+        "upgraded": 0,
+        "already_upgraded": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
+    if not (getattr(service, "_closed", False) or getattr(service, "_is_closing", False)):
+        from core_app.migrations.video_subblock_compat import backfill_legacy_video_subblocks
+
+        subblock_attempted = getattr(service, "_v250_video_subblock_backfill_attempted", None)
+        if not isinstance(subblock_attempted, set):
+            subblock_attempted = set()
+            try:
+                service._v250_video_subblock_backfill_attempted = subblock_attempted
+            except Exception:
+                pass
+        subblock_stats = await backfill_legacy_video_subblocks(
+            service, attempted_file_ids=subblock_attempted
+        )
+
+    result: Dict[str, Any] = {
+        "repaired_dedup_links": repaired_dedup_links,
+        "recovered": recovery_stats,
+        "backfilled": {"deferred_to_health": True, **pending_counts},
+        "video_preview_backfill": {
+            "deferred_to_health": True,
+            "pending": pending_counts["missing_video_previews"],
+        },
+        "video_subblock_backfill": subblock_stats,
+        "health_handoff": True,
+    }
+    if scheduler_error:
+        result["health_handoff_error"] = scheduler_error
+    return result
+
+
 async def run_v230_post_login_compat_repairs(service: Any) -> Dict[str, Any]:
-    """Run idempotent v2.3.0 post-login compatibility repairs (dedup links, orphaned thumbs, active backfill)."""
+    """Run idempotent post-login compatibility repairs and hand media work to health service."""
     if service is None or getattr(service, "_closed", False) or getattr(service, "_is_closing", False):
         return {"skipped": True}
 
     shared_state = getattr(service, "_shared_state", None)
     main_db = getattr(service, "db_handler", None)
+    health_service = getattr(service, "health_service", None)
+    if health_service is not None:
+        if shared_state is None or main_db is None:
+            return {"skipped": True}
+        return await _run_v230_health_handoff(service, health_service, shared_state, main_db)
+
     thumb_manager = getattr(service, "thumb_manager", None)
     metadata_manager = getattr(service, "metadata_manager", None)
     stream_buffer = getattr(service, "buffer", None)

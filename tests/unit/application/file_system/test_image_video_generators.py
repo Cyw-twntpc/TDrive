@@ -54,9 +54,10 @@ async def test_image_large_resized(qapp, tmp_path):
     result = ImageThumbnailGenerator.generate(path)
 
     assert result is not None
-    # Verify it's valid JPEG bytes by re-reading dimensions
+    # Verify it's valid WebP bytes by re-reading dimensions
+    assert result[:4] == b"RIFF" and result[8:12] == b"WEBP"
     img = QImage()
-    img.loadFromData(result, "JPG")
+    img.loadFromData(result, "WEBP")
     assert not img.isNull()
     assert img.width() <= 400
     assert img.height() <= 400

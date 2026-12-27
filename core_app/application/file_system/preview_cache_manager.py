@@ -8,7 +8,9 @@ import sqlite3
 import threading
 import time
 import zlib
-from typing import Callable, Mapping, Optional
+from collections import OrderedDict
+from typing import Callable, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 from core_app.core import crypto_handler
 from core_app.core.settings_manager import SettingsManager
@@ -34,6 +36,10 @@ MAX_CACHE_LIMIT_GB = 10
 # Reserve up to 40% of the per-category/global disk quota for head chunks (chunk 0).
 HEAD_CHUNK_QUOTA_RATIO = 0.40
 _CHUNK_MAP_CACHE_LIMIT = 512
+DEFAULT_THUMBNAIL_DISK_QUOTA_BYTES = 200 * 1024 * 1024  # 200 MB independent thumbnail quota
+DEFAULT_THUMBNAIL_MEMORY_LRU_BYTES = 50 * 1024 * 1024   # 50 MB in-memory thumbnail LRU
+_THUMBNAIL_TOUCH_FLUSH_HITS = 50
+_THUMBNAIL_TOUCH_FLUSH_SECONDS = 30.0
 
 CATEGORY_QUOTAS: dict[str, int] = {
     "video_chunk": 1536 * 1024 * 1024,  # 1.5 GB
@@ -78,6 +84,8 @@ class PreviewCacheManager:
         max_total_cache_bytes: Optional[int] = None,
         category_quotas: Optional[dict[str, int]] = None,
         min_free_disk_bytes: Optional[int] = None,
+        thumbnail_disk_quota_bytes: Optional[int] = None,
+        thumbnail_memory_lru_bytes: Optional[int] = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
     ):
@@ -108,6 +116,20 @@ class PreviewCacheManager:
         self._min_free_disk_bytes: int = (
             MIN_FREE_DISK_BYTES if min_free_disk_bytes is None else max(0, int(min_free_disk_bytes))
         )
+        self._thumbnail_disk_quota_bytes: int = (
+            DEFAULT_THUMBNAIL_DISK_QUOTA_BYTES
+            if thumbnail_disk_quota_bytes is None
+            else max(0, int(thumbnail_disk_quota_bytes))
+        )
+        self._thumb_mem_cap_bytes: int = (
+            DEFAULT_THUMBNAIL_MEMORY_LRU_BYTES
+            if thumbnail_memory_lru_bytes is None
+            else max(0, int(thumbnail_memory_lru_bytes))
+        )
+        self._thumb_mem_lru: OrderedDict[int, tuple[bytes, float]] = OrderedDict()
+        self._thumb_mem_bytes: int = 0
+        self._pending_thumb_touches: dict[int, float] = {}
+        self._last_thumb_touch_flush: float = self._clock()
         if max_total_cache_bytes is not None:
             self._max_total_cache_bytes = max(0, int(max_total_cache_bytes))
         else:
@@ -227,69 +249,274 @@ class PreviewCacheManager:
         except OSError as exc:
             logger.debug("Orphan cache blob cleanup skipped: %s", exc)
 
+    def prune_missing_blobs(self) -> int:
+        """Remove preview_cache rows whose indexed encrypted blob file is missing on disk."""
+        with self._lock:
+            if self._closed:
+                return 0
+            try:
+                conn = self._ensure_conn()
+                rows = conn.execute(
+                    "SELECT cache_key, rel_path FROM preview_cache"
+                ).fetchall()
+            except sqlite3.Error as exc:
+                logger.warning("Preview cache missing-blob scan failed: %s", exc)
+                return 0
+            removed = 0
+            for row in rows:
+                rel_path = str(row["rel_path"] or "")
+                if not rel_path:
+                    continue
+                abs_path = self._abs_blob_path(rel_path)
+                if abs_path in self._in_flight_paths:
+                    continue
+                if os.path.isfile(abs_path):
+                    continue
+                self._pending_touches.pop(row["cache_key"], None)
+                conn.execute(
+                    "DELETE FROM preview_cache WHERE cache_key = ?",
+                    (row["cache_key"],),
+                )
+                removed += 1
+            if removed > 0:
+                self._mutation_epoch += 1
+                try:
+                    conn.execute("PRAGMA incremental_vacuum(32)")
+                except sqlite3.Error:
+                    pass
+            conn.commit()
+            return removed
+
+    @staticmethod
+    def _is_corruption_error(exc: BaseException) -> bool:
+        """Return True when a sqlite3.DatabaseError indicates a corrupt database file."""
+        if not isinstance(exc, sqlite3.DatabaseError):
+            return False
+        msg = str(exc).lower()
+        return any(token in msg for token in ("malformed", "not a database", "corrupt"))
+
     def _init_db(self) -> None:
         with self._lock:
-            conn = self._ensure_conn()
-            existing = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='preview_cache'"
-            ).fetchone()
-            if existing is not None:
-                cols = {
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(preview_cache)").fetchall()
-                }
-                if "cache_key" not in cols or "access_count" not in cols:
-                    conn.execute("DROP TABLE IF EXISTS preview_cache")
-                    shutil.rmtree(self._blob_dir, ignore_errors=True)
-                    os.makedirs(self._blob_dir, exist_ok=True)
+            try:
+                self._init_schema_locked()
+            except sqlite3.DatabaseError as exc:
+                if not self._is_corruption_error(exc):
+                    raise
+                logger.warning(
+                    "Preview cache DB '%s' is corrupted (%s); quarantining and rebuilding.",
+                    self._db_path,
+                    exc,
+                )
+                self._quarantine_and_rebuild_locked()
 
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS preview_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    content_id INTEGER NOT NULL,
-                    chunk_index INTEGER NOT NULL DEFAULT -1,
-                    category TEXT NOT NULL,
-                    content_type TEXT NOT NULL,
-                    source_hash_digest TEXT NOT NULL,
-                    rel_path TEXT NOT NULL,
-                    stored_size INTEGER NOT NULL,
-                    orig_size INTEGER NOT NULL,
-                    is_compressed INTEGER NOT NULL DEFAULT 0,
-                    is_encrypted INTEGER NOT NULL DEFAULT 1,
-                    created_at REAL NOT NULL,
-                    last_accessed_at REAL NOT NULL,
-                    access_count INTEGER NOT NULL DEFAULT 0
-                )
-            """)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_lru_v2 "
-                "ON preview_cache(category, last_accessed_at ASC, access_count ASC, created_at ASC)"
+    def _init_schema_locked(self) -> None:
+        """Create/upgrade all preview cache tables on the active SQLite connection (caller holds lock)."""
+        conn = self._ensure_conn()
+        existing = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='preview_cache'"
+        ).fetchone()
+        if existing is not None:
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(preview_cache)").fetchall()
+            }
+            if "cache_key" not in cols or "access_count" not in cols:
+                conn.execute("DROP TABLE IF EXISTS preview_cache")
+                shutil.rmtree(self._blob_dir, ignore_errors=True)
+                os.makedirs(self._blob_dir, exist_ok=True)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS preview_cache (
+                cache_key TEXT PRIMARY KEY,
+                content_id INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL DEFAULT -1,
+                category TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                source_hash_digest TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                stored_size INTEGER NOT NULL,
+                orig_size INTEGER NOT NULL,
+                is_compressed INTEGER NOT NULL DEFAULT 0,
+                is_encrypted INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                last_accessed_at REAL NOT NULL,
+                access_count INTEGER NOT NULL DEFAULT 0
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_preview_cache_global_lru_v2 "
-                "ON preview_cache(last_accessed_at ASC, access_count ASC, created_at ASC)"
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_lru_v2 "
+            "ON preview_cache(category, last_accessed_at ASC, access_count ASC, created_at ASC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_preview_cache_global_lru_v2 "
+            "ON preview_cache(last_accessed_at ASC, access_count ASC, created_at ASC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_preview_cache_content "
+            "ON preview_cache(content_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_tier_lru "
+            "ON preview_cache(category, chunk_index, last_accessed_at ASC, access_count ASC, created_at ASC)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chunk_map_cache (
+                map_msg_id INTEGER PRIMARY KEY,
+                api_id_digest TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                updated_at REAL NOT NULL
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_preview_cache_content "
-                "ON preview_cache(content_id)"
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunk_map_cache_lru "
+            "ON chunk_map_cache(updated_at ASC)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS thumbnail_cache (
+                content_id INTEGER PRIMARY KEY,
+                thumb_data BLOB NOT NULL,
+                byte_size INTEGER NOT NULL,
+                pack_msg_id INTEGER DEFAULT NULL,
+                last_accessed_at REAL NOT NULL
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_preview_cache_cat_tier_lru "
-                "ON preview_cache(category, chunk_index, last_accessed_at ASC, access_count ASC, created_at ASC)"
-            )
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS chunk_map_cache (
-                    map_msg_id INTEGER PRIMARY KEY,
-                    api_id_digest TEXT NOT NULL,
-                    payload BLOB NOT NULL,
-                    updated_at REAL NOT NULL
-                )
-            """)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunk_map_cache_lru "
-                "ON chunk_map_cache(updated_at ASC)"
-            )
-            conn.commit()
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_thumbnail_cache_lru "
+            "ON thumbnail_cache(last_accessed_at ASC)"
+        )
+        conn.commit()
+
+    def _clear_thumb_memory_locked(self) -> None:
+        """Clear the in-memory thumbnail LRU (caller holds lock)."""
+        self._thumb_mem_lru.clear()
+        self._thumb_mem_bytes = 0
+
+    def quick_check(self) -> tuple[bool, str]:
+        """Run SQLite PRAGMA quick_check on the preview cache database under lock."""
+        with self._lock:
+            if self._closed:
+                return False, "closed"
+            try:
+                conn = self._ensure_conn()
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                result = str(row[0]) if row else ""
+                return (result.lower() == "ok", result or "empty")
+            except sqlite3.DatabaseError as exc:
+                return False, str(exc)
+
+    def quarantine_and_rebuild(self) -> dict[str, int]:
+        """Quarantine a corrupt preview cache DB, rebuild schema, and salvage readable rows."""
+        with self._lock:
+            return self._quarantine_and_rebuild_locked()
+
+    def _quarantine_and_rebuild_locked(self) -> dict[str, int]:
+        """Internal quarantine/rebuild implementation (caller holds lock)."""
+        stats = {"thumbnails_salvaged": 0, "chunk_maps_salvaged": 0}
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error as exc:
+                logger.debug("Ignored error closing corrupt preview cache DB: %s", exc)
+            self._conn = None
+        self._pending_touches.clear()
+        self._pending_thumb_touches.clear()
+        self._clear_thumb_memory_locked()
+
+        quarantined_path: Optional[str] = None
+        if self._db_path != ":memory:":
+            timestamp = int(time.time())
+            for suffix in ("", "-wal", "-shm"):
+                src = f"{self._db_path}{suffix}"
+                if not os.path.exists(src):
+                    continue
+                dst = f"{self._db_path}.corrupt.{timestamp}{suffix}"
+                try:
+                    os.replace(src, dst)
+                    if suffix == "":
+                        quarantined_path = dst
+                except OSError as exc:
+                    logger.warning("Failed to quarantine %s (%s); removing instead.", src, exc)
+                    self._safe_unlink(src)
+
+        os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
+        os.makedirs(self._blob_dir, exist_ok=True)
+        self._init_schema_locked()
+        conn = self._ensure_conn()
+
+        src_conn: Optional[sqlite3.Connection] = None
+        if quarantined_path and os.path.isfile(quarantined_path):
+            uri_path = quote(os.path.abspath(quarantined_path).replace("\\", "/"), safe="/:")
+            try:
+                src_conn = sqlite3.connect(f"file:{uri_path}?mode=ro&immutable=1", uri=True)
+                try:
+                    thumb_ids = [
+                        int(row[0])
+                        for row in src_conn.execute(
+                            "SELECT content_id FROM thumbnail_cache"
+                        ).fetchall()
+                    ]
+                except sqlite3.DatabaseError:
+                    thumb_ids = []
+                for cid in thumb_ids:
+                    try:
+                        row = src_conn.execute(
+                            "SELECT thumb_data, byte_size, pack_msg_id, last_accessed_at "
+                            "FROM thumbnail_cache WHERE content_id = ?",
+                            (cid,),
+                        ).fetchone()
+                        if not row or not row[0]:
+                            continue
+                        blob = bytes(row[0])
+                        byte_size = int(row[1] or len(blob))
+                        conn.execute(
+                            "INSERT OR IGNORE INTO thumbnail_cache "
+                            "(content_id, thumb_data, byte_size, pack_msg_id, last_accessed_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (cid, sqlite3.Binary(blob), byte_size, row[2], float(row[3] or 0.0)),
+                        )
+                        stats["thumbnails_salvaged"] += 1
+                    except (sqlite3.DatabaseError, TypeError, ValueError):
+                        continue
+
+                try:
+                    map_ids = [
+                        int(row[0])
+                        for row in src_conn.execute("SELECT map_msg_id FROM chunk_map_cache").fetchall()
+                    ]
+                except sqlite3.DatabaseError:
+                    map_ids = []
+                for map_id in map_ids:
+                    try:
+                        row = src_conn.execute(
+                            "SELECT api_id_digest, payload, updated_at FROM chunk_map_cache WHERE map_msg_id = ?",
+                            (map_id,),
+                        ).fetchone()
+                        if not row or not row[1]:
+                            continue
+                        conn.execute(
+                            "INSERT OR IGNORE INTO chunk_map_cache "
+                            "(map_msg_id, api_id_digest, payload, updated_at) VALUES (?, ?, ?, ?)",
+                            (map_id, row[0], sqlite3.Binary(bytes(row[1])), float(row[2] or 0.0)),
+                        )
+                        stats["chunk_maps_salvaged"] += 1
+                    except (sqlite3.DatabaseError, TypeError, ValueError):
+                        continue
+            except sqlite3.DatabaseError as exc:
+                logger.warning("Failed opening quarantined preview cache backup '%s': %s", quarantined_path, exc)
+            finally:
+                if src_conn is not None:
+                    try:
+                        src_conn.close()
+                    except sqlite3.Error:
+                        pass
+            try:
+                os.replace(quarantined_path, f"{quarantined_path}.recovered")
+            except OSError as exc:
+                logger.debug("Could not mark corrupt preview cache backup as recovered: %s", exc)
+
+        self._cleanup_orphan_blobs(conn)
+        conn.commit()
+        return stats
 
     def _delete_row_and_blob(self, conn: sqlite3.Connection, row: Mapping[str, object] | sqlite3.Row) -> None:
         conn.execute("DELETE FROM preview_cache WHERE cache_key = ?", (row["cache_key"],))
@@ -1114,6 +1341,368 @@ class PreviewCacheManager:
         merged.update(sender_hints)
         self.put_chunk_map(map_msg_id, api_id, map_data, merged)
 
+    # --- Unified thumbnail cache (SQLite BLOB table + independent memory/disk quotas) ---
+
+    def _flush_thumb_touches_locked(self, conn: sqlite3.Connection) -> None:
+        """Persist buffered thumbnail access timestamps (caller must hold self._lock)."""
+        if not self._pending_thumb_touches:
+            return
+        rows = [(ts, cid) for cid, ts in self._pending_thumb_touches.items()]
+        conn.executemany(
+            "UPDATE thumbnail_cache SET last_accessed_at = ? WHERE content_id = ?",
+            rows,
+        )
+        self._pending_thumb_touches.clear()
+        self._last_thumb_touch_flush = self._clock()
+
+    def _thumb_mem_get_locked(self, content_id: int) -> Optional[bytes]:
+        """Read one thumbnail from the in-memory LRU and promote it (caller holds lock)."""
+        entry = self._thumb_mem_lru.get(content_id)
+        if entry is None:
+            return None
+        data, _ts = entry
+        self._thumb_mem_lru.move_to_end(content_id)
+        self._thumb_mem_lru[content_id] = (data, self._clock())
+        return data
+
+    def _thumb_mem_put_locked(self, content_id: int, data: bytes) -> None:
+        """Insert/replace one thumbnail in the bounded in-memory LRU (caller holds lock)."""
+        if content_id in self._thumb_mem_lru:
+            old_data, _ = self._thumb_mem_lru.pop(content_id)
+            self._thumb_mem_bytes = max(0, self._thumb_mem_bytes - len(old_data))
+        if self._thumb_mem_cap_bytes <= 0 or len(data) > self._thumb_mem_cap_bytes:
+            return
+        self._thumb_mem_lru[content_id] = (data, self._clock())
+        self._thumb_mem_bytes += len(data)
+        while self._thumb_mem_bytes > self._thumb_mem_cap_bytes and self._thumb_mem_lru:
+            _evicted_id, (evicted_data, _) = self._thumb_mem_lru.popitem(last=False)
+            self._thumb_mem_bytes = max(0, self._thumb_mem_bytes - len(evicted_data))
+
+    def _thumb_mem_delete_locked(self, content_id: int) -> None:
+        """Remove one thumbnail from the in-memory LRU (caller holds lock)."""
+        old = self._thumb_mem_lru.pop(content_id, None)
+        if old is not None:
+            self._thumb_mem_bytes = max(0, self._thumb_mem_bytes - len(old[0]))
+
+    def _record_thumb_touch_locked(self, conn: sqlite3.Connection, content_id: int) -> None:
+        """Debounce and flush thumbnail last_accessed_at updates (caller holds lock)."""
+        self._pending_thumb_touches[content_id] = self._wall_clock()
+        if (
+            len(self._pending_thumb_touches) >= _THUMBNAIL_TOUCH_FLUSH_HITS
+            or (self._clock() - self._last_thumb_touch_flush) >= _THUMBNAIL_TOUCH_FLUSH_SECONDS
+        ):
+            self._flush_thumb_touches_locked(conn)
+            conn.commit()
+
+    def _get_thumbnail_locked(self, conn: sqlite3.Connection, content_id: int) -> Optional[bytes]:
+        """Serve one thumbnail from memory LRU or SQLite, promoting it on hit (caller holds lock)."""
+        cached = self._thumb_mem_get_locked(content_id)
+        if cached is not None:
+            self._record_thumb_touch_locked(conn, content_id)
+            return cached
+        row = conn.execute(
+            "SELECT thumb_data FROM thumbnail_cache WHERE content_id = ?",
+            (content_id,),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        blob = bytes(row[0])
+        self._thumb_mem_put_locked(content_id, blob)
+        self._record_thumb_touch_locked(conn, content_id)
+        return blob
+
+    def get_thumbnail_bytes(self, content_id: int) -> Optional[bytes]:
+        """Return raw thumbnail bytes for one content_id, or None when absent."""
+        with self._lock:
+            if self._closed:
+                return None
+            try:
+                conn = self._ensure_conn()
+                return self._get_thumbnail_locked(conn, int(content_id))
+            except sqlite3.Error as exc:
+                logger.warning("Thumbnail cache read failed for %s: %s", content_id, exc)
+                return None
+
+    def get_thumbnails_batch(self, content_ids: Sequence[int]) -> dict[int, bytes]:
+        """Return available raw thumbnail bytes for the requested content_ids."""
+        if not content_ids:
+            return {}
+        result: dict[int, bytes] = {}
+        with self._lock:
+            if self._closed:
+                return {}
+            try:
+                conn = self._ensure_conn()
+                missing: list[int] = []
+                seen: set[int] = set()
+                for raw_id in content_ids:
+                    cid = int(raw_id)
+                    if cid in seen:
+                        continue
+                    seen.add(cid)
+                    cached = self._thumb_mem_get_locked(cid)
+                    if cached is not None:
+                        result[cid] = cached
+                        self._record_thumb_touch_locked(conn, cid)
+                    else:
+                        missing.append(cid)
+                for i in range(0, len(missing), 900):
+                    batch = missing[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT content_id, thumb_data FROM thumbnail_cache WHERE content_id IN ({placeholders})",
+                        batch,
+                    ).fetchall()
+                    for row in rows:
+                        blob = bytes(row[1]) if row[1] else b""
+                        if not blob:
+                            continue
+                        cid = int(row[0])
+                        result[cid] = blob
+                        self._thumb_mem_put_locked(cid, blob)
+                        self._record_thumb_touch_locked(conn, cid)
+                return result
+            except sqlite3.Error as exc:
+                logger.warning("Batch thumbnail cache read failed: %s", exc)
+                return result
+
+    def get_existing_thumbnail_ids(self, content_ids: Sequence[int]) -> set[int]:
+        """Return the subset of content_ids currently stored in thumbnail_cache."""
+        if not content_ids:
+            return set()
+        requested = {int(cid) for cid in content_ids}
+        found: set[int] = set()
+        with self._lock:
+            if self._closed:
+                return set()
+            try:
+                conn = self._ensure_conn()
+                for cid in requested:
+                    if cid in self._thumb_mem_lru:
+                        found.add(cid)
+                remaining = sorted(requested - found)
+                for i in range(0, len(remaining), 900):
+                    batch = remaining[i:i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT content_id FROM thumbnail_cache WHERE content_id IN ({placeholders})",
+                        batch,
+                    ).fetchall()
+                    found.update(int(row[0]) for row in rows)
+                return found
+            except sqlite3.Error as exc:
+                logger.warning("Existing thumbnail ID lookup failed: %s", exc)
+                return found
+
+    def _evict_thumbnails_for_incoming_locked(
+        self, conn: sqlite3.Connection, incoming_size: int, exclude_content_id: int
+    ) -> bool:
+        """Enforce independent thumbnail quota and disk reserve (never touches preview_cache)."""
+        quota = self._thumbnail_disk_quota_bytes
+        if quota <= 0 or incoming_size > quota:
+            return False
+        self._flush_thumb_touches_locked(conn)
+        total = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(byte_size), 0) FROM thumbnail_cache WHERE content_id != ?",
+                (exclude_content_id,),
+            ).fetchone()[0]
+            or 0
+        )
+        while total + incoming_size > quota:
+            rows = conn.execute(
+                "SELECT content_id, byte_size FROM thumbnail_cache "
+                "WHERE content_id != ? ORDER BY last_accessed_at ASC LIMIT 50",
+                (exclude_content_id,),
+            ).fetchall()
+            if not rows:
+                return False
+            for row in rows:
+                evict_id = int(row[0])
+                evict_size = int(row[1] or 0)
+                conn.execute("DELETE FROM thumbnail_cache WHERE content_id = ?", (evict_id,))
+                self._pending_thumb_touches.pop(evict_id, None)
+                self._thumb_mem_delete_locked(evict_id)
+                total = max(0, total - evict_size)
+                if total + incoming_size <= quota:
+                    break
+
+        while True:
+            try:
+                free_bytes = shutil.disk_usage(self._blob_dir).free
+            except OSError:
+                break
+            if free_bytes - incoming_size >= self._min_free_disk_bytes:
+                break
+            rows = conn.execute(
+                "SELECT content_id, byte_size FROM thumbnail_cache "
+                "WHERE content_id != ? ORDER BY last_accessed_at ASC LIMIT 50",
+                (exclude_content_id,),
+            ).fetchall()
+            if not rows:
+                logger.warning(
+                    "Low disk space (%d free bytes < %d reserve); skipping thumbnail cache write for %s.",
+                    free_bytes,
+                    self._min_free_disk_bytes,
+                    exclude_content_id,
+                )
+                return False
+            for row in rows:
+                evict_id = int(row[0])
+                conn.execute("DELETE FROM thumbnail_cache WHERE content_id = ?", (evict_id,))
+                self._pending_thumb_touches.pop(evict_id, None)
+                self._thumb_mem_delete_locked(evict_id)
+        return True
+
+    def _put_thumbnail_locked(
+        self, conn: sqlite3.Connection, content_id: int, thumb_bytes: bytes, pack_msg_id: Optional[int]
+    ) -> bool:
+        """Upsert one thumbnail into thumbnail_cache and memory LRU (caller holds lock)."""
+        if not thumb_bytes or len(thumb_bytes) == 0:
+            return False
+        blob = bytes(thumb_bytes)
+        if not self._evict_thumbnails_for_incoming_locked(conn, len(blob), content_id):
+            return False
+        now = self._wall_clock()
+        conn.execute(
+            """INSERT INTO thumbnail_cache
+               (content_id, thumb_data, byte_size, pack_msg_id, last_accessed_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(content_id) DO UPDATE SET
+                   thumb_data = excluded.thumb_data,
+                   byte_size = excluded.byte_size,
+                   pack_msg_id = excluded.pack_msg_id,
+                   last_accessed_at = excluded.last_accessed_at""",
+            (content_id, sqlite3.Binary(blob), len(blob), pack_msg_id, now),
+        )
+        self._pending_thumb_touches.pop(content_id, None)
+        self._thumb_mem_put_locked(content_id, blob)
+        return True
+
+    def put_thumbnail(
+        self, content_id: int, thumb_bytes: bytes, *, pack_msg_id: Optional[int] = None
+    ) -> bool:
+        """Store one thumbnail blob (rejecting empty blobs) under the independent quota."""
+        if not thumb_bytes:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                cid = int(content_id)
+            except (TypeError, ValueError):
+                return False
+            conn = self._ensure_conn()
+            try:
+                saved = self._put_thumbnail_locked(conn, cid, thumb_bytes, pack_msg_id)
+                conn.commit()
+                return saved
+            except sqlite3.Error as exc:
+                logger.warning("Thumbnail cache write failed for %s: %s", content_id, exc)
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                return False
+
+    def put_thumbnails_batch(
+        self, items: Mapping[int, bytes], *, pack_msg_id: Optional[int] = None
+    ) -> int:
+        """Store multiple thumbnail blobs in one transaction and return persisted count."""
+        if not items:
+            return 0
+        saved_count = 0
+        with self._lock:
+            if self._closed:
+                return 0
+            conn = self._ensure_conn()
+            try:
+                for raw_id, blob in items.items():
+                    try:
+                        cid = int(raw_id)
+                    except (TypeError, ValueError):
+                        continue
+                    if self._put_thumbnail_locked(conn, cid, blob, pack_msg_id):
+                        saved_count += 1
+                conn.commit()
+                return saved_count
+            except sqlite3.Error as exc:
+                logger.warning("Batch thumbnail cache write failed: %s", exc)
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                return 0
+
+    def delete_thumbnails(self, content_ids: Sequence[int]) -> int:
+        """Delete thumbnail_cache rows (and memory entries) for the given content_ids."""
+        if not content_ids:
+            return 0
+        ids = [int(cid) for cid in content_ids]
+        with self._lock:
+            if self._closed:
+                return 0
+            conn = self._ensure_conn()
+            deleted = 0
+            for cid in ids:
+                self._pending_thumb_touches.pop(cid, None)
+                self._thumb_mem_delete_locked(cid)
+            for i in range(0, len(ids), 900):
+                batch = ids[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"DELETE FROM thumbnail_cache WHERE content_id IN ({placeholders})", batch
+                )
+                deleted += cur.rowcount or 0
+            if deleted > 0:
+                conn.execute("PRAGMA incremental_vacuum(32)")
+            conn.commit()
+            return deleted
+
+    def evict_idle_thumbnail_memory(self, max_idle_seconds: float = 300.0) -> int:
+        """Drop in-memory thumbnails not read within max_idle_seconds."""
+        with self._lock:
+            if self._closed:
+                return 0
+            now = self._clock()
+            stale_ids = [
+                cid for cid, (_data, ts) in self._thumb_mem_lru.items()
+                if (now - ts) >= max_idle_seconds
+            ]
+            for cid in stale_ids:
+                self._thumb_mem_delete_locked(cid)
+            return len(stale_ids)
+
+    def clear_thumbnail_memory_cache(self) -> None:
+        """Release all in-memory thumbnail bytes without touching SQLite rows."""
+        with self._lock:
+            self._clear_thumb_memory_locked()
+            self._pending_thumb_touches.clear()
+
+    def get_thumbnail_cache_stats(self) -> dict[str, int]:
+        """Return disk/memory usage counters for the thumbnail cache."""
+        with self._lock:
+            disk_entries = 0
+            disk_bytes = 0
+            if not self._closed:
+                try:
+                    conn = self._ensure_conn()
+                    row = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM thumbnail_cache"
+                    ).fetchone()
+                    disk_entries = int(row[0] or 0)
+                    disk_bytes = int(row[1] or 0)
+                except sqlite3.Error as exc:
+                    logger.debug("Thumbnail cache stats query failed: %s", exc)
+            return {
+                "disk_entries": disk_entries,
+                "disk_bytes": disk_bytes,
+                "disk_quota_bytes": self._thumbnail_disk_quota_bytes,
+                "memory_entries": len(self._thumb_mem_lru),
+                "memory_bytes": self._thumb_mem_bytes,
+                "memory_cap_bytes": self._thumb_mem_cap_bytes,
+            }
+
     def delete(self, content_id: int) -> None:
         """Delete whole-file and chunk cache entries associated with content_id."""
         self.delete_many([content_id])
@@ -1142,8 +1731,21 @@ class PreviewCacheManager:
                     batch,
                 )
                 deleted += cur.rowcount or 0
+            # Remove matching thumbnails from both SQLite and the in-memory LRU.
+            thumb_deleted = 0
+            for cid in content_ids:
+                self._pending_thumb_touches.pop(cid, None)
+                self._thumb_mem_delete_locked(cid)
+            for i in range(0, len(content_ids), 900):
+                batch = content_ids[i:i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"DELETE FROM thumbnail_cache WHERE content_id IN ({placeholders})",
+                    batch,
+                )
+                thumb_deleted += cur.rowcount or 0
             self._mutation_epoch += 1
-            if deleted > 0:
+            if deleted > 0 or thumb_deleted > 0:
                 conn.execute("PRAGMA incremental_vacuum(32)")
             conn.commit()
 
@@ -1177,11 +1779,22 @@ class PreviewCacheManager:
             for row in rows:
                 self._delete_row_and_blob(conn, row)
             conn.execute("DELETE FROM chunk_map_cache")
+            thumb_rows = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM thumbnail_cache"
+            ).fetchone()
+            thumb_entries = int(thumb_rows[0] or 0)
+            thumb_bytes = int(thumb_rows[1] or 0)
+            conn.execute("DELETE FROM thumbnail_cache")
+            self._pending_thumb_touches.clear()
+            self._clear_thumb_memory_locked()
             self._cleanup_orphan_blobs(conn)
-            if cleared_entries > 0:
+            if cleared_entries > 0 or thumb_entries > 0:
                 conn.execute("PRAGMA incremental_vacuum(64)")
             conn.commit()
-            return {"cleared_entries": cleared_entries, "freed_bytes": freed_bytes}
+            return {
+                "cleared_entries": cleared_entries + thumb_entries,
+                "freed_bytes": freed_bytes + thumb_bytes,
+            }
 
     def get_read_stats(self, cache_key: str) -> Optional[dict]:
         """Return read tracking metadata for a cache key."""
@@ -1247,12 +1860,15 @@ class PreviewCacheManager:
             if self._conn is not None:
                 try:
                     self._flush_pending_touches_locked(self._conn)
+                    self._flush_thumb_touches_locked(self._conn)
                     self._conn.commit()
                     self._conn.close()
                 except sqlite3.Error as exc:
                     logger.debug("Error closing preview cache connection: %s", exc)
                 finally:
                     self._conn = None
+            self._pending_thumb_touches.clear()
+            self._clear_thumb_memory_locked()
 
     def reopen(self) -> None:
         """Re-initialize cache directory and SQLite schema if previously closed (e.g. re-login)."""

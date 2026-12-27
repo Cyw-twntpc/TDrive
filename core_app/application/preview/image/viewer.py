@@ -81,7 +81,7 @@ class ImagePreviewer:
         include_preview: bool = True,
         include_thumbnail: bool = True,
     ) -> tuple[Optional[bytes], Optional[bytes]]:
-        """Encode 1080p JPEG preview and/or 400px JPEG thumbnail with Pillow."""
+        """Encode 1080p JPEG preview and/or 400px WebP thumbnail with Pillow."""
         if not file_path or not os.path.isfile(file_path):
             return None, None
         try:
@@ -112,7 +112,7 @@ class ImagePreviewer:
                     if thumb_img.width > 400 or thumb_img.height > 400:
                         thumb_img.thumbnail((400, 400), Image.Resampling.LANCZOS)
                     out_t = io.BytesIO()
-                    thumb_img.save(out_t, format="JPEG", quality=80, optimize=True)
+                    thumb_img.save(out_t, format="WEBP", quality=75, method=4)
                     data_t = out_t.getvalue()
                     thumb_bytes = data_t if data_t else None
 

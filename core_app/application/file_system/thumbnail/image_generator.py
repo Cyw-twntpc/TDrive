@@ -8,14 +8,14 @@ logger = logging.getLogger(__name__)
 
 class ImageThumbnailGenerator:
     """
-    Generates 400px JPG thumbnails from image files entirely in memory.
-    Uses PySide6.QtGui for image processing.
+    Generates 400px WebP thumbnails from image files entirely in memory.
+    Uses PySide6.QtGui for image processing with Pillow fallback.
     """
 
     @staticmethod
     def generate(file_path: str) -> Optional[bytes]:
         """
-        Reads an image file and returns a 400px JPG thumbnail.
+        Reads an image file and returns a 400px WebP thumbnail (quality=75).
         Returns None if the image cannot be read.
         """
         try:
@@ -69,9 +69,36 @@ class ImageThumbnailGenerator:
             elif thumb_img.format() not in (QImage.Format.Format_RGB32, QImage.Format.Format_RGB888):
                 thumb_img = thumb_img.convertToFormat(QImage.Format.Format_RGB888)
 
-            return ImageThumbnailGenerator._qimage_to_bytes(thumb_img, "JPG", quality=80)
+            data = ImageThumbnailGenerator._qimage_to_bytes(thumb_img, "WEBP", quality=75)
+            if data:
+                return data
+            return ImageThumbnailGenerator._encode_webp_with_pillow(thumb_img)
         except Exception as e:
             logger.error(f"Thumbnail generation failed: {e}")
+            return None
+
+    @staticmethod
+    def _encode_webp_with_pillow(image: QImage) -> Optional[bytes]:
+        """Fallback WebP encoder used when Qt's WebP imageformat plugin is unavailable."""
+        try:
+            import io
+
+            from PIL import Image
+
+            rgb_img = image.convertToFormat(QImage.Format.Format_RGB888)
+            width = rgb_img.width()
+            height = rgb_img.height()
+            if width <= 0 or height <= 0:
+                return None
+            bytes_per_line = rgb_img.bytesPerLine()
+            raw = bytes(rgb_img.constBits())[: bytes_per_line * height]
+            with Image.frombuffer("RGB", (width, height), raw, "raw", "RGB", bytes_per_line, 1) as pil_img:
+                out = io.BytesIO()
+                pil_img.save(out, format="WEBP", quality=75, method=4)
+                data = out.getvalue()
+                return data if data else None
+        except Exception as exc:
+            logger.warning("Pillow WebP fallback encoding failed: %s", exc)
             return None
 
     @staticmethod

@@ -419,7 +419,7 @@ class TestYtDlpManagerAndStrategy1:
         ) as gen_mock:
             thumb, prev, doc_task = await us._generate_upload_previews("video.mp4", external_thumb_bytes=ext_thumb)
         gen_mock.assert_not_called()
-        assert thumb is not None and thumb.startswith(b"\xff\xd8\xff")
+        assert thumb is not None and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
         assert prev is None and doc_task is None
 
         # Invalid non-empty external_thumb_bytes with external_only=True never falls back to local paths or leaks PDF tasks
