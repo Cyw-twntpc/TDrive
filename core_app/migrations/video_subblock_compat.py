@@ -140,7 +140,7 @@ async def _wait_while_busy_or_stopped(
 
 
 async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int) -> Optional[bytes]:
-    """Download one raw encrypted chunk over a single stream to keep background I/O low-impact."""
+    """Download one raw encrypted chunk over a single stream using owner-bot routing when possible."""
     g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
     target_gid = shared_state.get_telegram_group_id(g_idx)
 
@@ -151,8 +151,62 @@ async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int
         candidates = []
 
     main_client = getattr(shared_state, "client", None)
-    if main_client is not None and _is_client_connected(main_client) and main_client not in candidates:
+    main_usable = main_client is not None and _is_client_connected(main_client)
+    if main_usable and main_client not in candidates:
         candidates.append(main_client)
+
+    prefetched_main_msg: Any = None
+    if (
+        main_client is not None
+        and main_usable
+        and target_gid is not None
+        and callable(getattr(main_client, "get_messages", None))
+    ):
+        # Probe once via main_client because Telegram hides another bot's messages in supergroups.
+        try:
+            probed = await main_client.get_messages(int(target_gid), ids=[int(raw_id)])
+        except (FloodWaitError, asyncio.CancelledError):
+            raise
+        except Exception as probe_exc:
+            logger.debug(
+                "Sub-block backfill sender probe skipped for msg=%s: %s",
+                global_msg_id,
+                probe_exc,
+            )
+            probed = None
+        else:
+            if probed is None:
+                return None
+            items = list(probed) if isinstance(probed, (list, tuple)) else [probed]
+            items = [m for m in items if m is not None]
+            if not items:
+                return None
+            prefetched_main_msg = items[0]
+
+            sender_id = getattr(prefetched_main_msg, "sender_id", None)
+            if not (isinstance(sender_id, int) and not isinstance(sender_id, bool) and sender_id > 0):
+                raw_uid = getattr(getattr(prefetched_main_msg, "from_id", None), "user_id", None)
+                sender_id = (
+                    raw_uid
+                    if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) and raw_uid > 0
+                    else None
+                )
+            is_bot_sender = getattr(getattr(prefetched_main_msg, "sender", None), "bot", None) is True
+            main_uid = getattr(main_client, "_self_id", None)
+            if not (isinstance(main_uid, int) and not isinstance(main_uid, bool) and main_uid > 0):
+                main_uid = None
+
+            owner_bot = None
+            if sender_id is not None:
+                for bot in candidates:
+                    if bot is not main_client and getattr(bot, "tdrive_worker_id", None) == sender_id:
+                        owner_bot = bot
+                        break
+
+            if owner_bot is not None:
+                candidates = [owner_bot, main_client]
+            elif is_bot_sender or (sender_id is not None and main_uid is not None and sender_id != main_uid):
+                candidates = [main_client]
 
     if not candidates:
         return None
@@ -160,8 +214,11 @@ async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int
     last_exc: Optional[Exception] = None
     for client in candidates:
         try:
+            dl_kwargs: Dict[str, Any] = {"parallel_workers": 1}
+            if client is main_client and prefetched_main_msg is not None:
+                dl_kwargs["prefetched_msg"] = prefetched_main_msg
             data = await telegram_comms.download_encrypted_chunk(
-                client, target_gid, raw_id, parallel_workers=1
+                client, target_gid, raw_id, **dl_kwargs
             )
             if data is not None:
                 return data

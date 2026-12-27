@@ -660,3 +660,73 @@ class TestCandidateFilteringAndBackfillLoop:
 
         assert stats["upgraded"] == 1
         sleep_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_download_raw_chunk_routes_to_owner_bot_and_avoids_blind_bots(self):
+        from core_app.migrations.video_subblock_compat import _download_raw_chunk_for_backfill
+
+        main = MagicMock(name="main")
+        main.is_connected.return_value = True
+        main._self_id = 500
+        bot1 = MagicMock(name="bot1", tdrive_worker_id=7001, tdrive_worker_name="bot1")
+        bot1.is_connected.return_value = True
+        bot2 = MagicMock(name="bot2", tdrive_worker_id=7002, tdrive_worker_name="bot2")
+        bot2.is_connected.return_value = True
+        state = SimpleNamespace(
+            client=main,
+            clients_pool=[bot1, bot2],
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g: -100123,
+        )
+        msg_bot2 = SimpleNamespace(id=4326, sender_id=7002, sender=SimpleNamespace(bot=True))
+        main.get_messages = AsyncMock(return_value=[msg_bot2])
+        dl_mock = AsyncMock(return_value=b"enc-bytes")
+
+        with patch(
+            "core_app.migrations.video_subblock_compat.telegram_comms.download_encrypted_chunk",
+            dl_mock,
+        ):
+            data = await _download_raw_chunk_for_backfill(state, utils.encode_global_msg_id(1, 4326))
+
+        assert data == b"enc-bytes"
+        dl_mock.assert_awaited_once_with(bot2, -100123, 4326, parallel_workers=1)
+
+    @pytest.mark.asyncio
+    async def test_download_raw_chunk_unknown_bot_uses_main_prefetched_and_missing_returns_none(self):
+        from core_app.migrations.video_subblock_compat import _download_raw_chunk_for_backfill
+
+        main = MagicMock(name="main")
+        main.is_connected.return_value = True
+        main._self_id = 500
+        bot1 = MagicMock(name="bot1", tdrive_worker_id=7001, tdrive_worker_name="bot1")
+        bot1.is_connected.return_value = True
+        state = SimpleNamespace(
+            client=main,
+            clients_pool=[bot1],
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g: -100123,
+        )
+        msg_other = SimpleNamespace(id=4987, sender_id=99999, sender=SimpleNamespace(bot=True))
+        main.get_messages = AsyncMock(return_value=[msg_other])
+        dl_mock = AsyncMock(return_value=b"enc-main")
+
+        with patch(
+            "core_app.migrations.video_subblock_compat.telegram_comms.download_encrypted_chunk",
+            dl_mock,
+        ):
+            data = await _download_raw_chunk_for_backfill(state, utils.encode_global_msg_id(1, 4987))
+
+        assert data == b"enc-main"
+        dl_mock.assert_awaited_once_with(main, -100123, 4987, parallel_workers=1, prefetched_msg=msg_other)
+
+        # Missing message returns None without calling download_encrypted_chunk on any bot.
+        main.get_messages = AsyncMock(return_value=[None])
+        dl_mock.reset_mock()
+        with patch(
+            "core_app.migrations.video_subblock_compat.telegram_comms.download_encrypted_chunk",
+            dl_mock,
+        ):
+            missing = await _download_raw_chunk_for_backfill(state, utils.encode_global_msg_id(1, 4988))
+
+        assert missing is None
+        dl_mock.assert_not_awaited()
