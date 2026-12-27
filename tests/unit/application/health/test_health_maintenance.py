@@ -587,6 +587,71 @@ async def test_preview_service_schedules_repair_on_missing_pack_metadata():
 
 
 @pytest.mark.asyncio
+async def test_preview_service_validates_pack_off_event_loop_and_repairs_missing_entry():
+    """Pack decode+validation runs off the loop and missing/corrupt entries trigger thumbnail repair."""
+    import io
+    import threading
+    from unittest.mock import call
+
+    from PIL import Image
+
+    from core_app.application.file_system.preview_service import PreviewService
+    from core_app.application.file_system.thumbnail import pack_codec
+
+    svc = PreviewService.__new__(PreviewService)
+    svc.shared_state = _make_state()
+    svc.preview_cache = MagicMock()
+    svc.preview_cache.put_thumbnails_batch = MagicMock(return_value=1)
+    svc.thumb_manager = MagicMock()
+    svc.pack_publisher = None
+    svc.health_service = MagicMock()
+    svc.health_service.request_reactive_repair = AsyncMock(return_value={"success": True})
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (20, 120, 200)).save(buf, format="WEBP", quality=75)
+    valid_webp = buf.getvalue()
+    built = pack_codec.encode_pack({10: valid_webp, 11: b"corrupt-not-webp"})
+
+    pack_mid = utils.encode_global_msg_id(1, 556)
+    port = MagicMock()
+    port.get_thumb_packs = MagicMock(return_value=[{"msg_id": pack_mid, "pack_hash": built.pack_hash}])
+    port.ensure_client_connected = AsyncMock(return_value=svc.shared_state.client)
+    port.download_data_as_bytes = AsyncMock(return_value=built.payload)
+    svc._metadata_port = port
+
+    loop_thread_id = threading.get_ident()
+    validator_threads: list[int] = []
+    orig_validate = pack_codec.validate_thumbnail_bytes
+
+    def _spy_validate(blob):
+        validator_threads.append(threading.get_ident())
+        return orig_validate(blob)
+
+    with patch.object(pack_codec, "validate_thumbnail_bytes", side_effect=_spy_validate):
+        hydrated = await svc._download_missing_thumb_packs(
+            [
+                {"file_id": 10, "thumb_pack_msg_id": pack_mid},
+                {"file_id": 11, "thumb_pack_msg_id": pack_mid},
+                {"file_id": 12, "thumb_pack_msg_id": pack_mid},
+            ],
+            {10, 11, 12},
+        )
+    await asyncio.sleep(0)
+
+    assert hydrated == {10}
+    assert validator_threads
+    assert all(tid != loop_thread_id for tid in validator_threads)
+    svc.preview_cache.put_thumbnails_batch.assert_called_once_with({10: valid_webp}, pack_msg_id=pack_mid)
+    svc.health_service.request_reactive_repair.assert_has_awaits(
+        [
+            call("thumbnail", 11, reason="missing_entry_in_valid_pack"),
+            call("thumbnail", 12, reason="missing_entry_in_valid_pack"),
+        ],
+        any_order=False,
+    )
+
+
+@pytest.mark.asyncio
 async def test_pack_gc_empty_pack_defers_when_cloud_sync_fails(in_memory_db, tmp_path):
     main_db = in_memory_db.main_db
     state = _make_state()

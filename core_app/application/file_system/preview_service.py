@@ -76,12 +76,12 @@ class PreviewService:
         """Return True when bytes start with a valid RIFF....WEBP container header."""
         return bool(data) and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
 
-    def _schedule_pack_repair(self, pack_msg_id: int, reason: str) -> None:
-        """Fire-and-forget reactive thumb_pack repair so folder browsing stays responsive."""
+    def _schedule_reactive_repair(self, kind: str, target_id: int, reason: str) -> None:
+        """Fire-and-forget reactive repair so folder browsing stays responsive."""
         health_svc = self._get_health_service()
         if health_svc is None or not callable(getattr(health_svc, "request_reactive_repair", None)):
             return
-        coro = health_svc.request_reactive_repair("thumb_pack", int(pack_msg_id), reason=reason)
+        coro = health_svc.request_reactive_repair(str(kind), int(target_id), reason=reason)
         creator = getattr(self.shared_state, "create_background_task", None)
         if callable(creator):
             creator(coro)
@@ -92,21 +92,35 @@ class PreviewService:
             if hasattr(coro, "close"):
                 coro.close()
 
+    def _schedule_pack_repair(self, pack_msg_id: int, reason: str) -> None:
+        """Fire-and-forget reactive thumb_pack repair so folder browsing stays responsive."""
+        self._schedule_reactive_repair("thumb_pack", int(pack_msg_id), reason)
+
+    @staticmethod
+    def _decode_and_validate_pack(payload: bytes) -> dict[int, bytes]:
+        """Decode a TDTP pack and validate every thumbnail blob on a worker thread."""
+        decoded = pack_codec.decode_pack_all(payload)
+        return {
+            int(fid): blob
+            for fid, blob in decoded.items()
+            if pack_codec.validate_thumbnail_bytes(blob)
+        }
+
     async def _download_missing_thumb_packs(
         self, files_info, missing_file_ids: set[int]
     ) -> set[int]:
         """Download unique TDTP packs for missing pack-backed files and warm local cache."""
         if not missing_file_ids:
             return set()
-        pack_msg_ids = list(
-            dict.fromkeys(
-                int(pid)
-                for row in files_info
-                if int(row['file_id']) in missing_file_ids
-                for pid in (self._row_field(row, 'thumb_pack_msg_id'),)
-                if pid is not None and int(pid) > 0
-            )
-        )
+        pack_expected_ids: dict[int, set[int]] = {}
+        for row in files_info:
+            fid = int(row['file_id'])
+            if fid not in missing_file_ids:
+                continue
+            pid = self._row_field(row, 'thumb_pack_msg_id')
+            if pid is not None and int(pid) > 0:
+                pack_expected_ids.setdefault(int(pid), set()).add(fid)
+        pack_msg_ids = list(pack_expected_ids.keys())
         if not pack_msg_ids:
             return set()
 
@@ -141,12 +155,7 @@ class PreviewService:
                 self._schedule_pack_repair(msg_id, "pack_download_failed")
                 return
             try:
-                decoded = await asyncio.to_thread(pack_codec.decode_pack_all, payload)
-                valid_entries = {
-                    int(fid): blob
-                    for fid, blob in decoded.items()
-                    if pack_codec.validate_thumbnail_bytes(blob)
-                }
+                valid_entries = await asyncio.to_thread(self._decode_and_validate_pack, payload)
             except ValueError as exc:
                 logger.warning("Corrupt thumbnail pack %s: %s", msg_id, exc)
                 self._schedule_pack_repair(msg_id, f"pack_decode_failed:{exc}")
@@ -167,6 +176,9 @@ class PreviewService:
             ):
                 await asyncio.to_thread(self.thumb_manager.save_thumbnails, valid_entries)
             hydrated_ids.update(valid_entries.keys())
+            missing_in_valid_pack = sorted(pack_expected_ids.get(msg_id, set()) - set(valid_entries.keys()))
+            for fid in missing_in_valid_pack:
+                self._schedule_reactive_repair("thumbnail", fid, "missing_entry_in_valid_pack")
 
         async with self._realtime_demand("thumb_package"):
             results = await asyncio.gather(
