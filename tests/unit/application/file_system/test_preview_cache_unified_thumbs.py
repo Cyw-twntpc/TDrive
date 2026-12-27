@@ -163,3 +163,68 @@ def test_legacy_local_thumbs_db_migration_reads_uncheckpointed_wal(tmp_path):
     finally:
         conn.close()
         cache.close()
+
+
+def test_low_disk_eviction_aborts_after_two_stalled_rounds_preserving_remaining_rows(tmp_path, monkeypatch):
+    """Low disk space must abort after two non-improving rounds instead of wiping all thumbnails."""
+    from types import SimpleNamespace
+
+    blob = _webp_blob((55, 66, 77))
+    cache = PreviewCacheManager(
+        db_path=str(tmp_path / "low_disk_previews.db"),
+        thumbnail_disk_quota_bytes=10 * 1024 * 1024,
+        min_free_disk_bytes=512 * 1024 * 1024,
+    )
+    try:
+        items = {i: blob for i in range(1, 121)}
+        monkeypatch.setattr("shutil.disk_usage", lambda _p: SimpleNamespace(free=1024 * 1024 * 1024))
+        assert cache.put_thumbnails_batch(items) == 120
+
+        # Simulate un-reclaimable low disk space across consecutive rounds.
+        monkeypatch.setattr("shutil.disk_usage", lambda _p: SimpleNamespace(free=1024))
+        assert cache.put_thumbnail(999, blob) is False
+
+        stats = cache.get_thumbnail_cache_stats()
+        assert stats["disk_entries"] >= 20
+        assert cache.get_thumbnail_bytes(999) is None
+    finally:
+        cache.close()
+
+
+def test_put_thumbnails_batch_single_eviction_and_get_batch_single_flush(tmp_path, monkeypatch):
+    """Batch write must evict once and batch read must flush touches at most once."""
+    blob = _webp_blob((12, 99, 200))
+    cache = PreviewCacheManager(
+        db_path=str(tmp_path / "batch_previews.db"),
+        thumbnail_disk_quota_bytes=10 * 1024 * 1024,
+        min_free_disk_bytes=0,
+    )
+    try:
+        store = cache._thumb_store
+        evict_calls = 0
+        orig_evict = store.evict_for_incoming_locked
+
+        def _counting_evict(*args, **kwargs):
+            nonlocal evict_calls
+            evict_calls += 1
+            return orig_evict(*args, **kwargs)
+
+        monkeypatch.setattr(store, "evict_for_incoming_locked", _counting_evict)
+        assert cache.put_thumbnails_batch({i: blob for i in range(1, 81)}) == 80
+        assert evict_calls == 1
+
+        flush_calls = 0
+        orig_flush = store.flush_touches_locked
+
+        def _counting_flush(*args, **kwargs):
+            nonlocal flush_calls
+            flush_calls += 1
+            return orig_flush(*args, **kwargs)
+
+        monkeypatch.setattr(store, "flush_touches_locked", _counting_flush)
+        fetched = cache.get_thumbnails_batch(list(range(1, 81)))
+        assert len(fetched) == 80
+        assert flush_calls == 1
+        assert store.pending_touches == {}
+    finally:
+        cache.close()

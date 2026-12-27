@@ -88,15 +88,21 @@ class ThumbnailCacheStore:
         self.mem_lru.clear()
         self.mem_bytes = 0
 
-    def record_touch_locked(self, conn: sqlite3.Connection, content_id: int) -> None:
-        """Debounce and flush thumbnail last_accessed_at updates (caller holds lock)."""
-        self.pending_touches[content_id] = self._wall_clock()
+    def _maybe_flush_touches_locked(self, conn: sqlite3.Connection) -> None:
+        """Flush buffered access timestamps once hit or interval threshold is reached (caller holds lock)."""
+        if not self.pending_touches:
+            return
         if (
             len(self.pending_touches) >= _THUMBNAIL_TOUCH_FLUSH_HITS
             or (self._clock() - self._last_touch_flush) >= _THUMBNAIL_TOUCH_FLUSH_SECONDS
         ):
             self.flush_touches_locked(conn)
             conn.commit()
+
+    def record_touch_locked(self, conn: sqlite3.Connection, content_id: int) -> None:
+        """Debounce and flush thumbnail last_accessed_at updates (caller holds lock)."""
+        self.pending_touches[content_id] = self._wall_clock()
+        self._maybe_flush_touches_locked(conn)
 
     def get_thumbnail_locked(self, conn: sqlite3.Connection, content_id: int) -> Optional[bytes]:
         """Serve one thumbnail from memory LRU or SQLite, promoting it on hit (caller holds lock)."""
@@ -137,6 +143,7 @@ class ThumbnailCacheStore:
                 return {}
             try:
                 conn = self._ensure_conn()
+                now = self._wall_clock()
                 missing: list[int] = []
                 seen: set[int] = set()
                 for raw_id in content_ids:
@@ -147,7 +154,7 @@ class ThumbnailCacheStore:
                     cached = self.mem_get_locked(cid)
                     if cached is not None:
                         result[cid] = cached
-                        self.record_touch_locked(conn, cid)
+                        self.pending_touches[cid] = now
                     else:
                         missing.append(cid)
                 for i in range(0, len(missing), 900):
@@ -164,7 +171,8 @@ class ThumbnailCacheStore:
                         cid = int(row[0])
                         result[cid] = blob
                         self.mem_put_locked(cid, blob)
-                        self.record_touch_locked(conn, cid)
+                        self.pending_touches[cid] = now
+                self._maybe_flush_touches_locked(conn)
                 return result
             except sqlite3.Error as exc:
                 logger.warning("Batch thumbnail cache read failed: %s", exc)
@@ -198,64 +206,133 @@ class ThumbnailCacheStore:
                 logger.warning("Existing thumbnail ID lookup failed: %s", exc)
                 return found
 
+    @staticmethod
+    def _build_exclude_clause(exclude_ids: Sequence[int]) -> tuple[str, tuple[int, ...]]:
+        """Build a SQL WHERE clause excluding one or more content IDs safely."""
+        unique = tuple(sorted({int(cid) for cid in exclude_ids}))
+        if not unique:
+            return "", ()
+        if len(unique) == 1:
+            return "WHERE content_id != ?", unique
+        if len(unique) > 900:
+            # Guard against SQLite's parameter limit on unusually large batches.
+            return "", ()
+        placeholders = ",".join("?" for _ in unique)
+        return f"WHERE content_id NOT IN ({placeholders})", unique
+
     def evict_for_incoming_locked(
-        self, conn: sqlite3.Connection, incoming_size: int, exclude_content_id: int
+        self,
+        conn: sqlite3.Connection,
+        incoming_size: int,
+        exclude_content_id: Optional[int] = None,
+        *,
+        exclude_content_ids: Optional[Sequence[int]] = None,
     ) -> bool:
         """Enforce independent thumbnail quota and disk reserve (never touches preview_cache)."""
         quota = self.disk_quota_bytes
         if quota <= 0 or incoming_size > quota:
             return False
-        self.flush_touches_locked(conn)
-        total = int(
-            conn.execute(
-                "SELECT COALESCE(SUM(byte_size), 0) FROM thumbnail_cache WHERE content_id != ?",
-                (exclude_content_id,),
-            ).fetchone()[0]
-            or 0
-        )
-        while total + incoming_size > quota:
-            rows = conn.execute(
-                "SELECT content_id, byte_size FROM thumbnail_cache "
-                "WHERE content_id != ? ORDER BY last_accessed_at ASC LIMIT 50",
-                (exclude_content_id,),
+        raw_excludes: list[int] = []
+        if exclude_content_ids is not None:
+            raw_excludes.extend(int(cid) for cid in exclude_content_ids)
+        elif exclude_content_id is not None:
+            raw_excludes.append(int(exclude_content_id))
+        exclude_set = set(raw_excludes)
+        exclude_where, exclude_params = self._build_exclude_clause(raw_excludes)
+
+        def _fetch_eviction_candidates() -> list[sqlite3.Row]:
+            if len(exclude_set) > 900:
+                rows = conn.execute(
+                    "SELECT content_id, byte_size FROM thumbnail_cache ORDER BY last_accessed_at ASC LIMIT 200"
+                ).fetchall()
+                return [row for row in rows if int(row[0]) not in exclude_set][:50]
+            return conn.execute(
+                f"SELECT content_id, byte_size FROM thumbnail_cache "
+                f"{exclude_where} ORDER BY last_accessed_at ASC LIMIT 50",
+                exclude_params,
             ).fetchall()
+
+        self.flush_touches_locked(conn)
+        if len(exclude_set) > 900:
+            rows_sum = conn.execute("SELECT content_id, byte_size FROM thumbnail_cache").fetchall()
+            total = sum(int(r[1] or 0) for r in rows_sum if int(r[0]) not in exclude_set)
+        else:
+            total = int(
+                conn.execute(
+                    f"SELECT COALESCE(SUM(byte_size), 0) FROM thumbnail_cache {exclude_where}",
+                    exclude_params,
+                ).fetchone()[0]
+                or 0
+            )
+        while total + incoming_size > quota:
+            rows = _fetch_eviction_candidates()
             if not rows:
                 return False
+            evicted_ids: list[int] = []
             for row in rows:
                 evict_id = int(row[0])
                 evict_size = int(row[1] or 0)
-                conn.execute("DELETE FROM thumbnail_cache WHERE content_id = ?", (evict_id,))
+                evicted_ids.append(evict_id)
                 self.pending_touches.pop(evict_id, None)
                 self.mem_delete_locked(evict_id)
                 total = max(0, total - evict_size)
                 if total + incoming_size <= quota:
                     break
+            if evicted_ids:
+                placeholders = ",".join("?" for _ in evicted_ids)
+                conn.execute(
+                    f"DELETE FROM thumbnail_cache WHERE content_id IN ({placeholders})",
+                    evicted_ids,
+                )
 
-        while True:
+        try:
+            free_bytes = shutil.disk_usage(self._blob_dir).free
+        except OSError:
+            return True
+
+        prev_free_bytes = free_bytes
+        no_gain_rounds = 0
+        while free_bytes - incoming_size < self._min_free_disk_bytes:
+            rows = _fetch_eviction_candidates()
+            if not rows:
+                logger.warning(
+                    "Low disk space (%d free bytes < %d reserve); skipping thumbnail cache write.",
+                    free_bytes,
+                    self._min_free_disk_bytes,
+                )
+                return False
+            evicted_ids = [int(row[0]) for row in rows]
+            placeholders = ",".join("?" for _ in evicted_ids)
+            conn.execute(
+                f"DELETE FROM thumbnail_cache WHERE content_id IN ({placeholders})",
+                evicted_ids,
+            )
+            for evict_id in evicted_ids:
+                self.pending_touches.pop(evict_id, None)
+                self.mem_delete_locked(evict_id)
+            conn.commit()
+            conn.execute("PRAGMA incremental_vacuum(64)")
+
             try:
                 free_bytes = shutil.disk_usage(self._blob_dir).free
             except OSError:
                 break
             if free_bytes - incoming_size >= self._min_free_disk_bytes:
                 break
-            rows = conn.execute(
-                "SELECT content_id, byte_size FROM thumbnail_cache "
-                "WHERE content_id != ? ORDER BY last_accessed_at ASC LIMIT 50",
-                (exclude_content_id,),
-            ).fetchall()
-            if not rows:
-                logger.warning(
-                    "Low disk space (%d free bytes < %d reserve); skipping thumbnail cache write for %s.",
-                    free_bytes,
-                    self._min_free_disk_bytes,
-                    exclude_content_id,
-                )
-                return False
-            for row in rows:
-                evict_id = int(row[0])
-                conn.execute("DELETE FROM thumbnail_cache WHERE content_id = ?", (evict_id,))
-                self.pending_touches.pop(evict_id, None)
-                self.mem_delete_locked(evict_id)
+            if free_bytes <= prev_free_bytes:
+                no_gain_rounds += 1
+                if no_gain_rounds >= 2:
+                    logger.warning(
+                        "Low disk space (%d free bytes < %d reserve) did not improve after %d eviction rounds; "
+                        "aborting write.",
+                        free_bytes,
+                        self._min_free_disk_bytes,
+                        no_gain_rounds,
+                    )
+                    return False
+            else:
+                no_gain_rounds = 0
+                prev_free_bytes = free_bytes
         return True
 
     def put_thumbnail_locked(
@@ -312,24 +389,70 @@ class ThumbnailCacheStore:
     def put_thumbnails_batch(
         self, items: Mapping[int, bytes], *, pack_msg_id: Optional[int] = None
     ) -> int:
-        """Store multiple thumbnail blobs in one transaction and return persisted count."""
+        """Store multiple thumbnail blobs using a single eviction pass and executemany upsert."""
         if not items:
             return 0
-        saved_count = 0
+        normalized: dict[int, bytes] = {}
+        for raw_id, blob in items.items():
+            if not blob:
+                continue
+            try:
+                cid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            normalized[cid] = bytes(blob)
+        if not normalized:
+            return 0
+
         with self._lock:
             if self._is_closed():
                 return 0
+            quota = self.disk_quota_bytes
+            if quota <= 0:
+                return 0
+            # Keep newest/tail entries that fit inside the configured quota.
+            kept_rev: list[tuple[int, bytes]] = []
+            batch_total_bytes = 0
+            for cid, blob in reversed(list(normalized.items())):
+                blob_len = len(blob)
+                if blob_len > quota:
+                    continue
+                if batch_total_bytes + blob_len > quota:
+                    break
+                kept_rev.append((cid, blob))
+                batch_total_bytes += blob_len
+            if not kept_rev:
+                return 0
+            kept = list(reversed(kept_rev))
+            batch_ids = [cid for cid, _blob in kept]
+
             conn = self._ensure_conn()
             try:
-                for raw_id, blob in items.items():
-                    try:
-                        cid = int(raw_id)
-                    except (TypeError, ValueError):
-                        continue
-                    if self.put_thumbnail_locked(conn, cid, blob, pack_msg_id):
-                        saved_count += 1
+                if not self.evict_for_incoming_locked(
+                    conn, batch_total_bytes, exclude_content_ids=batch_ids
+                ):
+                    return 0
+                now = self._wall_clock()
+                rows = [
+                    (cid, sqlite3.Binary(blob), len(blob), pack_msg_id, now)
+                    for cid, blob in kept
+                ]
+                conn.executemany(
+                    """INSERT INTO thumbnail_cache
+                       (content_id, thumb_data, byte_size, pack_msg_id, last_accessed_at)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(content_id) DO UPDATE SET
+                           thumb_data = excluded.thumb_data,
+                           byte_size = excluded.byte_size,
+                           pack_msg_id = excluded.pack_msg_id,
+                           last_accessed_at = excluded.last_accessed_at""",
+                    rows,
+                )
                 conn.commit()
-                return saved_count
+                for cid, blob in kept:
+                    self.pending_touches.pop(cid, None)
+                    self.mem_put_locked(cid, blob)
+                return len(kept)
             except sqlite3.Error as exc:
                 logger.warning("Batch thumbnail cache write failed: %s", exc)
                 try:
