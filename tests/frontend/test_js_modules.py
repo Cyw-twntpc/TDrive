@@ -1149,11 +1149,12 @@ def test_p0_avatar_xss_and_external_folder_drop_upload(js_env):
     assert res["tileGoodHasImg"] is True
     assert res["heroHasImg"] is False
     assert res["xssTriggered"] is False
-    assert len(res["uploadCalls"]) == 2
+    assert len(res["uploadCalls"]) == 3
     assert all(c["folderId"] == 1 for c in res["uploadCalls"])
-    assert [r["name"] for r in res["recorded"]] == ["DropDirA", "FailDir"]
+    assert [r["name"] for r in res["recorded"]] == ["DropDirA", "DupDir", "FailDir"]
     assert res["recorded"][0]["status"] == "queued"
-    assert res["recorded"][1]["status"] == "failed"
+    assert res["recorded"][1]["status"] == "queued"
+    assert res["recorded"][2]["status"] == "failed"
 
 
 def test_p1_text_gallery_updater_and_switch_page(js_env):
