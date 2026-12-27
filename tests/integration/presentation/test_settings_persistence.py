@@ -95,7 +95,7 @@ class TestSettingsPersistenceE2E:
         assert settings["uploadSpeedLimitMbps"] == 2.5
         assert settings["downloadSpeedLimitMbps"] == 0.0
         assert settings["showTrayMinimizeNotification"] is True
-        assert settings["language"] == "zh-TW"
+        assert settings["language"] == "en-US"
         assert settings["lastIngestFolderId"] == 42
         assert settings["lastIngestSubtitleLangs"] == ["en", "zh"]
         assert settings["customKey"] == "customVal"

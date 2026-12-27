@@ -78,7 +78,7 @@ class TestFormatTimestamp:
         ts = 1700000000
         result = base_repo._format_timestamp(ts)
         assert "/" in result
-        assert ("上午" in result) or ("下午" in result)
+        assert ("AM" in result) or ("PM" in result) or ("上午" in result) or ("下午" in result)
 
     def test_zero_timestamp(self, base_repo):
         result = base_repo._format_timestamp(0)

@@ -332,10 +332,10 @@ class TestSettingsManagerProperties:
         from core_app.core.settings_manager import SettingsManager
 
         sm = SettingsManager(settings_dir=str(tmp_path))
-        sm.set("language", "en-US")
+        sm.set("language", "zh-TW")
         sm.set("theme", "dark")
         sm.restore_defaults()
-        assert sm.get("language") == "zh-TW"
+        assert sm.get("language") == "en-US"
         assert sm.get("theme") == "light"
 
     @given(value=st.text(min_size=1, max_size=256))

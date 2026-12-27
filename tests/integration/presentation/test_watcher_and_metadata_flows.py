@@ -28,7 +28,7 @@ class TestSettingsSyncE2E:
         settings = json.loads(result)
         assert "language" in settings
         assert "theme" in settings
-        assert settings["language"] == "zh-TW"
+        assert settings["language"] == "en-US"
 
     def test_bridge_save_setting_and_get(self, web_bridge):
         """save_setting then get_settings must reflect changes."""
@@ -42,10 +42,10 @@ class TestSettingsSyncE2E:
     def test_bridge_restore_default_settings(self, web_bridge):
         """restore_default_settings must reset to defaults."""
         bridge = web_bridge.bridge
-        bridge.save_setting("language", json.dumps("fr"))
+        bridge.save_setting("language", json.dumps("fr-FR"))
         bridge.restore_default_settings()
         result = json.loads(bridge.get_settings())
-        assert result["language"] == "zh-TW"
+        assert result["language"] == "en-US"
         assert result["theme"] == "light"
 
     def test_bridge_save_setting_with_string_value(self, web_bridge):
@@ -58,10 +58,10 @@ class TestSettingsSyncE2E:
     def test_bridge_settings_persist_across_calls(self, web_bridge):
         """Settings must persist across multiple get_settings calls."""
         bridge = web_bridge.bridge
-        bridge.save_setting("language", json.dumps("ja"))
+        bridge.save_setting("language", json.dumps("ja-JP"))
         r1 = json.loads(bridge.get_settings())
         r2 = json.loads(bridge.get_settings())
-        assert r1["language"] == r2["language"] == "ja"
+        assert r1["language"] == r2["language"] == "ja-JP"
 
 
 # ---------------------------------------------------------------------------
