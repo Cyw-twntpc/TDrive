@@ -8,37 +8,54 @@ import pytest
 from unittest.mock import patch
 
 
-from core_app.core.errors import ErrorCode
+def _collect_query_results(bridge, trigger_fn, expected_ids, timeout_s=5.0):
+    """Trigger async bridge slots and wait for their queryResultReady payloads."""
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    results = {}
+
+    def _capture(payload):
+        if isinstance(payload, dict) and payload.get("request_id") in expected_ids:
+            results[payload["request_id"]] = payload.get("data")
+
+    bridge.queryResultReady.connect(_capture)
+    try:
+        trigger_fn()
+        async_loop = getattr(bridge, "_loop", None)
+        if async_loop is not None and not async_loop.is_running():
+
+            async def _drain():
+                deadline = async_loop.time() + timeout_s
+                while not expected_ids.issubset(results.keys()) and async_loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+
+            async_loop.run_until_complete(_drain())
+        elif not expected_ids.issubset(results.keys()):
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            poll = QTimer()
+            poll.timeout.connect(lambda: loop.quit() if expected_ids.issubset(results.keys()) else None)
+            poll.start(20)
+            timer.start(int(timeout_s * 1000))
+            loop.exec()
+            poll.stop()
+            timer.stop()
+    finally:
+        bridge.queryResultReady.disconnect(_capture)
+    return results
 
 
-# --- 1. Test _is_busy Mutex Lock Behavior ---
+# --- 1. Test Retired Sync Primitives ---
 
 
-def test_bridge_is_busy_mutex_blocking(web_bridge):
+def test_bridge_sync_primitives_removed(web_bridge):
     bridge = web_bridge.bridge
-
-    async def sample_coro():
-        return {"success": True}
-
-    # 1. Normal execution when not busy
-    res1 = bridge._async_call(sample_coro())
-    assert res1 == {"success": True}
-
-    # 2. Set mutex lock _is_busy = True to simulate in-flight operation
-    bridge._is_busy = True
-
-    # 3. Calling _async_call while busy returns ErrorCode.BUSY
-    res_busy = bridge._async_call(sample_coro())
-    assert res_busy == {"success": False, "error_code": ErrorCode.BUSY}
-
-    # 4. Sync slot calls like create_folder return ErrorCode.BUSY
-    res_slot_busy = bridge.create_folder(1, "busy_test")
-    assert res_slot_busy == {"success": False, "error_code": ErrorCode.BUSY}
-
-    # 5. Release lock and verify normal operation resumes
-    bridge._is_busy = False
-    res2 = bridge._async_call(sample_coro())
-    assert res2 == {"success": True}
+    assert not hasattr(bridge, "_is_busy")
+    assert not hasattr(bridge, "_async_call")
+    assert not hasattr(bridge, "_wait_for_async")
+    assert not hasattr(bridge, "create_folder")
 
 
 # --- 2. Test Window Control Slots & Signals ---
@@ -81,18 +98,22 @@ def test_native_dialog_slots(web_bridge):
 
     assert bridge.get_os_sep() in ("/", "\\")
 
-    with patch("core_app.presentation.web_bridge.api_bridge.core_select_files", return_value=["/path/file.txt"]):
+    with patch(
+        "core_app.presentation.web_bridge.bridge_mixins.system_mixin.core_select_files", return_value=["/path/file.txt"]
+    ):
         files = bridge.select_files(False, "Select File")
         assert files == ["/path/file.txt"]
 
-    with patch("core_app.presentation.web_bridge.api_bridge.core_select_directory", return_value="/path/dir"):
+    with patch(
+        "core_app.presentation.web_bridge.bridge_mixins.system_mixin.core_select_directory", return_value="/path/dir"
+    ):
         directory = bridge.select_directory("Select Dir")
         assert directory == "/path/dir"
 
-    with patch("core_app.presentation.web_bridge.api_bridge.reveal_in_explorer", return_value=True):
+    with patch("core_app.presentation.web_bridge.bridge_mixins.system_mixin.reveal_in_explorer", return_value=True):
         assert bridge.show_item_in_folder("/path/file.txt") is True
 
-    with patch("core_app.presentation.web_bridge.api_bridge.check_path_exists", return_value=True):
+    with patch("core_app.presentation.web_bridge.bridge_mixins.system_mixin.check_path_exists", return_value=True):
         assert bridge.check_local_exists("/path/file.txt") is True
 
 
@@ -156,29 +177,39 @@ def test_file_folder_slots(web_bridge):
     tree = bridge.get_folder_tree_data()
     assert isinstance(tree, list)
 
-    res_create = bridge.create_folder(1, "New Test Folder")
+    created = _collect_query_results(
+        bridge,
+        lambda: bridge.create_folder_async(1, "New Test Folder", "cf1"),
+        {"cf1"},
+    )
+    res_create = created.get("cf1")
     assert isinstance(res_create, dict)
     assert res_create.get("success") is True
 
     new_folder_id = res_create.get("folder_id")
 
     if new_folder_id:
-        res_rename = bridge.rename_item(new_folder_id, "Renamed Folder", "folder")
-        assert isinstance(res_rename, dict)
+        renamed = _collect_query_results(
+            bridge,
+            lambda: bridge.rename_item_async(new_folder_id, "Renamed Folder", "folder", "rn1"),
+            {"rn1"},
+        )
+        assert isinstance(renamed.get("rn1"), dict)
 
-    res_rec = bridge.get_folder_contents_recursive(1)
-    assert isinstance(res_rec, dict)
-
-    details_json = bridge.get_file_extended_details(1)
-    assert isinstance(details_json, str)
-    details = json.loads(details_json)
-    assert isinstance(details, dict)
-
-    trash = bridge.get_trash_items()
-    assert isinstance(trash, dict)
-
-    empty_res = bridge.empty_trash()
-    assert isinstance(empty_res, dict)
+    results = _collect_query_results(
+        bridge,
+        lambda: (
+            bridge.get_folder_contents_recursive_async(1, "rec1"),
+            bridge.get_file_extended_details_async(1, "det1"),
+            bridge.get_trash_items_async("tr1"),
+            bridge.empty_trash_async("et1"),
+        ),
+        {"rec1", "det1", "tr1", "et1"},
+    )
+    assert isinstance(results.get("rec1"), dict)
+    assert isinstance(results.get("det1"), dict)
+    assert isinstance(results.get("tr1"), dict)
+    assert isinstance(results.get("et1"), dict)
 
 
 # --- 6. Test Transfer Service Slots ---
@@ -189,24 +220,33 @@ async def test_transfer_slots(web_bridge):
     web_bridge.shared_state.loop = asyncio.get_running_loop()
     bridge = web_bridge.bridge
 
-    incomplete = bridge.get_incomplete_transfers()
-    assert isinstance(incomplete, dict)
+    received = {}
 
-    statuses = bridge.get_all_file_statuses()
-    assert isinstance(statuses, dict)
+    def _capture(payload):
+        if isinstance(payload, dict) and payload.get("request_id"):
+            received[payload["request_id"]] = payload.get("data")
 
-    stats = bridge.get_initial_stats()
-    assert isinstance(stats, dict)
+    bridge.queryResultReady.connect(_capture)
+    try:
+        bridge.get_incomplete_transfers_async("t_inc")
+        bridge.get_all_file_statuses_async("t_st")
+        bridge.get_initial_stats_async("t_cfg")
+        bridge.cancel_transfer_async("task_123", "t_can")
+        bridge.pause_transfer_async("task_123", "t_pau")
+        bridge.resume_transfer_async("task_123", "t_res")
+        for _ in range(100):
+            if {"t_inc", "t_st", "t_cfg", "t_can", "t_pau", "t_res"}.issubset(received.keys()):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        bridge.queryResultReady.disconnect(_capture)
 
-    res_cancel = bridge.cancel_transfer("task_123")
-    assert res_cancel == {"success": True}
-
-    res_pause = bridge.pause_transfer("task_123")
-    assert res_pause == {"success": True}
-
-    res_resume = bridge.resume_transfer("task_123")
-    assert res_resume == {"success": True}
-    await asyncio.sleep(0.05)
+    assert isinstance(received.get("t_inc"), dict)
+    assert isinstance(received.get("t_st"), dict)
+    assert isinstance(received.get("t_cfg"), dict)
+    assert received.get("t_can") == {"success": True}
+    assert received.get("t_pau") == {"success": True}
+    assert received.get("t_res") == {"success": True}
 
 
 # --- 7. Test Settings Management Slots ---

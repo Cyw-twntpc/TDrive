@@ -8,6 +8,17 @@ import sys
 from typing import Optional
 
 from PySide6.QtCore import QUrl, Slot
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication
+
+from core_app.core import logger_config as _lc
+from core_app.core.logger_config import LOG_DIR
+from core_app.core.utils import check_path_exists
+from core_app.presentation.native_ui.gui_utils import (
+    core_select_directory,
+    core_select_files,
+    reveal_in_explorer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,15 +48,11 @@ class SystemBridgeMixin:
 
     @Slot(bool, str, result=list)
     def select_files(self, multiple=False, title=""):
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
-        return _ab.core_select_files(multiple, title, None)
+        return core_select_files(multiple, title, None)
 
     @Slot(str, result=str)
     def select_directory(self, title=""):
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
-        return _ab.core_select_directory(title, None)
+        return core_select_directory(title, None)
 
     @Slot(result=str)
     def get_os_sep(self):
@@ -53,15 +60,11 @@ class SystemBridgeMixin:
 
     @Slot(str, result=bool)
     def show_item_in_folder(self, path):
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
-        return _ab.reveal_in_explorer(path)
+        return reveal_in_explorer(path)
 
     @Slot(str, result=bool)
     def check_local_exists(self, path):
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
-        return _ab.check_path_exists(path)
+        return check_path_exists(path)
 
     @Slot(str, result=str)
     def classify_local_paths(self, paths_json: str) -> str:
@@ -136,10 +139,8 @@ class SystemBridgeMixin:
     @Slot(str, result=bool)
     def copy_to_clipboard(self, text: str) -> bool:
         """Copy text reliably to the system clipboard via Qt QApplication."""
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
         try:
-            clipboard = _ab.QApplication.clipboard()
+            clipboard = QApplication.clipboard()
             if clipboard is not None:
                 clean_text = str(text or "")
                 self.clipboard_copied_by_app.emit(clean_text)
@@ -152,10 +153,8 @@ class SystemBridgeMixin:
     @Slot(result=str)
     def read_from_clipboard(self) -> str:
         """Read text reliably from the system clipboard via Qt QApplication."""
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
         try:
-            clipboard = _ab.QApplication.clipboard()
+            clipboard = QApplication.clipboard()
             if clipboard is not None:
                 return clipboard.text() or ""
         except Exception as exc:
@@ -188,11 +187,8 @@ class SystemBridgeMixin:
     @Slot(result=bool)
     def open_logs_folder(self) -> bool:
         """Open the application log directory in the OS file explorer."""
-        from core_app.core import logger_config as _lc
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
         try:
-            target_log_dir = _ab.LOG_DIR if _ab.LOG_DIR is not None else _lc.resolve_log_dir()
+            target_log_dir = LOG_DIR if LOG_DIR is not None else _lc.resolve_log_dir()
             if not target_log_dir:
                 logger.warning("Failed to open logs folder: empty LOG_DIR")
                 return False
@@ -201,7 +197,7 @@ class SystemBridgeMixin:
             if sys.platform == "win32" and hasattr(os, "startfile"):
                 os.startfile(abs_log_dir)
                 return True
-            return bool(_ab.reveal_in_explorer(abs_log_dir))
+            return bool(reveal_in_explorer(abs_log_dir))
         except Exception as exc:
             logger.warning("Failed to open logs folder: %s", exc)
             return False
@@ -303,11 +299,9 @@ class SystemBridgeMixin:
     @Slot(str, result=bool)
     def open_external_url(self, url: str) -> bool:
         """Open a validated HTTPS URL in the user's default system browser."""
-        from core_app.presentation.web_bridge import api_bridge as _ab
-
         clean = str(url or "").strip()
         parsed = QUrl(clean)
         if not parsed.isValid() or parsed.scheme().lower() != "https":
             logger.warning("Rejected non-HTTPS external URL: %s", clean)
             return False
-        return bool(_ab.QDesktopServices.openUrl(parsed))
+        return bool(QDesktopServices.openUrl(parsed))

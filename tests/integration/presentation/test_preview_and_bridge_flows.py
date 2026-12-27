@@ -16,7 +16,6 @@ from telethon.errors import FloodWaitError, AuthKeyUnregisteredError
 
 from core_app.core import crypto_handler as cr
 from core_app.core import utils
-from core_app.core.errors import ErrorCode
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.telegram import telegram_comms
@@ -98,28 +97,12 @@ class TestE2EEdgeCases:
                 await TransferDispatcher.dispatch_download(shared_state, file_details=file_details, save_path=save_path)
 
     @pytest.mark.asyncio
-    async def test_is_busy_mutex_reentrancy_defense(self, web_bridge):
-        """
-        _is_busy mutex re-entrancy defense: parallel threads/tasks invoking bridge slots
-        while _is_busy is set, verifying ErrorCode.BUSY protection.
-        """
+    async def test_bridge_retired_sync_primitives(self, web_bridge):
+        """Confirm retired sync re-entrancy primitives (_is_busy / _wait_for_async / _async_call) are gone."""
         bridge = web_bridge.bridge
-        bridge._is_busy = True
-
-        async def dummy_coro():
-            return {"success": True}
-
-        c = dummy_coro()
-        # Invoke _wait_for_async directly when _is_busy is True
-        res = bridge._wait_for_async(c)
-        assert res == {"success": False, "error_code": ErrorCode.BUSY}
-        try:
-            c.close()
-        except Exception:
-            pass
-
-        # Reset flag
-        bridge._is_busy = False
+        assert not hasattr(bridge, "_is_busy")
+        assert not hasattr(bridge, "_wait_for_async")
+        assert not hasattr(bridge, "_async_call")
 
     def test_high_concurrency_sqlite_lock_contention(self, in_memory_db):
         """

@@ -573,25 +573,35 @@ class TestApiBridgeUntestedSlots:
         assert isinstance(result, dict)
 
     def test_search_db_items_empty_term(self, web_bridge):
-        """search_db_items with empty search term must handle gracefully."""
+        """search_db_items with empty search term must handle gracefully without raising."""
         bridge = web_bridge.bridge
-        result = bridge._async_call(bridge.search_db_items(1, "", "req1"))
-        assert isinstance(result, dict)
+        captured = []
+        bridge.queryResultReady.connect(
+            lambda p: captured.append(p) if isinstance(p, dict) and p.get("request_id") == "req1" else None
+        )
+        bridge.search_db_items(1, "", "req1")
+        async_loop = getattr(bridge, "_loop", None) or getattr(web_bridge.shared_state, "loop", None)
+        if async_loop is not None and not async_loop.is_running():
+            pending = list(getattr(web_bridge.shared_state, "background_tasks", ()))
+            if pending:
+                async_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        # Either completes silently or emits a terminal done/error payload.
+        assert all(p.get("type") in ("batch", "done", "error") for p in captured)
 
     def test_delete_items_permanently_empty(self, web_bridge):
-        """delete_items_permanently with empty list must not raise."""
+        """delete_items_permanently_async with empty list must not raise."""
         bridge = web_bridge.bridge
-        result = bridge._async_call(bridge.delete_items_permanently([]))
+        result = self._await_query_result(web_bridge, "dp1", lambda: bridge.delete_items_permanently_async([], "dp1"))
         assert isinstance(result, dict)
 
     def test_restore_items_empty(self, web_bridge):
-        """restore_items with empty list must not raise."""
+        """restore_items_async with empty list must not raise."""
         bridge = web_bridge.bridge
-        result = bridge._async_call(bridge.restore_items([]))
+        result = self._await_query_result(web_bridge, "ri1", lambda: bridge.restore_items_async([], "ri1"))
         assert isinstance(result, dict)
 
     def test_get_preview_no_map(self, web_bridge):
         """get_preview with invalid map_id must handle gracefully."""
         bridge = web_bridge.bridge
-        result = bridge._async_call(bridge.get_preview(-1, "req1"))
+        result = self._await_query_result(web_bridge, "gp1", lambda: bridge.get_preview(-1, "gp1"))
         assert isinstance(result, dict)

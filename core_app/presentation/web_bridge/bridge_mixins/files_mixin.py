@@ -228,55 +228,7 @@ class FilesBridgeMixin:
         coro = self._service.get_folder_contents_recursive(folder_id)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
-    @Slot(int, result=dict)
-    def get_folder_contents_recursive(self, folder_id):
-        return self._async_call(self._service.get_folder_contents_recursive(folder_id))
-
-    @Slot(int, result=str)
-    def get_file_extended_details(self, map_id: int) -> str:
-        res_dict = self._async_call(self._service.get_file_extended_details(map_id))
-        return json.dumps(res_dict)
-
-    @Slot(int, str, result=dict)
-    def create_folder(self, parent_id, folder_name):
-        return self._async_call(self._service.create_folder(parent_id, folder_name))
-
-    @Slot(int, str, str, result=dict)
-    def rename_item(self, item_id, new_name, item_type):
-        return self._async_call(self._service.rename_item(item_id, new_name, item_type))
-
-    @Slot(str, result=dict)
-    def batch_rename_files(self, items_json: str):
-        items = self._parse_json_list(items_json)
-        if not items:
-            return {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
-        return self._async_call(self._service.batch_rename_files(items))
-
-    @Slot(list, result=dict)
-    def delete_items(self, items):
-        return self._async_call(self._service.delete_items(items))
-
-    @Slot(list, result=dict)
-    def restore_items(self, items):
-        return self._async_call(self._service.restore_items(items))
-
-    @Slot(list, result=dict)
-    def delete_items_permanently(self, items):
-        return self._async_call(self._service.delete_items_permanently(items))
-
-    @Slot(result=dict)
-    def empty_trash(self):
-        return self._async_call(self._service.empty_trash())
-
-    @Slot(result=dict)
-    def get_trash_items(self):
-        return self._async_call(self._service.get_trash_items())
-
-    @Slot(list, int, result=dict)
-    def move_items(self, items, target_folder_id):
-        return self._async_call(self._service.move_items(items, target_folder_id))
-
-    @Slot(int, str, str)
+    @Slot(int, str)
     def create_folder_async(self, parent_id: int, folder_name: str, request_id: str):
         self._run_background_task(self._service.create_folder(parent_id, folder_name), self.queryResultReady, request_id)
 
@@ -291,7 +243,10 @@ class FilesBridgeMixin:
         items = self._parse_json_list(items_json)
         if not items:
             self.queryResultReady.emit(
-                request_id, json.dumps({"success": False, "error_code": ErrorCode.INVALID_OPERATION})
+                {
+                    "data": {"success": False, "error_code": ErrorCode.INVALID_OPERATION},
+                    "request_id": request_id,
+                }
             )
             return
         self._run_background_task(

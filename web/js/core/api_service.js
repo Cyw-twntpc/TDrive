@@ -226,34 +226,34 @@ const ApiService = {
     },
 
     renameItem: (id, newName, type) =>
-        ApiService._callBridgePreferSignalWithOptions(
-            'rename_item_async', 'rename_item', { timeoutMs: 120000, cancelOnTimeout: false }, id, newName, type
+        ApiService._callBridgeSignalWithOptions(
+            'rename_item_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }, id, newName, type
         ),
     batchRenameFiles: (items) =>
-        ApiService._callBridgePreferSignalWithOptions(
+        ApiService._callBridgeSignalWithOptions(
             'batch_rename_files_async',
-            'batch_rename_files',
+            'queryResultReady',
             { timeoutMs: 120000, cancelOnTimeout: false },
             JSON.stringify(items || [])
         ),
     deleteItems: (items) =>
-        ApiService._callBridgePreferSignalWithOptions(
-            'delete_items_async', 'delete_items', { timeoutMs: 120000, cancelOnTimeout: false }, items
+        ApiService._callBridgeSignalWithOptions(
+            'delete_items_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }, items
         ),
     restoreItems: (items) =>
-        ApiService._callBridgePreferSignalWithOptions(
-            'restore_items_async', 'restore_items', { timeoutMs: 120000, cancelOnTimeout: false }, items
+        ApiService._callBridgeSignalWithOptions(
+            'restore_items_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }, items
         ),
     deleteItemsPermanently: (items) =>
-        ApiService._callBridgePreferSignalWithOptions(
-            'delete_items_permanently_async', 'delete_items_permanently', { timeoutMs: 120000, cancelOnTimeout: false }, items
+        ApiService._callBridgeSignalWithOptions(
+            'delete_items_permanently_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }, items
         ),
     emptyTrash: () =>
-        ApiService._callBridgePreferSignalWithOptions(
-            'empty_trash_async', 'empty_trash', { timeoutMs: 120000, cancelOnTimeout: false }
+        ApiService._callBridgeSignalWithOptions(
+            'empty_trash_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }
         ),
     getTrashItems: () =>
-        ApiService._callBridgePreferSignal('get_trash_items_async', 'get_trash_items'),
+        ApiService._callBridgeSignal('get_trash_items_async', 'queryResultReady'),
     checkNameConflicts: (targetFolderId, candidates) => {
         if (window.tdrive_bridge && typeof window.tdrive_bridge.check_name_conflicts_async === 'function' && window.tdrive_bridge.queryResultReady) {
             return ApiService._callBridgeSignal(
@@ -300,24 +300,16 @@ const ApiService = {
                 String(conflictPolicy)
             );
         }
-        return ApiService._callBridgePreferSignalWithOptions(
-            'move_items_async', 'move_items', { timeoutMs: 120000, cancelOnTimeout: false }, items, targetFolderId
+        return ApiService._callBridgeSignalWithOptions(
+            'move_items_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }, items, targetFolderId
         );
     },
     createFolder: (parentId, folderName) =>
-        ApiService._callBridgePreferSignalWithOptions(
-            'create_folder_async', 'create_folder', { timeoutMs: 120000, cancelOnTimeout: false }, parentId, folderName
+        ApiService._callBridgeSignalWithOptions(
+            'create_folder_async', 'queryResultReady', { timeoutMs: 120000, cancelOnTimeout: false }, parentId, folderName
         ),
-    getFileExtendedDetails: async (mapId) => {
-        if (window.tdrive_bridge && typeof window.tdrive_bridge.get_file_extended_details_async === 'function' && window.tdrive_bridge.queryResultReady) {
-            return ApiService._callBridgeSignal('get_file_extended_details_async', 'queryResultReady', mapId);
-        }
-        const raw = await ApiService._callBridge('get_file_extended_details', mapId);
-        if (typeof raw === 'string') {
-            try { return JSON.parse(raw); } catch { return { success: false }; }
-        }
-        return raw || { success: false };
-    },
+    getFileExtendedDetails: (mapId) =>
+        ApiService._callBridgeSignal('get_file_extended_details_async', 'queryResultReady', mapId),
 
     selectDirectory: (title) => ApiService._callBridge('select_directory', title),
     selectFiles: (allowMultiple, title) => ApiService._callBridge('select_files', allowMultiple, title),
@@ -332,7 +324,7 @@ const ApiService = {
     },
 
     uploadFiles: (parentId, files) =>
-        ApiService._callBridgePreferSignal('upload_files_async', 'upload_files', parentId, files),
+        ApiService._callBridgeSignal('upload_files_async', 'queryResultReady', parentId, files),
     uploadFolder: (parentId, folderPath, taskId, conflictPolicy = null, filePolicies = null) => {
         const hasFilePolicies = filePolicies && typeof filePolicies === 'object' && Object.keys(filePolicies).length > 0;
         if (
@@ -363,28 +355,28 @@ const ApiService = {
                 String(conflictPolicy)
             );
         }
-        return ApiService._callBridgePreferSignal('upload_folder_async', 'upload_folder', parentId, folderPath, taskId);
+        return ApiService._callBridgeSignal('upload_folder_async', 'queryResultReady', parentId, folderPath, taskId);
     },
     downloadItems: (items, destination) =>
-        ApiService._callBridgePreferSignal('download_items_async', 'download_items', items, destination),
+        ApiService._callBridgeSignal('download_items_async', 'queryResultReady', items, destination),
     
     cancelTransfer: (taskId) =>
-        ApiService._callBridgePreferSignal('cancel_transfer_async', 'cancel_transfer', taskId),
+        ApiService._callBridgeSignal('cancel_transfer_async', 'queryResultReady', taskId),
     reorderTransfers: (orderedTaskIdsJson) =>
-        ApiService._callBridgePreferSignal('reorder_transfers_async', 'reorder_transfers', orderedTaskIdsJson),
+        ApiService._callBridgeSignal('reorder_transfers_async', 'queryResultReady', orderedTaskIdsJson),
     pauseTransfer: (taskId) =>
-        ApiService._callBridgePreferSignal('pause_transfer_async', 'pause_transfer', taskId),
+        ApiService._callBridgeSignal('pause_transfer_async', 'queryResultReady', taskId),
     resumeTransfer: (taskId) =>
-        ApiService._callBridgePreferSignal('resume_transfer_async', 'resume_transfer', taskId),
+        ApiService._callBridgeSignal('resume_transfer_async', 'queryResultReady', taskId),
     removeTransferHistory: (taskId) =>
-        ApiService._callBridgePreferSignal('remove_transfer_history_async', 'remove_transfer_history', taskId),
+        ApiService._callBridgeSignal('remove_transfer_history_async', 'queryResultReady', taskId),
     
     getIncompleteTransfers: () =>
-        ApiService._callBridgePreferSignal('get_incomplete_transfers_async', 'get_incomplete_transfers'),
+        ApiService._callBridgeSignal('get_incomplete_transfers_async', 'queryResultReady'),
     getAllFileStatuses: () =>
-        ApiService._callBridgePreferSignal('get_all_file_statuses_async', 'get_all_file_statuses'),
+        ApiService._callBridgeSignal('get_all_file_statuses_async', 'queryResultReady'),
     getInitialStats: () =>
-        ApiService._callBridgePreferSignal('get_initial_stats_async', 'get_initial_stats'),
+        ApiService._callBridgeSignal('get_initial_stats_async', 'queryResultReady'),
 
     // --- Gallery & HTTP Media Server API ---
     _mediaServerInfo: null,

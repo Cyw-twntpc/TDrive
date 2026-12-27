@@ -6,18 +6,9 @@ import json
 import logging
 from typing import Optional
 
-from PySide6.QtCore import QEventLoop as QtEventLoop, QObject, Signal, Slot
-from PySide6.QtGui import QDesktopServices  # noqa: F401 - re-exported for test patch targets
-from PySide6.QtWidgets import QApplication  # noqa: F401 - re-exported for test patch targets
+from PySide6.QtCore import QObject, Signal, Slot
 
 from core_app.core.errors import ErrorCode
-from core_app.core.logger_config import LOG_DIR  # noqa: F401 - re-exported for test patch targets
-from core_app.core.utils import check_path_exists  # noqa: F401 - re-exported for test patch targets
-from core_app.presentation.native_ui.gui_utils import (  # noqa: F401 - re-exported for test patch targets
-    core_select_directory,
-    core_select_files,
-    reveal_in_explorer,
-)
 from core_app.presentation.web_bridge.app_service import TDriveService
 from core_app.presentation.web_bridge.bridge_mixins import (
     AuthBridgeMixin,
@@ -112,7 +103,6 @@ class Bridge(
         super().__init__(parent)
         self._service = tdrive_service
         self._loop = loop
-        self._is_busy = False
         self._pending_share_link: Optional[str] = None
         self._pending_ingest_payload: Optional[dict] = None
         self._detached = False
@@ -124,7 +114,6 @@ class Bridge(
         self._settings_manager = SettingsManager()
         self._settings_coordinator = SettingsCoordinator(self._settings_manager, self._service)
 
-        self._active_sync_tasks = set()
         self._active_share_tasks: dict[str, asyncio.Task] = {}
         self._active_bg_tasks: dict[str, asyncio.Task] = {}
         self._active_component_requests: dict[str, str] = {}
@@ -208,10 +197,6 @@ class Bridge(
             return
         self._detached = True
 
-        for task in list(self._active_sync_tasks):
-            self._cancel_task_handle(task)
-        self._active_sync_tasks.clear()
-
         for task in list(self._active_share_tasks.values()):
             self._cancel_task_handle(task)
         self._active_share_tasks.clear()
@@ -280,60 +265,6 @@ class Bridge(
                 task.add_done_callback(lambda _t, rid=request_id: self._active_bg_tasks.pop(rid, None))
             task.add_done_callback(lambda _t: _close_unstarted_coro(coro))
         return task
-
-    def _wait_for_async(self, coro, timeout: float = 60.0):
-        """Synchronously wait for an async coroutine using a local event loop with timeout guard."""
-        if self._detached:
-            _close_unstarted_coro(coro)
-            return {"success": False, "error_code": ErrorCode.CANCELLED}
-        if self._is_busy:
-            _close_unstarted_coro(coro)
-            logger.warning("BUSY: Rejected overlapping critical operation.")
-            return {"success": False, "error_code": ErrorCode.BUSY}
-
-        bounded_coro = asyncio.wait_for(coro, timeout=timeout) if timeout and timeout > 0 else coro
-
-        if not self._loop.is_running():
-            try:
-                return self._loop.run_until_complete(bounded_coro)
-            except BaseException:
-                _close_unstarted_coro(bounded_coro)
-                _close_unstarted_coro(coro)
-                raise
-
-        self._is_busy = True
-        try:
-            task = asyncio.create_task(bounded_coro)
-            self._active_sync_tasks.add(task)
-
-            local_qt_loop = QtEventLoop()
-
-            def on_done(future):
-                self._active_sync_tasks.discard(future)
-                local_qt_loop.quit()
-
-            task.add_done_callback(on_done)
-            local_qt_loop.exec()
-            return task.result()
-        except BaseException:
-            _close_unstarted_coro(bounded_coro)
-            _close_unstarted_coro(coro)
-            raise
-        finally:
-            self._is_busy = False
-
-    def _async_call(self, coro):
-        try:
-            return self._wait_for_async(coro)
-        except asyncio.TimeoutError:
-            logger.error("Error during async call: Operation timed out.")
-            return {"success": False, "error_code": ErrorCode.TIMEOUT}
-        except asyncio.CancelledError:
-            logger.error("Error during async call: Operation was cancelled.")
-            return {"success": False, "error_code": ErrorCode.CANCELLED}
-        except Exception as exc:
-            logger.error("Error during async call: %s", exc, exc_info=True)
-            return {"success": False, "error_code": ErrorCode.ASYNC_CALL_FAILED}
 
     @staticmethod
     def _parse_json_list(raw_json: str) -> list:

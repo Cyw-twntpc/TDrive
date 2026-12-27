@@ -370,15 +370,6 @@ const ActionView = {
                         spinner.style.display = 'none';
                         console.error('Failed to fetch extended details', e);
                     });
-                } else if (window.tdrive_bridge && window.tdrive_bridge.get_file_extended_details) {
-                    window.tdrive_bridge.get_file_extended_details(item.id, (responseStr) => {
-                        try {
-                            renderDetails(JSON.parse(responseStr));
-                        } catch (e) {
-                            spinner.style.display = 'none';
-                            console.error('Failed to parse extended details', e);
-                        }
-                    });
                 } else {
                     spinner.style.display = 'none';
                 }

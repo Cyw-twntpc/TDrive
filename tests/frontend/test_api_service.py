@@ -565,17 +565,21 @@ def test_api_service_prefer_signal_and_busy_retry(js_page):
                 asyncCalledWith = { pid, name, reqId };
                 setTimeout(() => listeners.forEach(l => l({ request_id: reqId, data: { success: true } })), 5);
             },
-            create_folder: () => { throw new Error('Should prefer async slot'); }
+            sample_pref_async: (pid, name, reqId) => {
+                setTimeout(() => listeners.forEach(l => l({ request_id: reqId, data: { success: true, mode: 'async' } })), 5);
+            },
+            sample_pref_sync: () => { throw new Error('Should prefer async slot'); }
         };
         try {
             const busyRes = await ApiService._callBridge('sample_busy_sync', 'ok');
             const createRes = await ApiService.createFolder(1, 'DirAsync');
-            // Also verify fallback when async slot does not exist
-            delete window.tdrive_bridge.create_folder_async;
+            // Verify _callBridgePreferSignalWithOptions prefers async and falls back when absent
+            const prefAsyncRes = await ApiService._callBridgePreferSignalWithOptions('sample_pref_async', 'sample_pref_sync', {}, 1, 'A');
+            delete window.tdrive_bridge.sample_pref_async;
             let syncFallbackCalled = false;
-            window.tdrive_bridge.create_folder = (pid, name, cb) => { syncFallbackCalled = true; cb({ success: true }); };
-            const fallbackRes = await ApiService.createFolder(1, 'DirSync');
-            return { busyCalls, busyRes, asyncCalledWith, createRes, syncFallbackCalled, fallbackRes, remainingListeners: listeners.length };
+            window.tdrive_bridge.sample_pref_sync = (pid, name, cb) => { syncFallbackCalled = true; cb({ success: true }); };
+            const fallbackRes = await ApiService._callBridgePreferSignalWithOptions('sample_pref_async', 'sample_pref_sync', {}, 1, 'DirSync');
+            return { busyCalls, busyRes, asyncCalledWith, createRes, prefAsyncRes, syncFallbackCalled, fallbackRes, remainingListeners: listeners.length };
         } finally {
             window.tdrive_bridge = origBridge;
         }
@@ -587,6 +591,7 @@ def test_api_service_prefer_signal_and_busy_retry(js_page):
     assert val["busyCalls"] == 2
     assert val["busyRes"] == {"success": True, "val": "ok"}
     assert val["createRes"] == {"success": True}
+    assert val["prefAsyncRes"] == {"success": True, "mode": "async"}
     assert val["syncFallbackCalled"] is True
     assert val["fallbackRes"] == {"success": True}
     assert val["remainingListeners"] == 0

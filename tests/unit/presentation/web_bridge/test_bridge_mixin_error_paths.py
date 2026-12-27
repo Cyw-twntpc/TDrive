@@ -69,111 +69,13 @@ def _make_bridge(tmp_path, attach_runtime_callbacks: bool = False):
 
 
 class TestBridgeCoreAndDetach:
-    def test_wait_for_async_detached_and_busy_and_async_call_errors(self, qapp, tmp_path):
+    def test_retired_sync_wait_primitives_removed(self, qapp, tmp_path):
         bridge, _svc, _loop, _drain, close = _make_bridge(tmp_path)
         try:
-            # Busy guard rejects overlapping call and closes coro
-            bridge._is_busy = True
-
-            async def _noop():
-                return {"ok": True}
-
-            assert bridge._wait_for_async(_noop()) == {"success": False, "error_code": ErrorCode.BUSY}
-            bridge._is_busy = False
-
-            # _async_call handles TimeoutError, CancelledError, generic Exception
-            async def _timeout():
-                raise asyncio.TimeoutError()
-
-            async def _cancelled():
-                raise asyncio.CancelledError()
-
-            async def _boom():
-                raise RuntimeError("boom")
-
-            assert bridge._async_call(_timeout()) == {"success": False, "error_code": ErrorCode.TIMEOUT}
-            assert bridge._async_call(_cancelled()) == {"success": False, "error_code": ErrorCode.CANCELLED}
-            assert bridge._async_call(_boom()) == {"success": False, "error_code": ErrorCode.ASYNC_CALL_FAILED}
-
-            # Detached guard
-            bridge.detach()
-            assert bridge._wait_for_async(_noop()) == {"success": False, "error_code": ErrorCode.CANCELLED}
+            assert not hasattr(bridge, "_is_busy")
+            assert not hasattr(bridge, "_wait_for_async")
+            assert not hasattr(bridge, "_async_call")
         finally:
-            close()
-
-    def test_wait_for_async_running_loop_timeout_releases_busy_flag(self, qapp, tmp_path):
-        bridge, _svc, orig_loop, _drain, close = _make_bridge(tmp_path)
-        bridge._loop = MagicMock(is_running=MagicMock(return_value=True))
-        state = {"calls": 0, "last_task": None, "quit_calls": 0}
-
-        class _FakeTask:
-            def __init__(self, coro, should_timeout: bool):
-                coro.close()
-                self._should_timeout = should_timeout
-                self._callbacks = []
-
-            def add_done_callback(self, cb):
-                self._callbacks.append(cb)
-
-            def fire_done(self):
-                for cb in list(self._callbacks):
-                    cb(self)
-
-            def result(self):
-                if self._should_timeout:
-                    raise asyncio.TimeoutError()
-                return {"success": True, "val": 42}
-
-        async def _noop():
-            return {"ok": True}
-
-        class _FakeQtEventLoop:
-            def exec(self):
-                assert bridge._is_busy is True
-                assert bridge._wait_for_async(_noop()) == {
-                    "success": False,
-                    "error_code": ErrorCode.BUSY,
-                }
-                state["last_task"].fire_done()
-                assert state["last_task"] not in bridge._active_sync_tasks
-
-            def quit(self):
-                state["quit_calls"] += 1
-
-        def _fake_create_task(coro):
-            state["calls"] += 1
-            t = _FakeTask(coro, should_timeout=(state["calls"] == 1))
-            state["last_task"] = t
-            return t
-
-        try:
-
-            async def _slow():
-                await asyncio.sleep(5)
-                return {"success": True}
-
-            async def _fast():
-                return {"success": True, "val": 42}
-
-            s_coro = _slow()
-            f_coro = _fast()
-            with (
-                patch("core_app.presentation.web_bridge.api_bridge.asyncio.create_task", side_effect=_fake_create_task),
-                patch("core_app.presentation.web_bridge.api_bridge.QtEventLoop", _FakeQtEventLoop),
-            ):
-                with pytest.raises(asyncio.TimeoutError):
-                    bridge._wait_for_async(s_coro, timeout=0.05)
-                assert bridge._is_busy is False
-                assert state["quit_calls"] == 1
-
-                res = bridge._wait_for_async(f_coro, timeout=1.0)
-                assert res == {"success": True, "val": 42}
-                assert bridge._is_busy is False
-                assert state["quit_calls"] == 2
-        finally:
-            for c in (s_coro, f_coro):
-                c.close()
-            bridge._loop = orig_loop
             close()
 
     def test_run_background_task_cancel_error_and_signals(self, qapp, tmp_path):
@@ -401,19 +303,6 @@ class TestFilesTransferShareSystemMixins:
             svc.get_transfer_config = MagicMock(return_value={"success": True})
             svc.reorder_queued_tasks = MagicMock(return_value={"success": True, "reordered": 2})
 
-            assert bridge.upload_files(1, ["a"])["success"] is True
-            assert bridge.upload_folder(1, "d", "t1")["success"] is True
-            assert bridge.download_items([], "d")["success"] is True
-            assert bridge.cancel_transfer("t1")["success"] is True
-            assert bridge.pause_transfer("t1")["success"] is True
-            assert bridge.resume_transfer("t1")["success"] is True
-            assert bridge.remove_transfer_history("t1")["success"] is True
-            assert bridge.get_incomplete_transfers()["success"] is True
-            assert bridge.get_all_file_statuses()["success"] is True
-            assert bridge.get_initial_stats()["success"] is True
-            assert bridge.reorder_transfers("bad-json") == {"success": False, "reordered": 0}
-            assert bridge.reorder_transfers('["a", "b"]')["reordered"] == 2
-
             results = []
             bridge.queryResultReady.connect(results.append)
             bridge.get_incomplete_transfers_async("t1")
@@ -506,16 +395,6 @@ class TestFilesTransferShareSystemMixins:
             assert bridge.remove_from_playlist("p1", 1)["success"] is True
             assert bridge.reorder_playlist_items("p1", "[1,2]")["success"] is True
             assert bridge.get_folder_tree_data() == [{"id": 1}]
-            assert bridge.get_folder_contents_recursive(1)["success"] is True
-            assert json.loads(bridge.get_file_extended_details(1))["success"] is True
-            assert bridge.create_folder(1, "n")["success"] is True
-            assert bridge.rename_item(1, "n", "file")["success"] is True
-            assert bridge.delete_items([])["success"] is True
-            assert bridge.restore_items([])["success"] is True
-            assert bridge.delete_items_permanently([])["success"] is True
-            assert bridge.empty_trash()["success"] is True
-            assert bridge.get_trash_items()["success"] is True
-            assert bridge.move_items([], 1)["success"] is True
 
             bridge.get_thumbnail_urls(1, "f1")
             bridge.get_thumbnails(1, "f2")
@@ -650,11 +529,23 @@ class TestFilesTransferShareSystemMixins:
             assert json.loads(bridge.classify_local_paths("bad-json")) == {"files": [], "folders": []}
 
             with (
-                patch("core_app.presentation.web_bridge.api_bridge.core_select_files", return_value=["a"]),
-                patch("core_app.presentation.web_bridge.api_bridge.core_select_directory", return_value="d"),
-                patch("core_app.presentation.web_bridge.api_bridge.reveal_in_explorer", return_value=True),
-                patch("core_app.presentation.web_bridge.api_bridge.check_path_exists", return_value=True),
-                patch("core_app.presentation.web_bridge.api_bridge.QDesktopServices.openUrl", return_value=True),
+                patch(
+                    "core_app.presentation.web_bridge.bridge_mixins.system_mixin.core_select_files", return_value=["a"]
+                ),
+                patch(
+                    "core_app.presentation.web_bridge.bridge_mixins.system_mixin.core_select_directory",
+                    return_value="d",
+                ),
+                patch(
+                    "core_app.presentation.web_bridge.bridge_mixins.system_mixin.reveal_in_explorer", return_value=True
+                ),
+                patch(
+                    "core_app.presentation.web_bridge.bridge_mixins.system_mixin.check_path_exists", return_value=True
+                ),
+                patch(
+                    "core_app.presentation.web_bridge.bridge_mixins.system_mixin.QDesktopServices.openUrl",
+                    return_value=True,
+                ),
                 patch("core_app.application.system.autostart_manager.set_autostart_enabled") as auto_mock,
                 patch("os.startfile", create=True),
             ):
@@ -691,11 +582,14 @@ class TestFilesTransferShareSystemMixins:
             # Clipboard normal & exception branches
             fake_cb = MagicMock()
             fake_cb.text.return_value = "hello"
-            with patch("core_app.presentation.web_bridge.api_bridge.QApplication.clipboard", return_value=fake_cb):
+            with patch(
+                "core_app.presentation.web_bridge.bridge_mixins.system_mixin.QApplication.clipboard",
+                return_value=fake_cb,
+            ):
                 assert bridge.copy_to_clipboard("abc") is True
                 assert bridge.read_from_clipboard() == "hello"
             with patch(
-                "core_app.presentation.web_bridge.api_bridge.QApplication.clipboard",
+                "core_app.presentation.web_bridge.bridge_mixins.system_mixin.QApplication.clipboard",
                 side_effect=RuntimeError("cb fail"),
             ):
                 assert bridge.copy_to_clipboard("abc") is False
@@ -746,3 +640,110 @@ class TestFilesTransferShareSystemMixins:
             assert install_req == [1]
         finally:
             close()
+
+
+class TestPhase1AsyncHardeningRegressions:
+    def test_batch_rename_files_async_empty_emits_dict_payload(self, qapp, tmp_path):
+        bridge, _svc, _loop, _drain, close = _make_bridge(tmp_path)
+        try:
+            results = []
+            bridge.queryResultReady.connect(results.append)
+            bridge.batch_rename_files_async("[]", "br_empty")
+            bridge.batch_rename_files_async("not-json", "br_bad")
+            assert len(results) == 2
+            for payload, req_id in zip(results, ("br_empty", "br_bad")):
+                assert isinstance(payload, dict)
+                assert payload["request_id"] == req_id
+                assert payload["data"] == {"success": False, "error_code": ErrorCode.INVALID_OPERATION}
+        finally:
+            close()
+
+    def test_reorder_transfers_async_runs_on_event_loop_thread(self, qapp, tmp_path):
+        import threading
+
+        bridge, svc, _loop, drain, close = _make_bridge(tmp_path)
+        try:
+            loop_thread_id = threading.get_ident()
+            seen_threads = []
+
+            def _record_reorder(ordered_ids):
+                seen_threads.append(threading.get_ident())
+                return {"success": True, "reordered": len(ordered_ids)}
+
+            svc.reorder_queued_tasks = _record_reorder
+            results = []
+            bridge.queryResultReady.connect(results.append)
+            bridge.reorder_transfers_async('["t2", "t1"]', "ro_thread")
+            drain()
+
+            assert seen_threads == [loop_thread_id]
+            assert results[0]["data"] == {"success": True, "reordered": 2}
+        finally:
+            close()
+
+    @pytest.mark.asyncio
+    async def test_transfer_async_control_preserves_on_loop_vs_off_loop_order(self):
+        import threading
+        from core_app.application.transfer.transfer_service import TransferService
+
+        loop_thread_id = threading.get_ident()
+        events = []
+
+        ts = TransferService.__new__(TransferService)
+        ts._cancelled_task_ids = set()
+        ts._network_paused_task_ids = {"t1"}
+        ts._active_sub_tasks = {"t1": {"s1"}}
+        ts.shared_state = MagicMock()
+        ts.shared_state.loop = asyncio.get_running_loop()
+        ts.shared_state.active_tasks = {}
+        ts.shared_state.create_background_task = lambda coro: coro.close()
+        ts.sync_sleep_inhibition = lambda: events.append(("sync_sleep", threading.get_ident()))
+        ts.watcher = MagicMock()
+        ts.watcher.remove_watch = lambda tid: events.append(("remove_watch", tid, threading.get_ident()))
+        ts.watcher.add_watch = lambda tid, pid, wtype: events.append(("add_watch", tid, threading.get_ident()))
+
+        ctrl = MagicMock()
+        ctrl.mark_paused = lambda tid, **kw: events.append(("mark_paused_db", tid, threading.get_ident()))
+        ctrl.pause_all_sub_tasks = MagicMock(side_effect=lambda tid: asyncio.sleep(0))
+        ctrl.get_task = lambda tid: {"task_id": tid, "type": "upload"}
+        ctrl.get_created_artifacts = lambda tid: []
+        ctrl.remove_task = lambda tid: events.append(("remove_task_db", tid, threading.get_ident()))
+        ctrl.get_incomplete_transfers = lambda: {
+            "uploads": {
+                "u1": {
+                    "is_folder": False,
+                    "status": "paused",
+                    "file_path": "a.bin",
+                    "parent_id": 1,
+                    "total_size": 10,
+                    "file_hash": "abc",
+                    "transferred_parts": [],
+                }
+            },
+            "downloads": {},
+        }
+        ctrl.queue_repo = None
+        ctrl.mark_sub_task_completed = lambda tid, sid: events.append(("mark_done_db", tid, threading.get_ident()))
+        ts.controller = ctrl
+        ts._is_upload_persisted_in_main_db = lambda *args, **kwargs: True
+        ts._cleanup_task_data = AsyncMock()
+
+        res = await ts.cancel_transfer_async("t1")
+        assert res == {"success": True}
+        assert "t1" in ts._cancelled_task_ids
+        assert "t1" not in ts._network_paused_task_ids
+        assert "t1" not in ts._active_sub_tasks
+
+        # DB writes must have run off the event loop thread; watcher/sleep on the event loop thread.
+        by_op = {ev[0]: ev[-1] for ev in events}
+        assert by_op["mark_paused_db"] != loop_thread_id
+        assert by_op["remove_task_db"] != loop_thread_id
+        assert by_op["remove_watch"] == loop_thread_id
+        assert by_op["sync_sleep"] == loop_thread_id
+
+        events.clear()
+        all_tasks = await ts.get_incomplete_transfers_async()
+        assert all_tasks["uploads"]["u1"]["status"] == "completed"
+        by_op = {ev[0]: ev[-1] for ev in events}
+        assert by_op["mark_done_db"] != loop_thread_id
+        assert by_op["add_watch"] == loop_thread_id

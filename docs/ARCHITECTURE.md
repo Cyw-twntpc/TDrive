@@ -65,10 +65,16 @@ JavaScript (`web/js/core/api_service.js`) communicates with Python (`core_app/pr
 
 | JS Method | Python Mechanism | Behavior & Use Case |
 | :--- | :--- | :--- |
-| `_callBridge(name, ...args)` | `@Slot` → `_wait_for_async` | Runs coroutine on a local `QtEventLoop` (`QEventLoop`). Guarded by `Bridge._is_busy` mutex to reject re-entrant overlaps (`ErrorCode.BUSY`). `ApiService._callBridge` retries `BUSY` up to **2 times** with an **80 ms** delay. |
-| `_callBridgePreferSignal(asyncSlot, syncSlot, ...args)` | `*_async` `@Slot` + `queryResultReady` | Prefers non-blocking signal-backed execution via `_callBridgeSignal`, falling back to `_callBridge(syncSlot)` only if the async slot or signal is absent. Used on hot paths (folder tree, CRUD, audio, settings). |
-| `_callBridgeSignal(name, signal, ...args)` | `_run_background_task` + `Signal` | Launches work via `SharedState.create_background_task()` and delivers `{data, request_id}` on `queryResultReady` (or dedicated operation signals). Enforces a **30,000 ms** JS-side timeout (`ErrorCode.TIMEOUT`). |
+| `_callBridge(name, ...args)` | Fast local `@Slot` | Invokes synchronous local helpers (native file dialogs, window controls, clipboard, graphics profile) directly without nested `QtEventLoop` re-entrancy. Retries `ErrorCode.BUSY` up to **2 times** (**80 ms** delay) if a slot explicitly reports it. |
+| `_callBridgePreferSignal(asyncSlot, syncSlot, ...args)` | `*_async` `@Slot` + `queryResultReady` | Prefers non-blocking signal-backed execution via `_callBridgeSignal`, falling back to `_callBridge(syncSlot)` only if the async slot or signal is absent (retained for legacy sync/async pairs such as settings and folder tree). |
+| `_callBridgeSignal(name, signal, ...args)` | `_run_background_task` + `Signal` | Launches work via `SharedState.create_background_task()` and delivers `{data, request_id}` on `queryResultReady` (or dedicated operation signals). File CRUD and transfer operations dispatch exclusively through this path (`_wait_for_async`, `_async_call`, and `Bridge._is_busy` have been retired). Enforces a **30,000 ms** default JS-side timeout (`ErrorCode.TIMEOUT`). |
 | `_fireAndForget(name, ...args)` | `_fire_and_forget` | Schedules background preload/telemetry tasks (`preload_image`, `preload_audio`) without awaiting a response. |
+
+#### Transfer Thread-Safety Split
+
+Transfer slots separate event-loop state mutations from blocking SQLite I/O:
+* **Event-loop execution (no `asyncio.to_thread`):** Coroutine scheduling (`upload_files_async`, `upload_folder_async`, `download_items_async`, `upload_folder_with_policy_async`, `upload_folder_with_policies_async`, `resume_transfer_async`), `PrioritySemaphore.reorder_waiters` (`reorder_transfers_async`), task cancellation sets (`_cancelled_task_ids`, `_network_paused_task_ids`, `_active_sub_tasks`), and `FileStatusWatcher` mutations.
+* **Worker-thread offloading (`asyncio.to_thread`):** Blocking `transfer_db` / `main_db` SQLite reads and writes inside `cancel_transfer_async`, `pause_transfer_async`, `get_incomplete_transfers_async`, `get_all_file_statuses_async`, `get_initial_stats_async`, and conflict checks.
 
 ### SharedState & Single-Flight Reconnection
 

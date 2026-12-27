@@ -912,7 +912,7 @@ def test_single_instance_ipc_and_clipboard_monitor(web_bridge, monkeypatch):
     fake_clipboard = _FakeClipboard()
     fake_app = SimpleNamespace(clipboard=lambda: fake_clipboard)
     monkeypatch.setattr(
-        "core_app.presentation.web_bridge.api_bridge.QApplication.clipboard",
+        "core_app.presentation.web_bridge.bridge_mixins.system_mixin.QApplication.clipboard",
         staticmethod(lambda: fake_clipboard),
     )
 
@@ -1133,7 +1133,6 @@ def test_share_cancel_and_nonblocking_async_bridge_slots(web_bridge, qapp):
         by_req = {ev.get("request_id"): ev.get("data") for ev in query_events}
         assert "req_tree_async" in by_req
         assert "req_user_async" in by_req
-        assert bridge._is_busy is False
 
         # 2. Mid-flight cancellation of create_share_async
         entered = asyncio.Event()

@@ -167,19 +167,19 @@ def test_isolated_user_data_paths_fixture(isolated_user_data_paths):
 
 
 def test_log_dir_isolation_and_handler_cleanup(web_bridge, monkeypatch):
-    """Ensure logger_config.LOG_DIR and api_bridge.LOG_DIR are isolated and setup_logging leaks no FileHandler."""
+    """Ensure logger_config.LOG_DIR and system_mixin.LOG_DIR are isolated and setup_logging leaks no FileHandler."""
     import logging
     from core_app.core import logger_config
-    from core_app.presentation.web_bridge import api_bridge
+    from core_app.presentation.web_bridge.bridge_mixins import system_mixin
 
     real_file_log = os.path.normcase(os.path.abspath("./file/log"))
     real_file_logs = os.path.normcase(os.path.abspath("./file/logs"))
     lc_abs = os.path.normcase(os.path.abspath(logger_config.LOG_DIR))
-    ab_abs = os.path.normcase(os.path.abspath(api_bridge.LOG_DIR))
+    sm_abs = os.path.normcase(os.path.abspath(system_mixin.LOG_DIR))
 
     assert lc_abs != real_file_log and lc_abs != real_file_logs
-    assert ab_abs != real_file_log and ab_abs != real_file_logs
-    assert lc_abs == ab_abs
+    assert sm_abs != real_file_log and sm_abs != real_file_logs
+    assert lc_abs == sm_abs
 
     opened = []
     fallback_opened = []
@@ -194,7 +194,7 @@ def test_log_dir_isolation_and_handler_cleanup(web_bridge, monkeypatch):
     with monkeypatch.context() as fallback_ctx:
         fallback_ctx.delattr(os, "startfile", raising=False)
         fallback_ctx.setattr(
-            api_bridge,
+            system_mixin,
             "reveal_in_explorer",
             lambda path: fallback_opened.append(os.path.abspath(path)) or True,
         )

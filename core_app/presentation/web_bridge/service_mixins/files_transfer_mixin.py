@@ -369,6 +369,13 @@ class FilesTransferServiceMixin:
             return {"success": True}
         return self._transfer_service.cancel_transfer(task_id)
 
+    async def cancel_transfer_async(self, task_id: str) -> Dict[str, Any]:
+        """Cancel a transfer or ingest task without blocking the event loop on SQLite I/O."""
+        if getattr(self, "ingest_service", None) is not None and self.ingest_service.is_ingest_task(task_id):
+            self._schedule_background_task(self.ingest_service.cancel_ingest_task(task_id))
+            return {"success": True}
+        return await self._transfer_service.cancel_transfer_async(task_id)
+
     def pause_transfer(self, task_id: str, progress_callback: Callable) -> Dict[str, Any]:
         if getattr(self, "ingest_service", None) is not None and self.ingest_service.is_ingest_task(task_id):
             self._schedule_background_task(self.ingest_service.pause_ingest_task(task_id))
@@ -376,6 +383,18 @@ class FilesTransferServiceMixin:
             adapter(task_id, '', -1, -1, 'paused', 0)
             return {"success": True}
         self._transfer_service.pause_transfer(task_id)
+        adapter = self._create_progress_adapter(progress_callback)
+        adapter(task_id, '', -1, -1, 'paused', 0)
+        return {"success": True}
+
+    async def pause_transfer_async(self, task_id: str, progress_callback: Callable) -> Dict[str, Any]:
+        """Pause a transfer or ingest task and emit paused progress back on the event loop."""
+        if getattr(self, "ingest_service", None) is not None and self.ingest_service.is_ingest_task(task_id):
+            self._schedule_background_task(self.ingest_service.pause_ingest_task(task_id))
+            adapter = self._create_progress_adapter(progress_callback)
+            adapter(task_id, '', -1, -1, 'paused', 0)
+            return {"success": True}
+        await self._transfer_service.pause_transfer_async(task_id)
         adapter = self._create_progress_adapter(progress_callback)
         adapter(task_id, '', -1, -1, 'paused', 0)
         return {"success": True}
@@ -392,6 +411,10 @@ class FilesTransferServiceMixin:
 
     def get_incomplete_transfers(self) -> Dict[str, Dict]:
         return self._transfer_service.get_incomplete_transfers()
+
+    async def get_incomplete_transfers_async(self) -> Dict[str, Dict]:
+        """Return incomplete transfers with off-loop DB reconciliation and on-loop watcher updates."""
+        return await self._transfer_service.get_incomplete_transfers_async()
 
     def remove_transfer_history(self, task_id: str) -> Dict[str, Any]:
         if getattr(self, "ingest_service", None) is not None and str(task_id).startswith(("ingest_", "tg_ingest_")):

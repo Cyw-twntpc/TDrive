@@ -187,7 +187,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function loadUserDisplayInfo() {
         UIManager.populateUserInfoPopover(AppState);
-        // Serialize QWebChannel _callBridge requests to avoid _is_busy mutex collision
+        // Load user profile info before avatar so the UI popover renders incrementally
         try {
             const info = await ApiService.getUserInfo();
             if (info && info.success) AppState.userInfo = info;

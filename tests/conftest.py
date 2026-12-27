@@ -281,15 +281,15 @@ def isolated_user_data_paths():
 
     mp.setattr(SessionManager, "get_session_path", staticmethod(patched_get_session_path))
 
-    # 7. logger_config.LOG_DIR (and api_bridge.LOG_DIR re-export)
+    # 7. logger_config.LOG_DIR (and system_mixin.LOG_DIR)
     from core_app.core import logger_config
 
     mp.setattr(logger_config, "LOG_DIR", temp_log_dir)
     mp.setattr(logger_config, "_ACTIVE_DEBUG_LOG_PATH", None)
     try:
-        from core_app.presentation.web_bridge import api_bridge as _api_bridge_mod
+        from core_app.presentation.web_bridge.bridge_mixins import system_mixin as _system_mixin_mod
 
-        mp.setattr(_api_bridge_mod, "LOG_DIR", temp_log_dir)
+        mp.setattr(_system_mixin_mod, "LOG_DIR", temp_log_dir)
     except ImportError:
         pass
     # 7b. Isolate UpdateManager default updates directory
