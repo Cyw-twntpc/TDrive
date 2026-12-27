@@ -170,9 +170,11 @@ class TransferDatabaseConnection:
                     except RuntimeError:
                         running_loop = None
                     if loop is not None and loop.is_running() and running_loop is not loop:
-                        fut = asyncio.run_coroutine_threadsafe(maybe, loop)
-                        res = fut.result(timeout=30.0)
-                        return bool(res.get("success")) if isinstance(res, dict) else bool(res)
+                        if inspect.iscoroutine(maybe):
+                            fut = asyncio.run_coroutine_threadsafe(maybe, loop)
+                            res = fut.result(timeout=30.0)
+                            return bool(res.get("success")) if isinstance(res, dict) else bool(res)
+                        raise TypeError("Async transfer DB corruption handler must return a coroutine.")
                     if inspect.iscoroutine(maybe):
                         maybe.close()
                     self.quarantine_and_salvage()
@@ -305,7 +307,10 @@ class TransferDatabaseConnection:
                             status = values.get("status")
                             if isinstance(status, str) and status.lower() in active_statuses:
                                 values["status"] = "paused"
-                        target_columns = list(self.SCHEMA_DEFINITION[table]["columns"].keys())
+                        schema_cols = self.SCHEMA_DEFINITION[table]["columns"]
+                        target_columns = (
+                            list(schema_cols.keys()) if isinstance(schema_cols, dict) else list(schema_cols)
+                        )
                         insert_cols = [col for col in target_columns if col in values]
                         cols_sql = ", ".join(insert_cols)
                         placeholders = ", ".join("?" for _ in insert_cols)

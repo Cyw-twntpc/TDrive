@@ -117,7 +117,13 @@ if sys.platform == "win32":
     _MSG_MESSAGE_OFFSET = wt.MSG.message.offset
     _HANDLED_WIN32_MSGS = frozenset((_WM_ERASEBKGND, _WM_NCCALCSIZE, _WM_NCHITTEST, _WM_NCACTIVATE))
 else:
+    _MARGINS = None
+    _MONITORINFO = None
+    _NCCALCSIZE_PARAMS = None
     _user32 = None
+    _dwmapi = None
+    _MSG_MESSAGE_OFFSET = 0
+    _HANDLED_WIN32_MSGS = frozenset()
     _dwmapi = None
     _MSG_MESSAGE_OFFSET = 0
     _HANDLED_WIN32_MSGS = frozenset()

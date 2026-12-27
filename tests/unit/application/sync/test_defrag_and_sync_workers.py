@@ -34,9 +34,11 @@ async def test_defrag_worker_lifecycle(web_bridge):
 
 
 @pytest.mark.asyncio
-async def test_defrag_worker_evaluate_folders(web_bridge):
+async def test_defrag_worker_evaluate_folders(web_bridge, monkeypatch):
     shared_state = web_bridge.shared_state
     shared_state.loop = asyncio.get_running_loop()
+    # Exercise legacy folder-package defrag path when HealthMaintenanceService is absent.
+    monkeypatch.setattr(shared_state, "health_service", None)
     file_service = web_bridge.service._file_service
     worker = DefragWorker(shared_state, file_service)
 

@@ -295,9 +295,9 @@ class TestGenerateWithPreview:
     def test_real_mp4_returns_25_percent_jpeg_and_8_frame_webp(self, qapp, tmp_path):
         mp4 = _create_mp4(tmp_path, "preview_ok.mp4", frames=12, distinct=True)
         thumb, webp = VideoThumbnailGenerator.generate_with_preview(str(mp4))
-        assert thumb and thumb.startswith(b"\xff\xd8")
+        assert thumb and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
         with Image.open(io.BytesIO(thumb)) as thumb_img:
-            assert thumb_img.format == "JPEG"
+            assert thumb_img.format == "WEBP"
         assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
         with Image.open(io.BytesIO(webp)) as img:
             assert img.format == "WEBP"
@@ -307,7 +307,7 @@ class TestGenerateWithPreview:
     def test_real_mp4_identical_frames_returns_thumb_and_none_webp(self, qapp, tmp_path):
         mp4 = _create_mp4(tmp_path, "static_frames.mp4", frames=12, distinct=False)
         thumb, webp = VideoThumbnailGenerator.generate_with_preview(str(mp4))
-        assert thumb and thumb.startswith(b"\xff\xd8")
+        assert thumb and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
         assert webp is None
 
     def test_cv2_failure_falls_back_to_managed_ffmpeg_strip(self, qapp, tmp_path):
@@ -421,7 +421,7 @@ class TestGenerateWithPreview:
         ):
             thumb, webp = VideoThumbnailGenerator.generate_with_preview(source)
 
-        assert thumb and thumb.startswith(b"\xff\xd8")
+        assert thumb and thumb[:4] == b"RIFF" and thumb[8:12] == b"WEBP"
         assert webp is not None and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
         mock_gen_thumb.assert_not_called()
 

@@ -606,6 +606,7 @@ class FileRepository(BaseRepository):
         self, pack_msg_ids: Optional[Sequence[int]] = None
     ) -> list[dict[str, Any]]:
         """Compute live/dead byte ratios for packs (all packs when pack_msg_ids is None)."""
+        batches: list[Optional[list[int]]]
         if pack_msg_ids is not None:
             ids = [int(mid) for mid in pack_msg_ids]
             if not ids:

@@ -74,7 +74,7 @@ class PreviewService:
     @staticmethod
     def _is_webp_bytes(data: Optional[bytes]) -> bool:
         """Return True when bytes start with a valid RIFF....WEBP container header."""
-        return bool(data) and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+        return data is not None and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
 
     def _schedule_reactive_repair(self, kind: str, target_id: int, reason: str) -> None:
         """Fire-and-forget reactive repair so folder browsing stays responsive."""
@@ -772,7 +772,11 @@ class PreviewService:
                     )
                     synced = content_id in persisted
                 else:
-                    synced = await self.shared_state.metadata_manager.update_folder_thumbnails(
+                    metadata_manager = self.shared_state.metadata_manager
+                    if metadata_manager is None:
+                        _rollback_local_thumb_sync()
+                        return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+                    synced = await metadata_manager.update_folder_thumbnails(
                         client,
                         self.shared_state.group_id,
                         target_folder_id,
