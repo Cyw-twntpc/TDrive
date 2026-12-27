@@ -186,23 +186,23 @@ class AuthService:
                     logger.warning("Session is valid but drive initialization failed. Redirecting to login.")
                     active_client = self.shared_state.client
                     if active_client and active_client is not client and active_client.is_connected():
-                        await active_client.disconnect()
+                        await utils.safe_disconnect_client(active_client)
                     if client and client.is_connected():
-                        await client.disconnect()
+                        await utils.safe_disconnect_client(client)
                     self.shared_state.client = None
                     self.shared_state.is_logged_in = False
                     return {"logged_in": False, "expired_session": True, "api_id": api_id, "api_hash": api_hash}
             else:
                 logger.info("Session is invalid or expired. Re-login required.")
-                await client.disconnect()
+                await utils.safe_disconnect_client(client)
                 return {"logged_in": False, "expired_session": True, "api_id": api_id, "api_hash": api_hash}
         except Exception as e:
             logger.error(f"Error during startup check: {e}", exc_info=True)
             active_client = self.shared_state.client
             if active_client and active_client is not client and active_client.is_connected():
-                await active_client.disconnect()
+                await utils.safe_disconnect_client(active_client)
             if client and client.is_connected():
-                await client.disconnect()
+                await utils.safe_disconnect_client(client)
             self.shared_state.client = None
             self.shared_state.is_logged_in = False
             if utils.is_network_disconnect_error(e):
@@ -221,7 +221,7 @@ class AuthService:
                 if self.shared_state.client:
                     try:
                         if self.shared_state.client.is_connected():
-                            await self.shared_state.client.disconnect()
+                            await utils.safe_disconnect_client(self.shared_state.client)
                     except Exception as disc_err:
                         logger.warning(f"Failed to disconnect previous client during credential verification: {disc_err}")
                     finally:
@@ -243,11 +243,13 @@ class AuthService:
                 return {"success": True, "authorized": False}
             except ApiIdInvalidError:
                 logger.warning(f"API credential verification failed for api_id: {api_id}")
-                if client and client.is_connected(): await client.disconnect()
+                if client and client.is_connected():
+                    await utils.safe_disconnect_client(client)
                 return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
             except Exception as e:
                 logger.error(f"Connection failed during API credential verification: {e}", exc_info=True)
-                if client and client.is_connected(): await client.disconnect()
+                if client and client.is_connected():
+                    await utils.safe_disconnect_client(client)
                 return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
 
     async def start_qr_login(self, event_callback: Callable) -> Dict[str, Any]:
@@ -432,7 +434,7 @@ class AuthService:
                 if self.shared_state.client:
                     try:
                         if self.shared_state.client.is_connected():
-                            await self.shared_state.client.disconnect()
+                            await utils.safe_disconnect_client(self.shared_state.client)
                     finally:
                         self.shared_state.client = None
                 
@@ -453,7 +455,7 @@ class AuthService:
             except Exception as e:
                 if new_client and new_client.is_connected():
                     try:
-                        await new_client.disconnect()
+                        await utils.safe_disconnect_client(new_client)
                     except Exception as disc_err:
                         logger.warning(f"Failed to disconnect partial client after reset error: {disc_err}")
                 logger.error(f"An error occurred while resetting the client: {e}", exc_info=True)
@@ -705,7 +707,7 @@ class AuthService:
             for bot_client in list(getattr(self.shared_state, 'clients_pool', []) or []):
                 try:
                     if bot_client and bot_client.is_connected():
-                        await bot_client.disconnect()
+                        await utils.safe_disconnect_client(bot_client)
                 except Exception as bot_err:
                     logger.warning(f"Failed to disconnect worker bot during logout: {bot_err}")
             if hasattr(self.shared_state, 'clients_pool') and isinstance(self.shared_state.clients_pool, list):
@@ -723,7 +725,7 @@ class AuthService:
                 finally:
                     try:
                         if client.is_connected():
-                            await client.disconnect()
+                            await utils.safe_disconnect_client(client)
                             logger.info("Successfully disconnected the client.")
                     except Exception as disc_err:
                         logger.warning(f"Failed to disconnect client during logout: {disc_err}")

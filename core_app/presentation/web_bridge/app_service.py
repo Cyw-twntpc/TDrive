@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from core_app.presentation.web_bridge.media_playback_coordinator import MediaPlaybackCoordinator
 from core_app.presentation.web_bridge.service_factory import build_service_dependencies
@@ -61,6 +61,7 @@ class TDriveService(
         self._active_audio_content_id: Optional[int] = None
         self._audio_prewarm_task: Optional[asyncio.Task] = None
         self._memory_cache_cleanup_task: Optional[asyncio.Task] = None
+        self._inflight_ping_tasks: dict[asyncio.Task, Any] = {}
         self._is_logging_out: bool = False
         self._is_closing: bool = False
         self._closed: bool = False

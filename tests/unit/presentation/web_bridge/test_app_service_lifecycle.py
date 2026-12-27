@@ -1159,3 +1159,110 @@ async def test_start_background_services_sets_bots_ready_event_on_bot_manager_im
     finally:
         for coro in scheduled:
             coro.close()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_ping_task_keeps_strong_ref_and_drains_on_stale_disconnect():
+    import gc
+
+    class FakeTelegramClient(_ControllablePingClient):
+        pass
+
+    client = FakeTelegramClient()
+    service = _make_monitor_service(
+        client,
+        monitor_interval=0.005,
+        ping_interval=0.0,
+        ping_timeout=0.03,
+        threshold=2,
+    )
+    disconnect_seen = asyncio.Event()
+
+    def _on_disconnect(*args, **kwargs):
+        service.NETWORK_PING_INTERVAL_SECONDS = 100.0
+        disconnect_seen.set()
+
+    service.handle_network_disconnected = MagicMock(side_effect=_on_disconnect)
+    loop = asyncio.get_running_loop()
+    loop_errors = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    monitor_task = None
+    try:
+        with (
+            patch("telethon.TelegramClient", FakeTelegramClient),
+            patch("core_app.core.utils.has_network_connectivity", return_value=True),
+            patch("core_app.core.utils._client_is_connected", return_value=True),
+            patch("core_app.core.utils.is_network_disconnect_error", return_value=False),
+        ):
+            monitor_task = asyncio.create_task(service._network_monitor_loop())
+            await asyncio.wait_for(disconnect_seen.wait(), timeout=1.0)
+
+            monitor_task.cancel()
+            await asyncio.wait_for(monitor_task, timeout=1.0)
+            monitor_task = None
+
+        # Even after monitor drops inflight_ping_task and exits, strong reference prevents GC destruction.
+        assert len(service._get_inflight_ping_tasks()) == 1
+        client.ping_tasks.clear()
+        gc.collect()
+        await asyncio.sleep(0.02)
+        assert not any("Task was destroyed" in str(ctx.get("message", "")) for ctx in loop_errors)
+
+        # Draining after client disconnect cleanly cancels and removes tracked ping tasks.
+        drained = await service._drain_ping_tasks(client=client)
+        assert drained == 1
+        assert len(service._get_inflight_ping_tasks()) == 0
+    finally:
+        loop.set_exception_handler(prev_handler)
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+        await service._drain_ping_tasks()
+
+
+@pytest.mark.asyncio
+async def test_background_reconnect_drains_stale_ping_tasks_and_restored_flushes_db_syncs():
+    service = TDriveService.__new__(TDriveService)
+    stale_client = MagicMock()
+    stale_client.disconnect = AsyncMock()
+    fresh_client = MagicMock()
+    ss = SimpleNamespace(client=stale_client, connection_emitter=MagicMock())
+    service._shared_state = ss
+    service._force_disconnect_before_reconnect = True
+    service._network_reconnect_task = None
+    service._is_network_offline = True
+    service.CLOSE_DISCONNECT_TIMEOUT_SECONDS = 1.0
+    service._transfer_service = SimpleNamespace(resume_network_paused_transfers=MagicMock())
+    service._schedule_background_task = MagicMock(
+        side_effect=lambda coro: coro.close() if asyncio.iscoroutine(coro) else None
+    )
+
+    main_sync = MagicMock(flush_pending=MagicMock(return_value=True))
+    share_sync = MagicMock(flush_pending=MagicMock(return_value=True))
+    fwd_sync = MagicMock(flush_pending=MagicMock(return_value=True))
+    service.db_handler = SimpleNamespace(sync_manager=main_sync)
+    service.share_db_handler = SimpleNamespace(sync_manager=share_sync)
+    service.forward_db_handler = SimpleNamespace(sync_manager=fwd_sync)
+
+    blocker = asyncio.Event()
+    stale_ping_task = asyncio.create_task(blocker.wait())
+    service._get_inflight_ping_tasks()[stale_ping_task] = stale_client
+
+    with (
+        patch(
+            "core_app.core.utils._client_is_connected",
+            side_effect=lambda c: c is fresh_client or c is stale_client,
+        ),
+        patch(
+            "core_app.core.utils.ensure_client_connected",
+            new=AsyncMock(return_value=fresh_client),
+        ),
+    ):
+        await service._background_reconnect_loop()
+
+    assert stale_ping_task.cancelled()
+    assert len(service._get_inflight_ping_tasks()) == 0
+    main_sync.flush_pending.assert_called_once()
+    share_sync.flush_pending.assert_called_once()
+    fwd_sync.flush_pending.assert_called_once()

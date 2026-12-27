@@ -54,12 +54,61 @@ class LifecycleServiceMixin:
             if getattr(self, "_memory_cache_cleanup_task", None) is asyncio.current_task():
                 self._memory_cache_cleanup_task = None
 
+    def _get_inflight_ping_tasks(self) -> Dict[asyncio.Task, Any]:
+        """Return strong-reference map of live/abandoned keepalive ping tasks to their clients."""
+        tasks = getattr(self, "_inflight_ping_tasks", None)
+        if not isinstance(tasks, dict):
+            tasks = {}
+            self._inflight_ping_tasks = tasks
+        return tasks
+
+    async def _drain_ping_tasks(self, client: Any = None, timeout: float = 1.0) -> int:
+        """Cancel and await tracked keepalive ping tasks for a disconnected client (or all on shutdown).
+
+        Must only be invoked after the target client has been disconnected or abandoned so
+        Telethon's MTProtoSender._handle_pong cannot receive a late pong for a cancelled future.
+        """
+        ping_tasks = self._get_inflight_ping_tasks()
+        if not ping_tasks:
+            return 0
+        try:
+            running_loop = asyncio.get_running_loop()
+            current_task = asyncio.current_task(running_loop)
+        except RuntimeError:
+            running_loop = None
+            current_task = None
+
+        to_drain: list[asyncio.Task] = []
+        for task, owner in list(ping_tasks.items()):
+            if client is not None and owner is not client:
+                continue
+            ping_tasks.pop(task, None)
+            if (
+                isinstance(task, asyncio.Future)
+                and task is not current_task
+                and not task.done()
+                and (running_loop is None or task.get_loop() is running_loop)
+            ):
+                task.cancel()
+                to_drain.append(task)
+
+        if to_drain:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*to_drain, return_exceptions=True),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.debug("Timed out draining %d abandoned keepalive ping task(s).", len(to_drain))
+        return len(to_drain)
+
     async def _network_monitor_loop(self) -> None:
         """Actively monitor OS connectivity, Telethon transport state, and periodic keepalive pings.
 
-        Never cancels a PingRequest task (Telethon's MTProtoSender._handle_pong lacks a
-        cancelled-future guard); instead tracks one in-flight ping across loop ticks with a
-        10s timeout window and two consecutive strikes before triggering a ping_failed reconnect.
+        Never cancels a PingRequest task while its client is live (Telethon's
+        MTProtoSender._handle_pong lacks a cancelled-future guard); retains strong
+        references in _inflight_ping_tasks until completion or post-disconnect drain so
+        pending ping tasks are never garbage-collected prematurely.
         """
         import random
         import time as _time
@@ -69,6 +118,7 @@ class LifecycleServiceMixin:
         from core_app.core import utils
 
         self._network_monitor_task = asyncio.current_task()
+        ping_tasks = self._get_inflight_ping_tasks()
         last_ping_ts = _time.monotonic()
         consecutive_ping_failures = 0
         inflight_ping_task: asyncio.Task | None = None
@@ -76,7 +126,8 @@ class LifecycleServiceMixin:
         inflight_ping_started_at = 0.0
 
         def _consume_late_ping(task: asyncio.Task) -> None:
-            """Consume abandoned PingRequest task exceptions without cancelling the task."""
+            """Release strong reference and consume late PingRequest exceptions without cancelling."""
+            ping_tasks.pop(task, None)
             if task.cancelled():
                 return
             try:
@@ -185,6 +236,7 @@ class LifecycleServiceMixin:
                     ping_task = asyncio.create_task(
                         client(functions.PingRequest(ping_id=random.getrandbits(63)))
                     )
+                    ping_tasks[ping_task] = client
                     ping_task.add_done_callback(_consume_late_ping)
                     done, _pending = await asyncio.wait(
                         {ping_task},
@@ -286,6 +338,18 @@ class LifecycleServiceMixin:
                 logger.warning("Failed resuming network-paused transfers: %s", exc)
         self._resume_network_paused_ingest()
 
+        for handler_attr in ("db_handler", "share_db_handler", "forward_db_handler"):
+            handler = getattr(self, handler_attr, None)
+            sync_mgr = getattr(handler, "sync_manager", None) if handler is not None else None
+            flush_fn = getattr(sync_mgr, "flush_pending", None) if sync_mgr is not None else None
+            if callable(flush_fn):
+                try:
+                    res = flush_fn()
+                    if inspect.iscoroutine(res):
+                        res.close()
+                except Exception as exc:
+                    logger.warning("Failed flushing pending DB sync for %s after reconnect: %s", handler_attr, exc)
+
     async def _background_reconnect_loop(self) -> None:
         """Reconnect Telegram in the background and restore UI/transfers once connected."""
         from core_app.core import utils
@@ -295,13 +359,14 @@ class LifecycleServiceMixin:
             ss = getattr(self, "_shared_state", None)
             if ss is None:
                 return
+            prev_client = ss.client
             force_disconnect = bool(getattr(self, "_force_disconnect_before_reconnect", False))
             self._force_disconnect_before_reconnect = False
             if force_disconnect and ss.client is not None and utils._client_is_connected(ss.client):
                 stale_client = ss.client
                 try:
-                    await asyncio.wait_for(
-                        stale_client.disconnect(),
+                    await utils.safe_disconnect_client(
+                        stale_client,
                         timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
                     )
                 except asyncio.CancelledError:
@@ -312,7 +377,10 @@ class LifecycleServiceMixin:
                     )
                 if utils._client_is_connected(ss.client):
                     ss.client = None
+                await self._drain_ping_tasks(client=stale_client)
             client = await utils.ensure_client_connected(ss)
+            if prev_client is not None and prev_client is not client:
+                await self._drain_ping_tasks(client=prev_client)
             if client is not None and utils._client_is_connected(client):
                 await self._on_network_restored()
             else:
@@ -474,13 +542,15 @@ class LifecycleServiceMixin:
 
     async def _disconnect_worker_bots(self):
         """Disconnect and clear all worker bot clients in the shared pool."""
+        from core_app.core import utils
+
         pool = getattr(self._shared_state, "clients_pool", None) if self._shared_state else None
         if not pool:
             return
         for bot_client in list(pool):
             try:
                 if bot_client and bot_client.is_connected():
-                    await bot_client.disconnect()
+                    await utils.safe_disconnect_client(bot_client)
             except Exception as e:
                 logger.warning(f"Failed to disconnect worker bot during shutdown: {e}")
         if isinstance(pool, list):
@@ -778,16 +848,20 @@ class LifecycleServiceMixin:
 
             client = self._shared_state.client if self._shared_state else None
             if client and client.is_connected():
+                from core_app.core import utils
+
                 logger.info("Disconnecting from Telegram...")
                 try:
-                    await asyncio.wait_for(
-                        client.disconnect(),
+                    await utils.safe_disconnect_client(
+                        client,
                         timeout=self.CLOSE_DISCONNECT_TIMEOUT_SECONDS,
                     )
                 except asyncio.TimeoutError:
                     logger.warning("Timed out disconnecting main Telegram client during shutdown.")
                 except Exception as e:
                     logger.error(f"Error during Telegram client disconnection: {e}", exc_info=True)
+
+            await self._drain_ping_tasks()
 
             # Yield briefly so closed sockets/transports settle their final IOCP callbacks before teardown.
             await asyncio.sleep(0.05)
@@ -911,6 +985,9 @@ class LifecycleServiceMixin:
 
             TransferDatabaseConnection.close_all()
 
-            return await self._auth_service.perform_logout()
+            try:
+                return await self._auth_service.perform_logout()
+            finally:
+                await self._drain_ping_tasks()
         finally:
             self._is_logging_out = False

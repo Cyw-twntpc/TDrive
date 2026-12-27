@@ -8,6 +8,7 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.channels import EditAdminRequest, InviteToChannelRequest
 from telethon.tl.types import ChatAdminRights
 
+from core_app.core import utils
 from core_app.core.shared_state import SharedState
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.telegram.bot_repository import BotRepository
@@ -88,7 +89,7 @@ class BotManager:
             return
         try:
             if bot_client.is_connected():
-                await bot_client.disconnect()
+                await utils.safe_disconnect_client(bot_client)
         except Exception as e:
             logger.debug(f"Failed to disconnect worker bot cleanly: {e}")
 
@@ -354,7 +355,7 @@ class BotManager:
                 return True
 
             logger.warning(f"[recover] @{username} invite returned False. Disconnecting.")
-            await bot_client.disconnect()
+            await utils.safe_disconnect_client(bot_client)
             return False
         except asyncio.CancelledError:
             if bot_client not in getattr(shared_state, 'clients_pool', []):
