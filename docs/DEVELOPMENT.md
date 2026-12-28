@@ -25,6 +25,39 @@ uv run --frozen python main.py
 
 ---
 
+## Test Mode (Offline Mock Telegram Sandbox)
+
+Run TDrive without logging in to Telegram using an isolated, persistent local mock backend:
+
+```powershell
+# Launch directly into MainWindow with simulated Telegram storage & sample data
+uv run --frozen python main.py --test-mode
+
+# Reset simulated Telegram data & local sandbox DBs (preserves test_config.json)
+uv run --frozen python main.py --test-mode --test-reset
+
+# Optional custom sandbox directory or config file
+uv run --frozen python main.py --test-mode --test-data-dir .\file\my_sandbox --test-config .\my_test_config.json
+```
+
+You can also enable Test Mode via environment variables: `TDRIVE_TEST_MODE=1`, `TDRIVE_TEST_DATA_DIR`, and `TDRIVE_TEST_CONFIG`.
+
+### Sandbox Layout (`file/test_mode/`)
+* `test_config.json` — auto-generated configuration controlling mock account info, transfer speeds (`upload_speed_mb_per_sec`, `download_speed_mb_per_sec`), `rpc_latency_ms`, `progress_chunk_kb`, `worker_bot_count`, seeding flags, and optional `simulate_flood_wait_every_n_chunks`.
+* `mock_telegram/store.db` & `mock_telegram/blobs/` — persistent SQLite WAL database and raw blob storage backing simulated chats, messages, zero-copy forwards, invites, topics, and file chunks.
+* `file/user_data/` & `file/log/` — isolated local settings, caches, WAL files, and logs (real `file/user_data/` and Windows Registry entries are never touched; vendor engines under `core_app/vendor/` are reused).
+
+### Maintenance Guidelines for Future Changes
+Most day-to-day changes (UI, CSS, i18n, folder/trash/search/dedup logic, encryption, transfer scheduling/rate limiting, preview/playback logic, share link encoding) run through production code and **do not** require separate Test Mode updates.
+
+Update the Test Mode layer only when touching these boundaries:
+* **New Telethon methods or TL requests** — implement the matching stub on `MockTelegramClient` (`core_app/infrastructure/telegram/mock_backend/client.py`). Unhandled TL requests currently log at `DEBUG` and return `True`.
+* **New local paths or OS registry writes** — paths routed through `utils.get_user_data_dir()`, `utils.get_logs_dir()`, or relative `./file/user_data/` are automatically isolated. Guard any new hardcoded absolute path or Windows Registry write with `is_test_mode_enabled()`.
+* **New outbound HTTP/network checks** — guard new startup update/telemetry calls with `is_test_mode_enabled()` (or an option in `test_config.json`) so offline sandboxes stay clean.
+* **Core DB schema or map file format changes** — update `core_app/infrastructure/telegram/mock_backend/seeder.py` if `FileRepository.add_file` arguments or map JSON keys change (`tests/integration/test_test_mode_e2e.py` verifies this contract).
+
+---
+
 ## Runtime Paths: Source vs. Frozen Builds
 
 `core_app/core/utils.py` separates writable runtime directories depending on `sys.frozen`:
