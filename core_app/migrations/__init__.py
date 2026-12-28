@@ -60,6 +60,10 @@ from core_app.migrations.transfer_compat import (
     repair_v230_stalled_transfer_queue,
 )
 from core_app.migrations.video_subblock_compat import (
+    FILE_FORMAT_MIGRATION_RULES,
+    FileFormatRule,
+    SUBBLOCK_FORMAT_VERSION,
+    _parse_version_tuple,
     backfill_legacy_video_subblocks,
     upgrade_single_legacy_video_subblocks,
 )
@@ -70,14 +74,18 @@ ensure_v200_legacy_key_providers_registered()
 
 __all__ = [
     "CURRENT_DATA_VERSION",
+    "FILE_FORMAT_MIGRATION_RULES",
     "FORWARD_DB_MIGRATIONS",
+    "FileFormatRule",
     "MIN_SUPPORTED_DATA_VERSION",
     "MAIN_DB_MIGRATIONS",
     "SHARE_DB_MIGRATIONS",
+    "SUBBLOCK_FORMAT_VERSION",
     "TRANSFER_DB_MIGRATIONS",
     "IMAGE_THUMBNAIL_EXTENSIONS",
     "VIDEO_THUMBNAIL_EXTENSIONS",
     "SchemaMigration",
+    "_parse_version_tuple",
     "backfill_dedup_video_preview_if_missing",
     "backfill_legacy_video_subblocks",
     "backfill_legacy_video_thumbs_and_previews",

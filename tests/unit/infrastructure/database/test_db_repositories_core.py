@@ -661,3 +661,45 @@ class TestTelegramComms:
                 fut.result()
 
         assert errors_caught == []
+
+
+class TestFormatVerSchemaAndRepository:
+    def test_main_add_files_format_ver_migration_idempotent(self, in_memory_db):
+        from core_app.migrations.schema_migrations import _migrate_main_add_files_format_ver
+
+        conn = in_memory_db.main_db._get_conn()
+        _migrate_main_add_files_format_ver(conn.cursor())
+        _migrate_main_add_files_format_ver(conn.cursor())
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
+        assert "format_ver" in cols
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(files)").fetchall()}
+        assert "idx_files_format_ver" in indexes
+
+    def test_file_repository_format_ver_crud(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        repo = FileRepository(main_db)
+
+        fid_standalone = repo.insert_file_content("h_stand", 128.0, format_ver="2.8.1")
+        row_s = main_db._get_conn().execute("SELECT format_ver FROM files WHERE id = ?", (fid_standalone,)).fetchone()
+        assert row_s["format_ver"] == "2.8.1"
+
+        fid1, ui1 = repo.add_file(1, "a.bin", time.time(), file_hash="h_a", size=10.0, format_ver="2.5.0")
+        fid2, ui2 = repo.add_file(1, "b.bin", time.time(), file_hash="h_b", size=20.0)
+        details1 = repo.get_file_details(ui1)
+        details2 = repo.get_file_details(ui2)
+        assert details1["format_ver"] == "2.5.0"
+        assert details2["format_ver"] is None
+
+        repo.update_file_format_ver(fid2, "2.8.1")
+        assert repo.get_file_details(ui2)["format_ver"] == "2.8.1"
+
+        # Empty batch is a safe no-op.
+        repo.update_file_format_vers_batch([])
+        repo.update_file_format_vers_batch([(fid1, "2.8.1"), (fid2, "2.9.0")])
+        assert repo.get_file_details(ui1)["format_ver"] == "2.8.1"
+        assert repo.get_file_details(ui2)["format_ver"] == "2.9.0"
+
+        repo.update_file_map_and_format_ver(fid1, 7777, "3.0.0")
+        updated = repo.get_file_details(ui1)
+        assert updated["map_msg_id"] == 7777
+        assert updated["format_ver"] == "3.0.0"

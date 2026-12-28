@@ -9,10 +9,14 @@ from telethon.errors import FloodWaitError
 
 from core_app.core import crypto_handler as cr
 from core_app.core import utils
+from core_app.core.app_info import APP_VERSION
 from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.migrations.video_subblock_compat import (
+    FILE_FORMAT_MIGRATION_RULES,
+    FileFormatRule,
     SUBBLOCK_BACKFILL_VERSION,
+    SUBBLOCK_FORMAT_VERSION,
     _query_legacy_video_subblock_candidates,
     _read_current_map_msg_id,
     backfill_legacy_video_subblocks,
@@ -100,6 +104,7 @@ class TestUpgradeSingleLegacyVideoSubblocks:
             }
         )
         metadata_manager.save_map_file = AsyncMock(return_value=new_map_id)
+        metadata_manager.sync_db_to_cloud = AsyncMock(return_value=True)
 
         stream_buffer = MagicMock()
         preview_cache = MagicMock()
@@ -154,11 +159,15 @@ class TestUpgradeSingleLegacyVideoSubblocks:
         saved_payload = metadata_manager.save_map_file.call_args.args[3]
         entry = saved_payload[str(fid)]
         assert entry["c"] == [[1, new_p1, "new_h1"], [2, p2_old, "h2"], [3, p3_old, "h3"]]
-        assert entry["m"]["sb_v"] == SUBBLOCK_BACKFILL_VERSION
+        assert "sb_v" not in entry["m"]
         assert entry["m"]["sb_parts"] == [1]
         assert entry["m"]["moov"] == "faststart"
 
         assert _read_current_map_msg_id(main_db, fid) == new_map_id
+        with main_db.locked_connection() as conn:
+            ver_row = conn.execute("SELECT format_ver FROM files WHERE id = ?", (fid,)).fetchone()
+        assert ver_row["format_ver"] == APP_VERSION
+        metadata_manager.sync_db_to_cloud.assert_awaited_once()
         assert old_map_id not in metadata_manager._map_cache
         stream_buffer.invalidate_file.assert_called_once_with(fid)
         preview_cache.put_chunk.assert_called_once()
@@ -193,6 +202,7 @@ class TestUpgradeSingleLegacyVideoSubblocks:
             }
         )
         metadata_manager.save_map_file = AsyncMock(return_value=new_map_id)
+        metadata_manager.sync_db_to_cloud = AsyncMock(return_value=True)
 
         raw_map = {p1_old: enc_p1, p3_old: enc_p3}
         ul_map = {1: (new_p1, "new_h1"), 3: (new_p3, "new_h3")}
@@ -254,6 +264,7 @@ class TestUpgradeSingleLegacyVideoSubblocks:
         metadata_manager._map_cache = {}
         metadata_manager.fetch_map_file = AsyncMock(return_value={str(fid): {"c": [[1, p1_old, "h1"]], "m": {}}})
         metadata_manager.save_map_file = AsyncMock(return_value=new_map_id)
+        metadata_manager.sync_db_to_cloud = AsyncMock(return_value=True)
 
         dl_mock = AsyncMock(return_value=enc_p1)
         ul_mock = AsyncMock(return_value=(new_p1, "new_h1"))
@@ -304,6 +315,7 @@ class TestUpgradeSingleLegacyVideoSubblocks:
             return_value={str(fid): {"c": [[1, p1_old, "h1"], [2, p2_old, "h2"]], "m": {}}}
         )
         metadata_manager.save_map_file = AsyncMock(return_value=new_map_id)
+        metadata_manager.sync_db_to_cloud = AsyncMock(return_value=True)
 
         dl_mock = AsyncMock(return_value=enc_p1)
         ul_mock = AsyncMock(return_value=(new_p1, "new_h1"))
@@ -341,6 +353,7 @@ class TestUpgradeSingleLegacyVideoSubblocks:
         fid, _ = _insert_file(main_db, 1, "done.mp4", file_hash, old_map_id)
 
         metadata_manager = MagicMock()
+        metadata_manager.save_map_file = AsyncMock()
         metadata_manager.fetch_map_file = AsyncMock(
             return_value={
                 str(fid): {
@@ -360,6 +373,10 @@ class TestUpgradeSingleLegacyVideoSubblocks:
 
         assert outcome == "already_upgraded"
         dl_mock.assert_not_awaited()
+        metadata_manager.save_map_file.assert_not_awaited()
+        with main_db.locked_connection() as conn:
+            ver_row = conn.execute("SELECT format_ver FROM files WHERE id = ?", (fid,)).fetchone()
+        assert ver_row["format_ver"] == APP_VERSION
 
     @pytest.mark.asyncio
     async def test_optimistic_concurrency_guard_rolls_back_on_map_change(self, in_memory_db):
@@ -500,6 +517,7 @@ class TestUpgradeSingleLegacyVideoSubblocks:
                 return_value={str(fid): {"c": [[1, p1_old, "h1"], [2, p2_old, "h2"]], "m": {}}}
             )
             metadata_manager.save_map_file = AsyncMock(return_value=new_map_id)
+            metadata_manager.sync_db_to_cloud = AsyncMock(return_value=True)
 
             raw_map = {p1_old: enc_p1, p2_old: enc_p2}
             ul_map = {1: (new_p1, "new_h1"), 2: (new_p2, "new_h2")}
@@ -730,3 +748,133 @@ class TestCandidateFilteringAndBackfillLoop:
 
         assert missing is None
         dl_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_sync_failure_skips_deleting_replaced_messages(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        state = _make_shared_state()
+        file_hash = "ab" * 32
+        key = cr.generate_key(file_hash[:32], file_hash[-32:])
+        old_map_id = utils.encode_global_msg_id(1, 980)
+        p1_old = utils.encode_global_msg_id(1, 181)
+        new_p1 = utils.encode_global_msg_id(1, 281)
+        new_map_id = utils.encode_global_msg_id(1, 981)
+        fid, _ = _insert_file(main_db, 1, "nosync.mp4", file_hash, old_map_id, size=1024)
+
+        enc_p1 = cr.encrypt(_make_faststart_bytes(), key)
+        metadata_manager = MagicMock()
+        metadata_manager._map_cache = {}
+        metadata_manager.fetch_map_file = AsyncMock(return_value={str(fid): {"c": [[1, p1_old, "h1"]], "m": {}}})
+        metadata_manager.save_map_file = AsyncMock(return_value=new_map_id)
+
+        for sync_behavior in (AsyncMock(return_value=False), AsyncMock(side_effect=RuntimeError("offline"))):
+            metadata_manager.sync_db_to_cloud = sync_behavior
+            FileRepository(main_db).update_file_map_and_format_ver(fid, old_map_id, None)
+            del_mock = AsyncMock(return_value=2)
+            with (
+                patch(
+                    "core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill",
+                    AsyncMock(return_value=enc_p1),
+                ),
+                patch(
+                    "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill",
+                    AsyncMock(return_value=(new_p1, "new_h1")),
+                ),
+                patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", del_mock),
+                patch(
+                    "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                    new_callable=AsyncMock,
+                ),
+            ):
+                outcome = await upgrade_single_legacy_video_subblocks(
+                    {"file_id": fid, "name": "nosync.mp4", "hash": file_hash, "map_msg_id": old_map_id},
+                    main_db,
+                    metadata_manager,
+                    state,
+                )
+            assert outcome == "upgraded"
+            del_mock.assert_not_awaited()
+            assert _read_current_map_msg_id(main_db, fid) == new_map_id
+
+    @pytest.mark.asyncio
+    async def test_non_video_forwarded_batch_stamped_and_downgrade_guard_respected(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        state = _make_shared_state()
+        fid_doc, _ = _insert_file(main_db, 1, "notes.pdf", "c1" * 32, utils.encode_global_msg_id(1, 601))
+        fid_fwd, _ = _insert_file(
+            main_db, 1, "clip.mp4", "c2" * 32, utils.encode_global_msg_id(1, 602), forward_key="fwd-key-1"
+        )
+        fid_future, _ = _insert_file(main_db, 1, "future.mp4", "c3" * 32, utils.encode_global_msg_id(1, 603))
+        FileRepository(main_db).update_file_format_ver(fid_future, "9.9.9")
+
+        mm = MagicMock()
+        mm.fetch_map_file = AsyncMock()
+        mm.sync_db_to_cloud = AsyncMock(return_value=True)
+        service = SimpleNamespace(
+            _closed=False,
+            _is_closing=False,
+            _shared_state=state,
+            db_handler=main_db,
+            metadata_manager=mm,
+            buffer=None,
+            preview_cache=None,
+            _active_video_content_id=None,
+            _transfer_service=SimpleNamespace(has_active_transfers=lambda: False, _is_closing=False),
+        )
+
+        stats = await backfill_legacy_video_subblocks(service, inter_item_delay_seconds=0.0)
+        assert stats["stamped"] == 2
+        assert stats["upgraded"] == 0
+        mm.fetch_map_file.assert_not_awaited()
+        mm.sync_db_to_cloud.assert_awaited_once()
+
+        with main_db.locked_connection() as conn:
+            vers = {row["id"]: row["format_ver"] for row in conn.execute("SELECT id, format_ver FROM files").fetchall()}
+        assert vers[fid_doc] == APP_VERSION
+        assert vers[fid_fwd] == APP_VERSION
+        assert vers[fid_future] == "9.9.9"
+
+    @pytest.mark.asyncio
+    async def test_multi_version_rule_table_runs_only_pending_rules(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        state = _make_shared_state()
+        fid, _ = _insert_file(main_db, 1, "movie.mp4", "d1" * 32, utils.encode_global_msg_id(1, 701))
+        FileRepository(main_db).update_file_format_ver(fid, "2.5.0")
+
+        ran: list[str] = []
+
+        async def _rule_old(*_args, **_kwargs):
+            ran.append("old")
+            return "upgraded"
+
+        async def _rule_new(*_args, **_kwargs):
+            ran.append("new")
+            return "upgraded"
+
+        custom_rules = (
+            FileFormatRule("old_rule", SUBBLOCK_FORMAT_VERSION, frozenset({".mp4"}), True, _rule_old),
+            FileFormatRule("new_rule", "2.6.0", frozenset({".mp4"}), True, _rule_new),
+        )
+        mm = MagicMock()
+        mm.sync_db_to_cloud = AsyncMock(return_value=True)
+        service = SimpleNamespace(
+            _closed=False,
+            _is_closing=False,
+            _shared_state=state,
+            db_handler=main_db,
+            metadata_manager=mm,
+            buffer=None,
+            preview_cache=None,
+            _active_video_content_id=None,
+            _transfer_service=SimpleNamespace(has_active_transfers=lambda: False, _is_closing=False),
+        )
+
+        with patch("core_app.migrations.video_subblock_compat.FILE_FORMAT_MIGRATION_RULES", custom_rules):
+            stats = await backfill_legacy_video_subblocks(service, inter_item_delay_seconds=0.0)
+
+        assert ran == ["new"]
+        assert stats["upgraded"] == 1
+        with main_db.locked_connection() as conn:
+            ver_row = conn.execute("SELECT format_ver FROM files WHERE id = ?", (fid,)).fetchone()
+        assert ver_row["format_ver"] == APP_VERSION
+        assert len(FILE_FORMAT_MIGRATION_RULES) >= 1

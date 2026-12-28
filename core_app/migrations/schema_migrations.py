@@ -25,6 +25,14 @@ def _migrate_main_add_files_preview_ver(cursor: sqlite3.Cursor) -> None:
         cursor.execute("ALTER TABLE files ADD COLUMN preview_ver INTEGER DEFAULT NULL")
 
 
+def _migrate_main_add_files_format_ver(cursor: sqlite3.Cursor) -> None:
+    """Idempotently add files.format_ver TEXT DEFAULT NULL and lookup index."""
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
+    if "format_ver" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN format_ver TEXT DEFAULT NULL")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_format_ver ON files(format_ver)")
+
+
 def _migrate_main_add_thumb_packs(cursor: sqlite3.Cursor) -> None:
     """Idempotently add thumb_packs table, files pack pointers, and partial pack index."""
     cursor.execute(
@@ -68,6 +76,11 @@ MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
         version=5,
         name="main_add_thumb_packs",
         apply=_migrate_main_add_thumb_packs,
+    ),
+    SchemaMigration(
+        version=6,
+        name="main_add_files_format_ver",
+        apply=_migrate_main_add_files_format_ver,
     ),
 )
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()

@@ -4,11 +4,13 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 from telethon.errors import FloodWaitError
 
 from core_app.application.transfer.dispatcher import TransferDispatcher
+from core_app.core import app_info
 from core_app.core import crypto_handler as cr
 from core_app.core import utils
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
@@ -19,8 +21,32 @@ from core_app.migrations.crypto_migrations import decrypt_with_migrations
 
 logger = logging.getLogger(__name__)
 
-# Metadata marker version written into cloud map entries ("m.sb_v") once sub-block framing is applied.
+# Legacy metadata marker version read from cloud map entries ("m.sb_v") for pre-format_ver backfill.
+# New writes must no longer emit "sb_v"; files.format_ver is the authoritative version column.
 SUBBLOCK_BACKFILL_VERSION: int = 1
+# Semantic application version that introduced 512 KB video sub-block framing.
+SUBBLOCK_FORMAT_VERSION: str = "2.5.0"
+
+
+def _parse_version_tuple(version_str: Optional[str]) -> tuple[int, int, int, int]:
+    """Parse a semantic version string into a 4-part tuple, mapping invalid/empty values to (0, 0, 0, 0)."""
+    if version_str is None:
+        return (0, 0, 0, 0)
+    raw = str(version_str).strip()
+    if not raw or not any(ch.isdigit() for ch in raw):
+        return (0, 0, 0, 0)
+    return app_info.get_app_version_tuple(raw)
+
+
+@dataclass(frozen=True)
+class FileFormatRule:
+    """Declarative rule mapping a semantic format version threshold to an upgrade handler."""
+
+    name: str
+    target_version: str
+    extensions: Optional[frozenset[str]]
+    requires_encrypted: bool
+    handler: Callable[..., Awaitable[str]]
 
 
 def _is_client_connected(client: Any) -> bool:
@@ -36,10 +62,13 @@ def _is_client_connected(client: Any) -> bool:
     return True
 
 
-def _query_legacy_video_subblock_candidates(main_db: Any) -> List[Dict[str, Any]]:
-    """Query active, non-shared-zone, non-forwarded video files eligible for sub-block backfill."""
+def _query_files_pending_format_alignment(
+    main_db: Any, target_version: str
+) -> List[Dict[str, Any]]:
+    """Query active (or orphaned) files whose format_ver is NULL or older than target_version."""
     from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_ROOT
 
+    target_tuple = _parse_version_tuple(target_version)
     with main_db.locked_connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -52,27 +81,29 @@ def _query_legacy_video_subblock_candidates(main_db: Any) -> List[Dict[str, Any]
                 FROM folders p
                 JOIN folder_tree ft ON ft.parent_id = p.id
             )
-            SELECT DISTINCT f.id AS file_id, m.name, f.size, f.hash, f.map_msg_id
-            FROM file_folder_map m
-            JOIN files f ON m.file_id = f.id
-            JOIN folders fd ON m.folder_id = fd.id
-            WHERE f.size > 0
-              AND f.map_msg_id IS NOT NULL
-              AND f.forward_key IS NULL
-              AND fd.name != 'Recycle Bin'
-              AND NOT EXISTS (
-                  SELECT 1 FROM trash_metadata tm
-                  WHERE tm.item_id = m.id AND tm.item_type = 'file'
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM trash_metadata tm
-                  WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM folder_tree ft
-                  WHERE ft.folder_id = m.folder_id
-                    AND (ft.folder_type = ? OR ft.name = 'Recycle Bin')
-              )
+            SELECT f.id AS file_id, m.name, f.size, f.hash, f.map_msg_id, f.forward_key, f.format_ver
+            FROM files f
+            LEFT JOIN file_folder_map m ON m.file_id = f.id
+            LEFT JOIN folders fd ON m.folder_id = fd.id
+            WHERE (
+                m.id IS NULL
+                OR (
+                    fd.name != 'Recycle Bin'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM trash_metadata tm
+                        WHERE tm.item_id = m.id AND tm.item_type = 'file'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM trash_metadata tm
+                        WHERE tm.item_id = m.folder_id AND tm.item_type = 'folder'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM folder_tree ft
+                        WHERE ft.folder_id = m.folder_id
+                          AND (ft.folder_type = ? OR ft.name = 'Recycle Bin')
+                    )
+                )
+            )
             ORDER BY f.id ASC
             """,
             (FOLDER_TYPE_SHARED_ROOT,),
@@ -80,16 +111,51 @@ def _query_legacy_video_subblock_candidates(main_db: Any) -> List[Dict[str, Any]
         rows = [dict(row) for row in cur.fetchall()]
 
     seen_file_ids: Set[int] = set()
-    candidates: List[Dict[str, Any]] = []
+    pending: List[Dict[str, Any]] = []
     for row in rows:
         fid = int(row["file_id"])
         if fid in seen_file_ids:
             continue
+        seen_file_ids.add(fid)
+        file_ver = row.get("format_ver")
+        if file_ver is None or _parse_version_tuple(file_ver) < target_tuple:
+            pending.append(row)
+    return pending
+
+
+def _query_legacy_video_subblock_candidates(main_db: Any) -> List[Dict[str, Any]]:
+    """Query active, non-shared-zone, non-forwarded video files eligible for sub-block backfill."""
+    rows = _query_files_pending_format_alignment(main_db, SUBBLOCK_FORMAT_VERSION)
+    candidates: List[Dict[str, Any]] = []
+    for row in rows:
+        if row.get("forward_key") is not None:
+            continue
+        if (row.get("size") or 0) <= 0 or row.get("map_msg_id") is None:
+            continue
         ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
         if ext in VIDEO_SUBBLOCK_EXTENSIONS:
-            seen_file_ids.add(fid)
             candidates.append(row)
     return candidates
+
+
+async def _sync_cloud_db_confirmed(
+    client: Any,
+    metadata_manager: Any,
+    shared_state: Any,
+) -> bool:
+    """Sync main_db to cloud and return True only when upload confirmation succeeds."""
+    sync_fn = getattr(metadata_manager, "sync_db_to_cloud", None)
+    if not callable(sync_fn):
+        return False
+    group_id = getattr(shared_state, "group_id", None)
+    api_id = getattr(shared_state, "api_id", None)
+    try:
+        return bool(await sync_fn(client, group_id, api_id))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Confirmed cloud DB sync failed during format migration: %s", exc)
+        return False
 
 
 def _is_backfill_busy(service: Any, transfer_service: Any, shared_state: Any) -> bool:
@@ -294,6 +360,17 @@ async def _delete_cloud_messages_best_effort(
     return deleted_total
 
 
+def _read_current_format_ver(main_db: Any, file_id: int) -> Optional[str]:
+    """Read the current files.format_ver to avoid redundant writes after rule completion."""
+    with main_db.locked_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT format_ver FROM files WHERE id = ?", (int(file_id),))
+        row = cur.fetchone()
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
+
+
 def _read_current_map_msg_id(main_db: Any, file_id: int) -> Optional[int]:
     """Read the current files.map_msg_id for optimistic concurrency checks before committing."""
     with main_db.locked_connection() as conn:
@@ -352,6 +429,10 @@ async def upgrade_single_legacy_video_subblocks(
 ) -> str:
     """Upgrade one legacy cloud video's required head/tail chunk(s) to 512 KB sub-block encryption."""
     file_id = int(file_row["file_id"])
+    current_format_ver = file_row.get("format_ver")
+    if current_format_ver is not None and _parse_version_tuple(current_format_ver) >= _parse_version_tuple(SUBBLOCK_FORMAT_VERSION):
+        return "already_upgraded"
+
     old_map_msg_id = int(file_row["map_msg_id"])
     file_hash = str(file_row["hash"])
     ext = os.path.splitext(str(file_row.get("name") or ""))[1].lower()
@@ -375,8 +456,10 @@ async def upgrade_single_legacy_video_subblocks(
         return "skipped"
 
     meta: Dict[str, Any] = dict(file_entry.get("m") or {})
-    # Idempotent fast-skip: avoid downloading any chunks if already upgraded or uploaded with sub-blocks.
-    if meta.get("sb_v") == SUBBLOCK_BACKFILL_VERSION:
+    # Read-only legacy marker check: backfill files.format_ver without re-uploading chunks or map.bin.
+    raw_sb_v = meta.get("sb_v")
+    if isinstance(raw_sb_v, int) and not isinstance(raw_sb_v, bool) and raw_sb_v >= SUBBLOCK_BACKFILL_VERSION:
+        await asyncio.to_thread(FileRepository(main_db).update_file_format_ver, file_id, app_info.APP_VERSION)
         return "already_upgraded"
 
     part_to_idx: Dict[int, int] = {}
@@ -441,7 +524,8 @@ async def upgrade_single_legacy_video_subblocks(
             chunks[chunk_idx] = [part_num, new_gid, new_hash]
             new_encrypted_by_part[part_num] = enc_bytes
 
-        meta["sb_v"] = SUBBLOCK_BACKFILL_VERSION
+        # Retire writing legacy m.sb_v; persist only active layout/sub-block hints.
+        meta.pop("sb_v", None)
         meta["sb_parts"] = sorted(set([1] + ([last_part_num] if needs_tail else [])))
         meta["moov"] = moov_layout
 
@@ -463,7 +547,12 @@ async def upgrade_single_legacy_video_subblocks(
             await _delete_cloud_messages_best_effort(client, shared_state, rollback_ids)
             return "skipped"
 
-        await asyncio.to_thread(FileRepository(main_db).update_file_map_msg_id, file_id, new_map_msg_id)
+        await asyncio.to_thread(
+            FileRepository(main_db).update_file_map_and_format_ver,
+            file_id,
+            new_map_msg_id,
+            app_info.APP_VERSION,
+        )
     except (Exception, asyncio.CancelledError):
         rollback_ids = newly_uploaded_msg_ids + ([new_map_msg_id] if new_map_msg_id else [])
         if rollback_ids:
@@ -510,10 +599,35 @@ async def upgrade_single_legacy_video_subblocks(
                         cache_exc,
                     )
 
-    await _delete_cloud_messages_best_effort(
-        client, shared_state, replaced_old_msg_ids + [old_map_msg_id]
-    )
+    # Confirm cloud DB snapshot persisted before deleting replaced Telegram messages to avoid dangling refs.
+    synced_ok = await _sync_cloud_db_confirmed(client, metadata_manager, shared_state)
+    if synced_ok:
+        await _delete_cloud_messages_best_effort(
+            client, shared_state, replaced_old_msg_ids + [old_map_msg_id]
+        )
+    else:
+        logger.warning(
+            "Skipping deletion of replaced Telegram messages for file_id=%s because cloud DB sync was not confirmed.",
+            file_id,
+        )
     return "upgraded"
+
+
+async def _run_video_subblock_rule(*args: Any, **kwargs: Any) -> str:
+    """Delegate through the module global so tests patching upgrade_single_legacy_video_subblocks work."""
+    return await upgrade_single_legacy_video_subblocks(*args, **kwargs)
+
+
+# Declarative format alignment rules evaluated in ascending target_version order.
+FILE_FORMAT_MIGRATION_RULES: tuple[FileFormatRule, ...] = (
+    FileFormatRule(
+        name="video_512kb_subblocks",
+        target_version=SUBBLOCK_FORMAT_VERSION,
+        extensions=frozenset(VIDEO_SUBBLOCK_EXTENSIONS),
+        requires_encrypted=True,
+        handler=_run_video_subblock_rule,
+    ),
+)
 
 
 async def backfill_legacy_video_subblocks(
@@ -524,8 +638,15 @@ async def backfill_legacy_video_subblocks(
     inter_item_delay_seconds: float = 3.0,
     max_flood_wait_sleep_seconds: float = 30.0,
 ) -> Dict[str, int]:
-    """Run a low-speed, yielding background pass upgrading legacy videos to 512 KB sub-blocks."""
-    stats = {"scanned": 0, "upgraded": 0, "already_upgraded": 0, "skipped": 0, "failed": 0}
+    """Run a low-speed, yielding background pass aligning files to APP_VERSION format rules."""
+    stats = {
+        "scanned": 0,
+        "upgraded": 0,
+        "already_upgraded": 0,
+        "stamped": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
     if service is None or getattr(service, "_closed", False) or getattr(service, "_is_closing", False):
         return stats
 
@@ -544,14 +665,54 @@ async def backfill_legacy_video_subblocks(
     ):
         return stats
 
-    candidates = await asyncio.to_thread(_query_legacy_video_subblock_candidates, main_db)
-    stats["scanned"] = len(candidates)
-    if not candidates:
+    target_version = app_info.APP_VERSION
+    pending_rows = await asyncio.to_thread(
+        _query_files_pending_format_alignment, main_db, target_version
+    )
+    stats["scanned"] = len(pending_rows)
+    if not pending_rows:
         return stats
+
+    ordered_rules = sorted(
+        FILE_FORMAT_MIGRATION_RULES,
+        key=lambda rule: _parse_version_tuple(rule.target_version),
+    )
+
+    batch_stamp_updates: list[tuple[int, str | None]] = []
+    rule_work_items: list[tuple[Dict[str, Any], list[FileFormatRule]]] = []
+
+    for row in pending_rows:
+        fid = int(row["file_id"])
+        is_forwarded = row.get("forward_key") is not None
+        has_content = (row.get("size") or 0) > 0 and row.get("map_msg_id") is not None
+        if is_forwarded or not has_content:
+            batch_stamp_updates.append((fid, target_version))
+            continue
+
+        ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
+        file_ver_tuple = _parse_version_tuple(row.get("format_ver"))
+        applicable_rules = [
+            rule
+            for rule in ordered_rules
+            if file_ver_tuple < _parse_version_tuple(rule.target_version)
+            and (rule.extensions is None or ext in rule.extensions)
+            and (not rule.requires_encrypted or not is_forwarded)
+        ]
+        if not applicable_rules:
+            batch_stamp_updates.append((fid, target_version))
+        else:
+            rule_work_items.append((row, applicable_rules))
+
+    needs_cloud_sync = False
+    file_repo = FileRepository(main_db)
+    if batch_stamp_updates:
+        await asyncio.to_thread(file_repo.update_file_format_vers_batch, batch_stamp_updates)
+        stats["stamped"] = len(batch_stamp_updates)
+        needs_cloud_sync = True
 
     attempted = attempted_file_ids if attempted_file_ids is not None else set()
 
-    for file_row in candidates:
+    for file_row, applicable_rules in rule_work_items:
         file_id = int(file_row["file_id"])
         if file_id in attempted:
             continue
@@ -564,23 +725,43 @@ async def backfill_legacy_video_subblocks(
 
         attempted.add(file_id)
         try:
-            outcome = await upgrade_single_legacy_video_subblocks(
-                file_row,
-                main_db,
-                metadata_manager,
-                shared_state,
-                stream_buffer=stream_buffer,
-                preview_cache=preview_cache,
-                active_video_content_id=getattr(service, "_active_video_content_id", None),
-            )
-            if outcome == "upgraded":
+            any_upgraded = False
+            all_completed = True
+            current_row = dict(file_row)
+            for rule in applicable_rules:
+                outcome = await rule.handler(
+                    current_row,
+                    main_db,
+                    metadata_manager,
+                    shared_state,
+                    stream_buffer=stream_buffer,
+                    preview_cache=preview_cache,
+                    active_video_content_id=getattr(service, "_active_video_content_id", None),
+                )
+                if outcome == "upgraded":
+                    any_upgraded = True
+                    current_row["format_ver"] = rule.target_version
+                elif outcome == "already_upgraded":
+                    needs_cloud_sync = True
+                    current_row["format_ver"] = rule.target_version
+                else:
+                    all_completed = False
+                    break
+
+            if not all_completed:
+                stats["skipped"] += 1
+                continue
+
+            stored_ver = await asyncio.to_thread(_read_current_format_ver, main_db, file_id)
+            if stored_ver != target_version:
+                await asyncio.to_thread(file_repo.update_file_format_ver, file_id, target_version)
+                needs_cloud_sync = True
+            if any_upgraded:
                 stats["upgraded"] += 1
                 if inter_item_delay_seconds > 0:
                     await asyncio.sleep(float(inter_item_delay_seconds))
-            elif outcome == "already_upgraded":
-                stats["already_upgraded"] += 1
             else:
-                stats["skipped"] += 1
+                stats["already_upgraded"] += 1
         except asyncio.CancelledError:
             raise
         except FloodWaitError as fw:
@@ -605,5 +786,10 @@ async def backfill_legacy_video_subblocks(
                 file_id,
                 exc,
             )
+
+    if needs_cloud_sync and _is_client_connected(getattr(shared_state, "client", None)):
+        await _sync_cloud_db_confirmed(
+            getattr(shared_state, "client", None), metadata_manager, shared_state
+        )
 
     return stats
