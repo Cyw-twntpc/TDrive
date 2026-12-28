@@ -61,8 +61,8 @@ class TestFormatSize:
     def test_fractional_kilobytes(self, base_repo):
         assert base_repo._format_size(1536) == "1.5 KB"
 
-    def test_negative_returns_negative(self, base_repo):
-        assert base_repo._format_size(-100) == "-100 B"
+    def test_negative_returns_zero(self, base_repo):
+        assert base_repo._format_size(-100) == "0 B"
 
 
 # ──────────────────────────────────────────────────────────────────────────────

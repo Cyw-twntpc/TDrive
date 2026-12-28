@@ -3,11 +3,6 @@ Property-based tests using Hypothesis for core TDrive modules.
 
 Tests verify fundamental invariants that must hold for ALL possible inputs,
 complementing the example-based unit tests.
-
-BUGS DISCOVERED BY THESE TESTS:
-- _format_size: crashes with IndexError for values > 1 PB (sizes list only goes to TB)
-- _format_size: uses negative index for values < 1 (floats between 0 and 1)
-- _format_size: treats bool True as int 1 (Python isinstance quirk)
 """
 
 import os
@@ -121,28 +116,22 @@ class TestCryptoHandlerProperties:
 # ---------------------------------------------------------------------------
 # 2. base_repository._format_size — formatting invariants
 # ---------------------------------------------------------------------------
-# NOTE: _format_size has known bugs for edge-case inputs:
-#   - Values > 1 PB cause IndexError (sizes list has only 5 entries)
-#   - Very small floats (< 1.0) cause negative index access
-#   - bool True passes isinstance check and formats as "1 B"
-# These tests use clamped ranges to verify the valid operating envelope,
-# plus targeted tests that DOCUMENT the bugs.
 
 
 class TestFormatSizeProperties:
     """Property tests for BaseRepository._format_size."""
 
-    @given(value=st.integers(min_value=0, max_value=1024**4 * 999))
+    @given(value=st.integers(min_value=0, max_value=1024**6 * 999))
     @settings(deadline=2000)
     def test_format_size_never_raises_for_integers(self, value):
-        """_format_size must not raise for integer inputs in [0, ~1 PB)."""
+        """_format_size must not raise for any non-negative integer including >= 1 PB."""
         from core_app.infrastructure.database.main_db.repositories.base_repository import BaseRepository
 
         repo = BaseRepository.__new__(BaseRepository)
         result = repo._format_size(value)
         assert isinstance(result, str)
 
-    @given(value=st.integers(min_value=0, max_value=1024**4 * 999))
+    @given(value=st.integers(min_value=0, max_value=1024**6 * 999))
     @settings(deadline=2000)
     def test_format_size_always_ends_with_unit(self, value):
         """Output must always end with a valid unit suffix."""
@@ -150,7 +139,7 @@ class TestFormatSizeProperties:
 
         repo = BaseRepository.__new__(BaseRepository)
         result = repo._format_size(value)
-        assert result.endswith(("B", "KB", "MB", "GB", "TB"))
+        assert result.endswith(("B", "KB", "MB", "GB", "TB", "PB"))
 
     @given(value=st.integers(min_value=1, max_value=1023))
     @settings(deadline=2000)
@@ -175,10 +164,10 @@ class TestFormatSizeProperties:
         parts = result.split()[0]
         assert "." in parts
 
-    @given(value=st.one_of(st.none(), st.text(max_size=10)))
+    @given(value=st.one_of(st.none(), st.text(max_size=10), st.booleans()))
     @settings(deadline=2000)
-    def test_format_size_non_numeric_returns_zero(self, value):
-        """Non-numeric input (None, str) must return '0 B'."""
+    def test_format_size_non_numeric_and_bool_returns_zero(self, value):
+        """Non-numeric inputs (None, str) and booleans must return '0 B'."""
         from core_app.infrastructure.database.main_db.repositories.base_repository import BaseRepository
 
         repo = BaseRepository.__new__(BaseRepository)
@@ -192,7 +181,7 @@ class TestFormatSizeProperties:
         repo = BaseRepository.__new__(BaseRepository)
         assert repo._format_size(0) == "0 B"
 
-    @given(value=st.integers(min_value=1, max_value=1024**4 * 999))
+    @given(value=st.integers(min_value=1, max_value=1024**5 * 999))
     @settings(deadline=2000)
     def test_format_size_output_always_shorter_than_input(self, value):
         """Formatted string should be compact (max ~15 chars)."""
@@ -202,29 +191,35 @@ class TestFormatSizeProperties:
         result = repo._format_size(value)
         assert len(result) <= 15
 
-    def test_format_size_bool_true_formats_as_one(self):
-        """BUG: bool True passes isinstance(int) check, formats as '1 B' not '0 B'."""
+    @given(value=st.integers(min_value=1024**5, max_value=1024**7))
+    @settings(deadline=2000)
+    def test_format_size_petabyte_and_above_clamps_safely(self, value):
+        """Values >= 1 PB must clamp to the largest supported unit without IndexError."""
         from core_app.infrastructure.database.main_db.repositories.base_repository import BaseRepository
 
         repo = BaseRepository.__new__(BaseRepository)
-        result = repo._format_size(True)
-        assert result == "1 B"
+        result = repo._format_size(value)
+        assert result.endswith(" PB")
 
-    def test_format_size_extreme_large_crashes(self):
-        """BUG: Values >= 1 PB cause IndexError (sizes list has only 5 entries)."""
+    @given(value=st.floats(min_value=1e-12, max_value=0.999999, allow_nan=False, allow_infinity=False))
+    @settings(deadline=2000)
+    def test_format_size_tiny_float_returns_zero_bytes(self, value):
+        """Positive floats strictly below 1 byte must return '0 B' without negative unit indexing."""
         from core_app.infrastructure.database.main_db.repositories.base_repository import BaseRepository
 
         repo = BaseRepository.__new__(BaseRepository)
-        with pytest.raises(IndexError):
-            repo._format_size(1024**6)
+        assert repo._format_size(value) == "0 B"
 
-    def test_format_size_tiny_float_uses_negative_index(self):
-        """BUG: Very small floats (< 1) produce negative index, wrapping around sizes list."""
+    @given(
+        value=st.one_of(st.integers(max_value=-1), st.just(float("nan")), st.just(float("inf")), st.just(float("-inf")))
+    )
+    @settings(deadline=2000)
+    def test_format_size_negative_and_non_finite_returns_zero(self, value):
+        """Negative numbers, NaN, and infinities must return '0 B'."""
         from core_app.infrastructure.database.main_db.repositories.base_repository import BaseRepository
 
         repo = BaseRepository.__new__(BaseRepository)
-        result = repo._format_size(0.5)
-        assert isinstance(result, str)
+        assert repo._format_size(value) == "0 B"
 
 
 # ---------------------------------------------------------------------------

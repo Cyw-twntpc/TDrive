@@ -27,12 +27,18 @@ class BaseRepository:
         return self.db._execute_write(*args, **kwargs)
 
     def _format_size(self, bytes_num: float | int | None) -> str:
-        if not isinstance(bytes_num, (int, float)) or bytes_num is None: return "0 B"
-        if bytes_num == 0: return "0 B"
+        # Reject bools, non-numeric, non-finite, and non-positive values safely
+        if isinstance(bytes_num, bool) or not isinstance(bytes_num, (int, float)):
+            return "0 B"
+        if not math.isfinite(bytes_num) or bytes_num <= 0:
+            return "0 B"
+        if bytes_num < 1:
+            return "0 B"
         k = 1024
-        sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-        i = int(math.floor(math.log(bytes_num, k))) if bytes_num > 0 else 0
-        if i == 0: return f"{bytes_num:.0f} {sizes[i]}"
+        sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+        i = min(int(math.floor(math.log(bytes_num, k))), len(sizes) - 1)
+        if i == 0:
+            return f"{bytes_num:.0f} {sizes[i]}"
         return f"{bytes_num / (k ** i):.1f} {sizes[i]}"
 
     def _get_time_period_labels(self) -> tuple[str, str]:
