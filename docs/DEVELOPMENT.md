@@ -78,7 +78,7 @@ uv run --frozen python scripts/build_installer.py --skip-pyinstaller --iscc "C:\
 uv run --frozen python scripts/build_installer.py --skip-inno
 
 # Static type checking (enforced in CI)
-uv run --frozen mypy core_app/core core_app/migrations core_app/application core_app/infrastructure
+uv run --frozen mypy core_app main.py scripts
 ```
 
 ### 5. Environment Overrides (Testing Releases & Mirrors)

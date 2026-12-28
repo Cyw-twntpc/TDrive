@@ -62,7 +62,7 @@ jobs:
         run: uv run --frozen ruff format --check tests/
 
   typecheck:
-    name: Typecheck (mypy core)
+    name: Typecheck (mypy full)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -76,13 +76,8 @@ jobs:
           enable-cache: true
       - name: Sync locked dependencies
         run: uv sync --frozen --group dev
-      - name: Run mypy on strict-clean core modules
-        run: >-
-          uv run --frozen mypy
-          core_app/core
-          core_app/migrations
-          core_app/application
-          core_app/infrastructure
+      - name: Run mypy on core_app, main.py, and scripts
+        run: uv run --frozen mypy core_app main.py scripts
 
   unit-and-property:
     name: Unit & Property Tests (Ubuntu)

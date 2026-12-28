@@ -26,8 +26,8 @@ repos:
         pass_filenames: false
 
       - id: mypy-core
-        name: mypy (strict-clean core modules)
-        entry: uv run --frozen mypy core_app/core core_app/migrations core_app/application core_app/infrastructure
+        name: mypy (core_app, main.py, scripts)
+        entry: uv run --frozen mypy core_app main.py scripts
         language: system
         pass_filenames: false
 
