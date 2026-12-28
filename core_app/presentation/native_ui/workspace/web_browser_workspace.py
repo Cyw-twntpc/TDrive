@@ -240,11 +240,16 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self._sync_toolbar_to_current_tab()
 
     def _bind_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.open_new_tab())
-        QShortcut(QKeySequence("Ctrl+W"), self, activated=lambda: self.close_tab(self._current_tab_index))
-        QShortcut(QKeySequence("Ctrl+L"), self, activated=self._focus_omnibox)
-        QShortcut(QKeySequence("Ctrl+Tab"), self, activated=lambda: self._cycle_tab(1))
-        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, activated=lambda: self._cycle_tab(-1))
+        sc_new = QShortcut(QKeySequence("Ctrl+T"), self)
+        sc_new.activated.connect(lambda: self.open_new_tab())
+        sc_close = QShortcut(QKeySequence("Ctrl+W"), self)
+        sc_close.activated.connect(lambda: self.close_tab(self._current_tab_index))
+        sc_omni = QShortcut(QKeySequence("Ctrl+L"), self)
+        sc_omni.activated.connect(self._focus_omnibox)
+        sc_next = QShortcut(QKeySequence("Ctrl+Tab"), self)
+        sc_next.activated.connect(lambda: self._cycle_tab(1))
+        sc_prev = QShortcut(QKeySequence("Ctrl+Shift+Tab"), self)
+        sc_prev.activated.connect(lambda: self._cycle_tab(-1))
 
     def _focus_omnibox(self) -> None:
         self._omnibox.setFocus()

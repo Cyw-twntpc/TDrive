@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 
+from typing import TYPE_CHECKING, Any
+
 from PySide6.QtCore import Slot
 
 from core_app.core.errors import ErrorCode
@@ -13,6 +15,15 @@ logger = logging.getLogger(__name__)
 
 class FilesBridgeMixin:
     """Provides folder tree, CRUD, trash, media preview, video/audio playback, and playlist slots."""
+
+    if TYPE_CHECKING:
+        _service: Any
+        _active_bg_tasks: dict[str, Any]
+        _run_background_task: Any
+        _fire_and_forget: Any
+        _parse_json_list: Any
+        play_video_requested: Any
+        queryResultReady: Any
 
     @Slot(result=dict)
     def get_media_server_info(self):

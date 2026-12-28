@@ -3,6 +3,7 @@
 import ctypes
 import logging
 import sys
+from typing import TYPE_CHECKING, Any
 
 if sys.platform == "win32":
     import ctypes.wintypes as wt
@@ -159,6 +160,14 @@ def _get_win32_frame_insets(hwnd: int) -> tuple[int, int, int]:
 class Win32FramelessMixin:
     """Mixin implementing native Win32 DWM frameless chrome, Aero Snap, and hit testing."""
 
+    if TYPE_CHECKING:
+        _win32_frameless_applied: bool
+        _root_layout: Any
+        title_bar: Any
+
+        def winId(self) -> Any: ...
+        def devicePixelRatioF(self) -> float: ...
+
     def _setup_win32_frameless(self) -> None:
         """Enable native Win32 frame styles and DWM attributes without triggering D3D11 black flicker."""
         user32 = _resolve_user32()
@@ -304,18 +313,19 @@ class Win32FramelessMixin:
             msg_addr = int(message)
             msg_id = ctypes.c_uint.from_address(msg_addr + _MSG_MESSAGE_OFFSET).value
             if msg_id not in _HANDLED_WIN32_MSGS:
-                return super().nativeEvent(eventType, message)
+                return super().nativeEvent(eventType, message)  # type: ignore[misc]
             msg = wt.MSG.from_address(msg_addr)
             if msg_id == _WM_ERASEBKGND:
                 return (True, 1)
-            if msg_id == _WM_NCACTIVATE and user32 is not None and not user32.IsIconic(int(msg.hWnd)):
+            if msg_id == _WM_NCACTIVATE and user32 is not None and msg.hWnd is not None and not user32.IsIconic(int(msg.hWnd)):
                 return (True, 1)
             if msg_id == _WM_NCCALCSIZE:
                 if msg.wParam == 0:
                     return (True, 0)
-                return self._handle_win32_nccalcsize(int(msg.hWnd), int(msg.lParam))
-            if msg_id == _WM_NCHITTEST:
+                if msg.hWnd is not None and msg.lParam is not None:
+                    return self._handle_win32_nccalcsize(int(msg.hWnd), int(msg.lParam))
+            if msg_id == _WM_NCHITTEST and msg.hWnd is not None and msg.lParam is not None:
                 hit = self._handle_win32_nchittest(int(msg.hWnd), int(msg.lParam))
                 if hit is not None:
                     return hit
-        return super().nativeEvent(eventType, message)
+        return super().nativeEvent(eventType, message)  # type: ignore[misc]

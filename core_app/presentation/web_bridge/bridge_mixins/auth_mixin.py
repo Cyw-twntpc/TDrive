@@ -1,10 +1,21 @@
 """Authentication and Telegram session login/logout slots for Bridge."""
 
+from typing import TYPE_CHECKING, Any
+
 from PySide6.QtCore import Slot
 
 
 class AuthBridgeMixin:
     """Provides non-blocking async authentication, user profile, and session slots."""
+
+    if TYPE_CHECKING:
+        _service: Any
+        _run_background_task: Any
+        _pending_share_link: Any
+        login_and_initialization_complete: Any
+        login_event: Any
+        logout_completed: Any
+        queryResultReady: Any
 
     @Slot()
     def notify_login_complete(self):

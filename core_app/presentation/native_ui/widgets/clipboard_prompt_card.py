@@ -229,11 +229,11 @@ class ClipboardPromptCard(QFrame):
     def enterEvent(self, event: QEvent) -> None:
         if self._dismiss_timer.isActive():
             self._dismiss_timer.stop()
-        super().enterEvent(event)
+        super().enterEvent(event)  # type: ignore[arg-type]
 
     def hideEvent(self, event: QEvent) -> None:
         StyledTooltipManager.instance().hide_tooltip()
-        super().hideEvent(event)
+        super().hideEvent(event)  # type: ignore[arg-type]
 
     def leaveEvent(self, event: QEvent) -> None:
         if self.isVisible():

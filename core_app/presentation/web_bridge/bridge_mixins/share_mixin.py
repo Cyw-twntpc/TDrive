@@ -1,13 +1,25 @@
 """Encrypted share creation, preview, import, and revocation slots for Bridge."""
 
 import asyncio
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from PySide6.QtCore import Slot
 
 
 class ShareBridgeMixin:
     """Provides pending share delivery and async share CRUD slots."""
+
+    if TYPE_CHECKING:
+        _service: Any
+        _pending_share_link: Optional[str]
+        _active_share_tasks: dict[str, Any]
+        _cancel_task_handle: Any
+        _parse_json_list: Any
+        _run_background_task: Any
+        queryResultReady: Any
+        share_link_received: Any
+        share_operation_finished: Any
+        share_progress_updated: Any
 
     def set_pending_share_link(self, share_link: str) -> None:
         """Queue a captured share link until the web UI finishes initializing."""
@@ -33,7 +45,10 @@ class ShareBridgeMixin:
         if task is None:
             return
         self._active_share_tasks[request_id] = task
-        task.add_done_callback(lambda _t, rid=request_id: self._active_share_tasks.pop(rid, None))
+        def _on_done(_t: asyncio.Task[Any], rid: str = request_id) -> None:
+            self._active_share_tasks.pop(rid, None)
+
+        task.add_done_callback(_on_done)
 
     @Slot(str, str)
     def create_share_async(self, items_json: str, request_id: str):

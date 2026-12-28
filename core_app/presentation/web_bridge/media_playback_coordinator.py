@@ -42,7 +42,7 @@ class MediaPlaybackCoordinator:
             buf.cancel_readaheads(content_id)
         if content_id is not None and content_id != getattr(svc, "_active_audio_content_id", None):
             vp = getattr(svc, "video_player", None)
-            if callable(getattr(vp, "cancel_streams", None)):
+            if vp is not None and callable(getattr(vp, "cancel_streams", None)):
                 vp.cancel_streams(content_id)
 
     def stop_audio_stream(self) -> None:
@@ -65,7 +65,7 @@ class MediaPlaybackCoordinator:
             buf.cancel_readaheads(content_id)
         if content_id is not None and content_id != getattr(svc, "_active_video_content_id", None):
             vp = getattr(svc, "video_player", None)
-            if callable(getattr(vp, "cancel_streams", None)):
+            if vp is not None and callable(getattr(vp, "cancel_streams", None)):
                 vp.cancel_streams(content_id)
 
     async def play_video(self, file_id: int) -> Dict[str, Any]:

@@ -211,9 +211,9 @@ class VideoPlayerWidget(VideoPlayerControlsMixin, VideoPlayerVlcMixin, QWidget):
 
     def _init_video_surface(self) -> None:
         """Create the native video frame, loading/state overlays, and time preview."""
-        self.layout = QGridLayout(self)
-        self.layout.setContentsMargins(0, 0, 0, 0)
-        self.layout.setSpacing(0)
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self.video_frame = QFrame()
         self.video_frame.setAcceptDrops(True)
@@ -229,7 +229,7 @@ class VideoPlayerWidget(VideoPlayerControlsMixin, VideoPlayerVlcMixin, QWidget):
         else:
             self.video_frame.setStyleSheet("background-color: black;")
 
-        self.layout.addWidget(self.video_frame, 0, 0)
+        layout.addWidget(self.video_frame, 0, 0)
 
         self.loading_overlay = LoadingOverlay(self.video_frame)
         self.state_overlay = StateOverlay(self.video_frame)
@@ -441,8 +441,9 @@ class VideoPlayerWidget(VideoPlayerControlsMixin, VideoPlayerVlcMixin, QWidget):
         self.video_frame.installEventFilter(self)
         self.position_slider.installEventFilter(self)
         self.volume_slider.installEventFilter(self)
-        if QApplication.instance():
-            QApplication.instance().installEventFilter(self)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
             self._app_filter_installed = True
 
         self.hide_timer = QTimer(self)

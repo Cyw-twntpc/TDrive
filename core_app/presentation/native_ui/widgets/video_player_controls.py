@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -812,6 +813,23 @@ class _PlayerOsdOverlay(QLabel):
 
 class VideoPlayerControlsMixin:
     """Control bar construction, track/speed/context menus, and OSD helpers."""
+
+    if TYPE_CHECKING:
+        _commit_pending_seek: Any
+        _handle_user_close: Any
+        _target_volume: int
+        handle_time_drag: Any
+        handle_volume_drag: Any
+        import_cloud_subtitle: Any
+        import_local_subtitle: Any
+        is_muted: bool
+        select_audio_track: Any
+        select_subtitle_track: Any
+        toggle_controls_collapsed: Any
+        toggle_fullscreen: Any
+        toggle_mute: Any
+        toggle_play: Any
+        video_frame: Any
 
     def _build_top_bar(self, file_name: str) -> None:
         """Build the smooth gradient top bar with filename and glass close pill."""

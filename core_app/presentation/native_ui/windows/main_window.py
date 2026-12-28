@@ -5,7 +5,7 @@ import logging
 import re
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, Qt, QTimer, QUrl, Signal
 from PySide6.QtWebChannel import QWebChannel
@@ -263,7 +263,7 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         self._root_layout.addWidget(self.stacked_widget, 1)
         self.setCentralWidget(self._root_container)
 
-        self.web_view = TDriveWebEngineView()
+        self.web_view: Any = TDriveWebEngineView()
         self.web_view.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.web_view.local_paths_dropped.connect(self.bridge.emit_external_paths_dropped)
         self.web_view.local_drag_state_changed.connect(self.bridge.emit_external_drag_state)
@@ -302,17 +302,19 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         from core_app.presentation.native_ui.widgets.clipboard_prompt_card import ClipboardPromptCard
         from core_app.presentation.native_ui.workspace.transition_veil import WorkspaceTransitionVeil
 
-        self.player_widget = None
+        self.player_widget: Any = None
         self._video_fullscreen_active = False
         self._pre_video_fs_maximized = False
-        self._return_widget = self.web_view
-        self.browser_workspace = None
+        self._return_widget: Any = self.web_view
+        self.browser_workspace: Any = None
         self._nav_rail_state: dict = {"theme": self._current_theme}
         self._browser_utility_overlay_active: bool = False
-        self._transition_veil = WorkspaceTransitionVeil(self.stacked_widget, parent_window=self)
+        self._transition_veil: Any = WorkspaceTransitionVeil(
+            self.stacked_widget, parent_window=self
+        )
         self._transition_token = 0
         self._transition_fade_duration_ms = 140
-        self._pending_web_return_token = None
+        self._pending_web_return_token: Optional[int] = None
         self._transition_fallback_timer = QTimer(self)
         self._transition_fallback_timer.setSingleShot(True)
         self._transition_fallback_timer.timeout.connect(self._on_transition_fallback_timeout)
@@ -322,8 +324,9 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         self._clipboard_prompt.apply_theme(self._current_theme)
         self._app_state_signal_connected = False
         app = QApplication.instance()
-        if app is not None:
-            app.applicationStateChanged.connect(self._on_application_state_changed)
+        app_state_sig = getattr(app, "applicationStateChanged", None) if app is not None else None
+        if app_state_sig is not None:
+            app_state_sig.connect(self._on_application_state_changed)
             self._app_state_signal_connected = True
         self._setup_win32_frameless()
         self.apply_theme(self._current_theme)
@@ -333,9 +336,10 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
             return
         self._app_state_signal_connected = False
         app = QApplication.instance()
-        if app is not None:
+        app_state_sig = getattr(app, "applicationStateChanged", None) if app is not None else None
+        if app_state_sig is not None:
             try:
-                app.applicationStateChanged.disconnect(self._on_application_state_changed)
+                app_state_sig.disconnect(self._on_application_state_changed)
             except (RuntimeError, TypeError):
                 pass
 
@@ -397,8 +401,9 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
             self.title_bar.set_maximized(self.isMaximized())
         if getattr(self, "_clipboard_prompt", None) is not None:
             self._clipboard_prompt.retranslate_ui()
-        if getattr(self, "browser_workspace", None) is not None:
-            self.browser_workspace.retranslate_ui()
+        ws_lang = getattr(self, "browser_workspace", None)
+        if ws_lang is not None:
+            ws_lang.retranslate_ui()
         player_widget = getattr(self, "player_widget", None)
         if player_widget is not None and hasattr(player_widget, "retranslate_ui"):
             try:
@@ -425,8 +430,9 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         self.web_view.page().setBackgroundColor(shell_qcolor)
         if getattr(self, "_clipboard_prompt", None) is not None:
             self._clipboard_prompt.apply_theme(theme)
-        if getattr(self, "browser_workspace", None) is not None:
-            self.browser_workspace.apply_theme(theme)
+        ws_theme = getattr(self, "browser_workspace", None)
+        if ws_theme is not None:
+            ws_theme.apply_theme(theme)
             if getattr(self, "_browser_utility_overlay_active", False):
                 snapshot_url = self._capture_browser_canvas_data_url()
                 page = self.web_view.page() if getattr(self, "web_view", None) else None
@@ -552,7 +558,7 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
             buf = QBuffer()
             buf.open(QIODevice.OpenModeFlag.WriteOnly)
             ok = pix.save(buf, "PNG")
-            raw = bytes(buf.data())
+            raw = bytes(buf.data().data())
             buf.close()
             if not ok or not raw:
                 return ""
@@ -574,7 +580,8 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         rail_pix = self.browser_workspace.nav_rail.grab() if self.browser_workspace is not None else None
         canvas_pix = self._grab_browser_canvas_pixmap()
         self._transition_fade_duration_ms = 0
-        self._transition_veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
+        if self._transition_veil is not None:
+            self._transition_veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
         self._raise_foreground_cards()
         self._pending_web_return_token = token
         self._transition_fallback_timer.start(350)
@@ -637,7 +644,8 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         rail_pix = self.browser_workspace.nav_rail.grab() if self.browser_workspace is not None else None
         # Overlay shares the identical canvas_pix backdrop, so drop the veil in 0ms once Chromium paints
         self._transition_fade_duration_ms = 0
-        self._transition_veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
+        if self._transition_veil is not None:
+            self._transition_veil.cover(self._current_theme, rail_pixmap=rail_pix, canvas_pixmap=canvas_pix)
         self._raise_foreground_cards()
         self._pending_web_return_token = token
         self._transition_fallback_timer.start(350)
@@ -721,19 +729,19 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
             self._clipboard_prompt.show_for_url(url)
 
     def _dispose_browser_workspace(self) -> None:
-        ws = getattr(self, "browser_workspace", None)
-        if ws is None:
+        ws_dispose = self.browser_workspace
+        if ws_dispose is None:
             return
         self.browser_workspace = None
         ingest_svc = getattr(self.tdrive_service, "ingest_service", None)
         if ingest_svc is not None and callable(getattr(ingest_svc, "set_request_context_provider", None)):
             ingest_svc.set_request_context_provider(None)
         try:
-            if getattr(self, "_return_widget", None) is ws:
+            if getattr(self, "_return_widget", None) is ws_dispose:
                 self._return_widget = self.web_view
-            self.stacked_widget.removeWidget(ws)
-            ws.dispose()
-            ws.deleteLater()
+            self.stacked_widget.removeWidget(ws_dispose)
+            ws_dispose.dispose()
+            ws_dispose.deleteLater()
         except Exception as exc:
             logger.debug("WebBrowserWorkspace disposal skipped: %s", exc)
 
@@ -856,7 +864,10 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         super().changeEvent(event)
 
     def _detach_request_interceptor(self) -> None:
-        """Detach the page-scoped URL request interceptor safely during teardown."""
+        """Idempotently detach the page-scoped URL request interceptor safely during teardown."""
+        if getattr(self, "_request_interceptor_detached", False):
+            return
+        self._request_interceptor_detached = True
         try:
             web_view = getattr(self, "web_view", None)
             page = web_view.page() if web_view is not None else None
@@ -866,7 +877,10 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
             pass
 
     def _detach_web_channel(self) -> None:
-        """Detach the page web channel and deregister bridge safely during teardown."""
+        """Idempotently detach the page web channel and deregister bridge safely during teardown."""
+        if getattr(self, "_web_channel_detached", False):
+            return
+        self._web_channel_detached = True
         try:
             web_view = getattr(self, "web_view", None)
             page = web_view.page() if web_view is not None else None

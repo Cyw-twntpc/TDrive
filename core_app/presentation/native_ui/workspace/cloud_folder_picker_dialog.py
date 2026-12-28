@@ -214,7 +214,9 @@ class CloudFolderPickerDialog(QDialog):
             _populate(None, None)
 
             for i in range(self._tree.topLevelItemCount()):
-                self._tree.topLevelItem(i).setExpanded(True)
+                top_item = self._tree.topLevelItem(i)
+                if top_item is not None:
+                    top_item.setExpanded(True)
 
             if self._selected_id is not None and self._selected_id in self._items_by_id:
                 target_item = self._items_by_id[self._selected_id]
@@ -244,7 +246,9 @@ class CloudFolderPickerDialog(QDialog):
             return visible
 
         for i in range(self._tree.topLevelItemCount()):
-            _visit(self._tree.topLevelItem(i))
+            top_item = self._tree.topLevelItem(i)
+            if top_item is not None:
+                _visit(top_item)
 
     def _on_current_item_changed(self, current: Optional[QTreeWidgetItem], _prev: Optional[QTreeWidgetItem]) -> None:
         if current is not None:

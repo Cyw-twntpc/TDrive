@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from core_app.application.ingest.mse_capture import MseCaptureSession
@@ -19,6 +19,20 @@ logger = logging.getLogger(__name__)
 
 class BrowserParseMixin:
     """Mixin encapsulating request-context assembly, sniffing, DOM scans, and URL parsing."""
+
+    if TYPE_CHECKING:
+        _browser_ctx: Any
+        _candidate_drm_detected: Any
+        _current_tab_index: int
+        _disposed: bool
+        _loop: Any
+        _mse_drain_timer: Any
+        _parse_result_ready: Any
+        _service: Any
+        _sync_toolbar_to_current_tab: Any
+        _tabs: Any
+        download_panel: Any
+        navigate_tab_record: Any
 
     def _register_playable_page_candidate(self, rec: Dict[str, Any]) -> None:
         """Promote playable media platform URLs (e.g. YouTube Shorts/Watch) over raw adaptive chunks."""
@@ -220,12 +234,12 @@ class BrowserParseMixin:
 
         kind = str(payload.get("kind") or "").lower()
         referer = str(payload.get("referer") or rec.get("url") or "").strip()
-        raw_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
-        headers = {
-            str(k): str(v)
-            for k, v in raw_headers.items()
-            if str(k).lower() != "cookie" and v
-        }
+        raw_headers = payload.get("headers")
+        headers = (
+            {str(k): str(v) for k, v in raw_headers.items() if str(k).lower() != "cookie" and v}
+            if isinstance(raw_headers, dict)
+            else {}
+        )
         origin = str(payload.get("origin") or "").strip()
         if origin and origin != "null" and not any(k.lower() == "origin" for k in headers):
             headers["Origin"] = origin

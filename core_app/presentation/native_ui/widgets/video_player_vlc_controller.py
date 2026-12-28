@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFileDialog
@@ -38,14 +39,43 @@ def _resolve_load_vlc_module():
     return _resolve_vlc_runtime().load_vlc_module()
 
 
-def _get_player_widget_cls():
+def _get_player_widget_cls() -> Any:
     """Resolve VideoPlayerWidget lazily to avoid circular imports while supporting unbound calls."""
     vpw = sys.modules.get("core_app.presentation.native_ui.widgets.video_player_widget")
+    if vpw is None:
+        raise RuntimeError("video_player_widget module is not loaded")
     return vpw.VideoPlayerWidget
 
 
 class VideoPlayerVlcMixin:
     """Manages subtitle temp files/imports, VLC media/player reuse, polling, and async teardown."""
+
+    if TYPE_CHECKING:
+        _apply_audio_settings: Any
+        _attach_app_event_filter: Any
+        _detach_app_event_filter: Any
+        _format_speed_label: Any
+        _is_player_window_active: Any
+        _player_lock: Any
+        _rebind_overlay_owners: Any
+        _show_osd: Any
+        closed: Any
+        hide_overlays: Any
+        hide_timer: Any
+        isVisible: Any
+        loading_overlay: Any
+        position_slider: Any
+        refresh_track_menus: Any
+        set_controls_collapsed: Any
+        show_controls: Any
+        state_overlay: Any
+        time_label: Any
+        video_frame: Any
+        instance: Any
+        _stop_thread: Optional[threading.Thread]
+        _subtitle_temp_dir: Optional[str]
+        _bar_animations: dict[Any, Any]
+        _bar_fade_direction: dict[Any, Any]
 
     def _ensure_subtitle_temp_dir(self) -> str:
         """Lazily create a temporary directory for UTF-8 normalized external subtitles."""
@@ -161,7 +191,7 @@ class VideoPlayerVlcMixin:
         self._track_menu_open = True
         try:
             file_path, _filter = QFileDialog.getOpenFileName(
-                self,
+                self,  # type: ignore[arg-type]
                 get_localized_text("native.video_import_local_sub", "Import Local Subtitle..."),
                 "",
                 SUBTITLE_FILE_DIALOG_FILTER,
@@ -248,7 +278,7 @@ class VideoPlayerVlcMixin:
         self.player.video_set_mouse_input(False)
         self.player.video_set_key_input(False)
 
-        self.ui_timer = QTimer(self)
+        self.ui_timer = QTimer(self)  # type: ignore[arg-type]
         self.ui_timer.setInterval(200)
         self.ui_timer.timeout.connect(self.update_ui)
 
@@ -687,8 +717,8 @@ class VideoPlayerVlcMixin:
                 anim.finished.disconnect()
             except Exception as exc:
                 logger.debug("Failed stopping bar animation %s during close: %s", attr, exc)
-        self._bar_animations = {}
-        self._bar_fade_direction = {}
+        self._bar_animations: dict[Any, Any] = {}
+        self._bar_fade_direction: dict[Any, Any] = {}
 
         for overlay_attr in (
             "top_bar",

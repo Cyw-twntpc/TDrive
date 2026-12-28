@@ -137,7 +137,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         folder_repo=folder_repo,
         trash_repo=trash_repo,
     )
-    transfer_service.pack_publisher = pack_publisher
+    transfer_service.pack_publisher = pack_publisher  # type: ignore[attr-defined]
     share_service = ShareService(
         shared_state,
         db_handler,
@@ -145,7 +145,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         share_metadata_manager,
         thumb_manager,
     )
-    share_service.pack_publisher = pack_publisher
+    share_service.pack_publisher = pack_publisher  # type: ignore[attr-defined]
     vendor_manager = VendorComponentManager()
     update_manager = UpdateManager()
     ingest_service = IngestService(
@@ -158,8 +158,8 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         metadata_manager=metadata_manager,
         video_streamer=video_player,
     )
-    ingest_service.stream_pipeline.pack_publisher = pack_publisher
-    ingest_service.forward_service.pack_publisher = pack_publisher
+    ingest_service.stream_pipeline.pack_publisher = pack_publisher  # type: ignore[attr-defined]
+    ingest_service.forward_service.pack_publisher = pack_publisher  # type: ignore[attr-defined]
 
     from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
 
@@ -180,7 +180,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
     shared_state.health_service = health_service
     pack_publisher._health_notifier = health_service.notify_packs_mutated
     file_service.preview_service.health_service = health_service
-    transfer_service.health_service = health_service
+    transfer_service.health_service = health_service  # type: ignore[attr-defined]
 
     def _on_transfer_db_corrupt(exc: BaseException):
         return health_service.request_reactive_repair(

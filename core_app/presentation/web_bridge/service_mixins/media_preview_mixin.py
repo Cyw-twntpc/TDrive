@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core_app.core.app_info import OFFICE_DOCUMENT_EXTENSIONS
 from core_app.core.errors import ErrorCode
@@ -14,6 +14,13 @@ logger = logging.getLogger(__name__)
 
 class MediaPreviewServiceMixin:
     """Mixin delegating streaming, playlists, thumbnails, and document/text previews."""
+
+    if TYPE_CHECKING:
+        _file_service: Any
+        db_handler: Any
+        playlist_manager: Any
+        vendor_manager: Any
+        video_player: Any
 
     def _get_file_name_by_id(self, file_id: int, default_name: str = "Unknown Video") -> str:
         with self.db_handler.locked_connection() as conn:

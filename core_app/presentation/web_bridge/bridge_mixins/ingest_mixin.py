@@ -3,6 +3,8 @@
 import asyncio
 import json
 
+from typing import TYPE_CHECKING, Any
+
 from PySide6.QtCore import Slot
 
 from core_app.core.errors import ErrorCode
@@ -10,6 +12,17 @@ from core_app.core.errors import ErrorCode
 
 class IngestBridgeMixin:
     """Provides workspace switching, Telegram dialog/message browsing, and web ingest slots."""
+
+    if TYPE_CHECKING:
+        _detached: bool
+        _service: Any
+        _run_background_task: Any
+        nav_rail_state_changed: Any
+        open_workspace_requested: Any
+        page_transition_ready: Any
+        play_video_requested: Any
+        queryResultReady: Any
+        telegram_jump_requested: Any
 
     @Slot(str)
     def sync_nav_rail_state(self, state_json: str) -> None:

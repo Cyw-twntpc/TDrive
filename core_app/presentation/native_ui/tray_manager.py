@@ -132,7 +132,7 @@ class SystemTrayManager(QObject):
         """Hide tray icon and schedule unparented context menu deletion on exit."""
         self.hide()
         if self._tray_icon is not None:
-            self._tray_icon.setContextMenu(None)
+            self._tray_icon.setContextMenu(None)  # type: ignore[arg-type]
         if self._menu is not None:
             self._menu.deleteLater()
             self._menu = None
@@ -157,12 +157,18 @@ class SystemTrayManager(QObject):
         """Refresh static localized menu item texts after initialization or language switch."""
         if not self.is_available():
             return
-        self._open_action.setText(get_localized_text("native.tray_open", "Open TDrive"))
-        self._music_menu.setTitle(get_localized_text("native.tray_music_menu", "Music Playback"))
-        self._music_prev_action.setText(get_localized_text("native.tray_music_prev", "Previous Track"))
-        self._music_next_action.setText(get_localized_text("native.tray_music_next", "Next Track"))
-        self._music_studio_action.setText(get_localized_text("native.tray_music_open_studio", "Open Music Studio"))
-        self._exit_action.setText(get_localized_text("native.tray_exit", "Quit TDrive"))
+        if self._open_action is not None:
+            self._open_action.setText(get_localized_text("native.tray_open", "Open TDrive"))
+        if self._music_menu is not None:
+            self._music_menu.setTitle(get_localized_text("native.tray_music_menu", "Music Playback"))
+        if self._music_prev_action is not None:
+            self._music_prev_action.setText(get_localized_text("native.tray_music_prev", "Previous Track"))
+        if self._music_next_action is not None:
+            self._music_next_action.setText(get_localized_text("native.tray_music_next", "Next Track"))
+        if self._music_studio_action is not None:
+            self._music_studio_action.setText(get_localized_text("native.tray_music_open_studio", "Open Music Studio"))
+        if self._exit_action is not None:
+            self._exit_action.setText(get_localized_text("native.tray_exit", "Quit TDrive"))
         self.refresh_state()
 
     def refresh_state(self) -> None:
@@ -182,31 +188,39 @@ class SystemTrayManager(QObject):
         active_count = int(transfers.get("active", 0) or 0)
         paused_count = int(transfers.get("paused", 0) or 0)
 
-        self._transfers_action.setEnabled(is_logged_in)
-        self._music_menu.setEnabled(is_logged_in)
+        if self._transfers_action is not None:
+            self._transfers_action.setEnabled(is_logged_in)
+        if self._music_menu is not None:
+            self._music_menu.setEnabled(is_logged_in)
 
         if active_count > 0:
             tpl = get_localized_text("native.tray_view_transfers_active", "View Transfers ({count} active)")
-            self._transfers_action.setText(tpl.replace("{count}", str(active_count)))
-            self._toggle_transfers_action.setText(
-                get_localized_text("native.tray_pause_transfers", "Pause All Transfers")
-            )
-            self._toggle_transfers_action.setEnabled(is_logged_in)
+            if self._transfers_action is not None:
+                self._transfers_action.setText(tpl.replace("{count}", str(active_count)))
+            if self._toggle_transfers_action is not None:
+                self._toggle_transfers_action.setText(
+                    get_localized_text("native.tray_pause_transfers", "Pause All Transfers")
+                )
+                self._toggle_transfers_action.setEnabled(is_logged_in)
             self._pending_transfer_action = "pause_all"
         elif paused_count > 0:
             tpl = get_localized_text("native.tray_view_transfers_paused", "View Transfers ({count} paused)")
-            self._transfers_action.setText(tpl.replace("{count}", str(paused_count)))
-            self._toggle_transfers_action.setText(
-                get_localized_text("native.tray_resume_transfers", "Resume All Transfers")
-            )
-            self._toggle_transfers_action.setEnabled(is_logged_in)
+            if self._transfers_action is not None:
+                self._transfers_action.setText(tpl.replace("{count}", str(paused_count)))
+            if self._toggle_transfers_action is not None:
+                self._toggle_transfers_action.setText(
+                    get_localized_text("native.tray_resume_transfers", "Resume All Transfers")
+                )
+                self._toggle_transfers_action.setEnabled(is_logged_in)
             self._pending_transfer_action = "resume_all"
         else:
-            self._transfers_action.setText(get_localized_text("native.tray_view_transfers", "View Transfers"))
-            self._toggle_transfers_action.setText(
-                get_localized_text("native.tray_transfers_idle", "Pause / Resume Transfers (Idle)")
-            )
-            self._toggle_transfers_action.setEnabled(False)
+            if self._transfers_action is not None:
+                self._transfers_action.setText(get_localized_text("native.tray_view_transfers", "View Transfers"))
+            if self._toggle_transfers_action is not None:
+                self._toggle_transfers_action.setText(
+                    get_localized_text("native.tray_transfers_idle", "Pause / Resume Transfers (Idle)")
+                )
+                self._toggle_transfers_action.setEnabled(False)
             self._pending_transfer_action = "idle"
 
         audio = state.get("audio") or {}
@@ -216,24 +230,34 @@ class SystemTrayManager(QObject):
 
         if has_track and audio_state in ("playing", "opening", "buffering"):
             tpl = get_localized_text("native.tray_music_playing", "Playing: {name}")
-            self._music_status_action.setText(tpl.replace("{name}", track_name or "..."))
-            self._music_toggle_action.setText(get_localized_text("native.tray_music_pause", "Pause"))
+            if self._music_status_action is not None:
+                self._music_status_action.setText(tpl.replace("{name}", track_name or "..."))
+            if self._music_toggle_action is not None:
+                self._music_toggle_action.setText(get_localized_text("native.tray_music_pause", "Pause"))
         elif has_track and audio_state == "paused":
             tpl = get_localized_text("native.tray_music_paused", "Paused: {name}")
-            self._music_status_action.setText(tpl.replace("{name}", track_name or "..."))
-            self._music_toggle_action.setText(get_localized_text("native.tray_music_play", "Play"))
+            if self._music_status_action is not None:
+                self._music_status_action.setText(tpl.replace("{name}", track_name or "..."))
+            if self._music_toggle_action is not None:
+                self._music_toggle_action.setText(get_localized_text("native.tray_music_play", "Play"))
         else:
-            self._music_status_action.setText(get_localized_text("native.tray_music_idle", "No track playing"))
-            self._music_toggle_action.setText(get_localized_text("native.tray_music_play", "Play"))
+            if self._music_status_action is not None:
+                self._music_status_action.setText(get_localized_text("native.tray_music_idle", "No track playing"))
+            if self._music_toggle_action is not None:
+                self._music_toggle_action.setText(get_localized_text("native.tray_music_play", "Play"))
 
-        self._music_toggle_action.setEnabled(is_logged_in)
-        self._music_prev_action.setEnabled(is_logged_in and has_track)
-        self._music_next_action.setEnabled(is_logged_in and has_track)
-        self._music_studio_action.setEnabled(is_logged_in)
+        if self._music_toggle_action is not None:
+            self._music_toggle_action.setEnabled(is_logged_in)
+        if self._music_prev_action is not None:
+            self._music_prev_action.setEnabled(is_logged_in and has_track)
+        if self._music_next_action is not None:
+            self._music_next_action.setEnabled(is_logged_in and has_track)
+        if self._music_studio_action is not None:
+            self._music_studio_action.setEnabled(is_logged_in)
 
     def notify_minimized_once(self) -> None:
         """Show an informational tray notification the first time the window is hidden to tray."""
-        if not self.is_available() or self._notified_minimized_once:
+        if not self.is_available() or self._notified_minimized_once or self._tray_icon is None:
             return
         if not bool(SettingsManager().get("showTrayMinimizeNotification", True)):
             return

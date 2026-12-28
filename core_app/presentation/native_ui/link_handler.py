@@ -243,7 +243,7 @@ class SingleInstanceBridge(QObject):
             if not socket.waitForReadyRead(timeout_ms):
                 logger.warning("Timed out waiting for single-instance IPC ACK.")
                 return False
-            ack = bytes(socket.readAll()).strip()
+            ack = bytes(socket.readAll().data()).strip()
             if not ack.startswith(b"OK"):
                 logger.warning("Unexpected single-instance IPC ACK: %r", ack)
                 return False
@@ -391,7 +391,7 @@ class SingleInstanceBridge(QObject):
             if socket.bytesAvailable() > 0:
                 remaining = _MAX_IPC_PAYLOAD_BYTES + 1 - len(buffer)
                 if remaining > 0:
-                    buffer.extend(bytes(socket.read(remaining)))
+                    buffer.extend(bytes(socket.read(remaining).data()))
                 if len(buffer) > _MAX_IPC_PAYLOAD_BYTES:
                     logger.warning(
                         "Rejecting oversized single-instance IPC payload (> %d bytes).", _MAX_IPC_PAYLOAD_BYTES
@@ -455,7 +455,8 @@ class ClipboardLinkMonitor(QObject):
     ):
         super().__init__(parent)
         self._app = app or QApplication.instance()
-        self._clipboard = self._app.clipboard() if self._app is not None else None
+        clipboard_fn = getattr(self._app, "clipboard", None) if self._app is not None else None
+        self._clipboard = clipboard_fn() if callable(clipboard_fn) else None
         self._enabled = bool(enabled)
         self._media_watch_enabled = bool(media_watch_enabled)
         self._ignored_link: Optional[str] = None

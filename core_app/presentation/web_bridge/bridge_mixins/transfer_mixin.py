@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 
+from typing import TYPE_CHECKING, Any
+
 from PySide6.QtCore import Slot
 
 logger = logging.getLogger(__name__)
@@ -11,6 +13,12 @@ logger = logging.getLogger(__name__)
 
 class TransferBridgeMixin:
     """Provides async transfer queue management slots."""
+
+    if TYPE_CHECKING:
+        _service: Any
+        _run_background_task: Any
+        queryResultReady: Any
+        transfer_progress_updated: Any
 
     @Slot(str)
     def get_incomplete_transfers_async(self, request_id: str):

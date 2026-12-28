@@ -616,11 +616,11 @@ class IsolatedBrowserContext(QObject):
 
     @staticmethod
     def _cookie_to_dict(cookie: QNetworkCookie) -> Optional[Tuple[Tuple[str, str, str], Dict[str, Any]]]:
-        name = bytes(cookie.name()).decode("utf-8", errors="ignore").strip()
+        name = bytes(cookie.name().data()).decode("utf-8", errors="ignore").strip()
         domain = str(cookie.domain() or "").strip().lower()
         if not name or not domain:
             return None
-        value = bytes(cookie.value()).decode("utf-8", errors="ignore")
+        value = bytes(cookie.value().data()).decode("utf-8", errors="ignore")
         path = str(cookie.path() or "/") or "/"
         expiry = 0
         if not cookie.isSessionCookie():
@@ -756,7 +756,7 @@ class IsolatedBrowserContext(QObject):
         except (RuntimeError, TypeError):
             pass
         try:
-            self.profile.setUrlRequestInterceptor(None)
+            self.profile.setUrlRequestInterceptor(None)  # type: ignore[arg-type]
         except Exception as exc:
             logger.debug("Interceptor detach skipped: %s", exc)
         try:

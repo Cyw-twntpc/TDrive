@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sys
+from typing import Any, Optional
 
 from PySide6.QtCore import QUrl, Qt, QPoint, Signal
 from PySide6.QtWebChannel import QWebChannel
@@ -54,16 +55,16 @@ class LoginWindow(QMainWindow):
         self._loop = loop
         self._api_id = api_id
         self._api_hash = api_hash
-        self._drag_offset = None
+        self._drag_offset: Optional[QPoint] = None
         self._is_ready_to_close = False
         self._is_shutting_down = False
-        self._shutdown_task = None
+        self._shutdown_task: Optional[asyncio.Task[Any]] = None
 
         self.setWindowTitle(get_localized_text("login.window_title", "TDrive - Login"))
         self.setWindowIcon(QIcon(str(get_resource_path("web/icon.ico"))))
 
-        self.setWindowFlags(Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         
         screen = QGuiApplication.primaryScreen()
         screen_geometry = screen.availableGeometry()
@@ -153,7 +154,10 @@ class LoginWindow(QMainWindow):
                 app.quit()
 
     def _detach_web_channel(self) -> None:
-        """Detach web channel and cancel pending bridge tasks before LoginWindow closes."""
+        """Idempotently detach web channel and cancel pending bridge tasks before LoginWindow closes."""
+        if getattr(self, "_web_channel_detached", False):
+            return
+        self._web_channel_detached = True
         try:
             web_view = getattr(self, "web_view", None)
             page = web_view.page() if web_view is not None else None

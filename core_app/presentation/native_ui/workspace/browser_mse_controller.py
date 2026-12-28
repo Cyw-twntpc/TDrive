@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 import secrets
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from core_app.application.ingest.mse_capture import MseCaptureSession
 from core_app.core import utils
@@ -13,6 +13,16 @@ from core_app.core.settings_manager import get_localized_text
 
 class BrowserMseMixin:
     """Mixin isolating MSE capture session setup, polling, drain, save, and cancel flows."""
+
+    if TYPE_CHECKING:
+        _current_tab_index: int
+        _disposed: bool
+        _loop: Any
+        _mse_drain_timer: Any
+        _on_tab_drm_detected: Any
+        _service: Any
+        _tabs: Any
+        download_panel: Any
 
     def _resolve_mse_temp_root(self):
         ingest_svc = getattr(self._service, "ingest_service", None) if self._service else None

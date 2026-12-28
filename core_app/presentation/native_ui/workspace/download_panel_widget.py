@@ -1,7 +1,7 @@
 """Collapsible 340-440px right QSplitter ingest configuration panel for WebBrowserWorkspace."""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QFontMetrics
@@ -64,6 +64,55 @@ class DownloadPanelWidget(QFrame):
     _infer_strategy = staticmethod(infer_strategy)
     _format_strategy_badge = staticmethod(format_strategy_badge)
     _format_mse_bytes = staticmethod(format_mse_bytes)
+
+    if TYPE_CHECKING:
+        _browse_local_btn: Any
+        _choose_cloud_btn: Any
+        _cloud_dest_widget: Any
+        _cloud_path_card: Any
+        _cloud_path_lbl: Any
+        _dest_cloud_btn: Any
+        _dest_label: Any
+        _dest_local_btn: Any
+        _drm_banner: Any
+        _dup_banner: Any
+        _dup_check: Any
+        _dup_label: Any
+        _filename_input: Any
+        _filename_label: Any
+        _format_combo: Any
+        _format_label: Any
+        _header_title: Any
+        _items_label: Any
+        _items_list: Any
+        _local_dest_widget: Any
+        _local_path_input: Any
+        _media_title_lbl: Any
+        _media_url_lbl: Any
+        _mse_cancel_btn: Any
+        _mse_stats_lbl: Any
+        _mse_title_lbl: Any
+        _mse_toggle_btn: Any
+        _parse_page_btn: Any
+        _split_chapters_check: Any
+        _strategy_badge: Any
+        _sub_combo: Any
+        _sub_label: Any
+        _sub_lang_combo: Any
+        _sub_lang_label: Any
+        _submit_btn: Any
+        _time_end_input: Any
+        _time_label: Any
+        _time_row_widget: Any
+        _time_start_input: Any
+        _tool_banner: Any
+        _tool_banner_lbl: Any
+        _tool_retry_btn: Any
+        _track_audio_btn: Any
+        _track_av_btn: Any
+        _track_mode_bar: Any
+        _track_mode_label: Any
+        _track_video_btn: Any
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -149,8 +198,9 @@ class DownloadPanelWidget(QFrame):
         self._update_save_mode_ui()
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is getattr(self, "_scroll", None).viewport() and event.type() == QEvent.Type.Resize:
-            self._body.setMaximumWidth(max(120, self._scroll.viewport().width()))
+        scroll = getattr(self, "_scroll", None)
+        if scroll is not None and watched is scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self._body.setMaximumWidth(max(120, scroll.viewport().width()))
             self._update_cloud_path_display()
         elif watched is self._cloud_path_card and event.type() == QEvent.Type.Resize:
             self._update_cloud_path_display()

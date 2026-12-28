@@ -1,5 +1,7 @@
 """DPI-sharp QPainter vector icon renderer and glyph widgets for VideoPlayerWidget."""
 
+from typing import Optional
+
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
@@ -190,7 +192,7 @@ class _VectorIconButton(QPushButton):
         """Return the current vector glyph identifier."""
         return self._icon_kind
 
-    def set_icon_kind(self, kind: str, color: str = None) -> None:
+    def set_icon_kind(self, kind: str, color: Optional[str] = None) -> None:
         """Swap the rendered glyph kind and optional tint color."""
         new_kind = str(kind)
         new_color = self._icon_color if color is None else str(color)

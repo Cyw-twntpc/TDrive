@@ -25,7 +25,7 @@ class TDriveService(
 ):
     """Unified application service facade composed from cohesive domain mixins."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop = None):
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None):
         logger.info("Initializing TDriveService...")
         deps = build_service_dependencies(loop)
 
@@ -68,13 +68,15 @@ class TDriveService(
         self._is_logging_out: bool = False
         self._is_closing: bool = False
         self._closed: bool = False
+        self._launch_update_after_exit: bool = False
+        self._restart_app_after_exit: bool = False
         self._media_coordinator = MediaPlaybackCoordinator(self)
 
     def _create_progress_adapter(self, bridge_emit_signal: Callable):
         """Normalizes TransferService callbacks for Bridge signals."""
-        last_emit_time = {}
-        last_status = {}
-        accumulated_deltas = {}
+        last_emit_time: dict[Any, Any] = {}
+        last_status: dict[Any, Any] = {}
+        accumulated_deltas: dict[Any, Any] = {}
 
         def adapter(*args, **kwargs):
             if len(args) == 1 and isinstance(args[0], dict):

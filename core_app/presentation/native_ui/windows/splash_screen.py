@@ -36,8 +36,10 @@ class SplashScreen(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(420, 280)
 
         # Animation states
@@ -58,7 +60,9 @@ class SplashScreen(QWidget):
             logo_path = get_resource_path("web/title_dark.png")
         self.logo = QPixmap(str(logo_path))
         if not self.logo.isNull():
-            self.logo = self.logo.scaled(220, 140, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.logo = self.logo.scaled(
+                220, 140, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
         else:
             logger.warning("Splash screen logo not found or invalid.")
 
@@ -101,7 +105,7 @@ class SplashScreen(QWidget):
     def _draw_card_surface(self, painter: QPainter, bg_rect: QRectF) -> None:
         """Draw the deeper Cool Porcelain card, dual-layer shadow, ambient glows, and crisp borders."""
         # Dual-layer outer shadow for lift against both light and dark wallpapers
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(15, 23, 42, 36))
         painter.drawRoundedRect(bg_rect.adjusted(-2, 4, 2, 8), 24, 24)
         painter.setBrush(QColor(15, 23, 42, 52))
@@ -144,7 +148,7 @@ class SplashScreen(QWidget):
         border_grad.setColorAt(0.0, QColor(15, 23, 42, 42))
         border_grad.setColorAt(1.0, QColor(15, 23, 42, 58))
         painter.setPen(QPen(QBrush(border_grad), 1.15))
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(bg_rect.adjusted(0.55, 0.55, -0.55, -0.55), 22, 22)
 
         painter.setPen(QPen(QColor(255, 255, 255, 140), 1.0))
@@ -161,7 +165,7 @@ class SplashScreen(QWidget):
         halo = QRadialGradient(halo_center, 110)
         halo.setColorAt(0.0, QColor(37, 99, 235, 28))
         halo.setColorAt(1.0, QColor(37, 99, 235, 0))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(halo))
         painter.drawEllipse(halo_center, 110, 110)
 
@@ -176,7 +180,7 @@ class SplashScreen(QWidget):
 
         track_rect = QRectF(progress_x, progress_y, progress_width, progress_height)
         painter.setBrush(QColor(15, 23, 42, 38))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(track_rect, 2.0, 2.0)
 
         comet_length = 64.0
@@ -208,15 +212,15 @@ class SplashScreen(QWidget):
         painter.restore()
 
         painter.setPen(QColor(self.PALETTE["status_text"]))
-        painter.setFont(QFont("Segoe UI Variable", 9, QFont.Normal))
+        painter.setFont(QFont("Segoe UI Variable", 9, QFont.Weight.Normal))
         text_rect = QRectF(0, 218, self.width(), 24)
-        painter.drawText(text_rect, Qt.AlignCenter, self._status_text)
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self._status_text)
 
     def paintEvent(self, event):
         """Draw the Cool Porcelain light splash card with soft ambient glows and comet progress."""
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         bg_rect = QRectF(self.rect().adjusted(20, 20, -20, -20))
         self._draw_card_surface(painter, bg_rect)

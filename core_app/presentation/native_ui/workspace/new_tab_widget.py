@@ -208,8 +208,9 @@ class NewTabWidget(QScrollArea):
     def _render_bookmarks(self) -> None:
         while self._bm_grid.count():
             item = self._bm_grid.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
 
         has_bookmarks = len(self._bookmarks) > 0
         self._bm_empty_card.setVisible(not has_bookmarks)
