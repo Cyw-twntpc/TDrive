@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### New Features
+- **TDDB v1 Page-Level Incremental Cloud Snapshots**: Added `snapshot_codec.py`, `snapshot_chain.py`, and `core_app/migrations/snapshot_compat.py` to replace full-DB uploads with 96-byte framed `TDDB` v1 Base/Delta envelopes using 4 KB BLAKE2b page diffs, SHA-256 verification, two-phase safe GC (retaining 1 cold-backup Base), monotonic `msg.id` Pre-Push Guard conflict detection, conflict WAL quarantine on restart, and `HealthMaintenanceService` idle compaction (`seq >= 15`).
+- **Local Machine-Bound Encrypted Snapshot Cache (`db_cache/`)**: Added `snapshot_cache.py` using per-DB HMAC sub-keys derived from the machine-bound local key for zero-download cold starts, delta catch-up, fault-tolerant writes, and logout isolation across `main_db`, `share_db`, and `forward_db`.
+
+### Performance
+- **Temp-Schema FTS5 Isolation & O(1) No-Op Sync Skip**: Moved `main_db` `search_index` and its 6 triggers into SQLite's `temp` schema (removing forced `VACUUM` from normal syncs) and added an O(1) `(conn.total_changes, PRAGMA schema_version)` skip path to avoid unnecessary backups and uploads.
+
 ## [2.9.0] - 2026-12-28
 
 ### New Features
