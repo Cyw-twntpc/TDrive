@@ -147,6 +147,35 @@ class UpdateManager:
 
     async def check_for_updates(self, force: bool = False) -> Dict[str, Any]:
         """Query GitHub Releases API to detect if a newer stable release is available (no auto-download)."""
+        from core_app.core.test_mode import get_active_test_mode
+
+        active_test = get_active_test_mode()
+        if active_test is not None and active_test.config.network.disable_update_checks:
+            result = {
+                "success": True,
+                "current_version": self.current_version,
+                "latest_version": self.current_version,
+                "update_available": False,
+                "is_skipped": False,
+                "release_name": "",
+                "release_notes": "",
+                "published_at": "",
+                "release_url": get_github_releases_page_url(),
+                "asset_name": "",
+                "asset_size": 0,
+                "asset_sha256": "",
+                "download_url": "",
+                "update_package_type": "full",
+                "full_installer_name": "",
+                "full_installer_size": 0,
+                "full_installer_sha256": "",
+                "full_installer_url": "",
+                "is_frozen": bool(getattr(sys, "frozen", False)),
+                "downloaded_installer_path": "",
+            }
+            self._last_check_result = result
+            return result
+
         api_url = get_github_releases_api_url()
         current_tuple = parse_semver(self.current_version) or (0, 0, 0)
 

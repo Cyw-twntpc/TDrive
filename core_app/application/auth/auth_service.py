@@ -190,6 +190,12 @@ class AuthService:
     # --- Core Authentication Logic ---
 
     async def check_startup_login(self) -> Dict[str, Any]:
+        from core_app.core.test_mode import get_active_test_mode
+
+        active_test = get_active_test_mode()
+        if active_test is not None:
+            return await self._startup_login_test_mode(active_test)
+
         self._last_saved_db_password = None
         api_id, api_hash = await asyncio.to_thread(self._get_saved_api_credentials)
         self.shared_state.db_encryption_password = self._last_saved_db_password
@@ -257,9 +263,59 @@ class AuthService:
                 return {"logged_in": False, "expired_session": True, "api_id": api_id, "api_hash": api_hash}
             return {"logged_in": False}
 
+    async def _startup_login_test_mode(self, runtime: Any) -> Dict[str, Any]:
+        """Bypass Telegram login in Test Mode, attach mock client, and seed demo data once."""
+        from core_app.infrastructure.database.main_db.database import DatabaseConnection
+        from core_app.infrastructure.telegram.mock_backend import (
+            ensure_drive_samples,
+            ensure_telegram_browser_samples,
+        )
+
+        store = runtime.get_store()
+        ensure_telegram_browser_samples(store, runtime.config)
+        client = runtime.create_main_client()
+        await client.connect()
+
+        self.shared_state.client = client
+        self.shared_state.api_id = runtime.config.account.api_id
+        self.shared_state.api_hash = runtime.config.account.api_hash
+        self.shared_state.is_logged_in = True
+
+        init_result = await self.initialize_drive()
+        if not init_result.get("success"):
+            logger.error("Test Mode drive initialization failed: %s", init_result)
+            return {"logged_in": False, "error_code": init_result.get("error_code", ErrorCode.DRIVE_INITIALIZATION_FAILED)}
+
+        thumb_mgr = getattr(self.shared_state, "thumb_manager", None)
+        if thumb_mgr is None:
+            from core_app.application.file_system.thumbnail.manager import ThumbnailManager
+
+            thumb_mgr = ThumbnailManager()
+        await ensure_drive_samples(
+            shared_state=self.shared_state,
+            db_handler=DatabaseConnection(),
+            metadata_manager=self.shared_state.metadata_manager,
+            thumb_manager=thumb_mgr,
+            store=store,
+            config=runtime.config,
+        )
+        logger.info("Test Mode startup login complete (sandbox=%s).", runtime.sandbox_root)
+        return {"logged_in": True}
+
     async def verify_api_credentials(self, api_id: int, api_hash: str) -> Dict[str, Any]:
         async with self._get_client_lock():
             await self._cancel_qr_wait_task()
+            from core_app.core.test_mode import get_active_test_mode
+
+            active_test = get_active_test_mode()
+            if active_test is not None:
+                mock_client = active_test.create_main_client()
+                await mock_client.connect()
+                self.shared_state.client = mock_client
+                self.shared_state.api_id = api_id or active_test.config.account.api_id
+                self.shared_state.api_hash = api_hash or active_test.config.account.api_hash
+                return {"success": True, "authorized": False}
+
             client = None
             try:
                 # Disconnect any previously attached client before creating a new session
@@ -372,6 +428,10 @@ class AuthService:
 
     async def detect_country_by_ip(self) -> Dict[str, Any]:
         """Detect the user's ISO 3166-1 alpha-2 country code from public IP providers."""
+        from core_app.core.test_mode import is_test_mode_enabled
+
+        if is_test_mode_enabled():
+            return {"success": True, "country_code": "TW"}
         if self._cached_ip_country:
             return {"success": True, "country_code": self._cached_ip_country}
 
@@ -475,6 +535,15 @@ class AuthService:
     async def reset_client_for_new_login_method(self) -> Dict[str, bool]:
         async with self._get_client_lock():
             await self._cancel_qr_wait_task()
+            from core_app.core.test_mode import get_active_test_mode
+
+            active_test = get_active_test_mode()
+            if active_test is not None:
+                mock_client = active_test.create_main_client()
+                await mock_client.connect()
+                self.shared_state.client = mock_client
+                return {"success": True}
+
             new_client = None
             try:
                 if self.shared_state.client:

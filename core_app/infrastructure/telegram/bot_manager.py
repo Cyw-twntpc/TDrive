@@ -195,8 +195,45 @@ class BotManager:
             logger.info(f"[init] Bot @{username} loaded with refreshed token")
         return added
 
+    async def _sync_mock_worker_bots(self, shared_state: SharedState) -> bool:
+        """Populate ``clients_pool`` with simulated worker bots when Test Mode is active."""
+        from core_app.core.test_mode import get_active_test_mode
+
+        active_test = get_active_test_mode()
+        if active_test is None:
+            return False
+
+        store = active_test.get_store()
+        mock_bots = store.ensure_worker_bots(active_test.config.transfer.worker_bot_count)
+        existing_db_ids = {int(b["bot_id"]) for b in self.get_all_bots() if b.get("bot_id") is not None}
+        for bot_info in mock_bots:
+            bid = int(bot_info["bot_id"])
+            if bid not in existing_db_ids:
+                self.add_bot(bid, bot_info["token"], bot_info["username"])
+            self.mark_bot_joined(bid)
+
+        if not hasattr(shared_state, "clients_pool") or shared_state.clients_pool is None:
+            shared_state.clients_pool = []
+        active_ids = {getattr(c, "tdrive_worker_id", None) for c in shared_state.clients_pool if c}
+        added_count = 0
+        for bot_info in mock_bots:
+            bid = int(bot_info["bot_id"])
+            if bid in active_ids:
+                continue
+            bot_client = active_test.create_worker_client(bid, bot_info["username"], bot_info["token"])
+            await bot_client.connect()
+            shared_state.clients_pool.append(bot_client)
+            added_count += 1
+        if added_count > 0:
+            logger.info("[test-mode] Synced %d mock worker bots into pool.", len(shared_state.clients_pool))
+        else:
+            logger.debug("[test-mode] Mock worker bot pool already synced (%d bots).", len(shared_state.clients_pool))
+        return True
+
     async def init_saved_bots(self, shared_state: SharedState) -> None:
         """Initialize all registered bots from the database and connect them concurrently."""
+        if await self._sync_mock_worker_bots(shared_state):
+            return
         bots = self.get_all_bots()
         if not bots:
             logger.info("[init] No saved worker bots found in DB.")
@@ -226,6 +263,8 @@ class BotManager:
 
     async def recover_lost_bots(self, shared_state: SharedState, target_count: int = 5) -> None:
         """Sync DB with @BotFather /mybots and boot missing or stale worker bots."""
+        if await self._sync_mock_worker_bots(shared_state):
+            return
         client = shared_state.client
         if not client or not client.is_connected():
             logger.warning("[recover] Main client not connected. Skipping bot recovery.")
@@ -372,6 +411,8 @@ class BotManager:
 
     async def provision_missing_bots(self, shared_state: SharedState, target_count: int = 5) -> None:
         """Provision missing worker bots via @BotFather up to target_count."""
+        if await self._sync_mock_worker_bots(shared_state):
+            return
         self.db.sync_manager.set_busy(True)
         try:
             current_bots = self.get_all_bots()

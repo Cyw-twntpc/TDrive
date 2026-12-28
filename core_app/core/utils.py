@@ -265,6 +265,10 @@ def has_network_connectivity() -> bool:
     Uses InternetGetConnectedState without opening sockets so it stays fast and works
     cleanly inside strict offline test sandboxes. Fails open on non-Windows platforms.
     """
+    from core_app.core.test_mode import is_test_mode_enabled
+
+    if is_test_mode_enabled():
+        return True
     if sys.platform != "win32":
         return True
     try:
@@ -360,6 +364,18 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
     """Serialize Telegram client reconnection behind a single-flight lock per event loop."""
     if _client_is_connected(shared_state.client):
         return shared_state.client
+
+    from core_app.core.test_mode import get_active_test_mode
+
+    active_test = get_active_test_mode()
+    if active_test is not None:
+        new_client = active_test.create_main_client()
+        await new_client.connect()
+        shared_state.client = new_client
+        if shared_state.connection_emitter:
+            shared_state.connection_emitter('restored')
+        _flush_pending_db_syncs(shared_state)
+        return new_client
 
     logger.warning("Connection lost. Locking UI and attempting to reconnect to Telegram...")
     
@@ -507,7 +523,12 @@ def get_resource_path(relative_path: Union[str, Path]) -> Path:
 
 
 def get_app_data_dir() -> Path:
-    """Return the writable application data root (%LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
+    """Return the writable application data root (Test Mode sandbox, %LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
+    from core_app.core.test_mode import get_active_test_mode
+
+    active_test = get_active_test_mode()
+    if active_test is not None:
+        return active_test.sandbox_root
     if getattr(sys, "frozen", False):
         if sys.platform == "win32":
             local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -517,14 +538,24 @@ def get_app_data_dir() -> Path:
 
 
 def get_user_data_dir() -> Path:
-    """Return the writable user_data directory (%LOCALAPPDATA%\\TDrive\\user_data when frozen, else file/user_data)."""
+    """Return the writable user_data directory (isolated under Test Mode sandbox when active)."""
+    from core_app.core.test_mode import get_active_test_mode
+
+    active_test = get_active_test_mode()
+    if active_test is not None:
+        return active_test.user_data_dir
     if getattr(sys, "frozen", False):
         return get_app_data_dir() / "user_data"
     return get_app_data_dir() / "file" / "user_data"
 
 
 def get_logs_dir() -> Path:
-    """Return the writable logs directory (%LOCALAPPDATA%\\TDrive\\logs when frozen, else file/log)."""
+    """Return the writable logs directory (isolated under Test Mode sandbox when active)."""
+    from core_app.core.test_mode import get_active_test_mode
+
+    active_test = get_active_test_mode()
+    if active_test is not None:
+        return active_test.logs_dir
     if getattr(sys, "frozen", False):
         return get_app_data_dir() / "logs"
     return get_app_data_dir() / "file" / "log"

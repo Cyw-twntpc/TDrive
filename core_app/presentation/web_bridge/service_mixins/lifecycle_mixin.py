@@ -200,7 +200,9 @@ class LifecycleServiceMixin:
                 if client is None:
                     continue
 
-                os_online = utils.has_network_connectivity()
+                from core_app.core.test_mode import is_test_mode_enabled
+
+                os_online = True if is_test_mode_enabled() else utils.has_network_connectivity()
                 client_connected = utils._client_is_connected(client)
                 if not os_online or not client_connected:
                     consecutive_ping_failures = 0
@@ -517,15 +519,22 @@ class LifecycleServiceMixin:
         if getattr(self, "ingest_service", None) is not None:
             self._schedule_background_task(asyncio.to_thread(self.ingest_service.startup_cleanup))
 
-            async def _ensure_ingest_tools_bg():
-                try:
-                    await self.ingest_service.ensure_ingest_tools()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.debug("Background ingest tools ensure skipped: %s", exc)
+            from core_app.core.test_mode import get_active_test_mode
 
-            self._schedule_background_task(_ensure_ingest_tools_bg())
+            active_test = get_active_test_mode()
+            skip_ingest_update = bool(
+                active_test is not None and active_test.config.network.disable_ingest_tool_auto_update
+            )
+            if not skip_ingest_update:
+                async def _ensure_ingest_tools_bg():
+                    try:
+                        await self.ingest_service.ensure_ingest_tools()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("Background ingest tools ensure skipped: %s", exc)
+
+                self._schedule_background_task(_ensure_ingest_tools_bg())
 
         existing_net_mon = getattr(self, "_network_monitor_task", None)
         if not (isinstance(existing_net_mon, asyncio.Future) and not existing_net_mon.done()):

@@ -226,7 +226,9 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         if self._current_theme not in ("light", "dark"):
             self._current_theme = "light"
 
-        self.setWindowTitle("TDrive")
+        from core_app.core.test_mode import is_test_mode_enabled
+
+        self.setWindowTitle("TDrive [TEST MODE]" if is_test_mode_enabled() else "TDrive")
         self.setWindowIcon(QIcon(str(get_resource_path("web/icon.ico"))))
         self.setWindowFlags(
             Qt.WindowType.Window

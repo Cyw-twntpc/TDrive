@@ -25,9 +25,23 @@ def _startup_app_root_early() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+from core_app.core.test_mode import (  # noqa: E402
+    TestModeRuntime,
+    activate_test_mode,
+    deactivate_test_mode,
+    get_active_test_mode,
+    parse_test_mode_args,
+)
+
+_EARLY_APP_ROOT = _startup_app_root_early()
+_TEST_MODE_SPEC = parse_test_mode_args(sys.argv[1:], _EARLY_APP_ROOT)
+if _TEST_MODE_SPEC is not None:
+    activate_test_mode(TestModeRuntime(_TEST_MODE_SPEC))
+
+_ACTIVE_TEST_MODE_EARLY = get_active_test_mode()
 configure_startup_graphics(
-    _startup_app_root_early(),
-    sync_registry=("--smoke-test" not in sys.argv[1:]),
+    str(_ACTIVE_TEST_MODE_EARLY.sandbox_root) if _ACTIVE_TEST_MODE_EARLY is not None else _EARLY_APP_ROOT,
+    sync_registry=("--smoke-test" not in sys.argv[1:] and _ACTIVE_TEST_MODE_EARLY is None),
 )
 
 # Imports below must run after configure_startup_graphics() sets Qt/Chromium env flags.
@@ -486,7 +500,11 @@ async def _shutdown_remaining_resources(controller: AppController, loop: asyncio
 
 
 def _resolve_app_root() -> str:
-    """Return the writable application data root (%LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
+    """Return the writable application data root (Test Mode sandbox, %LOCALAPPDATA%\\TDrive when frozen, else repo root)."""
+    active_test = get_active_test_mode()
+    if active_test is not None:
+        active_test.ensure_directories()
+        return str(active_test.sandbox_root)
     if getattr(sys, "frozen", False):
         app_root = str(get_app_data_dir())
         os.makedirs(app_root, exist_ok=True)
@@ -568,16 +586,39 @@ def main():
     initial_ingest_payload = extract_ingest_link_from_argv(sys.argv)
     autostart_launch = is_autostart_launch(sys.argv)
 
-    single_instance = SingleInstanceBridge()
-    if not single_instance.acquire_instance_lock():
-        SingleInstanceBridge.try_forward_with_retry(
-            share_link=initial_share_link or "",
-            payload=initial_ingest_payload,
+    active_test_mode = get_active_test_mode()
+    if active_test_mode is not None:
+        from core_app.presentation.native_ui.link_handler import SERVER_NAME as _BASE_SERVER_NAME
+
+        test_server_name = f"{_BASE_SERVER_NAME}_TestMode"
+        single_instance = SingleInstanceBridge(
+            server_name=test_server_name,
+            mutex_name="Local\\TDrive_TestMode_SingleInstance_Mutex_v1",
         )
-        return
+        if not single_instance.acquire_instance_lock():
+            SingleInstanceBridge.try_forward_with_retry(
+                share_link=initial_share_link or "",
+                server_name=test_server_name,
+                payload=initial_ingest_payload,
+            )
+            return
+    else:
+        single_instance = SingleInstanceBridge()
+        if not single_instance.acquire_instance_lock():
+            SingleInstanceBridge.try_forward_with_retry(
+                share_link=initial_share_link or "",
+                payload=initial_ingest_payload,
+            )
+            return
 
     logger_config.setup_logging()
     app.setQuitOnLastWindowClosed(False)
+    if active_test_mode is not None:
+        logger.info(
+            "Starting TDrive in TEST MODE (sandbox=%s, config=%s).",
+            active_test_mode.sandbox_root,
+            active_test_mode.config_path,
+        )
 
     # Set AppUserModelID for Windows taskbar icon
     myappid = 'tdrive.client.v1'
@@ -588,9 +629,11 @@ def main():
     except Exception as e:
         logger.warning(f"Could not set AppUserModelID: {e}")
 
-    register_windows_url_protocol()
+    if active_test_mode is None:
+        register_windows_url_protocol()
     settings_manager = SettingsManager()
-    resolve_initial_autostart_setting(settings_manager)
+    if active_test_mode is None:
+        resolve_initial_autostart_setting(settings_manager)
 
     from core_app.presentation.native_ui.workspace.isolated_profile import apply_ingest_proxy
 
@@ -653,6 +696,9 @@ def main():
                 # Keep OS single-instance lock active until all DB syncs and task drains complete.
                 single_instance.close()
                 _drain_stale_proactor_handles(loop, max_wait_sec=2.0)
+                if active_test_mode is not None:
+                    active_test_mode.close()
+                    deactivate_test_mode()
 
     # Launch the verified update installer only after Qt, WebEngine, and the event loop are torn down.
     service = getattr(controller, "tdrive_service", None)

@@ -119,7 +119,9 @@ class CustomTitleBar(QWidget):
         self.icon_label.setStyleSheet("background: transparent; border: none;")
         self.icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
-        self.title_label = QLabel("TDrive")
+        from core_app.core.test_mode import is_test_mode_enabled
+
+        self.title_label = QLabel("TDrive [TEST MODE]" if is_test_mode_enabled() else "TDrive")
         self.title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         layout.addWidget(self.icon_label)
