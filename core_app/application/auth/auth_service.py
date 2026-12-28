@@ -21,6 +21,7 @@ from telethon.sessions import StringSession
 from core_app.core.errors import ErrorCode
 
 from typing import TYPE_CHECKING, Dict, Any, Optional, Callable
+
 if TYPE_CHECKING:
     from core_app.core.shared_state import SharedState
 
@@ -54,7 +55,7 @@ def _extract_country_code(payload: Any, key: str) -> Optional[str]:
 
 
 class AuthService:
-    def __init__(self, shared_state: 'SharedState', *, init_timeout: float = 45.0):
+    def __init__(self, shared_state: "SharedState", *, init_timeout: float = 45.0):
         self.shared_state = shared_state
         self._init_timeout: float = init_timeout
         self._cached_ip_country: Optional[str] = None
@@ -91,7 +92,7 @@ class AuthService:
 
     def _get_saved_api_credentials(self) -> tuple[Optional[int], Optional[str]]:
         try:
-            info_path = './file/user_data/info.json'
+            info_path = "./file/user_data/info.json"
             if not os.path.exists(info_path):
                 logger.info("Local credentials file 'info.json' not found.")
                 return None, None
@@ -110,42 +111,38 @@ class AuthService:
 
     def _save_api_credentials(self):
         try:
-            os.makedirs('./file/user_data', exist_ok=True)
-            
+            os.makedirs("./file/user_data", exist_ok=True)
+
             api_id_str = str(self.shared_state.api_id)
             secure_data = {"api_hash": self.shared_state.api_hash}
-            
-            if os.path.exists('./file/user_data/info.json'):
+
+            if os.path.exists("./file/user_data/info.json"):
                 try:
-                    with open('./file/user_data/info.json', 'r', encoding='utf-8') as f:
+                    with open("./file/user_data/info.json", "r", encoding="utf-8") as f:
                         current_info = json.load(f)
                     existing_blob = current_info.get("secure_data_blob")
-                    decrypted_blob = (
-                        decrypt_secure_data_compat(existing_blob, api_id_str)
-                        if existing_blob
-                        else None
-                    )
-                    if decrypted_blob and 'group_id' in decrypted_blob:
-                        secure_data['group_id'] = decrypted_blob['group_id']
+                    decrypted_blob = decrypt_secure_data_compat(existing_blob, api_id_str) if existing_blob else None
+                    if decrypted_blob and "group_id" in decrypted_blob:
+                        secure_data["group_id"] = decrypted_blob["group_id"]
                 except (json.JSONDecodeError, TypeError):
                     logger.warning("Could not read existing info.json, it will be overwritten.")
 
             encrypted_blob = crypto_handler.encrypt_secure_data(secure_data, api_id_str)
-            final_info = { "api_id": self.shared_state.api_id, "secure_data_blob": encrypted_blob }
+            final_info = {"api_id": self.shared_state.api_id, "secure_data_blob": encrypted_blob}
 
-            with open('./file/user_data/info.json', 'w', encoding='utf-8') as f:
+            with open("./file/user_data/info.json", "w", encoding="utf-8") as f:
                 json.dump(final_info, f)
             logger.info("API credentials have been successfully encrypted and saved.")
-            
+
             # Trigger session save on credential update
             if self.shared_state.client and self.shared_state.client.session and self.shared_state.api_id is not None:
                 SessionManager.save_session(self.shared_state.client.session, self.shared_state.api_id)
-                
+
         except Exception as e:
             logger.error(f"Failed to save credentials: {e}", exc_info=True)
 
     # --- Core Authentication Logic ---
-    
+
     async def check_startup_login(self) -> Dict[str, Any]:
         api_id, api_hash = await asyncio.to_thread(self._get_saved_api_credentials)
         if not (api_id and api_hash):
@@ -154,10 +151,10 @@ class AuthService:
                 return {"logged_in": False, "network_error": True, "error_code": ErrorCode.CONNECTION_FAILED}
             logger.info("No saved API credentials found. Login required.")
             return {"logged_in": False}
-            
+
         session = await asyncio.to_thread(SessionManager.load_session, api_id)
         client = TelegramClient(session, api_id, api_hash)
-        
+
         try:
             connect_backoff = (0.5, 1.0)
             for attempt in range(3):
@@ -177,7 +174,7 @@ class AuthService:
                 self.shared_state.api_id = api_id
                 self.shared_state.api_hash = api_hash
                 self.shared_state.is_logged_in = True
-                
+
                 init_result = await self.initialize_drive()
                 if init_result.get("success"):
                     logger.info("Startup initialization complete.")
@@ -223,23 +220,25 @@ class AuthService:
                         if self.shared_state.client.is_connected():
                             await utils.safe_disconnect_client(self.shared_state.client)
                     except Exception as disc_err:
-                        logger.warning(f"Failed to disconnect previous client during credential verification: {disc_err}")
+                        logger.warning(
+                            f"Failed to disconnect previous client during credential verification: {disc_err}"
+                        )
                     finally:
                         self.shared_state.client = None
 
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, lambda: os.makedirs('./file/user_data', exist_ok=True))
-                
+                await loop.run_in_executor(None, lambda: os.makedirs("./file/user_data", exist_ok=True))
+
                 # Start with a fresh session for new login attempt
-                session = StringSession() 
+                session = StringSession()
 
                 client = TelegramClient(session, api_id, api_hash)
                 await client.connect()
-                
+
                 self.shared_state.client = client
                 self.shared_state.api_id = api_id
                 self.shared_state.api_hash = api_hash
-                
+
                 return {"success": True, "authorized": False}
             except ApiIdInvalidError:
                 logger.warning(f"API credential verification failed for api_id: {api_id}")
@@ -259,18 +258,19 @@ class AuthService:
             if not client or not client.is_connected():
                 logger.warning("QR login requested, but client is not connected.")
                 return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
-                
+
             try:
                 import qrcode
+
                 qr_login = await client.qr_login()
-                
+
                 qr = qrcode.QRCode(version=1, box_size=10, border=5)
                 qr.add_data(qr_login.url)
                 qr.make(fit=True)
                 img = qr.make_image(fill_color="black", back_color="white")
-                
+
                 buffer = io.BytesIO()
-                img.save(buffer, format='PNG')
+                img.save(buffer, format="PNG")
                 img_str = base64.b64encode(buffer.getvalue()).decode()
 
                 generation = self._qr_wait_generation
@@ -286,9 +286,7 @@ class AuthService:
                 logger.error(f"QR code generation failed: {e}", exc_info=True)
                 return {"success": False, "error_code": ErrorCode.QR_GENERATION_FAILED}
 
-    async def _wait_for_qr_login(
-        self, qr_login, event_callback: Callable, generation: Optional[int] = None
-    ):
+    async def _wait_for_qr_login(self, qr_login, event_callback: Callable, generation: Optional[int] = None):
         """Await QR token acceptance and emit UI login events unless superseded or cancelled."""
         current_task = asyncio.current_task()
         try:
@@ -437,7 +435,7 @@ class AuthService:
                             await utils.safe_disconnect_client(self.shared_state.client)
                     finally:
                         self.shared_state.client = None
-                
+
                 api_id = self.shared_state.api_id
                 api_hash = self.shared_state.api_hash
                 if not (api_id and api_hash):
@@ -445,7 +443,7 @@ class AuthService:
                     return {"success": False}
 
                 # Use fresh StringSession
-                session = StringSession() 
+                session = StringSession()
 
                 new_client = TelegramClient(session, api_id, api_hash)
                 await new_client.connect()
@@ -463,7 +461,7 @@ class AuthService:
 
     @staticmethod
     async def _await_if_coro(val):
-        if asyncio.iscoroutine(val) or hasattr(val, '__await__'):
+        if asyncio.iscoroutine(val) or hasattr(val, "__await__"):
             return await val
         return val
 
@@ -472,7 +470,9 @@ class AuthService:
         groups = await self._await_if_coro(telegram_comms.get_all_tdrive_groups(self.shared_state))
         if not isinstance(groups, list) or not groups:
             primary_id = await self._await_if_coro(telegram_comms.get_group_id(self.shared_state))
-            groups = [(1, primary_id, "TDrive")] if isinstance(primary_id, int) and not isinstance(primary_id, bool) else []
+            groups = (
+                [(1, primary_id, "TDrive")] if isinstance(primary_id, int) and not isinstance(primary_id, bool) else []
+            )
         if not isinstance(groups, list) or not groups:
             return []
 
@@ -489,7 +489,9 @@ class AuthService:
         self.shared_state.group_id = active_tg_id
 
         msg_count = await self._await_if_coro(telegram_comms.get_group_message_count(client, active_tg_id))
-        self.shared_state.current_group_msg_count = msg_count if isinstance(msg_count, int) and not isinstance(msg_count, bool) else 0
+        self.shared_state.current_group_msg_count = (
+            msg_count if isinstance(msg_count, int) and not isinstance(msg_count, bool) else 0
+        )
         return groups
 
     def _sync_storage_groups_table(self, db, groups: list) -> None:
@@ -500,7 +502,10 @@ class AuthService:
             for idx, tg_id, name in groups:
                 is_act = 1 if idx == active_idx else 0
                 grp_msg_count = self.shared_state.current_group_msg_count if idx == active_idx else 0
-                cursor.execute("SELECT group_index FROM storage_groups WHERE group_index = ? OR telegram_group_id = ?", (idx, tg_id))
+                cursor.execute(
+                    "SELECT group_index FROM storage_groups WHERE group_index = ? OR telegram_group_id = ?",
+                    (idx, tg_id),
+                )
                 if cursor.fetchone():
                     if idx == active_idx:
                         cursor.execute(
@@ -535,11 +540,13 @@ class AuthService:
         from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
 
         share_db = ShareDatabaseConnection()
-        if not getattr(self.shared_state, 'share_metadata_manager', None):
+        if not getattr(self.shared_state, "share_metadata_manager", None):
             self.shared_state.share_metadata_manager = ShareMetadataManager(share_db, self.shared_state)
         assert self.shared_state.share_metadata_manager is not None
         await self.shared_state.share_metadata_manager.initialize_db(
-            client, group_id=group_ids_list, api_id=self.shared_state.api_id,
+            client,
+            group_id=group_ids_list,
+            api_id=self.shared_state.api_id,
         )
 
     async def _initialize_forward_subsystem(self, client, group_ids_list) -> None:
@@ -548,11 +555,13 @@ class AuthService:
         from core_app.infrastructure.telegram.forward_metadata_manager import ForwardMetadataManager
 
         forward_db = ForwardDatabaseConnection()
-        if not getattr(self.shared_state, 'forward_metadata_manager', None):
+        if not getattr(self.shared_state, "forward_metadata_manager", None):
             self.shared_state.forward_metadata_manager = ForwardMetadataManager(forward_db, self.shared_state)
         assert self.shared_state.forward_metadata_manager is not None
         await self.shared_state.forward_metadata_manager.initialize_db(
-            client, group_id=group_ids_list, api_id=self.shared_state.api_id,
+            client,
+            group_id=group_ids_list,
+            api_id=self.shared_state.api_id,
         )
 
     async def initialize_drive(self) -> Dict[str, Any]:
@@ -573,7 +582,7 @@ class AuthService:
                 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 
                 db = DatabaseConnection()
-                if not getattr(self.shared_state, 'metadata_manager', None):
+                if not getattr(self.shared_state, "metadata_manager", None):
                     self.shared_state.metadata_manager = MetadataManager(db, self.shared_state)
                 assert self.shared_state.metadata_manager is not None
 
@@ -618,19 +627,19 @@ class AuthService:
         if not client:
             logger.error("Connection failed.")
             return {"success": False, "error_code": ErrorCode.CONNECTION_FAILED}
-        
-        avatar_path = './file/user_data/user_avatar.jpg'
+
+        avatar_path = "./file/user_data/user_avatar.jpg"
         try:
-            path = await client.download_profile_photo('me', file=avatar_path)
-            if not path: 
+            path = await client.download_profile_photo("me", file=avatar_path)
+            if not path:
                 logger.info("User has no profile picture set.")
                 return {"success": False, "error_code": ErrorCode.AVATAR_NOT_FOUND}
-            
+
             loop = asyncio.get_running_loop()
 
             def _read_avatar():
                 with open(path, "rb") as image_file:
-                    return base64.b64encode(image_file.read()).decode('utf-8')
+                    return base64.b64encode(image_file.read()).decode("utf-8")
 
             encoded_string = await loop.run_in_executor(None, _read_avatar)
             await loop.run_in_executor(None, os.remove, path)
@@ -647,6 +656,9 @@ class AuthService:
 
     def _cleanup_local_user_data(self, user_data_dir: str = "./file/user_data") -> tuple[bool, list[str]]:
         """Remove local user_data cache with retries and best-effort fallback for non-sensitive files."""
+        from core_app.infrastructure.telegram.snapshot_cache import clear_snapshot_cache
+
+        clear_snapshot_cache()
         if not os.path.exists(user_data_dir):
             return True, []
 
@@ -704,13 +716,13 @@ class AuthService:
             await self._cancel_qr_wait_task()
             logger.info("Performing logout...")
             # Disconnect all worker bot clients in pool before clearing
-            for bot_client in list(getattr(self.shared_state, 'clients_pool', []) or []):
+            for bot_client in list(getattr(self.shared_state, "clients_pool", []) or []):
                 try:
                     if bot_client and bot_client.is_connected():
                         await utils.safe_disconnect_client(bot_client)
                 except Exception as bot_err:
                     logger.warning(f"Failed to disconnect worker bot during logout: {bot_err}")
-            if hasattr(self.shared_state, 'clients_pool') and isinstance(self.shared_state.clients_pool, list):
+            if hasattr(self.shared_state, "clients_pool") and isinstance(self.shared_state.clients_pool, list):
                 self.shared_state.clients_pool.clear()
 
             client = self.shared_state.client

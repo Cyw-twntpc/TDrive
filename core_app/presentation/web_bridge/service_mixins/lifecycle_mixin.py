@@ -178,9 +178,7 @@ class LifecycleServiceMixin:
                     consecutive_ping_failures = 0
                     inflight_ping_task = None
                     inflight_ping_client = None
-                    self.handle_network_disconnected(
-                        reason="os_offline" if not os_online else "client_disconnected"
-                    )
+                    self.handle_network_disconnected(reason="os_offline" if not os_online else "client_disconnected")
                     last_ping_ts = _time.monotonic()
                     continue
 
@@ -233,9 +231,7 @@ class LifecycleServiceMixin:
 
                 now = _time.monotonic()
                 if now - last_ping_ts >= self.NETWORK_PING_INTERVAL_SECONDS and isinstance(client, TelegramClient):
-                    ping_task = asyncio.create_task(
-                        client(functions.PingRequest(ping_id=random.getrandbits(63)))
-                    )
+                    ping_task = asyncio.create_task(client(functions.PingRequest(ping_id=random.getrandbits(63))))
                     ping_tasks[ping_task] = client
                     ping_task.add_done_callback(_consume_late_ping)
                     done, _pending = await asyncio.wait(
@@ -372,9 +368,7 @@ class LifecycleServiceMixin:
                 except asyncio.CancelledError:
                     raise
                 except Exception as disc_exc:
-                    logger.warning(
-                        "Failed disconnecting stale Telegram client before reconnect: %s", disc_exc
-                    )
+                    logger.warning("Failed disconnecting stale Telegram client before reconnect: %s", disc_exc)
                 if utils._client_is_connected(ss.client):
                     ss.client = None
                 await self._drain_ping_tasks(client=stale_client)
@@ -397,7 +391,11 @@ class LifecycleServiceMixin:
     def handle_network_disconnected(self, reason: str = "network_lost") -> None:
         """Idempotently shield cloud pages, auto-pause active transfers, and start reconnection."""
         existing_reconn = getattr(self, "_network_reconnect_task", None)
-        if getattr(self, "_is_network_offline", False) and isinstance(existing_reconn, asyncio.Future) and not existing_reconn.done():
+        if (
+            getattr(self, "_is_network_offline", False)
+            and isinstance(existing_reconn, asyncio.Future)
+            and not existing_reconn.done()
+        ):
             return
 
         self._is_network_offline = True
@@ -418,7 +416,7 @@ class LifecycleServiceMixin:
             except Exception as exc:
                 logger.warning("Failed pausing active transfers on disconnect: %s", exc)
         self._pause_active_ingest_for_disconnect()
-        self._force_disconnect_before_reconnect = (reason == "ping_failed")
+        self._force_disconnect_before_reconnect = reason == "ping_failed"
 
         if ss is not None and not (isinstance(existing_reconn, asyncio.Future) and not existing_reconn.done()):
             reconn_coro = self._background_reconnect_loop()
@@ -449,7 +447,9 @@ class LifecycleServiceMixin:
         if getattr(self, "video_player", None) and not self.video_player.runner:
             self._schedule_background_task(self.video_player.start())
         self._schedule_background_task(self._file_service.cleanup_expired_trash())
-        if getattr(self, "_preview_cache", None) and callable(getattr(self._preview_cache, "cleanup_orphan_blobs", None)):
+        if getattr(self, "_preview_cache", None) and callable(
+            getattr(self._preview_cache, "cleanup_orphan_blobs", None)
+        ):
             self._schedule_background_task(asyncio.to_thread(self._preview_cache.cleanup_orphan_blobs))
         existing_cleanup = getattr(self, "_memory_cache_cleanup_task", None)
         if not (isinstance(existing_cleanup, asyncio.Future) and not existing_cleanup.done()):
@@ -519,6 +519,7 @@ class LifecycleServiceMixin:
         # Schedule idempotent v2.3.0 compatibility repairs (orphaned thumbnails + active video backfill).
         existing_compat = getattr(self, "_v230_compat_repair_task", None)
         if not (isinstance(existing_compat, asyncio.Future) and not existing_compat.done()):
+
             async def _run_compat_repairs_bg():
                 try:
                     if isinstance(bots_ready_event, asyncio.Event) and not bots_ready_event.is_set():
@@ -707,8 +708,12 @@ class LifecycleServiceMixin:
             return False
         sync_mgr = getattr(share_db, "sync_manager", None)
         txn_logger = getattr(share_db, "transaction_logger", None)
-        has_sync_dirty = bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
-        has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        has_sync_dirty = (
+            bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
+        )
+        has_wal_ops = (
+            bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        )
         return has_sync_dirty or has_wal_ops
 
     def _has_unsynced_forward_db_changes(self) -> bool:
@@ -718,8 +723,12 @@ class LifecycleServiceMixin:
             return False
         sync_mgr = getattr(forward_db, "sync_manager", None)
         txn_logger = getattr(forward_db, "transaction_logger", None)
-        has_sync_dirty = bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
-        has_wal_ops = bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        has_sync_dirty = (
+            bool(sync_mgr.has_pending_changes()) if (sync_mgr and hasattr(sync_mgr, "has_pending_changes")) else False
+        )
+        has_wal_ops = (
+            bool(txn_logger.has_pending_ops()) if (txn_logger and hasattr(txn_logger, "has_pending_ops")) else False
+        )
         return has_sync_dirty or has_wal_ops
 
     @staticmethod
@@ -949,10 +958,10 @@ class LifecycleServiceMixin:
                 except Exception as exc:
                     logger.warning("Failed to sync databases to cloud during logout: %s", exc)
 
-            if getattr(self, 'audio_player', None):
+            if getattr(self, "audio_player", None):
                 await asyncio.to_thread(self.audio_player.cleanup)
 
-            if getattr(self, 'video_player', None):
+            if getattr(self, "video_player", None):
                 await self.video_player.stop()
 
             if getattr(self, "buffer", None) and hasattr(self.buffer, "clear"):
@@ -977,7 +986,7 @@ class LifecycleServiceMixin:
                     except Exception as exc:
                         logger.warning("Failed closing Telegram history cache during logout: %s", exc)
 
-            if hasattr(self, 'thumb_manager') and hasattr(self.thumb_manager, 'close'):
+            if hasattr(self, "thumb_manager") and hasattr(self.thumb_manager, "close"):
                 self.thumb_manager.close()
 
             if getattr(self, "metadata_manager", None) and hasattr(self.metadata_manager, "reset_state"):
@@ -992,11 +1001,17 @@ class LifecycleServiceMixin:
             if getattr(self, "share_db_handler", None) and hasattr(self.share_db_handler, "reset_in_memory_db"):
                 self.share_db_handler.reset_in_memory_db()
 
-            if getattr(self, "forward_metadata_manager", None) and hasattr(self.forward_metadata_manager, "reset_state"):
+            if getattr(self, "forward_metadata_manager", None) and hasattr(
+                self.forward_metadata_manager, "reset_state"
+            ):
                 self.forward_metadata_manager.reset_state()
 
             if getattr(self, "forward_db_handler", None) and hasattr(self.forward_db_handler, "reset_in_memory_db"):
                 self.forward_db_handler.reset_in_memory_db()
+
+            from core_app.infrastructure.telegram.snapshot_cache import clear_snapshot_cache
+
+            await asyncio.to_thread(clear_snapshot_cache)
 
             if getattr(self, "_share_service", None) and hasattr(self._share_service, "reset_caches"):
                 self._share_service.reset_caches()

@@ -28,6 +28,7 @@ _PRIORITY_PACK_GC_EMPTY = 1
 _PRIORITY_L1_LOCAL_DB = 2
 _PRIORITY_L2_CURRENT_FOLDER = 3
 _PRIORITY_L2_SCHEDULED = 4
+_PRIORITY_DB_COMPACTION = 5
 
 
 def _is_client_connected(client: Any) -> bool:
@@ -47,6 +48,7 @@ class HealthMaintenanceService:
 
     L1_INTERVAL_SEC = 1800.0
     L2_INTERVAL_SEC = 1800.0
+    DB_COMPACTION_INTERVAL_SEC = 1800.0
     L2_SCAN_LIMIT = 500
     L2_REPAIR_IMAGE_LIMIT = 50
     L2_REPAIR_VIDEO_LIMIT = 10
@@ -117,7 +119,7 @@ class HealthMaintenanceService:
                     # Coalesce rapid folder switches to scan only the latest priority folder.
                     return
                 self._pending_jobs.add(job_type)
-            elif job_type in ("l1_local_dbs", "pack_gc", "l2_media_slice"):
+            elif job_type in ("l1_local_dbs", "pack_gc", "l2_media_slice", "db_compaction"):
                 if job_type in self._pending_jobs:
                     return
                 self._pending_jobs.add(job_type)
@@ -288,7 +290,7 @@ class HealthMaintenanceService:
         """Wake periodically to enqueue L1 and L2 maintenance slices when due."""
         while self._running and not self._stopping:
             try:
-                await asyncio.sleep(min(self.L1_INTERVAL_SEC, self.L2_INTERVAL_SEC))
+                await asyncio.sleep(min(self.L1_INTERVAL_SEC, self.L2_INTERVAL_SEC, self.DB_COMPACTION_INTERVAL_SEC))
                 if not self._running or self._stopping:
                     break
                 now = time.time()
@@ -298,6 +300,8 @@ class HealthMaintenanceService:
                     self._enqueue(_PRIORITY_PACK_GC_EMPTY, "pack_gc")
                 if now - self.state_store.get_last_run_at("l2_media_scan") >= self.L2_INTERVAL_SEC:
                     self._enqueue(_PRIORITY_L2_SCHEDULED, "l2_media_slice")
+                if now - self.state_store.get_last_run_at("db_compaction") >= self.DB_COMPACTION_INTERVAL_SEC:
+                    self._enqueue(_PRIORITY_DB_COMPACTION, "db_compaction")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -346,9 +350,7 @@ class HealthMaintenanceService:
             await local_db_repair.check_and_repair_local_dbs(
                 self.preview_cache, self.transfer_db, self.tg_history_cache, self._health_logger
             )
-            await local_db_repair.prune_orphan_health_issues(
-                self.main_db, self.state_store, self._health_logger
-            )
+            await local_db_repair.prune_orphan_health_issues(self.main_db, self.state_store, self._health_logger)
             self.state_store.set_last_run_at("l1_local_dbs", time.time())
             return
         if job_type == "pack_gc":
@@ -366,6 +368,76 @@ class HealthMaintenanceService:
         if job_type == "l2_media_slice":
             await self._run_l2_media_slice(folder_id=None)
             self.state_store.set_last_run_at("l2_media_scan", time.time())
+            return
+        if job_type == "db_compaction":
+            await self._run_db_compaction_check()
+            self.state_store.set_last_run_at("db_compaction", time.time())
+
+    async def _run_db_compaction_check(self) -> int:
+        """Compact TDDB delta chains for main/share/forward DBs when idle and above threshold."""
+        if self._stopping:
+            return 0
+        active_tasks = getattr(self.shared_state, "active_tasks", None) or {}
+        if any(task is not None and hasattr(task, "done") and not task.done() for task in active_tasks.values()):
+            self._log_event(logging.DEBUG, "db_idle_compaction_deferred", reason="active_tasks")
+            return 0
+        if not await self._ensure_connected_for_remote():
+            self._log_event(logging.DEBUG, "db_idle_compaction_deferred", reason="disconnected")
+            return 0
+
+        client = getattr(self.shared_state, "client", None)
+        group_id = getattr(self.shared_state, "group_id", None)
+        api_id = getattr(self.shared_state, "api_id", None)
+        if not client or not group_id or not api_id:
+            return 0
+
+        managers = [
+            self.metadata_manager,
+            getattr(self.shared_state, "share_metadata_manager", None),
+            getattr(self.shared_state, "forward_metadata_manager", None),
+        ]
+        compacted = 0
+        for mgr in managers:
+            if mgr is None or not callable(getattr(mgr, "needs_idle_compaction", None)):
+                continue
+            if not mgr.needs_idle_compaction():
+                continue
+            lock = getattr(mgr, "_lock", None)
+            if lock is not None and lock.locked():
+                continue
+            db_obj = getattr(mgr, "db", None)
+            if getattr(db_obj, "_batch_depth", 0) > 0:
+                continue
+            sync_mgr = getattr(db_obj, "sync_manager", None) if db_obj is not None else None
+            if sync_mgr is not None:
+                if getattr(sync_mgr, "_busy_count", 0) > 0:
+                    continue
+                if callable(getattr(sync_mgr, "has_pending_changes", None)) and sync_mgr.has_pending_changes():
+                    continue
+            try:
+                ok = await mgr.sync_db_to_cloud(client, group_id, api_id, force_base=True)
+                if ok:
+                    compacted += 1
+                    self._log_event(logging.INFO, "db_idle_compaction_done", db=getattr(mgr, "DB_LABEL", "DB"))
+                else:
+                    self._log_event(
+                        logging.WARNING,
+                        "db_idle_compaction_deferred",
+                        db=getattr(mgr, "DB_LABEL", "DB"),
+                        reason="sync_false",
+                    )
+                    if not _is_client_connected(client):
+                        break
+            except Exception as exc:
+                self._log_event(
+                    logging.WARNING,
+                    "db_idle_compaction_deferred",
+                    db=getattr(mgr, "DB_LABEL", "DB"),
+                    error=str(exc),
+                )
+                if not _is_client_connected(client):
+                    break
+        return compacted
 
     async def _ensure_connected_for_remote(self) -> bool:
         """Return True when Telegram client is connected (reconnecting if needed)."""
@@ -382,9 +454,7 @@ class HealthMaintenanceService:
         if not pending:
             all_packs = await asyncio.to_thread(self._health_query_repo.compute_pack_liveness, None)
             pending = [
-                int(p["msg_id"])
-                for p in all_packs
-                if int(p["live_entries"]) == 0 or float(p["dead_ratio"]) > 0.50
+                int(p["msg_id"]) for p in all_packs if int(p["live_entries"]) == 0 or float(p["dead_ratio"]) > 0.50
             ]
         if not pending and not has_deferred_deletes:
             return {"deleted_empty": 0, "compacted": 0, "skipped": 0, "failed": 0}
@@ -395,7 +465,9 @@ class HealthMaintenanceService:
 
         deferred_pack_ids: list[int] = []
         lease_workers = 2 if len(pending) >= 2 else 1
-        async with self.lease_manager.acquire_repair_lease(need_main_account=True, max_workers=lease_workers) as clients:
+        async with self.lease_manager.acquire_repair_lease(
+            need_main_account=True, max_workers=lease_workers
+        ) as clients:
             if has_deferred_deletes:
                 await pack_gc_executor.flush_pending_deferred_msg_deletes(
                     self.shared_state, clients, self.state_store, self._health_logger
@@ -433,9 +505,7 @@ class HealthMaintenanceService:
         folder_id: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Query only unverified/non-compliant active files via HealthQueryRepository."""
-        return self._health_query_repo.query_l2_candidates(
-            category, cursor_file_id, limit, folder_id=folder_id
-        )
+        return self._health_query_repo.query_l2_candidates(category, cursor_file_id, limit, folder_id=folder_id)
 
     def _query_l2_candidates_by_hashes(
         self,
@@ -451,11 +521,7 @@ class HealthMaintenanceService:
         rows: Sequence[dict[str, Any]], state_store: HealthStateStore, kind: str, now: float
     ) -> list[dict[str, Any]]:
         """Filter out non_media, quarantined, and active backoff items before slice capping."""
-        return [
-            row
-            for row in rows
-            if not state_store.is_item_skipped(kind, row.get("hash") or "", now)
-        ]
+        return [row for row in rows if not state_store.is_item_skipped(kind, row.get("hash") or "", now)]
 
     def _query_single_file_row(self, content_id: int) -> Optional[dict[str, Any]]:
         """Load one active file row by content_id for reactive repair."""
@@ -548,9 +614,9 @@ class HealthMaintenanceService:
                     return False
                 return row.get("preview_msg_id") is None or int(row.get("preview_ver") or 0) < 2
 
-            missing_rows = [
-                row for row in missing_candidates if not _handled_by_video_preview_step(row)
-            ][: self.L2_REPAIR_IMAGE_LIMIT]
+            missing_rows = [row for row in missing_candidates if not _handled_by_video_preview_step(row)][
+                : self.L2_REPAIR_IMAGE_LIMIT
+            ]
             if missing_rows:
                 await media_repair_executor.repair_missing_thumbnails_batch(
                     self.main_db,
@@ -644,7 +710,9 @@ class HealthMaintenanceService:
             return {"success": False, "error": "client_disconnected"}
 
         lease_workers = 2 if kind == "thumb_pack" else 1
-        async with self.lease_manager.acquire_repair_lease(need_main_account=True, max_workers=lease_workers) as clients:
+        async with self.lease_manager.acquire_repair_lease(
+            need_main_account=True, max_workers=lease_workers
+        ) as clients:
             if kind == "thumb_pack":
                 pack_id = int(target_id)
                 affected_rows = await asyncio.to_thread(self._query_files_in_pack, pack_id)
