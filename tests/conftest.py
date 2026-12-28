@@ -8,7 +8,6 @@ import time
 import socket
 import asyncio
 import hashlib
-import zipfile
 import tempfile
 import shutil
 import warnings
@@ -54,71 +53,6 @@ def _compute_manifest(file_dir: str) -> dict[str, str]:
             except Exception as e:
                 logger.error(f"Failed to calculate hash for {full_path}: {e}")
     return manifest
-
-
-def _create_zip_backup(file_dir: str, zip_path: str):
-    """Creates a ZIP archive of the file_dir directory."""
-    if not os.path.exists(file_dir):
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            pass
-        return
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root, _, filenames in os.walk(file_dir):
-            for fname in filenames:
-                full_path = os.path.join(root, fname)
-                rel_path = os.path.relpath(full_path, file_dir).replace("\\", "/")
-                zf.write(full_path, rel_path)
-
-
-def _restore_from_zip_backup(file_dir: str, zip_path: str):
-    """
-    Restores the file_dir directory from the ZIP archive backup safely.
-    Uses temp extract & sync strategy to prevent Windows file locking issues on active SQLite -shm/-wal files.
-    """
-    if not os.path.exists(zip_path) or not zipfile.is_zipfile(zip_path):
-        return
-
-    temp_extract_dir = tempfile.mkdtemp(prefix="tdrive_restore_")
-    try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(temp_extract_dir)
-
-        # Sync files from temp_extract_dir back to file_dir
-        for root, _, filenames in os.walk(temp_extract_dir):
-            for fname in filenames:
-                src_path = os.path.join(root, fname)
-                rel_path = os.path.relpath(src_path, temp_extract_dir)
-                dest_path = os.path.join(file_dir, rel_path)
-                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                try:
-                    shutil.copy2(src_path, dest_path)
-                    try:
-                        os.chmod(dest_path, 0o666)
-                    except Exception:
-                        pass
-                except Exception as e:
-                    logger.warning(f"Could not overwrite locked file {dest_path}: {e}")
-
-        # Remove files created during tests that were not present in backup
-        for root, dirs, filenames in os.walk(file_dir, topdown=False):
-            for fname in filenames:
-                full_path = os.path.join(root, fname)
-                rel_path = os.path.relpath(full_path, file_dir)
-                if not os.path.exists(os.path.join(temp_extract_dir, rel_path)):
-                    try:
-                        os.remove(full_path)
-                    except Exception as e:
-                        logger.warning(f"Could not remove added file {full_path}: {e}")
-            for dname in dirs:
-                full_dir = os.path.join(root, dname)
-                rel_dir = os.path.relpath(full_dir, file_dir)
-                if not os.path.exists(os.path.join(temp_extract_dir, rel_dir)):
-                    try:
-                        os.rmdir(full_dir)
-                    except Exception:
-                        pass
-    finally:
-        shutil.rmtree(temp_extract_dir, ignore_errors=True)
 
 
 # --- Autouse Session Fixtures ---
@@ -813,7 +747,10 @@ def performance_tracker():
 
 _GUI_UNIT_BASENAMES = frozenset(
     {
-        "test_windows_and_bridge_slots.py",
+        "test_bridge_slots_core.py",
+        "test_main_window_frameless.py",
+        "test_login_and_splash_windows.py",
+        "test_video_player_widget_core.py",
         "test_native_ui_and_main_coverage.py",
         "test_single_instance_tray_autostart.py",
         "test_ipc_and_bridge.py",
@@ -831,7 +768,9 @@ _WINDOWS_ONLY_BASENAMES = frozenset(
         "test_single_instance_tray_autostart.py",
         "test_ipc_and_bridge.py",
         "test_native_ui_and_main_coverage.py",
-        "test_windows_and_bridge_slots.py",
+        "test_main_window_frameless.py",
+        "test_login_and_splash_windows.py",
+        "test_video_player_widget_core.py",
     }
 )
 

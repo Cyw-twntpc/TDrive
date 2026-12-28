@@ -217,8 +217,23 @@ class TestDeltaUpdateAndChangelogContracts:
     def test_release_workflows_valid_yaml(self):
         import yaml
 
-        for wf_name in ("release.yml", "release-verify.yml"):
+        sha_pin_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        for wf_name in ("ci.yml", "release.yml", "release-verify.yml"):
             wf_path = ROOT_DIR / ".github" / "workflows" / wf_name
             parsed = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
             assert isinstance(parsed, dict)
             assert "jobs" in parsed
+
+            # Enforce full 40-char commit SHA pinning for all external GitHub Actions
+            for job_name, job in (parsed.get("jobs") or {}).items():
+                if not isinstance(job, dict):
+                    continue
+                job_uses = job.get("uses")
+                if isinstance(job_uses, str) and not job_uses.startswith("./"):
+                    assert sha_pin_re.fullmatch(job_uses), f"Unpinned job uses in {wf_name}:{job_name}: {job_uses}"
+                for step in job.get("steps") or []:
+                    if not isinstance(step, dict):
+                        continue
+                    uses = step.get("uses")
+                    if isinstance(uses, str) and not uses.startswith("./"):
+                        assert sha_pin_re.fullmatch(uses), f"Unpinned step uses in {wf_name}:{job_name}: {uses}"

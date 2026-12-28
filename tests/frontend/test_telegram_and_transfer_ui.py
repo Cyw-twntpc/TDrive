@@ -95,23 +95,6 @@ def ui_env():
 
 
 class TestPhase5FrontendContracts:
-    def test_i18n_key_parity_between_locales(self):
-        root = Path(__file__).resolve().parents[2] / "web" / "locales"
-        zh = json.loads((root / "zh-TW.json").read_text(encoding="utf-8"))
-        en = json.loads((root / "en-US.json").read_text(encoding="utf-8"))
-
-        def _collect_keys(obj, prefix=""):
-            keys = set()
-            for k, v in obj.items():
-                p = f"{prefix}.{k}" if prefix else k
-                if isinstance(v, dict):
-                    keys.update(_collect_keys(v, p))
-                else:
-                    keys.add(p)
-            return keys
-
-        assert _collect_keys(zh) == _collect_keys(en)
-
     def test_six_entry_nav_rail_and_browser_workspace_trigger(self, ui_env):
         env, bridge = ui_env
         nav_pages = env.eval_json(

@@ -8,31 +8,37 @@ import pytest
 import aiohttp
 from PySide6.QtWidgets import QApplication
 
-from tests.conftest import _compute_manifest, _create_zip_backup, _restore_from_zip_backup
+from tests.conftest import _compute_manifest
 
 
-def test_backup_and_restore_manifest_and_zip(tmp_path):
-    """Test helper functions for file/ backup and restore guard."""
-    file_dir = tmp_path / "file_test"
+def test_backup_and_restore_guard_manifest_and_readonly_warning(tmp_path, monkeypatch):
+    """Verify _compute_manifest and read-only backup_and_restore_guard warn without overwriting files."""
+    import tests.conftest as conftest_module
+
+    file_dir = tmp_path / "file"
     file_dir.mkdir()
-    (file_dir / "test.txt").write_text("hello world")
+    target = file_dir / "test.txt"
+    target.write_text("hello world", encoding="utf-8")
 
     manifest = _compute_manifest(str(file_dir))
     assert "test.txt" in manifest
-    assert len(manifest["test.txt"]) == 64  # SHA-256 length
+    assert len(manifest["test.txt"]) == 64  # SHA-256 hex digest length
 
-    zip_path = tmp_path / "backup.zip"
-    _create_zip_backup(str(file_dir), str(zip_path))
-    assert zip_path.exists()
+    monkeypatch.setattr(conftest_module, "PROJECT_ROOT", str(tmp_path))
+    gen = conftest_module.backup_and_restore_guard.__wrapped__()
+    next(gen)
 
-    # Modify file
-    (file_dir / "test.txt").write_text("modified content")
-    (file_dir / "new.txt").write_text("new file")
+    # Simulate unexpected mutation during a test run
+    target.write_text("modified content", encoding="utf-8")
+    added = file_dir / "new.txt"
+    added.write_text("new file", encoding="utf-8")
 
-    # Restore from zip
-    _restore_from_zip_backup(str(file_dir), str(zip_path))
-    assert (file_dir / "test.txt").read_text() == "hello world"
-    assert not (file_dir / "new.txt").exists()
+    with pytest.warns(UserWarning, match=r"\[backup_and_restore_guard\] Mismatch detected"):
+        next(gen, None)
+
+    # Read-only guard must never overwrite or delete live files
+    assert target.read_text(encoding="utf-8") == "modified content"
+    assert added.exists()
 
 
 def test_strict_network_guard_socket():

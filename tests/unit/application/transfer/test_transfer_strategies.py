@@ -775,41 +775,9 @@ class TestTransferOptimizations:
 
 class TestTransferQueueControls:
     @pytest.mark.asyncio
-    async def test_priority_semaphore_reorders_waiters_and_preserves_fifo(self):
-        from core_app.application.transfer.transfer_service import PrioritySemaphore
-
-        sem = PrioritySemaphore(1)
-        acquired_order = []
-        started = asyncio.Event()
-
-        async def worker(task_id: str | None, label: str):
-            curr = asyncio.current_task()
-            if task_id is not None:
-                curr._tdrive_main_task_id = task_id
-            async with sem:
-                acquired_order.append(label)
-                if label == "holder":
-                    started.set()
-                    await asyncio.sleep(0.05)
-
-        holder = asyncio.create_task(worker("h0", "holder"))
-        await started.wait()
-
-        t1 = asyncio.create_task(worker("t1", "t1"))
-        t2 = asyncio.create_task(worker("t2", "t2"))
-        t3 = asyncio.create_task(worker("t3", "t3"))
-        u4 = asyncio.create_task(worker(None, "untagged"))
-        await asyncio.sleep(0)
-
-        reordered = sem.reorder_waiters(["t3", "t1", "t2"])
-        assert reordered == 4
-
-        await asyncio.gather(holder, t1, t2, t3, u4)
-        assert acquired_order == ["holder", "t3", "t1", "t2", "untagged"]
-
-    @pytest.mark.asyncio
     async def test_transfer_service_concurrency_clamping_and_reorder(self, tmp_path, monkeypatch):
-        from core_app.application.transfer.transfer_service import TransferService, PrioritySemaphore
+        from core_app.application.transfer.priority_semaphore import PrioritySemaphore
+        from core_app.application.transfer.transfer_service import TransferService
         from core_app.core.settings_manager import SettingsManager
 
         fake_mgr = SettingsManager(settings_dir=str(tmp_path), settings_filename="settings.json")

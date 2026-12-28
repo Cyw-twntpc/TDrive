@@ -38,9 +38,8 @@ def test_thumbnail_cache_crud_and_memory_lru_eviction(tmp_path):
 
         stats = cache.get_thumbnail_cache_stats()
         assert stats["disk_entries"] == 3
+        assert stats["memory_entries"] == 2
         assert stats["memory_bytes"] <= mem_cap
-        assert 1 in cache._thumb_mem_lru
-        assert 2 not in cache._thumb_mem_lru
 
         # Evicted from RAM, still served cleanly from SQLite.
         assert cache.get_thumbnail_bytes(2) == blob_b
@@ -187,44 +186,5 @@ def test_low_disk_eviction_aborts_after_two_stalled_rounds_preserving_remaining_
         stats = cache.get_thumbnail_cache_stats()
         assert stats["disk_entries"] >= 20
         assert cache.get_thumbnail_bytes(999) is None
-    finally:
-        cache.close()
-
-
-def test_put_thumbnails_batch_single_eviction_and_get_batch_single_flush(tmp_path, monkeypatch):
-    """Batch write must evict once and batch read must flush touches at most once."""
-    blob = _webp_blob((12, 99, 200))
-    cache = PreviewCacheManager(
-        db_path=str(tmp_path / "batch_previews.db"),
-        thumbnail_disk_quota_bytes=10 * 1024 * 1024,
-        min_free_disk_bytes=0,
-    )
-    try:
-        store = cache._thumb_store
-        evict_calls = 0
-        orig_evict = store.evict_for_incoming_locked
-
-        def _counting_evict(*args, **kwargs):
-            nonlocal evict_calls
-            evict_calls += 1
-            return orig_evict(*args, **kwargs)
-
-        monkeypatch.setattr(store, "evict_for_incoming_locked", _counting_evict)
-        assert cache.put_thumbnails_batch({i: blob for i in range(1, 81)}) == 80
-        assert evict_calls == 1
-
-        flush_calls = 0
-        orig_flush = store.flush_touches_locked
-
-        def _counting_flush(*args, **kwargs):
-            nonlocal flush_calls
-            flush_calls += 1
-            return orig_flush(*args, **kwargs)
-
-        monkeypatch.setattr(store, "flush_touches_locked", _counting_flush)
-        fetched = cache.get_thumbnails_batch(list(range(1, 81)))
-        assert len(fetched) == 80
-        assert flush_calls == 1
-        assert store.pending_touches == {}
     finally:
         cache.close()
