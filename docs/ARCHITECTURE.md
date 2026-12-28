@@ -61,13 +61,12 @@ graph TD
 
 ## `QWebChannel` Bridge & Concurrency Model
 
-JavaScript (`web/js/core/api_service.js`) communicates with Python (`core_app/presentation/web_bridge/api_bridge.py`) through four distinct dispatch patterns:
+JavaScript (`web/js/core/api_service.js`) communicates with Python (`core_app/presentation/web_bridge/api_bridge.py`) through three distinct dispatch patterns:
 
 | JS Method | Python Mechanism | Behavior & Use Case |
 | :--- | :--- | :--- |
 | `_callBridge(name, ...args)` | Fast local `@Slot` | Invokes synchronous local helpers (native file dialogs, window controls, clipboard, graphics profile) directly without nested `QtEventLoop` re-entrancy. Retries `ErrorCode.BUSY` up to **2 times** (**80 ms** delay) if a slot explicitly reports it. |
-| `_callBridgePreferSignal(asyncSlot, syncSlot, ...args)` | `*_async` `@Slot` + `queryResultReady` | Prefers non-blocking signal-backed execution via `_callBridgeSignal`, falling back to `_callBridge(syncSlot)` only if the async slot or signal is absent (retained for legacy sync/async pairs such as settings and folder tree). |
-| `_callBridgeSignal(name, signal, ...args)` | `_run_background_task` + `Signal` | Launches work via `SharedState.create_background_task()` and delivers `{data, request_id}` on `queryResultReady` (or dedicated operation signals). File CRUD and transfer operations dispatch exclusively through this path (`_wait_for_async`, `_async_call`, and `Bridge._is_busy` have been retired). Enforces a **30,000 ms** default JS-side timeout (`ErrorCode.TIMEOUT`). |
+| `_callBridgeSignal(name, signal, ...args)` | `_run_background_task` + `Signal` | Launches work via `SharedState.create_background_task()` and delivers `{data, request_id}` on `queryResultReady` (or dedicated operation signals). File CRUD, settings, folder tree, audio/playlist, and transfer operations dispatch exclusively through this path (`_wait_for_async`, `_async_call`, `Bridge._is_busy`, and `_callBridgePreferSignal` have been retired). Enforces a **30,000 ms** default JS-side timeout (`ErrorCode.TIMEOUT`). |
 | `_fireAndForget(name, ...args)` | `_fire_and_forget` | Schedules background preload/telemetry tasks (`preload_image`, `preload_audio`) without awaiting a response. |
 
 #### Transfer Thread-Safety Split

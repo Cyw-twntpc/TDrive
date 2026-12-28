@@ -90,19 +90,19 @@ Defined in `core_app/core/app_info.py`:
 
 ## Automated Testing
 
-The test suite lives under `tests/` (currently **116 test files / 1627 tests** — 1588 pytest + 39 Node.js — refreshed 2026-12-25 via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs`; see `tests/TESTING.md`).
+The test suite lives under `tests/` (currently **143 test files / 1860 tests** — 1796 pytest + 64 Node.js — refreshed 2026-12-28 via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs`; see `tests/TESTING.md`).
 
 ```powershell
 # Run full Python test suite (run frontend separately on Windows)
 uv run --frozen pytest tests/ --ignore=tests/frontend -v --tb=short
 
 # Run by category
-uv run --frozen pytest tests/unit/ -v          # Unit tests (76 files, 1174 tests)
-uv run --frozen pytest tests/integration/ -v   # Integration E2E flows (19 files, 168 tests)
+uv run --frozen pytest tests/unit/ -v          # Unit tests (99 files, 1375 tests)
+uv run --frozen pytest tests/integration/ -v   # Integration E2E flows (19 files, 169 tests)
 uv run --frozen pytest tests/e2e/ -v           # Critical offline E2E flows (1 file, 3 tests)
-uv run --frozen pytest tests/frontend/ -p no:randomly -v  # QWebEnginePage JS tests (13 files, 211 tests; NO --cov on Windows)
+uv run --frozen pytest tests/frontend/ -p no:randomly -v  # QWebEnginePage JS tests (13 files, 217 tests; NO --cov on Windows)
 uv run --frozen pytest tests/property/ -v      # Hypothesis property tests (2 files, 32 tests)
-node --test tests/frontend_js/*.test.mjs       # Node.js pure-JS unit tests (5 files, 39 tests)
+node --test tests/frontend_js/*.test.mjs       # Node.js pure-JS unit tests (9 files, 64 tests)
 
 # Measure non-frontend Python coverage (do NOT combine --cov with tests/frontend/ on Windows due to IOCP crash)
 uv run --frozen pytest tests/ --ignore=tests/frontend --cov=core_app --cov-report=term-missing -q
@@ -112,11 +112,11 @@ uv run --frozen pytest tests/unit/presentation/native_ui/test_single_instance_tr
 ```
 
 ### Coverage Acceptance Thresholds
-Pytest configuration lives in `pyproject.toml` (`[tool.pytest.ini_options]`, including strict markers and strict asyncio mode). Pass `--cov` flags directly on the CLI. Target thresholds: `core_app` overall >= 85% (every module >= 50%), `infrastructure/telegram` >= 75%, `presentation/web_bridge` >= 80%, `application/preview` >= 80%, `application/ingest` >= 80%, `application/file_system` >= 80%, `presentation/native_ui` >= 82%, `main.py` >= 70%, `scripts/build_installer.py` >= 50%, and explicit behavioral assertions for all 39 JS modules under `web/js/`. Frontend tests (`tests/frontend/`) run in a separate command without `--cov` because combining coverage tracing with `QWebEnginePage` loops triggers a Windows IOCP fatal exception.
+Pytest configuration lives in `pyproject.toml` (`[tool.pytest.ini_options]`, including strict markers and strict asyncio mode). CI enforces coverage via `--cov-fail-under=55` on `unit-and-property` and combines `.coverage.unit` + `.coverage.integration` in the `coverage-gate` job (`--fail-under=80` across `core_app` + `main`, excluding `tests/frontend/` to avoid the Windows IOCP crash). Target thresholds: `core_app` overall >= 85% (every module >= 50%), `infrastructure/telegram` >= 75%, `presentation/web_bridge` >= 80%, `application/preview` >= 80%, `application/ingest` >= 80%, `application/file_system` >= 80%, `presentation/native_ui` >= 82%, `main.py` >= 70%, `scripts/build_installer.py` >= 50%, and explicit contract/behavioral coverage across all 53 TDrive JS modules under `web/js/` (excluding third-party `qwebchannel.js`).
 
 ### Key Test Isolation Guards (`tests/conftest.py`)
 * `isolated_user_data_paths` (session autouse): Redirects all runtime data/settings paths to temporary directories so `file/user_data/` is never touched.
-* `backup_and_restore_guard` (session autouse): Snapshots `file/` via SHA-256 + ZIP and auto-restores if altered.
+* `backup_and_restore_guard` (session autouse): Records a read-only SHA-256 manifest of `file/` before/after tests and warns on unexpected mutations without overwriting live SQLite WAL files.
 * `strict_network_guard` (session autouse): Blocks outbound network I/O; Telethon, `aiohttp`, and sockets are mocked.
 * `in_memory_db` & `web_bridge`: Provide isolated `:memory:` databases (resetting `DatabaseConnection._instance = None` and `ShareDatabaseConnection._instance = None`) and a full mocked `TDriveService` + `Bridge`.
 

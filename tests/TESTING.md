@@ -47,15 +47,15 @@ uv run --frozen pytest tests/ --ignore=tests/frontend --randomly-seed=42 -q
 
 | Category | Directory | Files | Tests | Description |
 |----------|-----------|-------|-------|-------------|
-| Unit | `tests/unit/` | 76 | 1174 | Pure-logic, contract, DI, symmetry, security, degradation, and mutation boundary tests mirroring `core_app/` |
-| Integration | `tests/integration/` | 19 | 168 | Multi-component, SQLite WAL, filesystem, loopback, and real Windows OS (`os_real`) boundary flows |
-| E2E | `tests/e2e/` | 1 | 3 | Critical offline end-to-end user flows |
-| Frontend (QtWebEngine) | `tests/frontend/` | 13 | 211 | JS/bridge behavior via `QWebEnginePage` + real bridge (`frontend_e2e` marks critical flows; NO `--cov` on Windows) |
-| Frontend (Node.js) | `tests/frontend_js/` | 5 | 39 | Zero-dependency `node:test` pure-JS unit tests for `web/js/` logic |
+| Unit | `tests/unit/` | 99 | 1375 | Pure-logic, contract, DI, symmetry, security, degradation, and mutation boundary tests mirroring `core_app/` |
+| Integration | `tests/integration/` | 19 | 169 | Multi-component, SQLite WAL, filesystem, loopback, and real Windows OS (`os_real`) boundary flows |
+| E2E | `tests/e2e/` | 1 | 3 | Critical offline end-to-end user flows wired through `TDriveService`, `Bridge`, and `ShareService` |
+| Frontend (QtWebEngine) | `tests/frontend/` | 13 | 217 | JS/bridge behavior via `QWebEnginePage` + real bridge (`frontend_e2e` marks critical flows; NO `--cov` on Windows) |
+| Frontend (Node.js) | `tests/frontend_js/` | 9 | 64 | Zero-dependency `node:test` pure-JS unit tests for `web/js/` logic |
 | Property-Based | `tests/property/` | 2 | 32 | Hypothesis property-based & 5 `RuleBasedStateMachine` stateful tests |
-| **Total** | | **116** | **1627** | |
+| **Total** | | **143** | **1860** | |
 
-*Counts refreshed via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs` (2026-12-25). Zero flat `test_*.py` files remain in `tests/`, `tests/unit/`, or `tests/integration/`, and all 15 legacy umbrella/extend/regression filenames have been renamed to mirror `core_app/`.*
+*Counts refreshed via `uv run --frozen pytest --collect-only -q` and `node --test tests/frontend_js/*.test.mjs` (2026-12-28). Zero flat `test_*.py` files remain in `tests/`, `tests/unit/`, or `tests/integration/`, and all 15 legacy umbrella/extend/regression filenames have been renamed to mirror `core_app/`.*
 
 ---
 
@@ -69,20 +69,20 @@ tests/
     golden/                            # Persistent read-only synthetic v2.0.0 & v2.3.0 regression fixtures + SHA-256 manifest
       v2.0.0/                          # legacy_session.enc, legacy_info.json, legacy_chunk.enc, legacy_main_db.sqlite
       v2.3.0/                          # stalled_transfer_history.db
-  unit/        (76 files, 1174 tests) # Mirrors core_app/{core,migrations,application,infrastructure,presentation}
+  unit/        (99 files, 1375 tests) # Mirrors core_app/{core,migrations,application,infrastructure,presentation}
     core/
     migrations/
     application/{auth,file_system,ingest,preview,sync,system,transfer}/
     infrastructure/{database,local_fs,telegram}/
     presentation/{native_ui,web_bridge}/
-  integration/ (19 files, 168 tests)   # Mirrors core_app/{application,infrastructure,presentation} + real OS boundaries
+  integration/ (19 files, 169 tests)   # Mirrors core_app/{application,infrastructure,presentation} + real OS boundaries
     application/{file_system,ingest,share,sync,transfer}/
     infrastructure/
     presentation/
     system/                            # @pytest.mark.os_real real Windows subprocess tree, IPC, keyring, tray tests
-  e2e/         ( 1 file,    3 tests)   # Critical offline end-to-end flows
-  frontend/    (13 files, 211 tests)   # JS behavior via QWebEnginePage + real bridge (no --cov on Windows)
-  frontend_js/ ( 5 files,  39 tests)   # Zero-dependency Node.js (node:test) unit tests for web/js/ logic
+  e2e/         ( 1 file,    3 tests)   # Critical offline end-to-end flows through TDriveService & Bridge
+  frontend/    (13 files, 217 tests)   # JS behavior via QWebEnginePage + real bridge (no --cov on Windows)
+  frontend_js/ ( 9 files,  64 tests)   # Zero-dependency Node.js (node:test) unit tests for web/js/ logic
   property/    ( 2 files,  32 tests)   # Hypothesis properties & 5 stateful state machines
 ```
 
@@ -100,7 +100,7 @@ For the current per-file inventory, run `pytest --collect-only -q` or list `test
 | `in_memory_db` | function | Isolated in-memory SQLite database (resets singleton) |
 | `web_bridge` | function | Full `TDriveService` + `Bridge` with mocked Telegram client |
 | `isolated_user_data_paths` | session (autouse) | Redirects all production file paths to temp directories |
-| `backup_and_restore_guard` | session (autouse) | SHA-256 + ZIP backup of `file/` directory, auto-restores if modified |
+| `backup_and_restore_guard` | session (autouse) | Read-only SHA-256 manifest guard for `file/` directory; emits `UserWarning` if modified without overwriting live WAL files |
 | `strict_network_guard` | session (autouse) | Blocks all real network; mocks Telethon, aiohttp, sockets |
 | `performance_tracker` | function | Tracks test execution time for performance assertions |
 
@@ -112,7 +112,7 @@ Every test runs in a fully isolated environment:
 2. **File system**: All paths redirected to temp directories via `isolated_user_data_paths`
 3. **Network**: All external connections blocked by `strict_network_guard`
 4. **Telegram client**: Mocked — no real API calls
-5. **Production files**: Backed up and restored after each session (`backup_and_restore_guard`)
+5. **Production files**: Verified via read-only SHA-256 manifest (`backup_and_restore_guard`) to detect unexpected mutations without corrupting live SQLite WAL files
 
 This means tests are safe to run at any time — they never touch production data or make network calls.
 
@@ -169,13 +169,14 @@ Tooling and pytest markers (`unit`, `integration`, `e2e`, `frontend`, `frontend_
 
 **Three-tier verification cadence:**
 - **Tier 1 (during dev):** Fast daily unit loop (`-m "not integration and not slow and not frontend and not e2e and not gui and not os_real"`) + `node --test tests/frontend_js/*.test.mjs`.
-- **Tier 2 (pre-merge CI — `.github/workflows/ci.yml`):** Independent jobs for `lint`, `format`, `typecheck`, `unit-and-property`, `integration-and-e2e`, `frontend-js-unit`, `frontend`, `packaging-contract`, and scheduled/manual `mutation` (enforced via `scripts/check_mutation_score.py --min-score 75.0`).
+- **Tier 2 (pre-merge CI — `.github/workflows/ci.yml`):** Independent jobs for `lint`, `format`, `typecheck`, `unit-and-property` (`--cov-fail-under=55`), `integration-and-e2e`, `coverage-gate` (combines `.coverage.unit` + `.coverage.integration` and enforces `--fail-under=80` across `core_app` + `main`), `frontend-js-unit`, `frontend`, `packaging-contract`, and scheduled/manual `mutation` (enforced via `scripts/check_mutation_score.py --min-score 75.0`).
 - **Tier 3 (pre-release — `.github/workflows/release-verify.yml`):** Builds PyInstaller onedir (`--skip-inno`), runs `scripts/verify_frozen_build.py` (executes `TDrive.exe --smoke-test` from an isolated temp copy with isolated `LOCALAPPDATA`), and runs `pytest -m os_real -v`.
 
 | Scope | Target Threshold |
 |-------|------------------|
-| `core_app` overall line coverage | >= 85% |
-| Core pure-logic mutation kill rate (`crypto_handler`, `share_crypto`, `url_router`, `file_processor`) | >= 75% CI gate (sampled >= 80% verified) |
+| CI combined hard gate (`core_app` + `main.py`, `coverage-gate` job) | >= 80% (enforced in CI via `--fail-under=80`) |
+| `core_app` long-term quality target (overall line coverage) | >= 85% |
+| Core pure-logic mutation kill rate (`crypto_handler`, `share_crypto`, `url_router`, `file_processor`, `errors`, `pack_codec`, `priority_semaphore`, `settings_coordinator`) | >= 75% CI gate (sampled >= 80% verified) |
 | Every individual `core_app` module | >= 50% |
 | `core_app/infrastructure/telegram` | >= 75% |
 | `core_app/presentation/web_bridge` | >= 80% |
@@ -185,7 +186,7 @@ Tooling and pytest markers (`unit`, `integration`, `e2e`, `frontend`, `frontend_
 | `core_app/presentation/native_ui` | >= 82% |
 | `main.py` | >= 70% |
 | `scripts/build_installer.py` | >= 50% |
-| Frontend JS modules under `web/js/` | All 39 modules have >= 1 explicit behavioral assertion |
+| Frontend JS modules under `web/js/` (excluding third-party `qwebchannel.js`) | All 53 modules have explicit contract/behavioral coverage |
 
 ---
 
