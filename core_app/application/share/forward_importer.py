@@ -3,16 +3,39 @@
 import asyncio
 import base64
 import logging
+import os
 import sqlite3
 import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from core_app.application.share.share_packager import build_import_folder_name
+from core_app.core.app_info import APP_VERSION
 from core_app.infrastructure.database.main_db.database import FOLDER_TYPE_SHARED_IMPORT
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
+from core_app.infrastructure.local_fs.file_processor import VIDEO_SUBBLOCK_EXTENSIONS
+from core_app.migrations.video_subblock_compat import SUBBLOCK_BACKFILL_VERSION
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_imported_format_ver(meta: Any, file_name_or_ext: str) -> str | None:
+    """Resolve files.format_ver for an imported chunked file from its package metadata."""
+    ext = os.path.splitext(str(file_name_or_ext or ""))[1].lower()
+    if ext and ext not in VIDEO_SUBBLOCK_EXTENSIONS:
+        return APP_VERSION
+    if isinstance(meta, dict):
+        sb_parts = meta.get("sb_parts")
+        if isinstance(sb_parts, list) and any(
+            isinstance(p, int) and not isinstance(p, bool) for p in sb_parts
+        ):
+            return APP_VERSION
+        sb_v = meta.get("sb_v")
+        if isinstance(sb_v, int) and not isinstance(sb_v, bool) and sb_v >= SUBBLOCK_BACKFILL_VERSION:
+            return APP_VERSION
+    # Fail-safe when real share packages omit "name" from files_map entries:
+    # leave format_ver=None so post-login alignment classifies via file_folder_map.name.
+    return None
 
 
 def _facade():
@@ -80,6 +103,10 @@ class ShareForwardImportMixin:
             except Exception as exc:
                 logger.warning(f"Failed to decode thumbnail bytes for {file_hash}: {exc}")
 
+        raw_meta_val = fdata.get("meta")
+        raw_meta: Dict[str, Any] = raw_meta_val if isinstance(raw_meta_val, dict) else {}
+        resolved_format_ver = _resolve_imported_format_ver(raw_meta, str(fdata.get("name") or ""))
+
         def _insert_or_lookup_content():
             try:
                 return file_repo.insert_file_content(
@@ -89,6 +116,7 @@ class ShareForwardImportMixin:
                     preview_hash,
                     None,
                     bool(thumb_bytes),
+                    format_ver=resolved_format_ver,
                 )
             except sqlite3.IntegrityError:
                 existing_fid = file_repo.find_file_by_hash(file_hash)
@@ -98,13 +126,14 @@ class ShareForwardImportMixin:
 
         new_file_id = await asyncio.to_thread(_insert_or_lookup_content)
 
+        sanitized_meta = {k: v for k, v in raw_meta.items() if k != "sb_v"}
         await self.shared_state.metadata_manager.process_file_transfer(
             client,
             self.shared_state.api_id,
             0,
             new_file_id,
             new_chunks,
-            metadata=fdata.get("meta") or {},
+            metadata=sanitized_meta,
         )
         return new_file_id, thumb_bytes
 
@@ -358,11 +387,14 @@ class ShareForwardImportMixin:
                 preview_info = fdata.get("preview")
                 p_hash = preview_info.get("hash") if isinstance(preview_info, dict) else None
                 has_thumb = bool(decoded_thumbs.get(fhash))
+                raw_meta = fdata.get("meta") if isinstance(fdata.get("meta"), dict) else {}
+                resolved_format_ver = _resolve_imported_format_ver(raw_meta, str(fdata.get("name") or ""))
                 cursor.execute("SAVEPOINT sp_import_file")
                 try:
                     file_repo._execute_write(
                         cursor,
-                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb) VALUES (?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, format_ver) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (
                             fhash,
                             float(fdata.get("size") or 0),
@@ -370,6 +402,7 @@ class ShareForwardImportMixin:
                             p_hash,
                             None,
                             1 if has_thumb else 0,
+                            resolved_format_ver,
                         ),
                         score=1,
                     )
@@ -405,7 +438,13 @@ class ShareForwardImportMixin:
         map_updates: List[Tuple[int, int]] = []
 
         async def _upload_one_map(fhash: str, fid: int) -> None:
-            map_data = {str(fid): {"c": new_chunks_by_hash[fhash], "m": files_map[fhash].get("meta") or {}}}
+            raw_meta = files_map[fhash].get("meta")
+            sanitized_meta = (
+                {k: v for k, v in raw_meta.items() if k != "sb_v"}
+                if isinstance(raw_meta, dict)
+                else {}
+            )
+            map_data = {str(fid): {"c": new_chunks_by_hash[fhash], "m": sanitized_meta}}
             async with sem:
                 async with target_lock:
                     await mod.telegram_comms.check_and_rotate_group_if_needed(self.shared_state)
@@ -491,9 +530,9 @@ class ShareForwardImportMixin:
                     try:
                         file_repo._execute_write(
                             cursor,
-                            "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key) "
-                            "VALUES (?, ?, NULL, NULL, NULL, 0, ?)",
-                            (fh, fsz, fk),
+                            "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, format_ver) "
+                            "VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?)",
+                            (fh, fsz, fk, APP_VERSION),
                             score=1,
                         )
                         new_fid = int(cursor.lastrowid)

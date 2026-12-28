@@ -411,3 +411,125 @@ class TestP24BridgeTimeoutAndP3Fixes:
         page2 = folder_repo.get_folder_contents(parent, limit=3, offset=3)
         assert page2["folders"] == []
         assert [f["name"] for f in page2["files"]] == ["z_file.txt"]
+
+    @pytest.mark.asyncio
+    async def test_forward_importer_format_ver_missing_name_native_and_strips_sb_v(self, in_memory_db):
+        from core_app.application.share.forward_importer import (
+            ShareForwardImportMixin,
+            _resolve_imported_format_ver,
+        )
+        from core_app.core.app_info import APP_VERSION
+
+        # Real share packages omit "name" from files_map entries; fail-safe to None unless proven upgraded.
+        assert _resolve_imported_format_ver({}, "") is None
+        assert _resolve_imported_format_ver({"res": "1920x1080"}, "") is None
+        assert _resolve_imported_format_ver({"sb_parts": [1]}, "") == APP_VERSION
+        assert _resolve_imported_format_ver({"sb_v": 1}, "") == APP_VERSION
+        assert _resolve_imported_format_ver({}, "clip.mp4") is None
+        assert _resolve_imported_format_ver({}, "notes.pdf") == APP_VERSION
+        assert _resolve_imported_format_ver({"sb_parts": [1, 3]}, "clip.mp4") == APP_VERSION
+        assert _resolve_imported_format_ver({"sb_v": 2}, "clip.mp4") == APP_VERSION
+
+        main_db = in_memory_db.main_db
+        file_repo = FileRepository(main_db)
+
+        class _DummyImporter(ShareForwardImportMixin):
+            pass
+
+        importer = _DummyImporter()
+        importer.main_db = main_db
+        importer.shared_state = SharedState()
+        importer.shared_state.api_id = 1
+        importer.shared_state.group_id = -100111
+        importer.shared_state.group_id_map = {1: -100111}
+        importer.shared_state.active_group_index = 1
+        importer.shared_state.current_group_msg_count = 0
+        importer.shared_state.metadata_manager = MagicMock()
+        importer.shared_state.metadata_manager.save_map_file = AsyncMock(return_value=(1 << 32) | 99)
+
+        files_map = {
+            "h_legacy": {"size": 100, "meta": {"res": "1280x720"}, "preview": None},
+            "h_upgraded": {"size": 200, "meta": {"sb_parts": [1], "sb_v": 1, "moov": "faststart"}, "preview": None},
+            "h_doc": {"size": 50, "name": "readme.pdf", "meta": {"sb_v": 1}, "preview": None},
+        }
+        newly_created, _existing = importer._insert_chunked_file_rows(
+            file_repo,
+            ["h_legacy", "h_upgraded", "h_doc"],
+            files_map,
+            {"h_legacy": None, "h_upgraded": None, "h_doc": None},
+            {"h_legacy": None, "h_upgraded": None, "h_doc": None},
+        )
+        fid_by_hash = dict(newly_created)
+        with main_db.locked_connection() as conn:
+            vers = {row["id"]: row["format_ver"] for row in conn.execute("SELECT id, format_ver FROM files").fetchall()}
+        assert vers[fid_by_hash["h_legacy"]] is None
+        assert vers[fid_by_hash["h_upgraded"]] == APP_VERSION
+        assert vers[fid_by_hash["h_doc"]] == APP_VERSION
+
+        # Verify _upload_import_maps strips legacy sb_v from newly written chunk maps.
+        with patch(
+            "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+            new_callable=AsyncMock,
+        ):
+            await importer._upload_import_maps(
+                MagicMock(),
+                file_repo,
+                newly_created,
+                {"h_legacy": [[1, 10, "p"]], "h_upgraded": [[1, 11, "p"]], "h_doc": [[1, 12, "p"]]},
+                files_map,
+                None,
+            )
+        for call in importer.shared_state.metadata_manager.save_map_file.call_args_list:
+            payload = call.args[3]
+            for entry in payload.values():
+                assert "sb_v" not in entry["m"]
+
+        # Native forwarded share import stamps APP_VERSION.
+        importer._emit_progress = MagicMock()
+        native_map = {
+            "h_native": {
+                "size": 300,
+                "is_forwarded_native": True,
+                "relay_msg_id": 77,
+                "media_meta": {"media_type": "video", "tg_file_unique_id": "uid_n1"},
+            }
+        }
+        hash_to_fid: dict[str, int] = {}
+        with (
+            patch(
+                "core_app.application.ingest.forward_ingest_service.ForwardIngestService.ensure_active_forward_channel",
+                AsyncMock(return_value={"channel_index": 1, "telegram_channel_id": -100333}),
+            ),
+            patch(
+                "core_app.infrastructure.telegram.telegram_comms.forward_messages_batched",
+                AsyncMock(return_value=[88]),
+            ),
+            patch(
+                "core_app.infrastructure.database.forward_db.ForwardRepository.find_by_unique_id",
+                return_value=None,
+            ),
+            patch(
+                "core_app.infrastructure.database.forward_db.ForwardRepository.add_forwarded_media",
+                return_value="fk_native_test",
+            ),
+        ):
+            await importer._import_native_forwarded_files(
+                MagicMock(),
+                -100222,
+                ["h_native"],
+                native_map,
+                file_repo,
+                hash_to_fid,
+                [],
+                None,
+                [],
+                0,
+                1,
+                0,
+                None,
+            )
+        with main_db.locked_connection() as conn:
+            native_row = conn.execute(
+                "SELECT format_ver FROM files WHERE id = ?", (hash_to_fid["h_native"],)
+            ).fetchone()
+        assert native_row["format_ver"] == APP_VERSION

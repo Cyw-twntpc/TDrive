@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.application.file_system.thumbnail.video_generator import VIDEO_PREVIEW_SPEC_VERSION
 from core_app.core import errors
+from core_app.core.app_info import APP_VERSION
 from core_app.core.errors import ErrorCode
 from core_app.core.settings_manager import SettingsManager
 from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
@@ -17,7 +18,6 @@ from core_app.infrastructure.local_fs.mp4_faststart import (
     prepare_faststart_upload_file,
 )
 from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
-from core_app.migrations.video_subblock_compat import SUBBLOCK_BACKFILL_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +95,7 @@ class UploadFileBatchMixin:
             has_thumb: bool,
             conflict_policy: str = "fail",
             preview_ver: int | None = None,
+            format_ver: str | None = None,
         ) -> Any: ...
 
         async def _cleanup_orphan_uploaded_messages(
@@ -506,6 +507,7 @@ class UploadFileBatchMixin:
                         preview_msg_id, preview_hash, bool(thumb_bytes),
                         policy,
                         preview_ver,
+                        APP_VERSION,
                     )
                     await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
                     if policy == "overwrite":
@@ -552,7 +554,6 @@ class UploadFileBatchMixin:
                             file_details = dict(file_details) if file_details else {}
                             file_details.update(
                                 {
-                                    "sb_v": SUBBLOCK_BACKFILL_VERSION,
                                     "sb_parts": subblock_parts,
                                     "moov": moov_layout,
                                 }

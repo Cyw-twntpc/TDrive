@@ -2180,3 +2180,303 @@ class TestUploadReviewFixes:
         assert "https://media.example.com/img.webp" in log_text
         assert "TOPSECRET" not in log_text
         assert "hunter2" not in log_text
+
+
+class TestStreamAndForwardIngestFormatVer:
+    @staticmethod
+    def _make_box(box_type: bytes, payload: bytes) -> bytes:
+        import struct
+
+        return struct.pack(">I", 8 + len(payload)) + box_type + payload
+
+    @pytest.mark.asyncio
+    async def test_stream_ingest_subblock_faststart_moov_after_mdat_single_and_non_video(self, in_memory_db):
+        from core_app.core import crypto_handler as cr
+        from core_app.core.app_info import APP_VERSION
+
+        main_db = in_memory_db.main_db
+        tdb = in_memory_db.transfer_db
+        root_id = (
+            main_db._get_conn()
+            .execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'")
+            .fetchone()["id"]
+        )
+        test_chunk_size = 64 * 1024
+        fast_head = self._make_box(b"ftyp", b"isom\x00\x00\x00\x00isom") + self._make_box(b"moov", b"m" * 32)
+        fast_payload = fast_head + b"d" * (test_chunk_size * 2 + 128 - len(fast_head))
+        slow_head = self._make_box(b"ftyp", b"isom\x00\x00\x00\x00isom") + self._make_box(b"mdat", b"d" * 64)
+        slow_payload = slow_head + b"e" * (test_chunk_size * 2 + 128 - len(slow_head))
+        single_payload = fast_head + b"s" * 128
+        doc_payload = b"PDFDATA" * 1024
+
+        files = {
+            "/fast.mp4": fast_payload,
+            "/slow.mp4": slow_payload,
+            "/single.mp4": single_payload,
+            "/notes.pdf": doc_payload,
+        }
+
+        async def handle_req(request: web.Request):
+            body = files[request.path]
+            if request.method == "HEAD":
+                return web.Response(
+                    status=200,
+                    headers={"Content-Length": str(len(body)), "Accept-Ranges": "bytes", "ETag": '"e1"'},
+                )
+            rng = request.headers.get("Range")
+            if rng:
+                start = int(rng.replace("bytes=", "").rstrip("-"))
+                slice_body = body[start:]
+                return web.Response(
+                    status=206,
+                    body=slice_body,
+                    headers={
+                        "Content-Range": f"bytes {start}-{len(body) - 1}/{len(body)}",
+                        "Content-Length": str(len(slice_body)),
+                        "ETag": '"e1"',
+                    },
+                )
+            return web.Response(
+                status=200,
+                body=body,
+                headers={"Content-Length": str(len(body)), "Accept-Ranges": "bytes", "ETag": '"e1"'},
+            )
+
+        app = web.Application()
+        for path in files:
+            app.router.add_route("*", path, handle_req)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        try:
+            state = SharedState()
+            state.api_id = 1
+            state.group_id = -100111
+            state.active_group_index = 1
+            state.group_id_map = {1: -100111}
+            state.client = MagicMock(is_connected=MagicMock(return_value=True))
+
+            uploaded_by_mid: dict[int, bytes] = {}
+            next_mid = [1000]
+
+            async def fake_upload_chunk(_client, _gid, part_bytes, _part_hash, progress_cb=None):
+                mid = next_mid[0]
+                next_mid[0] += 1
+                uploaded_by_mid[mid] = part_bytes
+                return SimpleNamespace(id=mid)
+
+            mm = MagicMock()
+            mm.process_file_transfer = AsyncMock()
+            upload_strategy = MagicMock()
+            upload_strategy.delete_orphan_messages = AsyncMock(return_value=True)
+            upload_strategy._generate_upload_previews = AsyncMock(return_value=(None, None, None))
+            pipeline = StreamIngestPipeline(state, main_db, tdb, upload_strategy, mm)
+
+            def _get_ver(fid: int):
+                return (
+                    main_db._get_conn()
+                    .execute("SELECT format_ver FROM files WHERE id = ?", (fid,))
+                    .fetchone()["format_ver"]
+                )
+
+            with (
+                patch.object(fp, "CHUNK_SIZE", test_chunk_size),
+                patch(
+                    "core_app.infrastructure.telegram.telegram_comms.upload_single_chunk",
+                    side_effect=fake_upload_chunk,
+                ),
+            ):
+                # faststart multi-chunk MP4
+                res_fast = await pipeline.run_stream_ingest(
+                    "t_fast", f"http://127.0.0.1:{port}/fast.mp4", root_id, "fast.mp4"
+                )
+                assert res_fast["success"] is True
+                assert _get_ver(res_fast["file_id"]) == APP_VERSION
+                meta_fast = mm.process_file_transfer.call_args.kwargs["metadata"]
+                assert meta_fast["moov"] == "faststart"
+                assert meta_fast["sb_parts"] == [1]
+                assert "sb_v" not in meta_fast
+                part_to_bytes = {p[0]: uploaded_by_mid[p[1] & 0xFFFFFFFF] for p in res_fast["parts"]}
+                assert cr.is_subblocked_payload(part_to_bytes[1]) is True
+                assert cr.is_subblocked_payload(part_to_bytes[2]) is False
+                assert cr.is_subblocked_payload(part_to_bytes[3]) is False
+
+                # moov_after_mdat multi-chunk MP4
+                res_slow = await pipeline.run_stream_ingest(
+                    "t_slow", f"http://127.0.0.1:{port}/slow.mp4", root_id, "slow.mp4"
+                )
+                assert res_slow["success"] is True
+                assert _get_ver(res_slow["file_id"]) == APP_VERSION
+                meta_slow = mm.process_file_transfer.call_args.kwargs["metadata"]
+                assert meta_slow["moov"] == "moov_after_mdat"
+                assert meta_slow["sb_parts"] == [1, 3]
+                assert "sb_v" not in meta_slow
+                part_to_bytes_slow = {p[0]: uploaded_by_mid[p[1] & 0xFFFFFFFF] for p in res_slow["parts"]}
+                assert cr.is_subblocked_payload(part_to_bytes_slow[1]) is True
+                assert cr.is_subblocked_payload(part_to_bytes_slow[2]) is False
+                assert cr.is_subblocked_payload(part_to_bytes_slow[3]) is True
+
+                # Single-chunk MP4
+                res_single = await pipeline.run_stream_ingest(
+                    "t_single", f"http://127.0.0.1:{port}/single.mp4", root_id, "single.mp4"
+                )
+                assert res_single["success"] is True
+                assert _get_ver(res_single["file_id"]) == APP_VERSION
+                meta_single = mm.process_file_transfer.call_args.kwargs["metadata"]
+                assert meta_single["sb_parts"] == [1]
+                assert "sb_v" not in meta_single
+
+                # Non-video stream ingest
+                res_doc = await pipeline.run_stream_ingest(
+                    "t_doc", f"http://127.0.0.1:{port}/notes.pdf", root_id, "notes.pdf"
+                )
+                assert res_doc["success"] is True
+                assert _get_ver(res_doc["file_id"]) == APP_VERSION
+                meta_doc = mm.process_file_transfer.call_args.kwargs["metadata"]
+                assert "sb_parts" not in meta_doc
+                assert "sb_v" not in meta_doc
+
+                # Resume with persisted moov & sb_parts preserves format_ver=APP_VERSION
+                qrepo = QueueRepository(tdb)
+                qrepo.create_main_task(
+                    {
+                        "task_id": "t_res_ok",
+                        "type": "web_ingest",
+                        "is_folder": False,
+                        "status": "paused",
+                        "total_size": len(fast_payload),
+                        "created_at": 1.0,
+                        "updated_at": 1.0,
+                        "local_path": "stream://t_res_ok",
+                        "remote_id": root_id,
+                    }
+                )
+                qrepo.create_sub_tasks_bulk(
+                    [
+                        {
+                            "sub_task_id": "t_res_ok",
+                            "main_task_id": "t_res_ok",
+                            "status": "paused",
+                            "local_path": "stream://t_res_ok",
+                            "remote_id": root_id,
+                            "total_size": len(fast_payload),
+                            "file_hash": "a" * 64,
+                            "file_details": {
+                                "virtual_hash": "a" * 64,
+                                "resume_etag": '"e1"',
+                                "resume_content_length": len(fast_payload),
+                                "moov": "faststart",
+                                "sb_parts": [1],
+                            },
+                        }
+                    ]
+                )
+                qrepo.add_progress_part("t_res_ok", 1, (1 << 32) | 50, "h1")
+                res_ok = await pipeline.run_stream_ingest(
+                    "t_res_ok", f"http://127.0.0.1:{port}/fast.mp4", root_id, "fast_resumed.mp4"
+                )
+                assert res_ok["success"] is True
+                assert _get_ver(res_ok["file_id"]) == APP_VERSION
+                meta_res_ok = mm.process_file_transfer.call_args.kwargs["metadata"]
+                assert meta_res_ok["moov"] == "faststart"
+                assert meta_res_ok["sb_parts"] == [1]
+
+                # Resume of legacy paused task without chunk 1 provenance leaves format_ver=None
+                qrepo.create_main_task(
+                    {
+                        "task_id": "t_res_legacy",
+                        "type": "web_ingest",
+                        "is_folder": False,
+                        "status": "paused",
+                        "total_size": len(fast_payload),
+                        "created_at": 1.0,
+                        "updated_at": 1.0,
+                        "local_path": "stream://t_res_legacy",
+                        "remote_id": root_id,
+                    }
+                )
+                qrepo.create_sub_tasks_bulk(
+                    [
+                        {
+                            "sub_task_id": "t_res_legacy",
+                            "main_task_id": "t_res_legacy",
+                            "status": "paused",
+                            "local_path": "stream://t_res_legacy",
+                            "remote_id": root_id,
+                            "total_size": len(fast_payload),
+                            "file_hash": "b" * 64,
+                            "file_details": {
+                                "virtual_hash": "b" * 64,
+                                "resume_etag": '"e1"',
+                                "resume_content_length": len(fast_payload),
+                            },
+                        }
+                    ]
+                )
+                qrepo.add_progress_part("t_res_legacy", 1, (1 << 32) | 51, "h1")
+                res_legacy = await pipeline.run_stream_ingest(
+                    "t_res_legacy", f"http://127.0.0.1:{port}/fast.mp4", root_id, "fast_legacy.mp4"
+                )
+                assert res_legacy["success"] is True
+                assert _get_ver(res_legacy["file_id"]) is None
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_forward_ingest_stamps_format_ver(self, in_memory_db):
+        from core_app.application.ingest.forward_ingest_service import ForwardIngestService
+        from core_app.core.app_info import APP_VERSION
+
+        main_db = in_memory_db.main_db
+        fwd_db = in_memory_db.forward_db
+        root_id = (
+            main_db._get_conn()
+            .execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'")
+            .fetchone()["id"]
+        )
+        state = SharedState()
+        state.client = MagicMock(is_connected=MagicMock(return_value=True))
+        fake_msg = SimpleNamespace(
+            id=42,
+            chat_id=-100999,
+            media=object(),
+            chat=SimpleNamespace(noforwards=False),
+            noforwards=False,
+        )
+        state.client.get_messages = AsyncMock(return_value=[fake_msg])
+        state.client.forward_messages = AsyncMock(return_value=[SimpleNamespace(id=77)])
+        svc = ForwardIngestService(state, main_db=main_db, forward_db=fwd_db)
+        svc.forward_repo.register_channel(
+            telegram_channel_id=-100888,
+            channel_title="TDrive_Forward_Vault_1",
+            channel_index=1,
+            make_active=True,
+        )
+
+        meta = {
+            "file_name": "fwd.mp4",
+            "file_size": 1234,
+            "media_type": "video",
+            "tg_file_unique_id": "uniq_fwd_ver",
+            "mime_type": "video/mp4",
+            "duration_sec": 10.0,
+            "width": 640,
+            "height": 360,
+        }
+        with (
+            patch.object(svc, "extract_media_metadata", return_value=meta),
+            patch.object(svc, "_fetch_normalized_tg_thumbnail", AsyncMock(return_value=None)),
+            patch.object(
+                svc,
+                "ensure_active_forward_channel",
+                AsyncMock(return_value={"channel_index": 1, "telegram_channel_id": -100888}),
+            ),
+        ):
+            res = await svc.ingest_telegram_message(state.client, -100999, 42, root_id)
+
+        assert res["success"] is True
+        row = main_db._get_conn().execute("SELECT format_ver FROM files WHERE id = ?", (res["file_id"],)).fetchone()
+        assert row["format_ver"] == APP_VERSION

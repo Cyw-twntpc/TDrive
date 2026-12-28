@@ -15,10 +15,13 @@ from core_app.application.ingest.proxy_utils import create_aiohttp_session, http
 from core_app.application.ingest.url_router import IngestUrlRouter
 from core_app.application.transfer.dispatcher import TransferDispatcher
 from core_app.core import crypto_handler, utils
+from core_app.core.app_info import APP_VERSION
 from core_app.core.errors import ErrorCode
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.transfer_db.queue_repository import QueueRepository
 from core_app.infrastructure.local_fs import file_processor as fp
+from core_app.infrastructure.local_fs.file_processor import VIDEO_SUBBLOCK_EXTENSIONS
+from core_app.infrastructure.local_fs.mp4_faststart import FASTSTART_EXTENSIONS, inspect_mp4_moov_layout
 from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
 
 logger = logging.getLogger(__name__)
@@ -303,6 +306,23 @@ class StreamIngestPipeline:
                 uploaded_parts = []
                 k = 0
 
+            ext = os.path.splitext(file_name)[1].lower()
+            is_subblock_video = ext in VIDEO_SUBBLOCK_EXTENSIONS
+            raw_existing_moov = existing_details.get("moov")
+            stream_moov_layout = raw_existing_moov if isinstance(raw_existing_moov, str) and raw_existing_moov else None
+            raw_existing_sb_parts = existing_details.get("sb_parts")
+            if isinstance(raw_existing_sb_parts, list):
+                subblock_parts_used: set[int] = {
+                    int(p) for p in raw_existing_sb_parts if isinstance(p, int) and not isinstance(p, bool)
+                }
+            else:
+                subblock_parts_used = set()
+            stream_state: Dict[str, Any] = {
+                "moov": stream_moov_layout,
+                "sb_parts": subblock_parts_used,
+                "is_last": False,
+            }
+
             offset = k * fp.CHUNK_SIZE
             get_headers = dict(req_headers)
             if offset > 0:
@@ -344,6 +364,11 @@ class StreamIngestPipeline:
                     k = 0
                     offset = 0
                     virtual_hash = secrets.token_hex(32)
+                    stream_state["moov"] = None
+                    stream_state["sb_parts"] = set()
+                    stream_state["is_last"] = False
+                    details_payload.pop("moov", None)
+                    details_payload.pop("sb_parts", None)
 
                     if resp.status == 206:
                         # Server returned partial slice with mismatched ETag/total; open fresh byte-0 stream
@@ -358,7 +383,9 @@ class StreamIngestPipeline:
                             )
                             new_parts = await self._dispatch_response_stream(
                                 task_id, fresh_resp, virtual_hash, total_size, start_part_num=1,
-                                resume_context=[], progress_callback=progress_callback, uploaded_parts=uploaded_parts
+                                resume_context=[], progress_callback=progress_callback, uploaded_parts=uploaded_parts,
+                                is_subblock_video=is_subblock_video, ext=ext,
+                                details_payload=details_payload, stream_state=stream_state,
                             )
                     else:
                         total_size = await self._persist_reset_details(
@@ -366,7 +393,9 @@ class StreamIngestPipeline:
                         )
                         new_parts = await self._dispatch_response_stream(
                             task_id, resp, virtual_hash, total_size, start_part_num=1,
-                            resume_context=[], progress_callback=progress_callback, uploaded_parts=uploaded_parts
+                            resume_context=[], progress_callback=progress_callback, uploaded_parts=uploaded_parts,
+                            is_subblock_video=is_subblock_video, ext=ext,
+                            details_payload=details_payload, stream_state=stream_state,
                         )
                 else:
                     new_parts = await self._dispatch_response_stream(
@@ -378,6 +407,10 @@ class StreamIngestPipeline:
                         resume_context=uploaded_parts,
                         progress_callback=progress_callback,
                         uploaded_parts=uploaded_parts,
+                        is_subblock_video=is_subblock_video,
+                        ext=ext,
+                        details_payload=details_payload,
+                        stream_state=stream_state,
                     )
 
             await asyncio.to_thread(self.queue_repo.update_sub_task_stage, task_id, "uploading")
@@ -385,7 +418,6 @@ class StreamIngestPipeline:
             preview_hash = None
             has_thumb = False
             local_thumb_bytes = None
-            ext = os.path.splitext(file_name)[1].lower()
             is_video_stream = ext in VIDEO_THUMBNAIL_EXTENSIONS
             if external_thumb_bytes and self.upload_strategy is not None:
                 thumb_bytes, _, _ = await self.upload_strategy._generate_upload_previews(
@@ -411,6 +443,14 @@ class StreamIngestPipeline:
                         if not has_thumb:
                             preview_hash = None
 
+            final_sb_parts = sorted(stream_state["sb_parts"])
+            resolved_format_ver = (
+                APP_VERSION if (not is_subblock_video or 1 in stream_state["sb_parts"]) else None
+            )
+            final_moov_layout = stream_state["moov"] or (
+                "unknown" if ext in FASTSTART_EXTENSIONS else "non_mp4"
+            )
+
             def _commit_main_db() -> tuple[int, int]:
                 safe_name = file_name
                 with self.main_db.locked_connection() as conn:
@@ -424,8 +464,8 @@ class StreamIngestPipeline:
                         if cur.fetchone() is None:
                             break
                         if "." in file_name and not file_name.startswith("."):
-                            base, ext = file_name.rsplit(".", 1)
-                            safe_name = f"{base} ({counter}).{ext}"
+                            base, ext_part = file_name.rsplit(".", 1)
+                            safe_name = f"{base} ({counter}).{ext_part}"
                         else:
                             safe_name = f"{file_name} ({counter})"
                         counter += 1
@@ -438,6 +478,7 @@ class StreamIngestPipeline:
                     preview_msg_id=preview_msg_id,
                     preview_hash=preview_hash,
                     has_thumb=has_thumb,
+                    format_ver=resolved_format_ver,
                 )
 
             file_id, map_id = await asyncio.to_thread(_commit_main_db)
@@ -469,13 +510,17 @@ class StreamIngestPipeline:
                         has_thumb = True
                 except Exception as thumb_exc:
                     logger.warning("Stream ingest local/pack thumbnail sync failed for %s: %s", task_id, thumb_exc)
+            transfer_metadata: Dict[str, Any] = {"source_url": normalized_url}
+            if is_subblock_video:
+                transfer_metadata["sb_parts"] = final_sb_parts
+                transfer_metadata["moov"] = final_moov_layout
             await self.metadata_manager.process_file_transfer(
                 client,
                 self.shared_state.api_id,
                 int(target_folder_id),
                 file_id,
                 new_parts,
-                metadata={"source_url": normalized_url},
+                metadata=transfer_metadata,
             )
             await asyncio.to_thread(
                 self.queue_repo.add_ingest_history,
@@ -537,9 +582,15 @@ class StreamIngestPipeline:
         resume_context: List[List[Any]],
         progress_callback: Optional[Callable],
         uploaded_parts: List[List[Any]],
+        *,
+        is_subblock_video: bool = False,
+        ext: str = "",
+        details_payload: Optional[Dict[str, Any]] = None,
+        stream_state: Optional[Dict[str, Any]] = None,
     ) -> List[List[Any]]:
         loop = asyncio.get_running_loop()
         pending_db_writes: List[asyncio.Future] = []
+        state = stream_state if stream_state is not None else {"moov": None, "sb_parts": set(), "is_last": False}
 
         def _chunk_cb(part_num: int, global_msg_id: int, part_hash: str) -> None:
             uploaded_parts.append([part_num, global_msg_id, part_hash])
@@ -557,19 +608,84 @@ class StreamIngestPipeline:
             if progress_callback:
                 progress_callback(task_id, current, total, "encrypting")
 
+        def _schedule_details_persist(snapshot: Dict[str, Any]) -> None:
+            def _submit() -> None:
+                fut = loop.run_in_executor(
+                    None,
+                    self.queue_repo.update_sub_task_details,
+                    task_id,
+                    snapshot,
+                )
+                pending_db_writes.append(fut)
+
+            loop.call_soon_threadsafe(_submit)
+
+        async def _iter_with_eof_flag():
+            raw_iter = self._iter_8mb_chunks(response)
+            has_pending = False
+            pending = b""
+            try:
+                async for chunk in raw_iter:
+                    if not has_pending:
+                        pending = chunk
+                        has_pending = True
+                        continue
+                    state["is_last"] = False
+                    yield pending
+                    pending = chunk
+                if has_pending:
+                    state["is_last"] = True
+                    yield pending
+            finally:
+                if hasattr(raw_iter, "aclose"):
+                    try:
+                        await raw_iter.aclose()
+                    except Exception:
+                        pass
+
+        def _video_chunk_encryptor(part_num: int, plain_bytes: bytes, key: bytes) -> bytes:
+            if part_num == 1:
+                moov_layout = (
+                    inspect_mp4_moov_layout(plain_bytes)
+                    if ext in FASTSTART_EXTENSIONS
+                    else "non_mp4"
+                )
+                state["moov"] = moov_layout
+                state["sb_parts"].add(1)
+                if details_payload is not None:
+                    details_payload["moov"] = moov_layout
+                    details_payload["sb_parts"] = sorted(state["sb_parts"])
+                    _schedule_details_persist(dict(details_payload))
+                return crypto_handler.encrypt_subblocked(plain_bytes, key)
+            if state["is_last"]:
+                moov_layout = state["moov"] or "unknown"
+                if ext in FASTSTART_EXTENSIONS and moov_layout in ("moov_after_mdat", "unknown"):
+                    state["sb_parts"].add(part_num)
+                    if details_payload is not None:
+                        details_payload["sb_parts"] = sorted(state["sb_parts"])
+                        _schedule_details_persist(dict(details_payload))
+                    return crypto_handler.encrypt_subblocked(plain_bytes, key)
+            return crypto_handler.encrypt(plain_bytes, key)
+
+        chunk_iter = _iter_with_eof_flag() if is_subblock_video else self._iter_8mb_chunks(response)
+        chunk_encryptor = _video_chunk_encryptor if is_subblock_video else None
+
         try:
             return await TransferDispatcher.dispatch_upload_stream(
                 self.shared_state,
                 self.shared_state.group_id,
-                self._iter_8mb_chunks(response),
+                chunk_iter,
                 virtual_hash,
                 total_size,
                 start_part_num=start_part_num,
                 progress_callback=_disp_progress if progress_callback else None,
                 resume_context=resume_context,
                 chunk_callback=_chunk_cb,
+                chunk_encryptor=chunk_encryptor,
             )
         finally:
+            # Flush any call_soon_threadsafe(_submit) callbacks queued by executor threads before gathering.
+            await asyncio.sleep(0)
             if pending_db_writes:
                 results = await asyncio.gather(*pending_db_writes, return_exceptions=True)
                 for res in results:

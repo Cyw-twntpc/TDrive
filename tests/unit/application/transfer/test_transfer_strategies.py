@@ -2000,3 +2000,65 @@ class TestTransferAuditRegressions:
         mock_prepare_off.assert_not_called()
         assert hashed_paths == [str(src_file)]
         assert seen_paths == [str(src_file)]
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_stamps_format_ver_and_omits_sb_v(self, mock_strategy_context, tmp_path):
+        from core_app.core.app_info import APP_VERSION
+
+        mock_strategy_context.shared_state.loop = asyncio.get_running_loop()
+        mock_strategy_context.file_repo.find_file_by_hash.return_value = None
+        mock_strategy_context.file_repo.add_file.return_value = (101, 201)
+        strategy = UploadStrategy(mock_strategy_context)
+
+        vid_file = tmp_path / "clip.mp4"
+        vid_file.write_bytes(b"video-bytes")
+        doc_file = tmp_path / "notes.pdf"
+        doc_file.write_bytes(b"pdf-bytes")
+
+        fake_settings_off = MagicMock()
+        fake_settings_off.get.return_value = False
+
+        with (
+            patch(
+                "core_app.application.transfer.strategies.upload.file_batch.SettingsManager",
+                return_value=fake_settings_off,
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.crypto_handler.hash_data",
+                side_effect=["h_vid", "h_doc"],
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.extract_metadata",
+                return_value={},
+            ),
+            patch(
+                "core_app.application.transfer.strategies.upload.file_batch.inspect_mp4_moov_layout",
+                return_value="faststart",
+            ),
+            patch(
+                "core_app.application.transfer.dispatcher.TransferDispatcher.dispatch_upload",
+                AsyncMock(return_value=[[1, (1 << 32) | 501, "ph1"]]),
+            ),
+            patch.object(strategy, "_generate_upload_previews", AsyncMock(return_value=(None, None, None))),
+            patch.object(strategy, "_finalize_thumbnails", AsyncMock()),
+        ):
+            mock_strategy_context._active_sub_tasks["t_ver_vid"] = set()
+            await strategy._upload_single_file(
+                AsyncMock(), "t_ver_vid", "t_ver_vid", str(vid_file), 1, MagicMock(), is_new_task=True
+            )
+            vid_add_kwargs = mock_strategy_context.file_repo.add_file.call_args.kwargs
+            vid_meta = mock_strategy_context.metadata_manager.process_file_transfer.call_args.kwargs["metadata"]
+            assert vid_add_kwargs["format_ver"] == APP_VERSION
+            assert "sb_v" not in vid_meta
+            assert vid_meta["moov"] == "faststart"
+            assert vid_meta["sb_parts"] == [1]
+
+            mock_strategy_context._active_sub_tasks["t_ver_doc"] = set()
+            await strategy._upload_single_file(
+                AsyncMock(), "t_ver_doc", "t_ver_doc", str(doc_file), 1, MagicMock(), is_new_task=True
+            )
+            doc_add_kwargs = mock_strategy_context.file_repo.add_file.call_args.kwargs
+            doc_meta = mock_strategy_context.metadata_manager.process_file_transfer.call_args.kwargs["metadata"] or {}
+            assert doc_add_kwargs["format_ver"] == APP_VERSION
+            assert "sb_v" not in doc_meta
+            assert "sb_parts" not in doc_meta

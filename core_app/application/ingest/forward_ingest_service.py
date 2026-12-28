@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 from telethon import errors as telethon_errors
 from telethon.tl.functions.channels import CreateChannelRequest
 
+from core_app.core.app_info import APP_VERSION
 from core_app.core.errors import ErrorCode
 from core_app.infrastructure.database.forward_db import ForwardDatabaseConnection, ForwardRepository
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
@@ -396,6 +397,7 @@ class ForwardIngestService:
                 map_msg_id=None,
                 has_thumb=bool(thumb_bytes),
                 forward_key=forward_key,
+                format_ver=APP_VERSION,
             )
 
         file_id, map_id = await asyncio.to_thread(_link_to_main_db)

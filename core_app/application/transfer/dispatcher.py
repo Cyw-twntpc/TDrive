@@ -812,6 +812,7 @@ class TransferDispatcher:
         progress_callback: Callable | None = None,
         resume_context: Optional[List] = None,
         chunk_callback: Optional[Callable[[int, int, str], None]] = None,
+        chunk_encryptor: Optional[Callable[[int, bytes, bytes], bytes]] = None,
     ) -> list:
         """Encrypt and upload an unbounded async stream of <=8 MB plaintext chunks without touching local disk."""
         async def producer_factory(cur_loop, key, completed_parts, chunk_buf_sem, queue, max_workers):
@@ -825,7 +826,15 @@ class TransferDispatcher:
                     await chunk_buf_sem.acquire()
                     enqueued = False
                     try:
-                        encrypted_bytes = await cur_loop.run_in_executor(None, cr.encrypt, bytes(raw_chunk), key)
+                        chunk_bytes = bytes(raw_chunk)
+                        if chunk_encryptor is not None:
+                            encrypted_bytes = await cur_loop.run_in_executor(
+                                None, chunk_encryptor, part_num, chunk_bytes, key
+                            )
+                        else:
+                            encrypted_bytes = await cur_loop.run_in_executor(
+                                None, cr.encrypt, chunk_bytes, key
+                            )
                         await queue.put((part_num, encrypted_bytes))
                         enqueued = True
                     except BaseException:
