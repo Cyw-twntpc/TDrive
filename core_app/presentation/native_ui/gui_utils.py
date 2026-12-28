@@ -30,8 +30,11 @@ def reveal_in_explorer(path: str) -> bool:
 
     # --- Method 1: Native API (Fastest) ---
     try:
-        shell32 = ctypes.windll.shell32
-        ole32 = ctypes.windll.ole32
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            raise OSError("Windows windll API unavailable")
+        shell32 = windll.shell32
+        ole32 = windll.ole32
         
         # Define argument types and return types for 64-bit compatibility
         shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]

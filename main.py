@@ -582,7 +582,9 @@ def main():
     # Set AppUserModelID for Windows taskbar icon
     myappid = 'tdrive.client.v1'
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
     except Exception as e:
         logger.warning(f"Could not set AppUserModelID: {e}")
 

@@ -428,7 +428,9 @@ class SingleInstanceBridge(QObject):
             self._server = None
         if self._win_mutex_handle:
             try:
-                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._win_mutex_handle))
+                windll = getattr(ctypes, "windll", None)
+                if windll is not None:
+                    windll.kernel32.CloseHandle(ctypes.c_void_p(self._win_mutex_handle))
             except Exception as exc:
                 logger.debug("Error closing single-instance mutex handle: %s", exc)
             self._win_mutex_handle = None

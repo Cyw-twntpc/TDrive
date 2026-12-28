@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 if sys.platform == "win32":
     import ctypes.wintypes as wt
+else:
+    wt: Any = None
 
 from PySide6.QtWidgets import QApplication
 
@@ -118,16 +120,13 @@ if sys.platform == "win32":
     _MSG_MESSAGE_OFFSET = wt.MSG.message.offset
     _HANDLED_WIN32_MSGS = frozenset((_WM_ERASEBKGND, _WM_NCCALCSIZE, _WM_NCHITTEST, _WM_NCACTIVATE))
 else:
-    _MARGINS = None
-    _MONITORINFO = None
-    _NCCALCSIZE_PARAMS = None
-    _user32 = None
-    _dwmapi = None
+    _MARGINS: Any = None
+    _MONITORINFO: Any = None
+    _NCCALCSIZE_PARAMS: Any = None
+    _user32: Any = None
+    _dwmapi: Any = None
     _MSG_MESSAGE_OFFSET = 0
-    _HANDLED_WIN32_MSGS = frozenset()
-    _dwmapi = None
-    _MSG_MESSAGE_OFFSET = 0
-    _HANDLED_WIN32_MSGS = frozenset()
+    _HANDLED_WIN32_MSGS: frozenset[int] = frozenset()
 
 
 def _resolve_user32():
@@ -220,7 +219,7 @@ class Win32FramelessMixin:
                 ctypes.byref(dark_val),
                 ctypes.sizeof(dark_val),
             )
-            if sys.getwindowsversion().build >= 22000:
+            if sys.platform == "win32" and sys.getwindowsversion().build >= 22000:
                 border_color = ctypes.c_uint32(0x0040312B if is_dark else 0x00E1D5CB)
                 dwmapi.DwmSetWindowAttribute(
                     hwnd,
