@@ -6,12 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-29
+
 ### New Features
 - **TDDB v1 Page-Level Incremental Cloud Snapshots**: Added `snapshot_codec.py`, `snapshot_chain.py`, and `core_app/migrations/snapshot_compat.py` to replace full-DB uploads with 96-byte framed `TDDB` v1 Base/Delta envelopes using 4 KB BLAKE2b page diffs, SHA-256 verification, two-phase safe GC (retaining 1 cold-backup Base), monotonic `msg.id` Pre-Push Guard conflict detection, conflict WAL quarantine on restart, and `HealthMaintenanceService` idle compaction (`seq >= 15`).
 - **Local Machine-Bound Encrypted Snapshot Cache (`db_cache/`)**: Added `snapshot_cache.py` using per-DB HMAC sub-keys derived from the machine-bound local key for zero-download cold starts, delta catch-up, fault-tolerant writes, and logout isolation across `main_db`, `share_db`, and `forward_db`.
+- **Optional Custom Cloud DB Encryption Password**: Added support for configuring, changing, and disabling an optional custom password to add a zero-knowledge encryption layer for cloud metadata databases (`Settings -> System -> Cloud Database Encryption`).
+- **Manual File Check & Repair Modal Workflow**: Added a right-click `Repair Files` context menu action (files only, supporting multi-selection without folders) backed by `HealthMaintenanceService.inspect_and_repair_targets()` and `repair_files_async`, with a live progress and results modal that continues running in the background when closed and provides an explicit `Abort Repair` button.
+- **Offline Test Mode**: Added an offline mock Telegram backend, sandbox configuration, login bypass, isolation hooks, and `[TEST MODE]` window title indicator for local development and automated testing.
 
 ### Performance
 - **Temp-Schema FTS5 Isolation & O(1) No-Op Sync Skip**: Moved `main_db` `search_index` and its 6 triggers into SQLite's `temp` schema (removing forced `VACUUM` from normal syncs) and added an O(1) `(conn.total_changes, PRAGMA schema_version)` skip path to avoid unnecessary backups and uploads.
+
+### Bug Fixes & Stability
+- **Accurate Date Sorting**: Exposed numeric `modif_date_ts` timestamps across folder/file repositories and `FileService` so file list date sorting works reliably across locales and formats.
+- **Video Thumbnail Refresh & Cloud Sync Hardening**: Added `thumb_packs` to `MetadataManager.ALLOWED_TABLES`, forced `sync_cloud_db=True` on manual video thumbnail refreshes, logged warnings on failed cloud syncs, and detected/re-fetched stale thumbnail packs.
+- **Modal Close Behavior, Audio Crispness & Onboarding Layout**: Unified modal backdrop-close behavior and removed redundant cancel buttons where close (`×`) buttons exist, prevented the settings password modal from closing its parent Settings popover, removed the `Remind Later` button from the update modal, sharpened expanded audio player typography, and fixed button overflow in onboarding step 6.
+- **Window Detach Idempotency & Cross-Platform Typing**: Made window detach idempotent and guarded Win32-only `ctypes` symbols for Linux `mypy` checks.
+
+### Build, CI & Documentation
+- **Full `mypy` Coverage & Stable Qt Teardown**: Expanded CI `mypy` checks to `core_app`, `main.py`, and `scripts`, and stabilized Windows Qt/WebEngine test teardown.
+- **Documentation & Test Coverage**: Documented TDDB v1 snapshots, `db_cache/`, `mutmut` targets, and offline test mode usage/guidelines, and added unit/frontend/E2E tests for manual file repair, UI fixes, and test mode.
 
 ## [2.9.0] - 2026-12-28
 
