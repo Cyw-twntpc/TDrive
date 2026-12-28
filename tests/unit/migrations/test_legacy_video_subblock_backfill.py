@@ -954,3 +954,127 @@ class TestCandidateFilteringAndBackfillLoop:
             vers = {row["id"]: row["format_ver"] for row in conn.execute("SELECT id, format_ver FROM files").fetchall()}
         assert all(vers[fid] == APP_VERSION for fid in fids_sbv)
         assert vers[fid_upgrade] == APP_VERSION
+
+    @pytest.mark.asyncio
+    async def test_backfill_batches_sender_probe_sync_and_deletion(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        state = _make_shared_state()
+        f1_hash = "1a" * 32
+        f2_hash = "2b" * 32
+        m1_old = utils.encode_global_msg_id(1, 5101)
+        m2_old = utils.encode_global_msg_id(1, 5102)
+        p1_old = utils.encode_global_msg_id(1, 6101)
+        p2_old = utils.encode_global_msg_id(1, 6102)
+        fid1, _ = _insert_file(main_db, 1, "v1.mp4", f1_hash, m1_old, size=1024)
+        fid2, _ = _insert_file(main_db, 1, "v2.mp4", f2_hash, m2_old, size=1024)
+
+        k1 = cr.generate_key(f1_hash[:32], f1_hash[-32:])
+        k2 = cr.generate_key(f2_hash[:32], f2_hash[-32:])
+        enc1 = cr.encrypt(_make_faststart_bytes(), k1)
+        enc2 = cr.encrypt(_make_faststart_bytes(), k2)
+
+        state.client.get_messages = AsyncMock(
+            return_value=[SimpleNamespace(id=6101, sender_id=1), SimpleNamespace(id=6102, sender_id=1)]
+        )
+        prefetched_maps = {
+            m1_old: {str(fid1): {"c": [[1, p1_old, "h1"]], "m": {}}},
+            m2_old: {str(fid2): {"c": [[1, p2_old, "h2"]], "m": {}}},
+        }
+        new_map_seq = iter([utils.encode_global_msg_id(1, 7101), utils.encode_global_msg_id(1, 7102)])
+        new_chunk_seq = iter(
+            [(utils.encode_global_msg_id(1, 8101), "nh1"), (utils.encode_global_msg_id(1, 8102), "nh2")]
+        )
+
+        mm = MagicMock()
+        mm._map_cache = {}
+        mm._fetch_map_files_batch = AsyncMock(return_value=prefetched_maps)
+        mm.fetch_map_file = AsyncMock()
+        mm.save_map_file = AsyncMock(side_effect=lambda *_args: next(new_map_seq))
+        mm.sync_db_to_cloud = AsyncMock(return_value=True)
+        service = SimpleNamespace(
+            _closed=False,
+            _is_closing=False,
+            _shared_state=state,
+            db_handler=main_db,
+            metadata_manager=mm,
+            buffer=None,
+            preview_cache=None,
+            _active_video_content_id=None,
+            _transfer_service=SimpleNamespace(has_active_transfers=lambda: False, _is_closing=False),
+        )
+        del_mock = AsyncMock(return_value=4)
+        raw_dl_map = {6101: enc1, 6102: enc2}
+
+        async def _fake_dl_enc(_client, _gid, raw_id, **_kwargs):
+            return raw_dl_map[raw_id]
+
+        with (
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.download_encrypted_chunk",
+                side_effect=_fake_dl_enc,
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill",
+                AsyncMock(side_effect=lambda *_args: next(new_chunk_seq)),
+            ),
+            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", del_mock),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
+        ):
+            stats = await backfill_legacy_video_subblocks(service, inter_item_delay_seconds=0.0)
+
+        assert stats["upgraded"] == 2
+        # Single batched sender probe for both videos, single cloud DB sync, single batched delete.
+        state.client.get_messages.assert_awaited_once_with(state.group_id, ids=[6101, 6102])
+        mm.sync_db_to_cloud.assert_awaited_once()
+        del_mock.assert_awaited_once()
+        deleted_ids = set(del_mock.call_args.args[2])
+        assert deleted_ids == {p1_old, m1_old, p2_old, m2_old}
+
+        # When cloud sync fails for a slice, batched deletion must be skipped.
+        m3_old = utils.encode_global_msg_id(1, 5201)
+        m4_old = utils.encode_global_msg_id(1, 5202)
+        p3_old = utils.encode_global_msg_id(1, 6201)
+        p4_old = utils.encode_global_msg_id(1, 6202)
+        f3_hash = "3c" * 32
+        f4_hash = "4d" * 32
+        fid3, _ = _insert_file(main_db, 1, "v3.mp4", f3_hash, m3_old, size=1024)
+        fid4, _ = _insert_file(main_db, 1, "v4.mp4", f4_hash, m4_old, size=1024)
+        raw_dl_map[6201] = cr.encrypt(_make_faststart_bytes(), cr.generate_key(f3_hash[:32], f3_hash[-32:]))
+        raw_dl_map[6202] = cr.encrypt(_make_faststart_bytes(), cr.generate_key(f4_hash[:32], f4_hash[-32:]))
+        state.client.get_messages = AsyncMock(
+            return_value=[SimpleNamespace(id=6201, sender_id=1), SimpleNamespace(id=6202, sender_id=1)]
+        )
+        mm._fetch_map_files_batch = AsyncMock(
+            return_value={
+                m3_old: {str(fid3): {"c": [[1, p3_old, "h3"]], "m": {}}},
+                m4_old: {str(fid4): {"c": [[1, p4_old, "h4"]], "m": {}}},
+            }
+        )
+        new_map_seq2 = iter([utils.encode_global_msg_id(1, 7201), utils.encode_global_msg_id(1, 7202)])
+        new_chunk_seq2 = iter(
+            [(utils.encode_global_msg_id(1, 8201), "nh3"), (utils.encode_global_msg_id(1, 8202), "nh4")]
+        )
+        mm.save_map_file = AsyncMock(side_effect=lambda *_args: next(new_map_seq2))
+        mm.sync_db_to_cloud = AsyncMock(return_value=False)
+        del_mock2 = AsyncMock(return_value=4)
+        with (
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.download_encrypted_chunk",
+                side_effect=_fake_dl_enc,
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill",
+                AsyncMock(side_effect=lambda *_args: next(new_chunk_seq2)),
+            ),
+            patch("core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort", del_mock2),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
+        ):
+            stats2 = await backfill_legacy_video_subblocks(service, inter_item_delay_seconds=0.0)
+        assert stats2["upgraded"] == 2
+        del_mock2.assert_not_awaited()

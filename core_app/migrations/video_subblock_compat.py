@@ -250,7 +250,73 @@ async def _wait_while_busy_or_stopped(
         await asyncio.sleep(max(0.05, float(busy_poll_seconds)))
 
 
-async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int) -> Optional[bytes]:
+async def _prefetch_chunk_messages_batched(
+    shared_state: Any,
+    global_msg_ids: List[int],
+) -> Dict[int, Any]:
+    """Batch-probe chunk message metadata via main_client for owner-bot routing (<=100 IDs/group)."""
+    main_client = getattr(shared_state, "client", None)
+    if (
+        main_client is None
+        or not _is_client_connected(main_client)
+        or not callable(getattr(main_client, "get_messages", None))
+    ):
+        return {}
+    unique_gmids = list(
+        dict.fromkeys(
+            int(g) for g in global_msg_ids if isinstance(g, int) and not isinstance(g, bool) and g > 0
+        )
+    )
+    if len(unique_gmids) < 2:
+        return {}
+
+    by_group: Dict[int, List[tuple[int, int]]] = defaultdict(list)
+    for gmid in unique_gmids:
+        try:
+            g_idx, raw_id = utils.decode_global_msg_id(gmid)
+            target_gid = shared_state.get_telegram_group_id(g_idx)
+        except Exception:
+            continue
+        if target_gid is not None and raw_id > 0:
+            by_group[int(target_gid)].append((int(raw_id), gmid))
+
+    results: Dict[int, Any] = {}
+    for target_gid, pairs in by_group.items():
+        for i in range(0, len(pairs), _MAP_PREFETCH_BATCH_SIZE):
+            batch = pairs[i : i + _MAP_PREFETCH_BATCH_SIZE]
+            raw_to_global = {raw_id: gmid for raw_id, gmid in batch}
+            raw_ids = [raw_id for raw_id, _ in batch]
+            try:
+                msgs = await main_client.get_messages(target_gid, ids=raw_ids)
+            except (FloodWaitError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Batched chunk sender probe skipped for group=%s (%d msgs): %s",
+                    target_gid,
+                    len(raw_ids),
+                    exc,
+                )
+                continue
+            if not isinstance(msgs, (list, tuple)):
+                continue
+            for idx, msg in enumerate(msgs):
+                if msg is None:
+                    continue
+                msg_id_val = getattr(msg, "id", None)
+                if isinstance(msg_id_val, int) and msg_id_val in raw_to_global:
+                    results[raw_to_global[msg_id_val]] = msg
+                elif idx < len(batch):
+                    results[batch[idx][1]] = msg
+    return results
+
+
+async def _download_raw_chunk_for_backfill(
+    shared_state: Any,
+    global_msg_id: int,
+    *,
+    prefetched_chunk_msgs: Optional[Dict[int, Any]] = None,
+) -> Optional[bytes]:
     """Download one raw encrypted chunk over a single stream using owner-bot routing when possible."""
     g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
     target_gid = shared_state.get_telegram_group_id(g_idx)
@@ -274,20 +340,26 @@ async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int
         and callable(getattr(main_client, "get_messages", None))
     ):
         # Probe once via main_client because Telegram hides another bot's messages in supergroups.
-        try:
-            probed = await main_client.get_messages(int(target_gid), ids=[int(raw_id)])
-        except (FloodWaitError, asyncio.CancelledError):
-            raise
-        except Exception as probe_exc:
-            logger.debug(
-                "Sub-block backfill sender probe skipped for msg=%s: %s",
-                global_msg_id,
-                probe_exc,
-            )
-            probed = None
+        has_prefetched = (
+            isinstance(prefetched_chunk_msgs, dict)
+            and int(global_msg_id) in prefetched_chunk_msgs
+        )
+        probed: Any = None
+        if has_prefetched and prefetched_chunk_msgs is not None:
+            probed = prefetched_chunk_msgs[int(global_msg_id)]
         else:
-            if probed is None:
-                return None
+            try:
+                probed = await main_client.get_messages(int(target_gid), ids=[int(raw_id)])
+            except (FloodWaitError, asyncio.CancelledError):
+                raise
+            except Exception as probe_exc:
+                logger.debug(
+                    "Sub-block backfill sender probe skipped for msg=%s: %s",
+                    global_msg_id,
+                    probe_exc,
+                )
+                probed = None
+        if probed is not None:
             items = list(probed) if isinstance(probed, (list, tuple)) else [probed]
             items = [m for m in items if m is not None]
             if not items:
@@ -318,6 +390,8 @@ async def _download_raw_chunk_for_backfill(shared_state: Any, global_msg_id: int
                 candidates = [owner_bot, main_client]
             elif is_bot_sender or (sender_id is not None and main_uid is not None and sender_id != main_uid):
                 candidates = [main_client]
+        elif has_prefetched:
+            return None
 
     if not candidates:
         return None
@@ -472,6 +546,8 @@ async def upgrade_single_legacy_video_subblocks(
     preview_cache: Any = None,
     active_video_content_id: Optional[int] = None,
     prefetched_map_data: Optional[Dict[str, Any]] = None,
+    prefetched_chunk_msgs: Optional[Dict[int, Any]] = None,
+    deferred_delete_ids: Optional[List[int]] = None,
 ) -> str:
     """Upgrade one legacy cloud video's required head/tail chunk(s) to 512 KB sub-block encryption."""
     file_id = int(file_row["file_id"])
@@ -523,7 +599,10 @@ async def upgrade_single_legacy_video_subblocks(
     last_part_num = max(part_to_idx.keys())
     p1_old_gmid = int(chunks[part_to_idx[1]][1])
 
-    raw_p1 = await _download_raw_chunk_for_backfill(shared_state, p1_old_gmid)
+    dl_probe_kwargs: Dict[str, Any] = {}
+    if isinstance(prefetched_chunk_msgs, dict) and prefetched_chunk_msgs:
+        dl_probe_kwargs["prefetched_chunk_msgs"] = prefetched_chunk_msgs
+    raw_p1 = await _download_raw_chunk_for_backfill(shared_state, p1_old_gmid, **dl_probe_kwargs)
     if raw_p1 is None:
         return "skipped"
 
@@ -548,7 +627,7 @@ async def upgrade_single_legacy_video_subblocks(
     )
     if needs_tail:
         tail_old_gmid = int(chunks[part_to_idx[last_part_num]][1])
-        raw_tail = await _download_raw_chunk_for_backfill(shared_state, tail_old_gmid)
+        raw_tail = await _download_raw_chunk_for_backfill(shared_state, tail_old_gmid, **dl_probe_kwargs)
         if raw_tail is None:
             return "skipped"
         if not cr.is_subblocked_payload(raw_tail):
@@ -649,17 +728,20 @@ async def upgrade_single_legacy_video_subblocks(
                         cache_exc,
                     )
 
-    # Confirm cloud DB snapshot persisted before deleting replaced Telegram messages to avoid dangling refs.
-    synced_ok = await _sync_cloud_db_confirmed(client, metadata_manager, shared_state)
-    if synced_ok:
-        await _delete_cloud_messages_best_effort(
-            client, shared_state, replaced_old_msg_ids + [old_map_msg_id]
-        )
+    # When running inside a batched backfill slice, defer sync+deletion so one snapshot covers the slice.
+    old_ids = replaced_old_msg_ids + [old_map_msg_id]
+    if deferred_delete_ids is not None:
+        deferred_delete_ids.extend(old_ids)
     else:
-        logger.warning(
-            "Skipping deletion of replaced Telegram messages for file_id=%s because cloud DB sync was not confirmed.",
-            file_id,
-        )
+        # Confirm cloud DB snapshot persisted before deleting replaced Telegram messages to avoid dangling refs.
+        synced_ok = await _sync_cloud_db_confirmed(client, metadata_manager, shared_state)
+        if synced_ok:
+            await _delete_cloud_messages_best_effort(client, shared_state, old_ids)
+        else:
+            logger.warning(
+                "Skipping deletion of replaced Telegram messages for file_id=%s because cloud DB sync was not confirmed.",
+                file_id,
+            )
     return "upgraded"
 
 
@@ -834,6 +916,51 @@ async def backfill_legacy_video_subblocks(
             await asyncio.to_thread(file_repo.update_file_format_vers_batch, batch_sbv_stamps)
             needs_cloud_sync = True
 
+        # Batch-probe part-1 chunk messages for sender_id routing across the remaining slice.
+        p1_global_ids: List[int] = []
+        for file_row, applicable_rules in remaining_items:
+            if not any(rule.name == "video_512kb_subblocks" for rule in applicable_rules):
+                continue
+            raw_mid = file_row.get("map_msg_id")
+            fid_str = str(int(file_row["file_id"]))
+            prefetched_entry = prefetched_maps.get(int(raw_mid)) if raw_mid is not None else None
+            if not isinstance(prefetched_entry, dict):
+                continue
+            file_entry = prefetched_entry.get(fid_str)
+            if not isinstance(file_entry, dict):
+                continue
+            raw_chunks = file_entry.get("c")
+            if not isinstance(raw_chunks, list):
+                continue
+            for c in raw_chunks:
+                if isinstance(c, (list, tuple)) and len(c) >= 3 and int(c[0]) == 1:
+                    p1_global_ids.append(int(c[1]))
+                    break
+
+        prefetched_chunk_msgs: Dict[int, Any] = {}
+        if len(p1_global_ids) >= 2:
+            try:
+                prefetched_chunk_msgs = await _prefetch_chunk_messages_batched(shared_state, p1_global_ids)
+            except asyncio.CancelledError:
+                raise
+            except FloodWaitError as fw:
+                if fw.seconds <= max_flood_wait_sleep_seconds:
+                    logger.info(
+                        "Batched chunk sender probe hit FloodWait (%ss); sleeping before continuing.",
+                        fw.seconds,
+                    )
+                    await asyncio.sleep(float(fw.seconds) + 1.0)
+                else:
+                    logger.warning(
+                        "Batched chunk sender probe hit long FloodWait (%ss > %ss); pausing pass until next login.",
+                        fw.seconds,
+                        max_flood_wait_sleep_seconds,
+                    )
+                    break
+
+        slice_deferred_deletes: List[int] = []
+        slice_needs_sync = False
+
         for file_row, applicable_rules in remaining_items:
             file_id = int(file_row["file_id"])
             if file_id in attempted:
@@ -859,8 +986,12 @@ async def backfill_legacy_video_subblocks(
                         "preview_cache": preview_cache,
                         "active_video_content_id": getattr(service, "_active_video_content_id", None),
                     }
-                    if rule.name == "video_512kb_subblocks" and isinstance(prefetched_entry, dict):
-                        handler_kwargs["prefetched_map_data"] = prefetched_entry
+                    if rule.name == "video_512kb_subblocks":
+                        if isinstance(prefetched_entry, dict):
+                            handler_kwargs["prefetched_map_data"] = prefetched_entry
+                        if prefetched_chunk_msgs:
+                            handler_kwargs["prefetched_chunk_msgs"] = prefetched_chunk_msgs
+                        handler_kwargs["deferred_delete_ids"] = slice_deferred_deletes
                     outcome = await rule.handler(
                         current_row,
                         main_db,
@@ -870,6 +1001,7 @@ async def backfill_legacy_video_subblocks(
                     )
                     if outcome == "upgraded":
                         any_upgraded = True
+                        slice_needs_sync = True
                         current_row["format_ver"] = rule.target_version
                     elif outcome == "already_upgraded":
                         needs_cloud_sync = True
@@ -917,6 +1049,21 @@ async def backfill_legacy_video_subblocks(
                     file_id,
                     exc,
                 )
+
+        if slice_deferred_deletes or slice_needs_sync:
+            if _is_client_connected(client):
+                synced_ok = await _sync_cloud_db_confirmed(client, metadata_manager, shared_state)
+                if synced_ok:
+                    needs_cloud_sync = False
+                    if slice_deferred_deletes:
+                        await _delete_cloud_messages_best_effort(
+                            client, shared_state, slice_deferred_deletes
+                        )
+                else:
+                    logger.warning(
+                        "Skipping batched deletion of %d replaced Telegram messages because cloud DB sync was not confirmed.",
+                        len(slice_deferred_deletes),
+                    )
 
     if needs_cloud_sync and _is_client_connected(getattr(shared_state, "client", None)):
         await _sync_cloud_db_confirmed(
