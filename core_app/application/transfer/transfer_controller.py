@@ -21,6 +21,11 @@ class TransferController:
         self._last_traffic_flush = time.monotonic()
         self._last_date_str = self._get_today_str()
         self._traffic_state_lock = threading.Lock()
+        self._progress_buffer_lock = threading.Lock()
+        self._pending_progress_entries: list[tuple[str, str, int, float, Optional[int], Optional[str]]] = []
+        self._progress_flush_threshold = 10
+        self._progress_flush_interval = 0.5
+        self._last_progress_flush = time.monotonic()
         self._load_initial_traffic()
         self._traffic_lock = asyncio.Lock()
         self._main_update_counters = defaultdict(int)
@@ -91,6 +96,7 @@ class TransferController:
             self.queue_repo.update_traffic(date_str, to_save)
 
     def save_pending_traffic_stats(self):
+        self.flush_pending_progress()
         with self._traffic_state_lock:
             to_save = self._unsaved_traffic
             date_str = self._last_date_str
@@ -181,15 +187,45 @@ class TransferController:
 
     # --- Progress Updates ---
 
+    def flush_pending_progress(self) -> int:
+        """Persist buffered chunk progress entries in a single batch transaction."""
+        with self._progress_buffer_lock:
+            if not self._pending_progress_entries:
+                return 0
+            batch = self._pending_progress_entries
+            self._pending_progress_entries = []
+            self._last_progress_flush = time.monotonic()
+        try:
+            self.queue_repo.record_progress_parts_batch(batch)
+            return len(batch)
+        except Exception as exc:
+            # Re-queue failed entries so checkpoint progress is not silently dropped
+            with self._progress_buffer_lock:
+                self._pending_progress_entries = batch + self._pending_progress_entries
+            logger.error("Failed to flush %d pending progress entries: %s", len(batch), exc)
+            raise
+
+    async def flush_pending_progress_async(self) -> int:
+        """Offload flushing of buffered chunk progress entries to a worker thread."""
+        return await asyncio.to_thread(self.flush_pending_progress)
+
     def update_progress(self, main_task_id: str, sub_task_id: str, part_num: int, extra_info: Any = None):
         msg_id = extra_info[0] if extra_info and len(extra_info) >= 1 else None
         p_hash = extra_info[1] if extra_info and len(extra_info) >= 2 else None
 
         if isinstance(self.queue_repo, QueueRepository):
-            # QueueRepository.record_progress_part accepts None defaults at runtime (implicit Optional outside scope).
-            self.queue_repo.record_progress_part(
-                main_task_id, sub_task_id, part_num, time.time(), msg_id, p_hash  # type: ignore[arg-type]
-            )
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            should_flush = False
+            with self._progress_buffer_lock:
+                self._pending_progress_entries.append((main_task_id, sub_task_id, part_num, now_wall, msg_id, p_hash))
+                if (
+                    len(self._pending_progress_entries) >= self._progress_flush_threshold
+                    or (now_mono - self._last_progress_flush) >= self._progress_flush_interval
+                ):
+                    should_flush = True
+            if should_flush:
+                self.flush_pending_progress()
             return
 
         self.queue_repo.add_progress_part(sub_task_id, part_num, msg_id, p_hash)
@@ -205,6 +241,7 @@ class TransferController:
         self.queue_repo.update_sub_task_status(sub_task_id, "transferring")
 
     def mark_sub_task_completed(self, main_task_id: str, sub_task_id: str):
+        self.flush_pending_progress()
         if isinstance(self.queue_repo, QueueRepository):
             self.queue_repo.complete_sub_task(main_task_id, sub_task_id, time.time())
             return
@@ -218,15 +255,18 @@ class TransferController:
             self.queue_repo.update_main_task_status(main_task_id, current_status or "transferring", time.time())
 
     def mark_sub_task_failed(self, main_task_id: str, sub_task_id: str, error_code: str):
+        self.flush_pending_progress()
         self.queue_repo.update_sub_task_status(sub_task_id, "failed")
         self.queue_repo.update_main_task_status(main_task_id, "failed", time.time(), error_code=error_code)
 
     # --- State Management ---
 
     def mark_paused(self, task_id: str, error_code: str = ""):
+        self.flush_pending_progress()
         self.queue_repo.update_main_task_status(task_id, "paused", time.time(), error_code=error_code)
 
     def mark_failed(self, task_id: str, error_code: str = ""):
+        self.flush_pending_progress()
         self.queue_repo.update_main_task_status(task_id, "failed", time.time(), error_code=error_code)
 
     def mark_resumed(self, task_id: str):
@@ -236,12 +276,15 @@ class TransferController:
         self.queue_repo.update_main_task_total_size(task_id, new_size)
 
     def remove_task(self, task_id: str):
+        self.flush_pending_progress()
         self.queue_repo.delete_task(task_id)
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        self.flush_pending_progress()
         return self.queue_repo.get_task(task_id)
 
     def get_incomplete_transfers(self) -> Dict[str, Dict]:
+        self.flush_pending_progress()
         return self.queue_repo.get_all_tasks()
 
     def set_file_hash(self, sub_task_id: str, file_hash: str):
@@ -252,6 +295,7 @@ class TransferController:
 
     def clear_progress_parts(self, sub_task_id: str) -> None:
         """Clear persisted chunk progress rows for sub_task_id."""
+        self.flush_pending_progress()
         self.queue_repo.clear_progress_parts(sub_task_id)
 
     def reset_zombie_tasks(self):

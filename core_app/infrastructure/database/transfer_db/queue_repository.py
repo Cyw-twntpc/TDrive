@@ -286,6 +286,49 @@ class QueueRepository:
                     )
         self._call_with_repair(_op)
 
+    def record_progress_parts_batch(
+        self,
+        entries: List[tuple[str, str, int, float, Optional[int], Optional[str]]],
+    ) -> None:
+        """Atomically record a batch of chunk progress parts in a single SQLite transaction."""
+        if not entries:
+            return
+
+        def _op():
+            progress_rows = [
+                (sub_task_id, part_num, message_id, part_hash)
+                for _main_task_id, sub_task_id, part_num, _updated_at, message_id, part_hash in entries
+            ]
+            main_updates: Dict[str, float] = {}
+            sub_ids: set[str] = set()
+            for main_task_id, sub_task_id, _part_num, updated_at, _message_id, _part_hash in entries:
+                prev_ts = main_updates.get(main_task_id)
+                if prev_ts is None or updated_at > prev_ts:
+                    main_updates[main_task_id] = updated_at
+                sub_ids.add(sub_task_id)
+
+            with self.db.locked_connection() as conn:
+                with conn:
+                    conn.executemany(
+                        'INSERT OR REPLACE INTO task_progress (sub_task_id, part_num, message_id, part_hash) VALUES (?, ?, ?, ?)',
+                        progress_rows,
+                    )
+                    conn.executemany(
+                        """
+                        UPDATE main_tasks
+                        SET status = CASE WHEN status = 'queued' THEN 'transferring' ELSE status END,
+                            updated_at = ?
+                        WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'paused')
+                        """,
+                        [(ts, main_task_id) for main_task_id, ts in main_updates.items()],
+                    )
+                    conn.executemany(
+                        "UPDATE sub_tasks SET status = 'transferring' WHERE sub_task_id = ? AND status IN ('queued', 'pending')",
+                        [(sub_task_id,) for sub_task_id in sub_ids],
+                    )
+
+        self._call_with_repair(_op)
+
     def clear_progress_parts(self, sub_task_id: str) -> None:
         """Delete persisted chunk progress rows for sub_task_id when partial data must be reset."""
         with self.db.locked_connection() as conn:

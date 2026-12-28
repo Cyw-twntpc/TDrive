@@ -154,8 +154,13 @@ class TransferService:
         for task_id in active_ids:
             self.pause_transfer(task_id, sync_sub_tasks=True)
 
-        # Ensure any queued/transferring rows not tracked in _active_sub_tasks are paused on exit.
+        # Ensure any buffered progress and queued/transferring rows are flushed/paused on exit.
         ctrl = getattr(self, "controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "flush_pending_progress", None)):
+            try:
+                ctrl.flush_pending_progress()
+            except Exception as exc:
+                logger.debug(f"Failed flushing pending progress during shutdown: {exc}")
         if ctrl is not None and callable(getattr(ctrl, "reset_zombie_tasks", None)):
             try:
                 ctrl.reset_zombie_tasks()

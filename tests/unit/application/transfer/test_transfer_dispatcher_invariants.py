@@ -550,3 +550,104 @@ class TestMainAccountFailoverCap:
         assert peak_phase2 == 2
         assert active_phase2 == 0
         assert sem._value == MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS
+
+
+class TestStreamingTdsbDownload:
+    """Verify TDSB streaming decrypt-to-disk, hash-mismatch failover, and legacy fallback."""
+
+    @pytest.mark.asyncio
+    async def test_tdsb_streaming_roundtrip_and_hash_mismatch_failover(self, tmp_path):
+        import io
+        from core_app.core import crypto_handler as cr
+
+        plaintext = b"TDrive-TDSB-Streaming-" * 4000
+        key = cr.generate_key("a" * 32, "b" * 32)
+        encrypted_tdsb = cr.encrypt_subblocked(plaintext, key)
+        good_hash = cr.hash_bytes(encrypted_tdsb)
+
+        # Feed the TDSB payload in small pieces to exercise incremental frame parsing
+        async def _iter_download(_media, request_size=524288):
+            step = 1024 * 64
+            for i in range(0, len(encrypted_tdsb), step):
+                yield encrypted_tdsb[i : i + step]
+
+        msg = SimpleNamespace(id=1, media=object())
+        good_client = SimpleNamespace(
+            tdrive_worker_name="Bot_Good",
+            is_connected=lambda: True,
+            iter_download=_iter_download,
+        )
+        bad_client = SimpleNamespace(
+            tdrive_worker_name="Bot_Bad",
+            is_connected=lambda: True,
+            iter_download=_iter_download,
+        )
+        state = SimpleNamespace(
+            client=good_client,
+            clients_pool=[good_client],
+            bot_cooldown_until={},
+            download_rate_limiter=None,
+        )
+        loop = asyncio.get_running_loop()
+        out_path = tmp_path / "streamed.bin"
+        out_path.write_bytes(b"\x00" * len(plaintext))
+
+        with open(out_path, "r+b") as fh:
+            await TransferDispatcher._download_chunk_with_failover(
+                shared_state=state,
+                loop=loop,
+                key=key,
+                final_path=str(out_path),
+                target_group_id=100,
+                raw_msg_id=1,
+                part_num=1,
+                part_hash=good_hash,
+                progress_cb=lambda c, t: None,
+                msg_map={(100, 1): msg},
+                file_handle=fh,
+                write_lock=None,
+            )
+        assert out_path.read_bytes()[: len(plaintext)] == plaintext
+
+        # Hash mismatch must raise ValueError so failover retries on another client
+        buf = io.BytesIO()
+        with pytest.raises(ValueError, match="Hash mismatch"):
+            await TransferDispatcher._try_stream_tdsb_chunk(
+                client=bad_client,
+                message=msg,
+                progress_cb=lambda c, t: None,
+                loop=loop,
+                key=key,
+                base_offset=0,
+                part_num=1,
+                part_hash="0" * 64,
+                file_handle=buf,
+                write_lock=None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_non_tdsb_legacy_chunk_falls_back_cleanly(self):
+        from core_app.core import crypto_handler as cr
+
+        key = cr.generate_key("c" * 32, "d" * 32)
+        legacy_blob = cr.encrypt(b"legacy-payload", key)
+
+        async def _iter_download(_media, request_size=524288):
+            yield legacy_blob
+
+        client = SimpleNamespace(iter_download=_iter_download)
+        msg = SimpleNamespace(id=2, media=object())
+        ok, buffered = await TransferDispatcher._try_stream_tdsb_chunk(
+            client=client,
+            message=msg,
+            progress_cb=lambda c, t: None,
+            loop=asyncio.get_running_loop(),
+            key=key,
+            base_offset=0,
+            part_num=1,
+            part_hash=cr.hash_bytes(legacy_blob),
+            file_handle=object(),
+            write_lock=None,
+        )
+        assert ok is False
+        assert buffered == legacy_blob

@@ -129,6 +129,29 @@ def stream_split_and_encrypt(
 
     logger.debug(f"Finished stream splitting for '{file_path}'.")
 
+def decrypt_subblock_and_write(
+    ciphertext_frame: bytes,
+    key: bytes,
+    subblock_index: int,
+    expected_plain_len: int,
+    offset: int,
+    file_handle: Any,
+    write_lock: Optional[threading.Lock] = None,
+) -> int:
+    """Decrypt one TD512 sub-block frame and write plaintext directly at offset under write_lock."""
+    plaintext = cr.decrypt_subblock_frame_bytes(
+        ciphertext_frame, key, subblock_index, expected_plain_len
+    )
+    if write_lock is not None:
+        with write_lock:
+            file_handle.seek(offset)
+            file_handle.write(plaintext)
+    else:
+        file_handle.seek(offset)
+        file_handle.write(plaintext)
+    return len(plaintext)
+
+
 def decrypt_bytes_and_write(
     encrypted_bytes: bytes,
     output_path: str,

@@ -31,6 +31,9 @@ class _ClientsReservedError(ConnectionError):
     """Raised internally when health maintenance has reserved all usable clients."""
 
 
+_ORIG_DOWNLOAD_SINGLE_CHUNK = telegram_comms.download_single_chunk
+
+
 class TransferDispatcher:
     """Dispatches parallel encrypted chunk uploads and downloads with bot failover and memory backpressure."""
 
@@ -456,9 +459,36 @@ class TransferDispatcher:
                         throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
                             progress_cb, download_limiter
                         )
-                        encrypted_bytes = await telegram_comms.download_single_chunk(
-                            client, worker_message, throttled_cb
+                        chunk_offset = (part_num - 1) * fp.CHUNK_SIZE
+                        can_stream_tdsb = (
+                            file_handle is not None
+                            and telegram_comms.download_single_chunk is _ORIG_DOWNLOAD_SINGLE_CHUNK
+                            and callable(getattr(client, 'iter_download', None))
+                            and getattr(worker_message, 'media', None) is not None
                         )
+                        if can_stream_tdsb:
+                            streamed_ok, encrypted_bytes = await TransferDispatcher._try_stream_tdsb_chunk(
+                                client=client,
+                                message=worker_message,
+                                progress_cb=throttled_cb,
+                                loop=loop,
+                                key=key,
+                                base_offset=chunk_offset,
+                                part_num=part_num,
+                                part_hash=part_hash,
+                                file_handle=file_handle,
+                                write_lock=write_lock,
+                            )
+                            if streamed_ok:
+                                if accounted_ref is not None:
+                                    await TransferDispatcher._consume_remaining_throttled_bytes(
+                                        download_limiter, accounted_ref[0], accounted_ref
+                                    )
+                                return
+                        else:
+                            encrypted_bytes = await telegram_comms.download_single_chunk(
+                                client, worker_message, throttled_cb
+                            )
                     finally:
                         telegram_comms._CHUNK_RETRY_POLICY.reset(policy_token)
                     if not encrypted_bytes:
@@ -513,6 +543,88 @@ class TransferDispatcher:
                     await asyncio.sleep(0.05)
 
         raise last_exc  # type: ignore[misc]
+
+    @staticmethod
+    async def _try_stream_tdsb_chunk(
+        *,
+        client,
+        message,
+        progress_cb: Callable | None,
+        loop: asyncio.AbstractEventLoop,
+        key: bytes,
+        base_offset: int,
+        part_num: int,
+        part_hash: str,
+        file_handle,
+        write_lock,
+    ) -> tuple[bool, bytes]:
+        """Stream and decrypt a TD512 sub-block chunk directly to disk, lowering peak RAM usage.
+
+        Returns (True, b'') when the full chunk was streamed, hash-verified, and written.
+        Returns (False, buffered_bytes) when the chunk uses a non-TD512 legacy container format.
+        """
+        import hashlib
+
+        hasher = hashlib.sha256()
+        raw_buf = bytearray()
+        is_td512: bool | None = None
+        block_size = 0
+        plaintext_total = 0
+        num_blocks = 0
+        subblock_idx = 0
+        write_offset = base_offset
+
+        async for piece in telegram_comms.download_chunk_streaming(client, message, progress_cb):
+            hasher.update(piece)
+            raw_buf.extend(piece)
+
+            if is_td512 is None:
+                if len(raw_buf) < cr.SUBBLOCK_HEADER_SIZE:
+                    continue
+                is_td512 = bytes(raw_buf[: len(cr.SUBBLOCK_MAGIC)]) == cr.SUBBLOCK_MAGIC
+                if not is_td512:
+                    continue
+                _magic, version, block_size, plaintext_total = cr._SUBBLOCK_HEADER_STRUCT.unpack_from(raw_buf, 0)
+                if version != 1 or block_size <= 0 or plaintext_total < 0:
+                    raise ValueError(f"Invalid TD512 header for chunk {part_num}")
+                num_blocks = (plaintext_total + block_size - 1) // block_size if plaintext_total > 0 else 0
+                del raw_buf[: cr.SUBBLOCK_HEADER_SIZE]
+
+            if not is_td512:
+                continue
+
+            # Parse and decrypt each completed fixed-overhead sub-block frame as soon as it arrives
+            while subblock_idx < num_blocks:
+                expected_plain_len = min(block_size, plaintext_total - subblock_idx * block_size)
+                frame_len = cr.SUBBLOCK_OVERHEAD + expected_plain_len
+                if len(raw_buf) < frame_len:
+                    break
+                frame_bytes = bytes(raw_buf[:frame_len])
+                del raw_buf[:frame_len]
+                written = await loop.run_in_executor(
+                    None,
+                    fp.decrypt_subblock_and_write,
+                    frame_bytes,
+                    key,
+                    subblock_idx,
+                    expected_plain_len,
+                    write_offset,
+                    file_handle,
+                    write_lock,
+                )
+                write_offset += written
+                subblock_idx += 1
+
+        if not is_td512:
+            return False, bytes(raw_buf)
+
+        if subblock_idx != num_blocks or raw_buf:
+            raise ValueError(f"Truncated TD512 stream for chunk {part_num}: got {subblock_idx}/{num_blocks} blocks")
+
+        actual_hash = hasher.hexdigest()
+        if actual_hash != part_hash:
+            raise ValueError(f"Hash mismatch for chunk {part_num}. Expected {part_hash}, got {actual_hash}")
+        return True, b""
 
     @staticmethod
     async def _fetch_download_messages_batched(client, by_group_msg_ids: dict, batch_size: int = 100) -> dict:
@@ -823,9 +935,9 @@ class TransferDispatcher:
         active_bots = [b for b in getattr(shared_state, 'clients_pool', []) if b and b.is_connected()]
         max_workers = len(active_bots) if active_bots else 1
 
-        # Pre-fetch chunk Message handles in batches per assigned worker bot when multiple chunks exist
+        # Pre-fetch chunk Message handles in batches per assigned worker bot (including single-chunk downloads)
         worker_msg_maps: dict[int, dict] = {}
-        if active_bots and total_pending > 1:
+        if active_bots and total_pending >= 1:
             bot_group_ids: dict[int, dict[int, list[int]]] = {id(b): defaultdict(list) for b in active_bots}
             for chunk in chunks:
                 p_num = chunk['part_num']

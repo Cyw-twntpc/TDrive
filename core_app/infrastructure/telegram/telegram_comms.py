@@ -463,6 +463,41 @@ async def download_single_chunk(client, message, progress_callback: Callable | N
     return await _retry_with_backoff(_download_chunk)
 
 
+async def download_chunk_streaming(client, message, progress_callback: Callable | None = None):
+    """Stream raw bytes from a Telegram media message without buffering the entire chunk in RAM."""
+    media = getattr(message, "media", None)
+    if media is None or not callable(getattr(client, "iter_download", None)):
+        raw = await download_single_chunk(client, message, progress_callback)
+        if raw:
+            yield bytes(raw)
+        return
+
+    received = 0
+    stream = client.iter_download(media, request_size=512 * 1024)
+    try:
+        async for piece in stream:
+            data = bytes(piece)
+            if not data:
+                continue
+            received += len(data)
+            if progress_callback is not None:
+                res = progress_callback(received, 0)
+                if asyncio.iscoroutine(res):
+                    await res
+            yield data
+    finally:
+        if hasattr(stream, "aclose"):
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
+        elif hasattr(stream, "close"):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
 async def _download_media_parallel(
     client,
     msg: Any,
@@ -876,6 +911,23 @@ async def get_or_create_relay_channel(shared_state, channel_name: str = RELAY_CH
     if not client:
         return None
     try:
+        # Fast path: verify cached relay channel ID before scanning all dialogs
+        cached_id = getattr(shared_state, "relay_channel_id", None)
+        if cached_id is not None and callable(getattr(client, "get_entity", None)):
+            try:
+                cached_entity = await client.get_entity(cached_id)
+                if (
+                    cached_entity is not None
+                    and getattr(cached_entity, "title", None) == channel_name
+                    and getattr(cached_entity, "broadcast", None) is not False
+                    and getattr(cached_entity, "creator", None) is not False
+                ):
+                    await _ensure_no_ttl(shared_state, cached_id)
+                    await _ensure_permanently_muted(shared_state, cached_id)
+                    return int(cached_id)
+            except Exception as exc:
+                logger.debug("Cached relay channel %s validation failed; falling back to dialog scan: %s", cached_id, exc)
+
         dialogs = await client.get_dialogs(limit=None)
         for dialog in dialogs:
             name = getattr(dialog, "name", "") or ""
