@@ -174,7 +174,12 @@ def test_auth_service_slots(web_bridge):
 def test_file_folder_slots(web_bridge):
     bridge = web_bridge.bridge
 
-    tree = bridge.get_folder_tree_data()
+    tree_res = _collect_query_results(
+        bridge,
+        lambda: bridge.get_folder_tree_data_async("tree1"),
+        {"tree1"},
+    )
+    tree = tree_res.get("tree1")
     assert isinstance(tree, list)
 
     created = _collect_query_results(
@@ -255,13 +260,22 @@ async def test_transfer_slots(web_bridge):
 def test_settings_slots(web_bridge):
     bridge = web_bridge.bridge
 
-    settings_str = bridge.get_settings()
-    assert isinstance(settings_str, str)
-    settings = json.loads(settings_str)
+    initial_res = _collect_query_results(
+        bridge,
+        lambda: bridge.get_settings_async("set1"),
+        {"set1"},
+    )
+    settings = initial_res.get("set1")
     assert isinstance(settings, dict)
 
     bridge.save_setting("theme", json.dumps("dark"))
-    updated_settings = json.loads(bridge.get_settings())
+    updated_res = _collect_query_results(
+        bridge,
+        lambda: bridge.get_settings_async("set2"),
+        {"set2"},
+    )
+    updated_settings = updated_res.get("set2")
+    assert isinstance(updated_settings, dict)
     assert updated_settings.get("theme") == "dark"
 
     bridge.restore_default_settings()

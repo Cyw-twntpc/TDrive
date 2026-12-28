@@ -225,22 +225,56 @@ async def test_service_and_bridge_audio_playlist_integration(web_bridge, tmp_pat
         QCoreApplication.processEvents()
         assert service.audio_player.get_state()["state"] == "paused"
 
-        # Synchronous Bridge slots avoid _is_busy and round-trip playlists cleanly
-        all_audio = bridge.get_all_audio_files()
-        assert all_audio["success"] is True
-        assert len(all_audio["items"]) == 3
+        # Async Bridge slots round-trip audio listing and playlists via queryResultReady
+        results = {}
 
-        created = bridge.create_playlist("Road Trip")
-        assert created["success"] is True
-        pl_id = created["playlist"]["id"]
+        def _capture(payload):
+            if isinstance(payload, dict) and payload.get("request_id"):
+                results[payload["request_id"]] = payload.get("data")
 
-        added = bridge.add_to_playlist(pl_id, json.dumps([seeded["song1_map"], seeded["song3_map"]]))
-        assert added["success"] is True
-        assert added["added"] == 2
+        import asyncio
 
-        items_res = bridge.get_playlist_items(pl_id)
-        assert items_res["success"] is True
-        assert len(items_res["playlist"]["items"]) == 2
+        orig_loop = web_bridge.shared_state.loop
+        orig_bridge_loop = bridge._loop
+        running_loop = asyncio.get_running_loop()
+        web_bridge.shared_state.loop = running_loop
+        bridge._loop = running_loop
+        bridge.queryResultReady.connect(_capture)
+        try:
+
+            async def _await_req(req_id, trigger):
+                trigger()
+                for _ in range(200):
+                    QCoreApplication.processEvents()
+                    if req_id in results:
+                        return results[req_id]
+                    await asyncio.sleep(0.01)
+                raise TimeoutError(f"Timed out waiting for {req_id}")
+
+            all_audio = await _await_req("aud_all", lambda: bridge.get_all_audio_files_async("aud_all"))
+            assert all_audio["success"] is True
+            assert len(all_audio["items"]) == 3
+
+            created = await _await_req("pl_create", lambda: bridge.create_playlist_async("Road Trip", "pl_create"))
+            assert created["success"] is True
+            pl_id = created["playlist"]["id"]
+
+            added = await _await_req(
+                "pl_add",
+                lambda: bridge.add_to_playlist_async(
+                    pl_id, json.dumps([seeded["song1_map"], seeded["song3_map"]]), "pl_add"
+                ),
+            )
+            assert added["success"] is True
+            assert added["added"] == 2
+
+            items_res = await _await_req("pl_items", lambda: bridge.get_playlist_items_async(pl_id, "pl_items"))
+            assert items_res["success"] is True
+            assert len(items_res["playlist"]["items"]) == 2
+        finally:
+            bridge.queryResultReady.disconnect(_capture)
+            web_bridge.shared_state.loop = orig_loop
+            bridge._loop = orig_bridge_loop
 
         # Preloading an active track warms initial chunk in StreamBuffer
         service.buffer.read = AsyncMock(return_value=b"warm")

@@ -384,17 +384,6 @@ class TestFilesTransferShareSystemMixins:
             assert bridge.get_media_server_info() == {"port": 1234}
             bridge.preload_image(1)
             bridge.preload_audio(2)
-            assert bridge.control_audio("pause", 0)["success"] is True
-            assert bridge.get_all_audio_files()["success"] is True
-            assert bridge.get_playlists()["success"] is True
-            assert bridge.get_playlist_items("p1")["success"] is True
-            assert bridge.create_playlist("p1")["success"] is True
-            assert bridge.rename_playlist("p1", "p2")["success"] is True
-            assert bridge.delete_playlist("p1")["success"] is True
-            assert bridge.add_to_playlist("p1", "bad-json")["success"] is True
-            assert bridge.remove_from_playlist("p1", 1)["success"] is True
-            assert bridge.reorder_playlist_items("p1", "[1,2]")["success"] is True
-            assert bridge.get_folder_tree_data() == [{"id": 1}]
 
             bridge.get_thumbnail_urls(1, "f1")
             bridge.get_thumbnails(1, "f2")
@@ -572,7 +561,8 @@ class TestFilesTransferShareSystemMixins:
                 bridge.save_setting("language", "en-US")
                 bridge.save_setting("ingestProxy", "http://127.0.0.1:8888")
                 bridge.save_setting("customKey", "customVal")
-                assert json.loads(bridge.get_settings())["customKey"] == "customVal"
+                bridge.get_settings_async("sys_custom")
+                assert bridge._settings_manager.get("customKey") == "customVal"
                 assert QNetworkProxy.applicationProxy().port() == 8888
                 auto_mock.assert_called()
 

@@ -604,8 +604,7 @@ const SettingsHandler = {
         }
 
         try {
-            const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
-            const settings = JSON.parse(settingsStr);
+            const settings = await ApiService.getSettings();
             const accountScope = (typeof ApiService !== 'undefined' && typeof ApiService.getAccountScope === 'function')
                 ? await ApiService.getAccountScope()
                 : (typeof window.tdrive_bridge.get_account_scope === 'function'
@@ -1119,10 +1118,9 @@ const SettingsHandler = {
             SettingsHandler.applyTheme('light');
 
             let defaultLang = 'en-US';
-            if (typeof window.tdrive_bridge.get_settings === 'function') {
+            if (typeof ApiService !== 'undefined' && typeof ApiService.getSettings === 'function') {
                 try {
-                    const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
-                    const parsed = JSON.parse(settingsStr);
+                    const parsed = await ApiService.getSettings();
                     if (parsed && parsed.language) defaultLang = parsed.language;
                 } catch (err) {
                     console.warn('Failed to parse default settings after restore:', err);

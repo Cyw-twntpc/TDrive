@@ -72,11 +72,13 @@ class TestCrossModuleConstantSymmetry:
         shared_codes = referenced & known_codes
         assert shared_codes, "Expected at least one shared ErrorCode reference in web/js/"
 
-        for locale_name in ("zh-TW.json", "en-US.json"):
-            data = json.loads((LOCALES_DIR / locale_name).read_text(encoding="utf-8"))
+        locale_files = sorted(LOCALES_DIR.glob("*.json"))
+        assert len(locale_files) >= 11
+        for locale_path in locale_files:
+            data = json.loads(locale_path.read_text(encoding="utf-8"))
             locale_errors = data.get("errors", {})
             missing = sorted(code for code in shared_codes if code not in locale_errors)
-            assert not missing, f"Missing JS-referenced ErrorCode keys in {locale_name}: {missing}"
+            assert not missing, f"Missing JS-referenced ErrorCode keys in {locale_path.name}: {missing}"
 
     def test_no_duplicate_top_level_error_code_values(self):
         tree = ast.parse((REPO_ROOT / "core_app" / "core" / "errors.py").read_text(encoding="utf-8"))

@@ -1294,7 +1294,7 @@ def test_p2_auth_settings_transfer_and_filesystem_fixes(js_env):
     return (async function() {
         // 3.2 Restore defaults awaits i18n changeLanguage before toast
         const origRestore = window.tdrive_bridge.restore_default_settings;
-        const origGetSettings = window.tdrive_bridge.get_settings;
+        const origGetSettings = ApiService.getSettings;
         const origLoadApply = SettingsHandler.loadAndApply;
         const origChangeLang = window.i18n.changeLanguage;
         const origToastInfo = ToastManager.info;
@@ -1302,7 +1302,7 @@ def test_p2_auth_settings_transfer_and_filesystem_fixes(js_env):
 
         window.i18n.locale = 'en-US';
         window.tdrive_bridge.restore_default_settings = () => { eventsOrder.push('restore'); };
-        window.tdrive_bridge.get_settings = (cb) => cb(JSON.stringify({ language: 'zh-TW', theme: 'light' }));
+        ApiService.getSettings = async () => ({ language: 'zh-TW', theme: 'light' });
         window.i18n.changeLanguage = async (lang) => { eventsOrder.push('lang:' + lang); window.i18n.locale = lang; };
         SettingsHandler.loadAndApply = async () => { eventsOrder.push('loadAndApply'); };
         ToastManager.info = () => { eventsOrder.push('toast:' + window.i18n.locale); return true; };
@@ -1310,7 +1310,7 @@ def test_p2_auth_settings_transfer_and_filesystem_fixes(js_env):
         await new Promise(r => setTimeout(r, 40));
 
         window.tdrive_bridge.restore_default_settings = origRestore;
-        window.tdrive_bridge.get_settings = origGetSettings;
+        ApiService.getSettings = origGetSettings;
         SettingsHandler.loadAndApply = origLoadApply;
         window.i18n.changeLanguage = origChangeLang;
         ToastManager.info = origToastInfo;

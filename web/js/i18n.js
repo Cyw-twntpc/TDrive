@@ -86,20 +86,59 @@ class I18nManager {
         }
     }
 
+    async _fetchBridgeSettings() {
+        if (typeof ApiService !== 'undefined' && typeof ApiService.getSettings === 'function') {
+            return ApiService.getSettings();
+        }
+        const bridge = window.tdrive_bridge;
+        if (!bridge || typeof bridge.get_settings_async !== 'function' || !bridge.queryResultReady) {
+            return null;
+        }
+        return new Promise((resolve) => {
+            const reqId = 'i18n_settings_' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+            let settled = false;
+            const cleanup = () => {
+                clearTimeout(timer);
+                try { bridge.queryResultReady.disconnect(handler); } catch (e) { /* ignore */ }
+            };
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(null);
+            }, 10000);
+            const handler = (result) => {
+                if (result && result.request_id === reqId && !settled) {
+                    settled = true;
+                    cleanup();
+                    resolve(result.data || null);
+                }
+            };
+            bridge.queryResultReady.connect(handler);
+            try {
+                bridge.get_settings_async(reqId);
+            } catch (err) {
+                if (!settled) {
+                    settled = true;
+                    cleanup();
+                    resolve(null);
+                }
+            }
+        });
+    }
+
     async init(defaultLocale = TDRIVE_DEFAULT_LOCALE) {
         let savedLocale = defaultLocale;
         let savedExplicit = false;
-        if (window.tdrive_bridge && window.tdrive_bridge.get_settings) {
-            const settingsStr = await new Promise(resolve => window.tdrive_bridge.get_settings(resolve));
-            try {
-                const settings = JSON.parse(settingsStr);
-                if (settings.language) savedLocale = settings.language;
-                if (typeof settings.languageExplicit === 'boolean') {
-                    savedExplicit = settings.languageExplicit;
-                }
-            } catch (e) {
-                console.error('Failed to parse settings', e);
+        try {
+            const raw = await this._fetchBridgeSettings();
+            const settings = typeof raw === 'string' ? JSON.parse(raw) : (raw || {});
+            if (settings.language) savedLocale = settings.language;
+            if (typeof settings.languageExplicit === 'boolean') {
+                savedExplicit = settings.languageExplicit;
             }
+        } catch (e) {
+            console.error('Failed to parse settings', e);
         }
         this.locale = savedLocale || defaultLocale;
         this.languageExplicit = savedExplicit;

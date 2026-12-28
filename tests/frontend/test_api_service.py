@@ -573,13 +573,11 @@ def test_api_service_prefer_signal_and_busy_retry(js_page):
         try {
             const busyRes = await ApiService._callBridge('sample_busy_sync', 'ok');
             const createRes = await ApiService.createFolder(1, 'DirAsync');
-            // Verify _callBridgePreferSignalWithOptions prefers async and falls back when absent
-            const prefAsyncRes = await ApiService._callBridgePreferSignalWithOptions('sample_pref_async', 'sample_pref_sync', {}, 1, 'A');
-            delete window.tdrive_bridge.sample_pref_async;
-            let syncFallbackCalled = false;
-            window.tdrive_bridge.sample_pref_sync = (pid, name, cb) => { syncFallbackCalled = true; cb({ success: true }); };
-            const fallbackRes = await ApiService._callBridgePreferSignalWithOptions('sample_pref_async', 'sample_pref_sync', {}, 1, 'DirSync');
-            return { busyCalls, busyRes, asyncCalledWith, createRes, prefAsyncRes, syncFallbackCalled, fallbackRes, remainingListeners: listeners.length };
+            // Verify retired _callBridgePreferSignal helpers stay absent and _callBridgeSignalWithOptions works
+            const preferRetired = typeof ApiService._callBridgePreferSignal === 'undefined'
+                && typeof ApiService._callBridgePreferSignalWithOptions === 'undefined';
+            const prefAsyncRes = await ApiService._callBridgeSignalWithOptions('sample_pref_async', 'queryResultReady', {}, 1, 'A');
+            return { busyCalls, busyRes, asyncCalledWith, createRes, preferRetired, prefAsyncRes, remainingListeners: listeners.length };
         } finally {
             window.tdrive_bridge = origBridge;
         }
@@ -591,9 +589,8 @@ def test_api_service_prefer_signal_and_busy_retry(js_page):
     assert val["busyCalls"] == 2
     assert val["busyRes"] == {"success": True, "val": "ok"}
     assert val["createRes"] == {"success": True}
+    assert val["preferRetired"] is True
     assert val["prefAsyncRes"] == {"success": True, "mode": "async"}
-    assert val["syncFallbackCalled"] is True
-    assert val["fallbackRes"] == {"success": True}
     assert val["remainingListeners"] == 0
 
 

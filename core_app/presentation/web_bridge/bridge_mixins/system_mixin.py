@@ -87,11 +87,6 @@ class SystemBridgeMixin:
                     files.append(raw_path)
         return json.dumps({"files": files, "folders": folders})
 
-    @Slot(result=str)
-    def get_settings(self):
-        settings = self._settings_manager.get_all()
-        return json.dumps(settings)
-
     @Slot(str)
     def get_settings_async(self, request_id: str):
         coro = asyncio.to_thread(self._settings_manager.get_all)

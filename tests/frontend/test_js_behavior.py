@@ -964,11 +964,10 @@ class TestSettingsHandler:
             }
 
             window._origBridge_Settings = window.tdrive_bridge;
+            window._origGetSettings_Settings = ApiService.getSettings;
             window._settingsBridgeCalls = [];
+            ApiService.getSettings = async () => ({language:'zh-TW', useDefaultDownloadPath:false, defaultDownloadPath:'/downloads'});
             window.tdrive_bridge = {
-                get_settings: function(cb) {
-                    cb(JSON.stringify({language:'zh-TW', useDefaultDownloadPath:false, defaultDownloadPath:'/downloads'}));
-                },
                 save_setting: function(key, val) {
                     window._settingsBridgeCalls.push({key:key, val:val});
                 },
@@ -984,6 +983,9 @@ class TestSettingsHandler:
     def _teardown_settings(self, js_env):
         js_env.eval("""
             window.tdrive_bridge = window._origBridge_Settings;
+            if (window._origGetSettings_Settings) {
+                ApiService.getSettings = window._origGetSettings_Settings;
+            }
             window.UIModals = window._origUIModals_Settings;
             window.i18n = window._origI18n_Settings;
         """)
@@ -998,9 +1000,7 @@ class TestSettingsHandler:
     def test_loadAndApply_no_path(self, js_env):
         self._setup_settings_dom(js_env)
         js_env.eval("""
-            window.tdrive_bridge.get_settings = function(cb) {
-                cb(JSON.stringify({language:'en-US', useDefaultDownloadPath:true, defaultDownloadPath:''}));
-            };
+            ApiService.getSettings = async () => ({language:'en-US', useDefaultDownloadPath:true, defaultDownloadPath:''});
         """)
         res = js_env.eval_promise("await SettingsHandler.loadAndApply()")
         assert res["success"] is True, f"loadAndApply failed: {res}"
@@ -1164,14 +1164,15 @@ class TestNewFeatureBehavior:
                 const calls = [];
                 window.UIModals = { showAlert: function() {} };
                 window.i18n = { t: (k) => k, changeLanguage: () => Promise.resolve(), init: () => Promise.resolve(), locale: 'zh-TW' };
+                const _origGetSettingsLocal = ApiService.getSettings;
+                ApiService.getSettings = async () => ({
+                    language: 'zh-TW',
+                    theme: 'dark',
+                    maxConcurrentTransfers: 5,
+                    useDefaultDownloadPath: false,
+                    defaultDownloadPath: ''
+                });
                 window.tdrive_bridge = {
-                    get_settings: (cb) => cb(JSON.stringify({
-                        language: 'zh-TW',
-                        theme: 'dark',
-                        maxConcurrentTransfers: 5,
-                        useDefaultDownloadPath: false,
-                        defaultDownloadPath: ''
-                    })),
                     save_setting: (k, v) => calls.push({ k, v }),
                     restore_default_settings: () => {}
                 };
@@ -2739,11 +2740,12 @@ class TestTransferAuditFrontendRegressions:
                 const savedCalls = [];
                 window.UIModals = { showAlert: function() {} };
                 window.i18n = { t: (k) => k, changeLanguage: () => Promise.resolve(), init: () => Promise.resolve(), locale: 'zh-TW' };
+                const _origGetSettingsLocal2 = ApiService.getSettings;
+                ApiService.getSettings = async () => ({
+                    language: 'zh-TW',
+                    autoFaststartOnUpload: false,
+                });
                 window.tdrive_bridge = {
-                    get_settings: (cb) => cb(JSON.stringify({
-                        language: 'zh-TW',
-                        autoFaststartOnUpload: false,
-                    })),
                     save_setting: (k, v) => savedCalls.push({ k, v }),
                     restore_default_settings: () => {},
                 };

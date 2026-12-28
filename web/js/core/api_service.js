@@ -26,21 +26,6 @@ const ApiService = {
         return attempt(0);
     },
 
-    _callBridgePreferSignal(asyncSlotName, syncSlotName, ...args) {
-        return ApiService._callBridgePreferSignalWithOptions(asyncSlotName, syncSlotName, {}, ...args);
-    },
-
-    _callBridgePreferSignalWithOptions(asyncSlotName, syncSlotName, options = {}, ...args) {
-        if (
-            window.tdrive_bridge &&
-            typeof window.tdrive_bridge[asyncSlotName] === 'function' &&
-            window.tdrive_bridge.queryResultReady
-        ) {
-            return ApiService._callBridgeSignalWithOptions(asyncSlotName, 'queryResultReady', options, ...args);
-        }
-        return ApiService._callBridge(syncSlotName, ...args);
-    },
-
     _fireAndForget(functionName, ...args) {
         if (window.tdrive_bridge && typeof window.tdrive_bridge[functionName] === 'function') {
             window.tdrive_bridge[functionName](...args);
@@ -133,7 +118,7 @@ const ApiService = {
     // Logout drains background tasks and syncs both DBs (up to ~35s), so use a 60s timeout.
     logout: () => ApiService._callBridgeSignalWithTimeout('logout_async', 'queryResultReady', 60000),
     getSettings: async () => {
-        const raw = await ApiService._callBridgePreferSignal('get_settings_async', 'get_settings');
+        const raw = await ApiService._callBridgeSignal('get_settings_async', 'queryResultReady');
         if (typeof raw === 'string') {
             try { return JSON.parse(raw); } catch (e) { return {}; }
         }
@@ -151,7 +136,7 @@ const ApiService = {
         return 'default';
     },
 
-    getFolderTreeData: () => ApiService._callBridgePreferSignal('get_folder_tree_data_async', 'get_folder_tree_data'),
+    getFolderTreeData: () => ApiService._callBridgeSignal('get_folder_tree_data_async', 'queryResultReady'),
     getFolderContents: (folderId) => ApiService._callBridgeSignal('get_folder_contents', 'queryResultReady', folderId),
     searchDbItems: (baseFolderId, term, onBatch, timeoutMs = 30000) => {
         return new Promise((resolve, reject) => {
@@ -444,23 +429,23 @@ const ApiService = {
     playAudio: (fileId) => ApiService._callBridgeSignal('play_audio', 'queryResultReady', fileId),
     preloadAudio: (fileId) => ApiService._fireAndForget('preload_audio', Number(fileId)),
     controlAudio: (action, value = 0) =>
-        ApiService._callBridgePreferSignal('control_audio_async', 'control_audio', action, Math.round(Number(value) || 0)),
-    getAllAudioFiles: () => ApiService._callBridgePreferSignal('get_all_audio_files_async', 'get_all_audio_files'),
-    getPlaylists: () => ApiService._callBridgePreferSignal('get_playlists_async', 'get_playlists'),
+        ApiService._callBridgeSignal('control_audio_async', 'queryResultReady', action, Math.round(Number(value) || 0)),
+    getAllAudioFiles: () => ApiService._callBridgeSignal('get_all_audio_files_async', 'queryResultReady'),
+    getPlaylists: () => ApiService._callBridgeSignal('get_playlists_async', 'queryResultReady'),
     getPlaylistItems: (playlistId) =>
-        ApiService._callBridgePreferSignal('get_playlist_items_async', 'get_playlist_items', playlistId),
+        ApiService._callBridgeSignal('get_playlist_items_async', 'queryResultReady', playlistId),
     createPlaylist: (name) =>
-        ApiService._callBridgePreferSignal('create_playlist_async', 'create_playlist', name),
+        ApiService._callBridgeSignal('create_playlist_async', 'queryResultReady', name),
     renamePlaylist: (playlistId, newName) =>
-        ApiService._callBridgePreferSignal('rename_playlist_async', 'rename_playlist', playlistId, newName),
+        ApiService._callBridgeSignal('rename_playlist_async', 'queryResultReady', playlistId, newName),
     deletePlaylist: (playlistId) =>
-        ApiService._callBridgePreferSignal('delete_playlist_async', 'delete_playlist', playlistId),
+        ApiService._callBridgeSignal('delete_playlist_async', 'queryResultReady', playlistId),
     addToPlaylist: (playlistId, mapIds) =>
-        ApiService._callBridgePreferSignal('add_to_playlist_async', 'add_to_playlist', playlistId, JSON.stringify(mapIds || [])),
+        ApiService._callBridgeSignal('add_to_playlist_async', 'queryResultReady', playlistId, JSON.stringify(mapIds || [])),
     removeFromPlaylist: (playlistId, mapId) =>
-        ApiService._callBridgePreferSignal('remove_from_playlist_async', 'remove_from_playlist', playlistId, Number(mapId)),
+        ApiService._callBridgeSignal('remove_from_playlist_async', 'queryResultReady', playlistId, Number(mapId)),
     reorderPlaylistItems: (playlistId, orderedMapIds) =>
-        ApiService._callBridgePreferSignal('reorder_playlist_items_async', 'reorder_playlist_items', playlistId, JSON.stringify(orderedMapIds || [])),
+        ApiService._callBridgeSignal('reorder_playlist_items_async', 'queryResultReady', playlistId, JSON.stringify(orderedMapIds || [])),
 
     // --- Share Feature API ---
     _callShareOperation(functionName, callbacksOrProgress, ...args) {

@@ -86,11 +86,6 @@ class FilesBridgeMixin:
         coro = self._service.play_audio(file_id)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
-    @Slot(str, int, result=dict)
-    def control_audio(self, action: str, value: int):
-        """Execute synchronous audio player control action (toggle/pause/resume/stop/seek/volume/mute)."""
-        return self._service.control_audio(action, value)
-
     @Slot(int)
     def preload_audio(self, file_id: int):
         """Trigger non-blocking background preload of the next queued audio track."""
@@ -100,51 +95,6 @@ class FilesBridgeMixin:
     def prewarm_video(self, file_id: int):
         """Trigger non-blocking hover-intent prewarm of the video head chunk."""
         self._fire_and_forget(self._service.prewarm_video(int(file_id)))
-
-    @Slot(result=dict)
-    def get_all_audio_files(self):
-        """Return all active audio files stored across cloud folders."""
-        return self._service.get_all_audio_files()
-
-    @Slot(result=dict)
-    def get_playlists(self):
-        """Return all locally persisted playlists."""
-        return self._service.get_playlists()
-
-    @Slot(str, result=dict)
-    def get_playlist_items(self, playlist_id: str):
-        """Return tracks inside a specific local playlist."""
-        return self._service.get_playlist_items(playlist_id)
-
-    @Slot(str, result=dict)
-    def create_playlist(self, name: str):
-        """Create a new local playlist."""
-        return self._service.create_playlist(name)
-
-    @Slot(str, str, result=dict)
-    def rename_playlist(self, playlist_id: str, new_name: str):
-        """Rename a local playlist."""
-        return self._service.rename_playlist(playlist_id, new_name)
-
-    @Slot(str, result=dict)
-    def delete_playlist(self, playlist_id: str):
-        """Delete a local playlist."""
-        return self._service.delete_playlist(playlist_id)
-
-    @Slot(str, str, result=dict)
-    def add_to_playlist(self, playlist_id: str, map_ids_json: str):
-        """Add track map IDs (JSON array) to a local playlist."""
-        return self._service.add_to_playlist(playlist_id, self._parse_json_list(map_ids_json))
-
-    @Slot(str, int, result=dict)
-    def remove_from_playlist(self, playlist_id: str, map_id: int):
-        """Remove a track by map ID from a local playlist."""
-        return self._service.remove_from_playlist(playlist_id, map_id)
-
-    @Slot(str, str, result=dict)
-    def reorder_playlist_items(self, playlist_id: str, ordered_map_ids_json: str):
-        """Reorder tracks in a local playlist using a JSON array of map IDs."""
-        return self._service.reorder_playlist_items(playlist_id, self._parse_json_list(ordered_map_ids_json))
 
     @Slot(str, int, str)
     def control_audio_async(self, action: str, value: int, request_id: str):
@@ -211,10 +161,6 @@ class FilesBridgeMixin:
         if task is not None and request_id:
             self._active_bg_tasks[request_id] = task
             task.add_done_callback(lambda _t, rid=request_id: self._active_bg_tasks.pop(rid, None))
-
-    @Slot(result=list)
-    def get_folder_tree_data(self):
-        return self._service.get_folder_tree_data()
 
     @Slot(str)
     def get_folder_tree_data_async(self, request_id: str):

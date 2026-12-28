@@ -6,6 +6,7 @@ MetadataExtractor pipeline, and Upload/Download Strategy E2E.
 """
 
 import os
+import asyncio
 import json
 import tempfile
 from unittest.mock import MagicMock
@@ -21,21 +22,43 @@ import pytest
 class TestSettingsSyncE2E:
     """Full roundtrip: Bridge @Slot → SettingsManager → file → verify."""
 
-    def test_bridge_get_settings_returns_defaults(self, web_bridge):
-        """Bridge.get_settings must return all default settings as JSON."""
+    @staticmethod
+    def _get_settings(web_bridge, req_id: str) -> dict:
+        results: dict[str, dict] = {}
         bridge = web_bridge.bridge
-        result = bridge.get_settings()
-        settings = json.loads(result)
+        loop = web_bridge.shared_state.loop
+
+        def _on_ready(payload):
+            if isinstance(payload, dict) and payload.get("request_id") == req_id:
+                results[req_id] = payload.get("data")
+
+        bridge.queryResultReady.connect(_on_ready)
+        try:
+            bridge.get_settings_async(req_id)
+
+            async def _wait():
+                deadline = loop.time() + 5.0
+                while req_id not in results and loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+
+            loop.run_until_complete(_wait())
+            return results[req_id]
+        finally:
+            bridge.queryResultReady.disconnect(_on_ready)
+
+    def test_bridge_get_settings_returns_defaults(self, web_bridge):
+        """Bridge.get_settings_async must return all default settings."""
+        settings = self._get_settings(web_bridge, "s_defaults")
         assert "language" in settings
         assert "theme" in settings
         assert settings["language"] == "en-US"
 
     def test_bridge_save_setting_and_get(self, web_bridge):
-        """save_setting then get_settings must reflect changes."""
+        """save_setting then get_settings_async must reflect changes."""
         bridge = web_bridge.bridge
         bridge.save_setting("language", json.dumps("en-US"))
         bridge.save_setting("theme", json.dumps("dark"))
-        result = json.loads(bridge.get_settings())
+        result = self._get_settings(web_bridge, "s_save")
         assert result["language"] == "en-US"
         assert result["theme"] == "dark"
 
@@ -44,7 +67,7 @@ class TestSettingsSyncE2E:
         bridge = web_bridge.bridge
         bridge.save_setting("language", json.dumps("fr-FR"))
         bridge.restore_default_settings()
-        result = json.loads(bridge.get_settings())
+        result = self._get_settings(web_bridge, "s_restore")
         assert result["language"] == "en-US"
         assert result["theme"] == "light"
 
@@ -52,15 +75,15 @@ class TestSettingsSyncE2E:
         """save_setting must handle plain string values (non-JSON)."""
         bridge = web_bridge.bridge
         bridge.save_setting("defaultDownloadPath", json.dumps("/tmp/downloads"))
-        result = json.loads(bridge.get_settings())
+        result = self._get_settings(web_bridge, "s_str")
         assert result["defaultDownloadPath"] == "/tmp/downloads"
 
     def test_bridge_settings_persist_across_calls(self, web_bridge):
-        """Settings must persist across multiple get_settings calls."""
+        """Settings must persist across multiple get_settings_async calls."""
         bridge = web_bridge.bridge
         bridge.save_setting("language", json.dumps("ja-JP"))
-        r1 = json.loads(bridge.get_settings())
-        r2 = json.loads(bridge.get_settings())
+        r1 = self._get_settings(web_bridge, "s_p1")
+        r2 = self._get_settings(web_bridge, "s_p2")
         assert r1["language"] == r2["language"] == "ja-JP"
 
 
@@ -75,16 +98,11 @@ class TestFileStatusWatcherLifecycleE2E:
     def _make_watcher(self, callback=None):
         from core_app.application.sync.file_status_watcher import FileStatusWatcher
 
-        watcher = FileStatusWatcher.__new__(FileStatusWatcher)
-        watcher._loop = MagicMock()
-        watcher._db = MagicMock()
-        watcher._callback = callback or (lambda s: None)
-        watcher._interval = 0.1
-        watcher._watch_list = {}
-        watcher._status_cache = {}
-        watcher._running = False
-        watcher._loop_task = None
-        return watcher
+        return FileStatusWatcher(
+            loop=MagicMock(),
+            db_handler=MagicMock(),
+            status_change_callback=callback or (lambda s: None),
+        )
 
     def test_watcher_add_remove_watch(self):
         """Watcher must track watch registrations."""
