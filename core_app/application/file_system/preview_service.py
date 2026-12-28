@@ -201,6 +201,28 @@ class PreviewService:
             self._metadata_port = port
         return port
 
+    async def _find_stale_pack_file_ids(self, expecting_rows, file_ids: list[int]) -> set[int]:
+        """Return file_ids whose cached thumbnail pack_msg_id differs from main_db."""
+        pack_getter = getattr(self.thumb_manager, "get_thumbnail_pack_ids", None)
+        if not callable(pack_getter) or not expecting_rows:
+            return set()
+        db_pack_ids = {
+            int(row['file_id']): int(row['thumb_pack_msg_id'])
+            for row in expecting_rows
+            if self._row_field(row, 'thumb_pack_msg_id') is not None
+        }
+        if not db_pack_ids:
+            return set()
+        local_pack_ids = await asyncio.to_thread(pack_getter, list(db_pack_ids.keys()))
+        if not isinstance(local_pack_ids, dict):
+            return set()
+        stale: set[int] = set()
+        for fid, expected_pack_id in db_pack_ids.items():
+            local_pack_id = local_pack_ids.get(fid)
+            if local_pack_id is not None and int(local_pack_id) != expected_pack_id:
+                stale.add(fid)
+        return stale
+
     async def get_thumbnails(self, folder_id: int, return_file_id_keys: bool = False) -> Dict[str, Any]:
         """Return base64 thumbnails for a folder, pulling remote thumb packages when missing."""
         try:
@@ -222,12 +244,13 @@ class PreviewService:
             expecting_rows = [row for row in files_info if row['has_thumb'] == 1]
             expecting_thumb_file_ids = {row['file_id'] for row in expecting_rows}
             missing_file_ids = expecting_thumb_file_ids - {int(k) for k in thumbs.keys()}
+            stale_pack_ids = await self._find_stale_pack_file_ids(expecting_rows, file_ids)
             pack_missing_ids = {
                 int(row['file_id'])
                 for row in expecting_rows
                 if int(row['file_id']) in missing_file_ids
                 and self._row_field(row, 'thumb_pack_msg_id') is not None
-            }
+            } | stale_pack_ids
             legacy_rows = [
                 row for row in expecting_rows if self._row_field(row, 'thumb_pack_msg_id') is None
             ]
@@ -248,9 +271,9 @@ class PreviewService:
                 refreshed = await asyncio.to_thread(self.thumb_manager.get_thumbnails, file_ids)
                 if refreshed:
                     thumbs.update(refreshed)
-            elif missing_file_ids:
+            elif missing_file_ids or stale_pack_ids:
                 newly_fetched = await asyncio.to_thread(
-                    self.thumb_manager.get_thumbnails, list(missing_file_ids)
+                    self.thumb_manager.get_thumbnails, list(missing_file_ids | stale_pack_ids)
                 )
                 if newly_fetched:
                     thumbs.update(newly_fetched)
@@ -278,12 +301,13 @@ class PreviewService:
         file_ids = [row['file_id'] for row in files_info]
         existing_ids = await asyncio.to_thread(self.thumb_manager.get_existing_file_ids, file_ids)
         missing_file_ids = set(file_ids) - existing_ids
+        stale_pack_ids = await self._find_stale_pack_file_ids(files_info, file_ids)
         pack_missing_ids = {
             int(row['file_id'])
             for row in files_info
             if int(row['file_id']) in missing_file_ids
             and self._row_field(row, 'thumb_pack_msg_id') is not None
-        }
+        } | stale_pack_ids
         legacy_rows = [
             row for row in files_info if self._row_field(row, 'thumb_pack_msg_id') is None
         ]
@@ -300,9 +324,9 @@ class PreviewService:
                 legacy_missing_ids,
                 extra_folder_ids=stale_folder_ids,
             )
-        if missing_file_ids:
+        if missing_file_ids or stale_pack_ids:
             newly_existing = await asyncio.to_thread(
-                self.thumb_manager.get_existing_file_ids, list(missing_file_ids)
+                self.thumb_manager.get_existing_file_ids, list(missing_file_ids | stale_pack_ids)
             )
             existing_ids |= newly_existing
 
@@ -768,7 +792,7 @@ class PreviewService:
             try:
                 if pack_publisher is not None:
                     persisted = await pack_publisher.publish_thumbnails(
-                        client, {content_id: thumb_bytes}
+                        client, {content_id: thumb_bytes}, sync_cloud_db=True
                     )
                     synced = content_id in persisted
                 else:

@@ -650,6 +650,9 @@ class PreviewCacheManager:
     def get_existing_thumbnail_ids(self, content_ids: Sequence[int]) -> set[int]:
         return self._thumb_store.get_existing_thumbnail_ids(content_ids)
 
+    def get_thumbnail_pack_ids(self, content_ids: Sequence[int]) -> dict[int, Optional[int]]:
+        return self._thumb_store.get_thumbnail_pack_ids(content_ids)
+
     def put_thumbnail(self, content_id: int, thumb_bytes: bytes, *, pack_msg_id: Optional[int] = None) -> bool:
         return self._thumb_store.put_thumbnail(content_id, thumb_bytes, pack_msg_id=pack_msg_id)
 

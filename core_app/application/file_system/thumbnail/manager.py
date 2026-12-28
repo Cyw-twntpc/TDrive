@@ -175,6 +175,15 @@ class ThumbnailManager:
             logger.error("Error checking existing thumbnail IDs: %s", exc)
             return set()
 
+    def get_thumbnail_pack_ids(self, file_ids: list) -> Dict[int, Optional[int]]:
+        if not file_ids or self._preview_cache is None:
+            return {}
+        try:
+            return self._preview_cache.get_thumbnail_pack_ids(file_ids)
+        except Exception as exc:
+            logger.error("Error reading thumbnail pack IDs: %s", exc)
+            return {}
+
     def get_thumbnail_bytes(self, file_id: int) -> Optional[bytes]:
         if self._preview_cache is None:
             return None

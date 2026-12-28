@@ -169,11 +169,16 @@ class ThumbnailPackPublisher:
             sync_fn = getattr(metadata_manager, "sync_db_to_cloud", None)
             if callable(sync_fn) and client is not None:
                 try:
-                    await sync_fn(
+                    synced = await sync_fn(
                         client,
                         getattr(shared_state, "group_id", None),
                         getattr(shared_state, "api_id", None),
                     )
+                    if synced is False:
+                        logger.warning(
+                            "Cloud DB sync after thumbnail pack publish returned False (%d entries).",
+                            len(result),
+                        )
                 except Exception as exc:
                     logger.warning("Cloud DB sync after thumbnail pack publish failed: %s", exc)
 

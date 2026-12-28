@@ -41,7 +41,7 @@ class MetadataManager(BaseCloudSnapshotManager):
     CACHE_SCOPE = "main_db"
     ENABLE_INCREMENTAL_SYNC = True
     ALLOWED_TABLES = frozenset(
-        {"folders", "files", "file_folder_map", "trash_metadata", "worker_bots", "storage_groups"}
+        {"folders", "files", "file_folder_map", "trash_metadata", "worker_bots", "storage_groups", "thumb_packs"}
     )
     SNAPSHOT_FILENAME_PREFIX = "tdrive_snapshot"
     DB_LABEL = "DB"

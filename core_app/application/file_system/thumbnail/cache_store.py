@@ -206,6 +206,31 @@ class ThumbnailCacheStore:
                 logger.warning("Existing thumbnail ID lookup failed: %s", exc)
                 return found
 
+    def get_thumbnail_pack_ids(self, content_ids: Sequence[int]) -> dict[int, Optional[int]]:
+        """Return {content_id: pack_msg_id} for cached thumbnail entries."""
+        if not content_ids:
+            return {}
+        requested = sorted({int(cid) for cid in content_ids})
+        pack_ids: dict[int, Optional[int]] = {}
+        with self._lock:
+            if self._is_closed():
+                return {}
+            try:
+                conn = self._ensure_conn()
+                for i in range(0, len(requested), 900):
+                    batch = requested[i : i + 900]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT content_id, pack_msg_id FROM thumbnail_cache WHERE content_id IN ({placeholders})",
+                        batch,
+                    ).fetchall()
+                    for row in rows:
+                        pack_ids[int(row[0])] = int(row[1]) if row[1] is not None else None
+                return pack_ids
+            except sqlite3.Error as exc:
+                logger.warning("Thumbnail pack ID lookup failed: %s", exc)
+                return pack_ids
+
     @staticmethod
     def _build_exclude_clause(exclude_ids: Sequence[int]) -> tuple[str, tuple[int, ...]]:
         """Build a SQL WHERE clause excluding one or more content IDs safely."""
