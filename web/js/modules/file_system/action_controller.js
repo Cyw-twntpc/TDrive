@@ -234,6 +234,41 @@ const ActionController = {
         ActionView.showDetailsModal(ActionController._appState, ActionController._uiModals);
     },
 
+    /** Manually inspect and repair selected active files (files only; folders rejected). */
+    async handleRepairFiles(explicitItems = null) {
+        const source = Array.isArray(explicitItems) ? explicitItems : (ActionController._appState?.selectedItems || []);
+        const allFiles = source.length >= 1 && source.every(i => i && i.type === 'file' && !i.isUploading);
+        if (!allFiles) {
+            if (ActionController._uiModals && typeof ActionController._uiModals.showAlert === 'function') {
+                return await ActionController._uiModals.showAlert(
+                    window.t('dialog.err_invalid_op'),
+                    window.t('repair.files_only_notice'),
+                    'btn-primary'
+                );
+            }
+            return null;
+        }
+        if (typeof FileRepairView === 'undefined' || typeof FileRepairView.openAndRun !== 'function') {
+            return null;
+        }
+        const payload = source.map(i => ({ id: i.id, type: 'file', name: i.name }));
+        return await FileRepairView.openAndRun(payload, {
+            apiService: ActionController._apiService,
+            onItemUpdated: (itemRep) => {
+                if (!itemRep || itemRep.map_id === undefined) return;
+                if (itemRep.thumb_url && typeof FileListHandler !== 'undefined' && typeof FileListHandler.updateItemThumbnail === 'function') {
+                    FileListHandler.updateItemThumbnail(itemRep.map_id, itemRep.thumb_url);
+                }
+                if (itemRep.preview_msg_id && Array.isArray(ActionController._appState?.currentFolderContents?.files)) {
+                    const match = ActionController._appState.currentFolderContents.files.find(
+                        f => Number(f.id) === Number(itemRep.map_id)
+                    );
+                    if (match) match.preview_msg_id = itemRep.preview_msg_id;
+                }
+            },
+        });
+    },
+
     async handleRename(item) {
         const { id, name, type } = item;
         const parentId = item.parent_id ?? ActionController._appState.currentFolderId;

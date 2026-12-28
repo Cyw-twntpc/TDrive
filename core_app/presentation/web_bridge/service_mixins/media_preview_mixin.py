@@ -150,6 +150,51 @@ class MediaPreviewServiceMixin:
             logger.error("Failed refreshing video thumbnail for map_id=%s: %s", map_id, exc, exc_info=True)
             return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
 
+    async def repair_target_files(self, items: List[Dict[str, Any]], progress_cb=None) -> Dict[str, Any]:
+        """Manually inspect and repair selected active files via HealthMaintenanceService."""
+        health_svc = getattr(self, "health_service", None)
+        if health_svc is None or not callable(getattr(health_svc, "inspect_and_repair_targets", None)):
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+        vp = getattr(self, "video_player", None)
+        if vp is not None:
+            try:
+                if not getattr(vp, "runner", None):
+                    await vp.start()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Failed starting video proxy before manual file repair: %s", exc)
+
+        def _enrich_item(entry: Dict[str, Any]) -> Dict[str, Any]:
+            enriched = dict(entry)
+            map_id = enriched.get("map_id")
+            if enriched.get("thumb_repaired") and map_id is not None and vp is not None:
+                try:
+                    if hasattr(vp, "invalidate_file_info"):
+                        vp.invalidate_file_info(int(map_id))
+                    thumb_url = vp.get_thumb_url(int(map_id))
+                    if thumb_url:
+                        import time
+
+                        enriched["thumb_url"] = f"{thumb_url}&v={int(time.time() * 1000)}"
+                except Exception as exc:
+                    logger.debug("Failed attaching refreshed thumb_url for map_id=%s: %s", map_id, exc)
+            return enriched
+
+        def _wrapped_cb(payload: Dict[str, Any]) -> None:
+            if not callable(progress_cb):
+                return
+            out = dict(payload)
+            if isinstance(out.get("item"), dict):
+                out["item"] = _enrich_item(out["item"])
+            progress_cb(out)
+
+        res = await health_svc.inspect_and_repair_targets(items, progress_cb=_wrapped_cb)
+        if isinstance(res, dict) and isinstance(res.get("items"), list):
+            res["items"] = [_enrich_item(it) for it in res["items"] if isinstance(it, dict)]
+        return res
+
     async def preload_image(self, map_id: int) -> None:
         """Warm preview cache for an adjacent gallery image without returning base64 over QWebChannel."""
         await self._file_service.preview_service.preload_image(map_id)

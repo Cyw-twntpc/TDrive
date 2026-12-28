@@ -9,17 +9,19 @@ import os
 import time
 from typing import Any, Mapping, Optional, Sequence
 
+from core_app.application.file_system.thumbnail import pack_codec
 from core_app.application.health import (
     local_db_repair,
     media_repair_executor,
     pack_gc_executor,
 )
+from core_app.application.health._common import download_global_payload, sync_cloud_db_confirmed
 from core_app.application.health.client_lease import HealthClientLeaseManager
 from core_app.application.health.state_store import HealthStateStore
 from core_app.core import utils
 from core_app.core.logger_config import get_health_logger
 from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
-from core_app.migrations import VIDEO_THUMBNAIL_EXTENSIONS
+from core_app.migrations import IMAGE_THUMBNAIL_EXTENSIONS, VIDEO_THUMBNAIL_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -787,3 +789,457 @@ class HealthMaintenanceService:
     def _query_files_in_pack(self, pack_msg_id: int) -> list[dict[str, Any]]:
         """Load active file metadata rows referencing a broken thumb_pack_msg_id."""
         return self._health_query_repo.query_active_files_in_pack(pack_msg_id)
+
+    @staticmethod
+    def _emit_progress(progress_cb: Any, payload: Mapping[str, Any]) -> None:
+        if not callable(progress_cb):
+            return
+        try:
+            progress_cb(dict(payload))
+        except Exception as exc:
+            logger.debug("Manual repair progress callback failed: %s", exc)
+
+    async def _inspect_single_target_file(
+        self,
+        row: Mapping[str, Any],
+        primary_client: Any,
+        pack_cache: dict[int, Optional[dict[int, bytes]]],
+    ) -> list[str]:
+        """Inspect one file's storage pointers, static thumbnail, and video preview health."""
+        issues: list[str] = []
+        file_id = int(row["file_id"])
+        file_size = int(row.get("size") or 0)
+        ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
+        forward_key = row.get("forward_key")
+
+        if file_size <= 0:
+            issues.append("empty_file")
+            return issues
+
+        # 1. Verify storage pointer (forwarded record or encrypted chunk map)
+        if forward_key:
+            try:
+                from core_app.infrastructure.database.forward_db import (
+                    ForwardDatabaseConnection,
+                    ForwardRepository,
+                )
+
+                rec = await asyncio.to_thread(
+                    lambda: ForwardRepository(ForwardDatabaseConnection()).get_media_by_key(str(forward_key))
+                )
+                if not rec:
+                    issues.append("missing_forward_record")
+            except Exception as exc:
+                logger.debug("Forward DB check failed for file_id=%s: %s", file_id, exc)
+        else:
+            if not row.get("map_msg_id"):
+                issues.append("missing_chunk_map")
+            elif self.metadata_manager is not None and callable(getattr(self.metadata_manager, "get_file_chunks", None)):
+                try:
+                    chunks = await self.metadata_manager.get_file_chunks(
+                        primary_client, getattr(self.shared_state, "api_id", None), file_id
+                    )
+                    if not chunks:
+                        issues.append("missing_chunk_map")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Chunk map inspection failed for file_id=%s: %s", file_id, exc)
+                    issues.append("chunk_map_unreadable")
+
+        # 2. Verify static thumbnail (images, videos, PDFs)
+        supports_thumb = ext in IMAGE_THUMBNAIL_EXTENSIONS or ext in VIDEO_THUMBNAIL_EXTENSIONS or ext == ".pdf"
+        if supports_thumb:
+            has_thumb = int(row.get("has_thumb") or 0) == 1
+            pack_msg_id = row.get("thumb_pack_msg_id")
+            if has_thumb and pack_msg_id is None:
+                issues.append("legacy_thumb")
+            elif not has_thumb or pack_msg_id is None:
+                issues.append("missing_thumb")
+            else:
+                pid = int(pack_msg_id)
+                local_bytes = None
+                if self.preview_cache is not None and callable(getattr(self.preview_cache, "get_thumbnail_bytes", None)):
+                    local_bytes = await asyncio.to_thread(self.preview_cache.get_thumbnail_bytes, file_id)
+                if local_bytes and pack_codec.validate_thumbnail_bytes(local_bytes):
+                    pass
+                else:
+                    if pid not in pack_cache:
+                        pack_info = await asyncio.to_thread(self._health_query_repo.compute_pack_liveness, [pid])
+                        if not pack_info:
+                            pack_cache[pid] = None
+                        else:
+                            pack_hash = str(pack_info[0].get("pack_hash") or "")
+                            raw_pack = await download_global_payload(
+                                primary_client, self.shared_state, pid, pack_hash
+                            )
+                            if not raw_pack:
+                                pack_cache[pid] = None
+                            else:
+                                try:
+                                    pack_cache[pid] = await asyncio.to_thread(pack_codec.decode_pack_all, raw_pack)
+                                except Exception:
+                                    pack_cache[pid] = None
+                    decoded_pack = pack_cache.get(pid)
+                    remote_blob = decoded_pack.get(file_id) if isinstance(decoded_pack, dict) else None
+                    if not remote_blob or not pack_codec.validate_thumbnail_bytes(remote_blob):
+                        issues.append("corrupt_thumb")
+                    elif self.preview_cache is not None and callable(getattr(self.preview_cache, "put_thumbnail", None)):
+                        await asyncio.to_thread(
+                            self.preview_cache.put_thumbnail, file_id, remote_blob, pack_msg_id=pid
+                        )
+
+        # 3. Verify Animated WebP video preview (non-forwarded videos)
+        if not forward_key and ext in VIDEO_THUMBNAIL_EXTENSIONS:
+            preview_msg_id = row.get("preview_msg_id")
+            preview_ver = int(row.get("preview_ver") or 0)
+            if not preview_msg_id:
+                issues.append("missing_video_preview")
+            elif preview_ver < 2:
+                issues.append("legacy_video_preview")
+            else:
+                file_hash = str(row.get("hash") or "")
+                cached_preview = None
+                if self.preview_cache is not None and callable(getattr(self.preview_cache, "get", None)):
+                    cached_entry = await asyncio.to_thread(
+                        self.preview_cache.get, file_id, file_hash, ("video_preview",)
+                    )
+                    if isinstance(cached_entry, dict):
+                        cached_preview = cached_entry.get("data")
+                is_valid_cached = (
+                    cached_preview is not None
+                    and len(cached_preview) >= 12
+                    and bytes(cached_preview[:4]) == b"RIFF"
+                    and bytes(cached_preview[8:12]) == b"WEBP"
+                )
+                if not is_valid_cached:
+                    with self.main_db.locked_connection() as conn:
+                        prow = conn.execute(
+                            "SELECT preview_hash FROM files WHERE id = ?",
+                            (file_id,),
+                        ).fetchone()
+                    preview_hash = str(prow["preview_hash"] or "") if prow else ""
+                    remote_prev = await download_global_payload(
+                        primary_client, self.shared_state, int(preview_msg_id), preview_hash
+                    )
+                    is_valid_remote = (
+                        remote_prev is not None
+                        and len(remote_prev) >= 12
+                        and bytes(remote_prev[:4]) == b"RIFF"
+                        and bytes(remote_prev[8:12]) == b"WEBP"
+                    )
+                    if not is_valid_remote or remote_prev is None:
+                        issues.append("corrupt_video_preview")
+                    elif self.preview_cache is not None and callable(getattr(self.preview_cache, "put", None)):
+                        remote_bytes = bytes(remote_prev)
+                        await asyncio.to_thread(
+                            self.preview_cache.put,
+                            file_id,
+                            remote_bytes,
+                            "video_preview",
+                            file_hash,
+                            len(remote_bytes),
+                            None,
+                            False,
+                        )
+
+        return issues
+
+    async def inspect_and_repair_targets(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        progress_cb: Any = None,
+    ) -> dict[str, Any]:
+        """Manually inspect and repair selected active files (files only; folders ignored)."""
+        map_ids: list[int] = []
+        for entry in items or ():
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("type") or "file").lower() != "file":
+                continue
+            raw_id = entry.get("id")
+            if raw_id is None:
+                continue
+            try:
+                mid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in map_ids:
+                map_ids.append(mid)
+
+        rows = await asyncio.to_thread(self._health_query_repo.query_active_files_by_map_ids, map_ids)
+        total = len(rows)
+        report_items: list[dict[str, Any]] = [
+            {
+                "map_id": int(r["map_id"]),
+                "file_id": int(r["file_id"]),
+                "name": str(r.get("name") or ""),
+                "status": "pending",
+                "issues": [],
+                "thumb_repaired": False,
+                "preview_repaired": False,
+                "preview_msg_id": r.get("preview_msg_id"),
+            }
+            for r in rows
+        ]
+
+        summary: dict[str, Any] = {
+            "success": True,
+            "total": total,
+            "checked": 0,
+            "healthy": 0,
+            "repaired": 0,
+            "failed": 0,
+            "non_media": 0,
+            "skipped": 0,
+            "cancelled": False,
+            "items": report_items,
+        }
+
+        self._emit_progress(progress_cb, {
+            "stage": "scanning",
+            "total": total,
+            "checked": 0,
+            "healthy": 0,
+            "repaired": 0,
+            "failed": 0,
+            "items": [dict(it) for it in report_items],
+        })
+
+        if total == 0:
+            return summary
+
+        if not await self._ensure_connected_for_remote():
+            summary["success"] = False
+            summary["error_code"] = "CLIENT_NOT_CONNECTED"
+            return summary
+
+        pack_cache: dict[int, Optional[dict[int, bytes]]] = {}
+        repaired_any_db = False
+
+        try:
+            async with self.lease_manager.acquire_repair_lease(
+                need_main_account=True, max_workers=2
+            ) as clients:
+                primary_client = clients[0] if clients else getattr(self.shared_state, "client", None)
+                if not _is_client_connected(primary_client):
+                    summary["success"] = False
+                    summary["error_code"] = "CLIENT_NOT_CONNECTED"
+                    return summary
+
+                for idx, (row, item_rep) in enumerate(zip(rows, report_items)):
+                    fid = int(row["file_id"])
+                    mid = int(row["map_id"])
+                    file_hash = str(row.get("hash") or "")
+
+                    # Clear prior backoff/quarantine/non_media flags so manual checks always re-run.
+                    if self.state_store is not None and file_hash:
+                        self.state_store.clear_item_issue("thumbnail", file_hash)
+                        self.state_store.clear_item_issue("video_preview", file_hash)
+
+                    item_rep["status"] = "checking"
+                    self._emit_progress(progress_cb, {
+                        "stage": "checking",
+                        "index": idx,
+                        "total": total,
+                        "checked": summary["checked"],
+                        "healthy": summary["healthy"],
+                        "repaired": summary["repaired"],
+                        "failed": summary["failed"],
+                        "item": dict(item_rep),
+                    })
+
+                    issues = await self._inspect_single_target_file(row, primary_client, pack_cache)
+                    item_rep["issues"] = list(issues)
+
+                    if not issues:
+                        item_rep["status"] = "healthy"
+                        summary["healthy"] += 1
+                        summary["checked"] += 1
+                        self._emit_progress(progress_cb, {
+                            "stage": "item_done",
+                            "index": idx,
+                            "total": total,
+                            "checked": summary["checked"],
+                            "healthy": summary["healthy"],
+                            "repaired": summary["repaired"],
+                            "failed": summary["failed"],
+                            "item": dict(item_rep),
+                        })
+                        continue
+
+                    item_rep["status"] = "repairing"
+                    self._emit_progress(progress_cb, {
+                        "stage": "repairing",
+                        "index": idx,
+                        "total": total,
+                        "checked": summary["checked"],
+                        "healthy": summary["healthy"],
+                        "repaired": summary["repaired"],
+                        "failed": summary["failed"],
+                        "item": dict(item_rep),
+                    })
+
+                    needs_legacy_mig = "legacy_thumb" in issues
+                    needs_thumb_repair = "missing_thumb" in issues or "corrupt_thumb" in issues
+                    needs_video_preview = any(
+                        code in issues
+                        for code in ("missing_video_preview", "legacy_video_preview", "corrupt_video_preview")
+                    )
+                    unrecoverable_issues = [
+                        code
+                        for code in issues
+                        if code in ("empty_file", "missing_forward_record", "missing_chunk_map", "chunk_map_unreadable")
+                    ]
+
+                    repaired_this_item = False
+                    failed_this_item = bool(unrecoverable_issues)
+                    non_media_this_item = False
+
+                    if needs_legacy_mig:
+                        fallback_rows: list[Mapping[str, Any]] = []
+                        mig_stats = await media_repair_executor.migrate_legacy_folder_thumbs_batch(
+                            self.main_db,
+                            self.preview_cache,
+                            self.pack_publisher,
+                            self.shared_state,
+                            clients,
+                            [row],
+                            self.state_store,
+                            self._health_logger,
+                            fallback_rows=fallback_rows,
+                        )
+                        if mig_stats.get("migrated", 0) > 0:
+                            item_rep["thumb_repaired"] = True
+                            repaired_this_item = True
+                            repaired_any_db = True
+                        elif fallback_rows:
+                            needs_thumb_repair = True
+                        else:
+                            failed_this_item = True
+
+                    if needs_video_preview:
+                        v_stats = await media_repair_executor.repair_video_previews_batch(
+                            self.main_db,
+                            self.preview_cache,
+                            self.pack_publisher,
+                            self.stream_buffer,
+                            self.video_player,
+                            self.shared_state,
+                            clients,
+                            [row],
+                            self.state_store,
+                            self._health_logger,
+                        )
+                        if v_stats.get("repaired", 0) > 0:
+                            item_rep["preview_repaired"] = True
+                            item_rep["thumb_repaired"] = item_rep["thumb_repaired"] or needs_thumb_repair
+                            repaired_this_item = True
+                            repaired_any_db = True
+                            needs_thumb_repair = False
+                            refreshed = await asyncio.to_thread(self._query_single_file_row, fid)
+                            if refreshed:
+                                item_rep["preview_msg_id"] = refreshed.get("preview_msg_id")
+                                if int(refreshed.get("has_thumb") or 0) == 1 and refreshed.get("thumb_pack_msg_id"):
+                                    item_rep["thumb_repaired"] = True
+                        elif v_stats.get("non_media", 0) > 0:
+                            non_media_this_item = True
+                        else:
+                            failed_this_item = True
+
+                    if needs_thumb_repair:
+                        t_stats = await media_repair_executor.repair_missing_thumbnails_batch(
+                            self.main_db,
+                            self.preview_cache,
+                            self.pack_publisher,
+                            self.stream_buffer,
+                            self.video_player,
+                            self.shared_state,
+                            clients,
+                            [row],
+                            self.state_store,
+                            self._health_logger,
+                            immediate_local_only=False,
+                        )
+                        if t_stats.get("repaired", 0) > 0:
+                            item_rep["thumb_repaired"] = True
+                            repaired_this_item = True
+                            repaired_any_db = True
+                        elif t_stats.get("non_media", 0) > 0:
+                            non_media_this_item = True
+                        elif t_stats.get("failed", 0) > 0:
+                            failed_this_item = True
+
+                    if repaired_this_item and not failed_this_item:
+                        item_rep["status"] = "repaired"
+                        summary["repaired"] += 1
+                    elif non_media_this_item and not repaired_this_item:
+                        item_rep["status"] = "non_media"
+                        summary["non_media"] += 1
+                    elif failed_this_item:
+                        item_rep["status"] = "failed"
+                        summary["failed"] += 1
+                    else:
+                        item_rep["status"] = "repaired" if repaired_this_item else "skipped"
+                        if repaired_this_item:
+                            summary["repaired"] += 1
+                        else:
+                            summary["skipped"] += 1
+
+                    summary["checked"] += 1
+                    self._emit_progress(progress_cb, {
+                        "stage": "item_done",
+                        "index": idx,
+                        "total": total,
+                        "checked": summary["checked"],
+                        "healthy": summary["healthy"],
+                        "repaired": summary["repaired"],
+                        "failed": summary["failed"],
+                        "item": dict(item_rep),
+                    })
+                    self._log_event(
+                        logging.INFO,
+                        "manual_repair_item_done",
+                        map_id=mid,
+                        file_id=fid,
+                        issues=issues,
+                        status=item_rep["status"],
+                    )
+
+                if repaired_any_db:
+                    await sync_cloud_db_confirmed(
+                        primary_client,
+                        self.shared_state,
+                        self._health_logger,
+                        "manual_repair",
+                        repaired=summary["repaired"],
+                    )
+        except asyncio.CancelledError:
+            summary["cancelled"] = True
+            summary["success"] = False
+            summary["error_code"] = "CANCELLED"
+            for item_rep in report_items:
+                if item_rep["status"] in ("pending", "checking", "repairing"):
+                    item_rep["status"] = "cancelled"
+            self._emit_progress(progress_cb, {
+                "stage": "cancelled",
+                "total": total,
+                "checked": summary["checked"],
+                "healthy": summary["healthy"],
+                "repaired": summary["repaired"],
+                "failed": summary["failed"],
+            })
+            raise
+        finally:
+            self._schedule_state_save(delay_sec=1.0)
+
+        self._emit_progress(progress_cb, {
+            "stage": "done",
+            "total": total,
+            "checked": summary["checked"],
+            "healthy": summary["healthy"],
+            "repaired": summary["repaired"],
+            "failed": summary["failed"],
+        })
+        return summary

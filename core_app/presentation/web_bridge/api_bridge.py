@@ -57,6 +57,7 @@ class Bridge(
     share_progress_updated = Signal(dict)
     share_operation_finished = Signal(dict)
     share_link_received = Signal(str)
+    file_repair_progress_updated = Signal(dict)
     clipboard_copied_by_app = Signal(str)
     clipboard_monitor_toggled = Signal(bool)
     component_progress_updated = Signal(dict)

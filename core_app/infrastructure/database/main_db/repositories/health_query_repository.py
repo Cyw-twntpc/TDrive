@@ -177,6 +177,43 @@ class HealthQueryRepository(BaseRepository):
             rows = self._get_conn().execute(sql, (FOLDER_TYPE_SHARED_ROOT, int(pack_msg_id))).fetchall()
         return [dict(row) for row in rows]
 
+    def query_active_files_by_map_ids(self, map_ids: Sequence[int]) -> list[dict[str, Any]]:
+        """Load active (non-trashed, non-shared) file metadata rows for explicit map IDs, preserving order."""
+        ordered_ids: list[int] = []
+        seen: set[int] = set()
+        for raw in map_ids or ():
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in seen:
+                seen.add(mid)
+                ordered_ids.append(mid)
+        if not ordered_ids:
+            return []
+
+        found_by_map_id: dict[int, dict[str, Any]] = {}
+        with self._db_lock:
+            conn = self._get_conn()
+            for i in range(0, len(ordered_ids), 900):
+                batch = ordered_ids[i : i + 900]
+                placeholders = ",".join("?" for _ in batch)
+                sql = f"""
+                {_ACTIVE_FILES_CTE}
+                SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
+                       f.map_msg_id, f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
+                       f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
+                FROM file_folder_map m
+                JOIN files f ON m.file_id = f.id
+                WHERE m.id IN ({placeholders})
+                  AND {_ACTIVE_FILES_FILTER}
+                """
+                rows = conn.execute(sql, [FOLDER_TYPE_SHARED_ROOT, *batch]).fetchall()
+                for row in rows:
+                    found_by_map_id[int(row["map_id"])] = dict(row)
+
+        return [found_by_map_id[mid] for mid in ordered_ids if mid in found_by_map_id]
+
     def compute_pack_liveness(self, pack_ids: Optional[Sequence[int]] = None) -> list[dict[str, Any]]:
         """Delegate thumb-pack liveness aggregation to FileRepository."""
         return self._get_file_repo().compute_pack_liveness(pack_ids)

@@ -24,6 +24,7 @@ class FilesBridgeMixin:
         _parse_json_list: Any
         play_video_requested: Any
         queryResultReady: Any
+        file_repair_progress_updated: Any
 
     @Slot(result=dict)
     def get_media_server_info(self):
@@ -38,6 +39,36 @@ class FilesBridgeMixin:
     def refresh_video_thumbnail(self, map_id, request_id):
         """Non-blocking manual static video thumbnail refresh for a single map ID."""
         coro = self._service.refresh_video_thumbnail(int(map_id))
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def repair_files_async(self, items_json: str, request_id: str):
+        """Non-blocking manual inspection and repair for selected files (files only)."""
+        raw_items = self._parse_json_list(items_json)
+        file_items = [
+            it for it in raw_items
+            if isinstance(it, dict) and str(it.get("type") or "file").lower() == "file"
+        ]
+        if not file_items:
+            self.queryResultReady.emit(
+                {
+                    "data": {"success": False, "error_code": ErrorCode.INVALID_OPERATION},
+                    "request_id": request_id,
+                }
+            )
+            return
+
+        def _emit_progress(payload: dict) -> None:
+            if getattr(self, "_detached", False):
+                return
+            try:
+                out = dict(payload or {})
+                out["request_id"] = request_id
+                self.file_repair_progress_updated.emit(out)
+            except RuntimeError:
+                pass
+
+        coro = self._service.repair_target_files(file_items, progress_cb=_emit_progress)
         self._run_background_task(coro, self.queryResultReady, request_id)
 
     @Slot(int)

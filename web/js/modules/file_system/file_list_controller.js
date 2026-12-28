@@ -57,6 +57,39 @@ const FileListHandler = {
         FileListView.ftTrashBtn.addEventListener('click', () => ActionController.handleDelete());
     },
 
+    /** Parse a numeric modification timestamp with fallback for localized AM/PM display strings. */
+    _parseModifTimestamp(item) {
+        if (!item) return 0;
+        const rawTs = item.modif_date_ts;
+        if (typeof rawTs === 'number' && Number.isFinite(rawTs)) return rawTs;
+        if (typeof rawTs === 'string' && rawTs.trim() !== '') {
+            const parsedNum = Number(rawTs);
+            if (Number.isFinite(parsedNum)) return parsedNum;
+        }
+        const dateStr = typeof item.modif_date === 'string' ? item.modif_date.trim() : '';
+        if (!dateStr || dateStr === '-') return 0;
+
+        // Handle backend localized format: YYYY/MM/DD (AM|PM|上午|下午) HH:MM
+        const locMatch = dateStr.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})\s+(AM|PM|上午|下午)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/i);
+        if (locMatch) {
+            const year = Number(locMatch[1]);
+            const month = Number(locMatch[2]) - 1;
+            const day = Number(locMatch[3]);
+            const period = locMatch[4].toUpperCase();
+            let hour = Number(locMatch[5]);
+            const minute = Number(locMatch[6]);
+            const second = locMatch[7] ? Number(locMatch[7]) : 0;
+            const isPm = period === 'PM' || period === '下午';
+            if (isPm && hour < 12) hour += 12;
+            else if (!isPm && hour === 12) hour = 0;
+            const ms = new Date(year, month, day, hour, minute, second).getTime();
+            return Number.isFinite(ms) ? ms : 0;
+        }
+
+        const fallbackMs = Date.parse(dateStr);
+        return Number.isFinite(fallbackMs) ? fallbackMs : 0;
+    },
+
     _sortCategory(items, isFolder, key, order) {
         if (!Array.isArray(items) || items.length <= 1) return items ? [...items] : [];
         const dir = order === 'asc' ? 1 : -1;
@@ -68,7 +101,7 @@ const FileListHandler = {
             if (key === 'type') {
                 sortKey = UIManager.getFileTypeDescription(displayName, isFolder);
             } else if (key === 'date') {
-                sortKey = new Date(item.modif_date).getTime();
+                sortKey = FileListHandler._parseModifTimestamp(item);
             } else if (key === 'size') {
                 sortKey = item.raw_size;
             }
@@ -386,6 +419,17 @@ const FileListHandler = {
             menu.push({ id: 'rename', label: window.t('menu.batch_rename'), icon: 'fas fa-pencil-alt', shortcut: 'F2', onClick: () => ActionController.handleBatchRename() });
         }
         menu.push({ id: 'details', label: window.t('menu.details'), icon: 'fas fa-info-circle', onClick: () => ActionController.handleDetails() });
+        const canRepairFiles = !parentShared
+            && selected.length >= 1
+            && selected.every(i => i && i.type === 'file' && !i.isUploading);
+        if (canRepairFiles) {
+            menu.push({
+                id: 'repair',
+                label: window.t('menu.repair_files'),
+                icon: 'fas fa-wrench',
+                onClick: () => ActionController.handleRepairFiles(),
+            });
+        }
         menu.push({ type: 'divider' });
         menu.push({ id: 'trash', label: window.t('menu.move_to_trash'), icon: 'fas fa-trash', danger: true, shortcut: 'Del', onClick: () => ActionController.handleDelete() });
         return menu;

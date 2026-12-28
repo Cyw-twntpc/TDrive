@@ -409,6 +409,85 @@ const ApiService = {
     getThumbnailUrls: (folderId) => ApiService._callBridgeSignal('get_thumbnail_urls', 'queryResultReady', folderId),
     refreshVideoThumbnail: (mapId) =>
         ApiService._callBridgeSignalWithTimeout('refresh_video_thumbnail', 'queryResultReady', 60000, Number(mapId)),
+    cancelRequest: (requestId) => {
+        if (!requestId || !window.tdrive_bridge || typeof window.tdrive_bridge.cancel_request !== 'function') {
+            return Promise.resolve(false);
+        }
+        return ApiService._callBridge('cancel_request', String(requestId));
+    },
+    repairFiles: (items, callbacksOrProgress = null) => {
+        return new Promise((resolve, reject) => {
+            const bridge = window.tdrive_bridge;
+            if (!bridge || typeof bridge.repair_files_async !== 'function' || !bridge.queryResultReady) {
+                reject(new Error("Bridge method 'repair_files_async' or signal 'queryResultReady' is not available."));
+                return;
+            }
+            const onProgress = typeof callbacksOrProgress === 'function'
+                ? callbacksOrProgress
+                : (callbacksOrProgress && typeof callbacksOrProgress.onProgress === 'function' ? callbacksOrProgress.onProgress : null);
+            const onRequestId = callbacksOrProgress && typeof callbacksOrProgress.onRequestId === 'function'
+                ? callbacksOrProgress.onRequestId
+                : null;
+            const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            if (onRequestId) onRequestId(requestId);
+
+            const idleTimeoutMs = Number(ApiService._longOpTimeoutMs) > 0 ? Number(ApiService._longOpTimeoutMs) : 120000;
+            let settled = false;
+            let watchdogTimer = null;
+
+            const resetWatchdog = () => {
+                if (watchdogTimer) clearTimeout(watchdogTimer);
+                watchdogTimer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (typeof bridge.cancel_request === 'function') {
+                        try { bridge.cancel_request(requestId); } catch (_) { /* ignore */ }
+                    }
+                    resolve({ success: false, error_code: 'TIMEOUT' });
+                }, idleTimeoutMs);
+            };
+
+            const cleanup = () => {
+                if (watchdogTimer) {
+                    clearTimeout(watchdogTimer);
+                    watchdogTimer = null;
+                }
+                if (bridge.file_repair_progress_updated && typeof bridge.file_repair_progress_updated.disconnect === 'function') {
+                    try { bridge.file_repair_progress_updated.disconnect(onProgressHandler); } catch (_) { /* ignore */ }
+                }
+                try { bridge.queryResultReady.disconnect(onFinished); } catch (_) { /* ignore */ }
+            };
+
+            const onProgressHandler = (payload) => {
+                if (settled || !payload || payload.request_id !== requestId) return;
+                resetWatchdog();
+                if (onProgress) onProgress(payload);
+            };
+
+            const onFinished = (payload) => {
+                if (settled || !payload || payload.request_id !== requestId) return;
+                settled = true;
+                cleanup();
+                resolve(payload.data || { success: false, error_code: 'INTERNAL_ERROR' });
+            };
+
+            resetWatchdog();
+            if (bridge.file_repair_progress_updated && typeof bridge.file_repair_progress_updated.connect === 'function') {
+                bridge.file_repair_progress_updated.connect(onProgressHandler);
+            }
+            bridge.queryResultReady.connect(onFinished);
+            try {
+                bridge.repair_files_async(JSON.stringify(items || []), requestId);
+            } catch (err) {
+                if (!settled) {
+                    settled = true;
+                    cleanup();
+                    reject(err);
+                }
+            }
+        });
+    },
     preloadImage: (mapId) => ApiService._fireAndForget('preload_image', Number(mapId)),
     getThumbnails: (folderId) => ApiService._callBridgeSignal('get_thumbnails', 'queryResultReady', folderId),
     getPreview: (fileId) => ApiService._callBridgeSignal('get_preview', 'queryResultReady', fileId),
