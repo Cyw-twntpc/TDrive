@@ -110,11 +110,20 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --frozen --group dev
       - name: Run pure unit and property tests
+        env:
+          COVERAGE_FILE: .coverage.unit
         run: >-
           uv run --frozen pytest tests/unit tests/property
           -m "(unit or property) and not gui and not windows_only and not slow"
           --randomly-seed=1
-          --cov=core_app --cov=main --cov-report=term-missing
+          --cov=core_app --cov=main --cov-report=term-missing --cov-fail-under=55
+      - name: Upload unit/property coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-unit
+          path: .coverage.unit
+          include-hidden-files: true
+          retention-days: 1
 
   integration-and-e2e:
     name: Integration, E2E & GUI Tests (Windows)
@@ -134,10 +143,46 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --frozen --group dev
       - name: Run integration, e2e, GUI, and Windows-only tests
+        env:
+          COVERAGE_FILE: .coverage.integration
         run: >-
           uv run --frozen pytest tests/ --ignore=tests/frontend
           -m "integration or e2e or gui or windows_only or slow"
+          --cov=core_app --cov=main --cov-report=term-missing
           --tb=short
+      - name: Upload integration/e2e coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-integration
+          path: .coverage.integration
+          include-hidden-files: true
+          retention-days: 1
+
+  coverage-gate:
+    name: Coverage Gate (Combined >= 80%)
+    needs: [unit-and-property, integration-and-e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Sync locked dev dependencies
+        run: uv sync --frozen --only-group dev
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - name: Combine and enforce coverage threshold
+        run: |
+          uv run --frozen coverage combine .coverage.unit .coverage.integration
+          uv run --frozen coverage report --fail-under=80
 
   frontend-js-unit:
     name: Frontend JS Unit Tests (Node.js)
