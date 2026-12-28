@@ -101,6 +101,7 @@ class FolderRepository(BaseRepository):
             {
                 "id": row['id'], "name": row['name'], "raw_size": row['total_size'],
                 "size": self._format_size(row['total_size']),
+                "modif_date_ts": float(row['modif_date'] or 0),
                 "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
                 "thumbs_db_msg_id": row['thumbs_db_msg_id'],
                 "folder_type": row['folder_type'],
@@ -112,6 +113,7 @@ class FolderRepository(BaseRepository):
             {
                 "id": row['id'], "name": row['name'], "raw_size": row['size'],
                 "size": self._format_size(row['size']),
+                "modif_date_ts": float(row['modif_date'] or 0),
                 "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
                 "preview_msg_id": row['preview_msg_id'],
                 "forward_key": row['forward_key'],

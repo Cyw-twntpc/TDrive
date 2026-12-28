@@ -873,6 +873,7 @@ class FileRepository(BaseRepository):
                     folders_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
                         "raw_size": row['size'], "size": self._format_size(row['size']),
+                        "modif_date_ts": float(row['modif_date'] or 0),
                         "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
                         "folder_type": row['folder_type'], "icon_data": row['icon_data'],
                     })
@@ -880,6 +881,7 @@ class FileRepository(BaseRepository):
                     files_batch.append({
                         "id": row['id'], "parent_id": row['parent_id'], "name": row['name'],
                         "raw_size": row['size'], "size": self._format_size(row['size']),
+                        "modif_date_ts": float(row['modif_date'] or 0),
                         "modif_date": self._format_timestamp(row['modif_date'], am_pm=am_pm),
                         "forward_key": row['forward_key'],
                         "preview_msg_id": row['preview_msg_id'],

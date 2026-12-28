@@ -211,6 +211,7 @@ class FileService:
                 active_uploads = tdb.get_active_uploads(folder_id)
 
                 if active_uploads:
+                    now_ts = time.time()
                     for task in active_uploads:
                         file_name = os.path.basename(task['local_path'])
                         if any(f['name'] == file_name for f in contents['files']):
@@ -220,7 +221,8 @@ class FileService:
                             "name": file_name,
                             "raw_size": task['total_size'],
                             "size": folder_repo._format_size(task['total_size']),
-                            "modif_date": folder_repo._format_timestamp(time.time()),
+                            "modif_date_ts": now_ts,
+                            "modif_date": folder_repo._format_timestamp(now_ts),
                             "isUploading": True,
                             "type": "file"
                         })
