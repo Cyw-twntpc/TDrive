@@ -38,6 +38,14 @@ def _reset_singletons() -> None:
             cls._instance = None
 
 
+def _isolate_wal_paths(main_db, share_db, forward_db, user_data_dir: Path) -> None:
+    """Bind DB WAL loggers to the per-test sandbox so prior tests' WAL files never leak in."""
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    main_db.transaction_logger.log_path = str(user_data_dir / "pending_ops.bin")
+    share_db.transaction_logger.log_path = str(user_data_dir / "share_pending_ops.bin")
+    forward_db.transaction_logger.log_path = str(user_data_dir / "forward_pending_ops.bin")
+
+
 @pytest.mark.asyncio
 async def test_test_mode_full_lifecycle(tmp_path: Path):
     spec = parse_test_mode_args(["--test-mode", "--test-data-dir", str(tmp_path / "sandbox")], tmp_path, env={})
@@ -54,6 +62,7 @@ async def test_test_mode_full_lifecycle(tmp_path: Path):
         main_db = DatabaseConnection(db_path=":memory:")
         share_db = ShareDatabaseConnection(db_path=":memory:")
         forward_db = ForwardDatabaseConnection(db_path=":memory:")
+        _isolate_wal_paths(main_db, share_db, forward_db, runtime.user_data_dir)
         meta_mgr = MetadataManager(main_db, shared_state)
         share_meta_mgr = ShareMetadataManager(share_db, shared_state)
         fwd_meta_mgr = ForwardMetadataManager(forward_db, shared_state)
@@ -123,14 +132,13 @@ async def test_test_mode_full_lifecycle(tmp_path: Path):
 
         shared_state2 = SharedState(loop=loop)
         main_db2 = DatabaseConnection(db_path=":memory:")
+        share_db2 = ShareDatabaseConnection(db_path=":memory:")
+        forward_db2 = ForwardDatabaseConnection(db_path=":memory:")
+        _isolate_wal_paths(main_db2, share_db2, forward_db2, runtime.user_data_dir)
         meta_mgr2 = MetadataManager(main_db2, shared_state2)
         shared_state2.metadata_manager = meta_mgr2
-        shared_state2.share_metadata_manager = ShareMetadataManager(
-            ShareDatabaseConnection(db_path=":memory:"), shared_state2
-        )
-        shared_state2.forward_metadata_manager = ForwardMetadataManager(
-            ForwardDatabaseConnection(db_path=":memory:"), shared_state2
-        )
+        shared_state2.share_metadata_manager = ShareMetadataManager(share_db2, shared_state2)
+        shared_state2.forward_metadata_manager = ForwardMetadataManager(forward_db2, shared_state2)
         login_res2 = await AuthService(shared_state2).check_startup_login()
         assert login_res2["logged_in"] is True
         with main_db2.locked_connection() as conn:
