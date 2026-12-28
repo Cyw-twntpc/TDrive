@@ -1006,3 +1006,79 @@ async def test_prune_orphan_health_issues(in_memory_db, tmp_path):
     assert removed == 1
     assert store.is_item_skipped("thumbnail", "h_deleted", now) is False
     assert store.is_item_skipped("thumbnail", "h_live", now) is True
+
+
+@pytest.mark.asyncio
+async def test_repair_missing_thumbnails_batches_chunk_lookups(in_memory_db, tmp_path):
+    main_db = in_memory_db.main_db
+    state = _make_state()
+    preview_cache = PreviewCacheManager(db_path=str(tmp_path / "batch_previews.db"), min_free_disk_bytes=0)
+    publisher = ThumbnailPackPublisher(main_db, preview_cache, state)
+    store = HealthStateStore(tmp_path / "batch_state.json")
+    file_repo = FileRepository(main_db)
+    img_bytes = _webp_bytes((15, 25, 35))
+
+    try:
+        fid1, map1 = file_repo.add_file(1, "a.png", 1.0, file_hash="ha_batch", size=len(img_bytes), has_thumb=False)
+        fid2, map2 = file_repo.add_file(1, "b.jpg", 1.0, file_hash="hb_batch", size=len(img_bytes), has_thumb=False)
+        c1 = utils.encode_global_msg_id(1, 501)
+        c2 = utils.encode_global_msg_id(1, 502)
+
+        mm = MagicMock()
+        mm.get_files_chunks_batch = AsyncMock(
+            return_value={
+                fid1: [[1, c1, "ha_batch"]],
+                fid2: [[1, c2, "hb_batch"]],
+            }
+        )
+        mm.get_file_chunks = AsyncMock()
+        state.metadata_manager = mm
+
+        rows = [
+            {
+                "file_id": fid1,
+                "map_id": map1,
+                "folder_id": 1,
+                "name": "a.png",
+                "size": len(img_bytes),
+                "hash": "ha_batch",
+                "forward_key": None,
+            },
+            {
+                "file_id": fid2,
+                "map_id": map2,
+                "folder_id": 1,
+                "name": "b.jpg",
+                "size": len(img_bytes),
+                "hash": "hb_batch",
+                "forward_key": None,
+            },
+        ]
+        with (
+            patch.object(media_repair_executor, "download_global_payload", AsyncMock(return_value=img_bytes)),
+            patch(
+                "core_app.infrastructure.telegram.telegram_comms.upload_data_as_file",
+                AsyncMock(return_value=[(1, 955)]),
+            ),
+            patch(
+                "core_app.infrastructure.telegram.telegram_comms.check_and_rotate_group_if_needed",
+                AsyncMock(),
+            ),
+        ):
+            stats = await media_repair_executor.repair_missing_thumbnails_batch(
+                main_db,
+                preview_cache,
+                publisher,
+                None,
+                None,
+                state,
+                [state.client],
+                rows,
+                store,
+                logger_config.get_health_logger(),
+            )
+        assert stats["repaired"] == 2
+        mm.get_files_chunks_batch.assert_awaited_once_with(state.client, state.api_id, [fid1, fid2])
+        mm.get_file_chunks.assert_not_awaited()
+    finally:
+        preview_cache.close()

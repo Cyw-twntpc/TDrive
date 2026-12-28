@@ -72,6 +72,42 @@ def _cleanup_stream_resources(video_player: Any, stream_buffer: Any, content_id:
                 logger.debug("Health readahead cleanup failed for file_id=%s: %s", content_id, exc)
 
 
+async def _prefetch_chunks_by_file_id(
+    client: Any,
+    shared_state: Any,
+    file_rows: Sequence[Mapping[str, Any]],
+) -> dict[int, list[list[Any]]]:
+    """Batch-fetch chunk lists for encrypted non-forwarded repair candidates."""
+    metadata_manager = getattr(shared_state, "metadata_manager", None)
+    if metadata_manager is None:
+        return {}
+    fids = list(
+        dict.fromkeys(
+            int(row["file_id"])
+            for row in file_rows
+            if not row.get("forward_key") and row.get("file_id") is not None
+        )
+    )
+    if len(fids) < 2:
+        return {}
+    mm_dict = getattr(metadata_manager, "__dict__", None)
+    has_batch = (
+        (isinstance(mm_dict, dict) and "get_files_chunks_batch" in mm_dict)
+        or any("get_files_chunks_batch" in getattr(cls, "__dict__", {}) for cls in type(metadata_manager).__mro__)
+    )
+    batch_fn = getattr(metadata_manager, "get_files_chunks_batch", None) if has_batch else None
+    if not callable(batch_fn):
+        return {}
+    try:
+        res = await batch_fn(client, getattr(shared_state, "api_id", None), fids)
+        return res if isinstance(res, dict) else {}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("Batch chunk prefetch failed in media repair (%d files): %s", len(fids), exc)
+        return {}
+
+
 async def _download_file_bytes_for_repair(
     client: Any,
     shared_state: Any,
@@ -80,6 +116,7 @@ async def _download_file_bytes_for_repair(
     *,
     max_bytes: int,
     prefix_only: bool = False,
+    prefetched_chunks_by_fid: Optional[Mapping[int, list[list[Any]]]] = None,
 ) -> Optional[bytes]:
     """Download full small-file bytes or a leading prefix for media repair/classification."""
     del main_db
@@ -129,7 +166,10 @@ async def _download_file_bytes_for_repair(
     metadata_manager = getattr(shared_state, "metadata_manager", None)
     if metadata_manager is None:
         return None
-    chunks = await metadata_manager.get_file_chunks(client, getattr(shared_state, "api_id", None), content_id)
+    if prefetched_chunks_by_fid is not None and content_id in prefetched_chunks_by_fid:
+        chunks = prefetched_chunks_by_fid[content_id]
+    else:
+        chunks = await metadata_manager.get_file_chunks(client, getattr(shared_state, "api_id", None), content_id)
     if not chunks:
         return None
     if prefix_only:
@@ -414,6 +454,20 @@ async def repair_missing_thumbnails_batch(
     generated: dict[int, bytes] = {}
     fid_to_hash: dict[int, str] = {}
 
+    eligible_static_rows = [
+        row
+        for row in file_rows
+        if not row.get("forward_key")
+        and not (state_store is not None and state_store.is_item_skipped("thumbnail", str(row.get("hash") or ""), now))
+        and (
+            os.path.splitext(str(row.get("name") or ""))[1].lower() in IMAGE_THUMBNAIL_EXTENSIONS
+            or os.path.splitext(str(row.get("name") or ""))[1].lower() == ".pdf"
+        )
+    ]
+    prefetched_chunks_by_fid = await _prefetch_chunks_by_file_id(
+        primary_client, shared_state, eligible_static_rows
+    )
+
     for idx, row in enumerate(file_rows):
         fid = int(row["file_id"])
         file_hash = str(row.get("hash") or "")
@@ -457,7 +511,13 @@ async def repair_missing_thumbnails_batch(
             else:
                 max_bytes = _MAX_PDF_REPAIR_BYTES if ext == ".pdf" else _MAX_IMAGE_REPAIR_BYTES
                 raw_data = await _download_file_bytes_for_repair(
-                    dl_client, shared_state, main_db, row, max_bytes=max_bytes, prefix_only=False
+                    dl_client,
+                    shared_state,
+                    main_db,
+                    row,
+                    max_bytes=max_bytes,
+                    prefix_only=False,
+                    prefetched_chunks_by_fid=prefetched_chunks_by_fid,
                 )
                 if not raw_data:
                     if state_store is not None:
