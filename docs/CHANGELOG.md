@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-28
+
+### New Features
+- **Semantic File Format Versioning (`files.format_ver`) & Schema v6**: Added idempotent `main_add_files_format_ver` migration (`version=6`) adding `files.format_ver TEXT DEFAULT NULL` and `idx_files_format_ver`, plus a declarative `FILE_FORMAT_MIGRATION_RULES` table supporting multi-version format alignment (`SUBBLOCK_FORMAT_VERSION = "2.5.0"`). Legacy `m.sb_v >= 1` markers are treated as read-only for zero-reupload backfills, writing `m.sb_v` is retired across all write paths, and replaced cloud messages are deleted only after confirmed `sync_db_to_cloud()` completion.
+- **Active `moov` & `sb_parts` Streaming Metadata**: Added `MetadataManager.get_file_map_entry()` and `StreamBuffer._chunk_meta_cache` so persisted `m.moov` drives prewarm decisions (`faststart`/`non_mp4` skip tail probe; `moov_after_mdat` fetches head + tail in parallel immediately) and `m.sb_parts` gates progressive sub-block decoding with legacy fallbacks.
+- **Unified `format_ver` Stamping & Sub-Block Stream Ingest**: Stamped `APP_VERSION` on newly uploaded, stream-ingested, forward-ingested, and share-imported files (leaving legacy un-upgraded shared videos without `"name"` / sub-block proof at `NULL`), and aligned `StreamIngestPipeline` to encrypt video head/tail chunks with 512 KB sub-blocks directly during upload via `TransferDispatcher.dispatch_upload_stream(..., chunk_encryptor=...)`.
+
+### Performance
+- **Batched Format Migration & Sender Probes**: Updated `video_subblock_compat.backfill_legacy_video_subblocks()` to batch-prefetch cloud map entries (`_fetch_map_files_batch`, 100 IDs per slice), fast-stamp `m.sb_v >= 1` videos in bulk, batch-probe chunk `sender_id` metadata via `main_client.get_messages()`, and consolidate cloud DB snapshot sync and old-message deletion per slice.
+- **Batched Thumbnail Repair Chunk Lookups**: Updated `media_repair_executor.repair_missing_thumbnails_batch()` to prefetch chunk lists once per batch via `get_files_chunks_batch()`.
+- **Transfer Progress Batching & Streaming TD512 Decryption**: Batched transfer progress writes and streamed TD512 chunk decryption to reduce overhead and peak memory during transfers.
+
+### Bug Fixes & Stability
+- **Repository Size Formatting Hardening**: Hardened `BaseRepository._format_size` against edge-case inputs.
+
+### Refactoring & Architecture
+- **Web Bridge Async Cleanup**: Retired remaining blocking sync audio, tree, and settings bridge slots in favor of async flows.
+
+### Build, CI & Documentation
+- **Combined Coverage Gate & Cross-OS Combine Fix**: Enabled `relative_files = true` for cross-OS coverage combining, added a combined coverage gate (`>= 80%`), and expanded `mutmut` targets.
+- **Test Suite & Documentation Sync**: Split monolithic UI tests, added phase 1–6 contract tests, and synced architecture, README, development, and testing inventory documentation.
+
 ## [2.8.1] - 2026-12-28
 
 ### Bug Fixes & Stability
