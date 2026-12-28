@@ -13,6 +13,13 @@ const SettingsHandler = {
     _selectGlobalListenersBound: false,
     _lastGraphicsRuntimeInfo: null,
     _graphicsHighlightTimer: null,
+    _dbEncryptionHighlightTimer: null,
+    _dbEncryptionState: {
+        enabled: false,
+        locked: false,
+        modalMode: 'enable',
+        submitting: false,
+    },
 
     savePreference(key, value) {
         if (window.tdrive_bridge && typeof window.tdrive_bridge.save_setting === 'function') {
@@ -70,7 +77,9 @@ const SettingsHandler = {
             panel.classList.toggle('hidden', panel.dataset.settingsPanel !== target);
         });
 
-        if (target === 'transfers') {
+        if (target === 'system') {
+            SettingsHandler.refreshDbEncryptionStatus();
+        } else if (target === 'transfers') {
             SettingsHandler.refreshCacheStats();
         } else if (target === 'components' && typeof SystemManager !== 'undefined' && typeof SystemManager.refreshSettingsComponents === 'function') {
             SystemManager.refreshSettingsComponents();
@@ -122,6 +131,204 @@ const SettingsHandler = {
                 row.classList.add('setting-highlight-pulse');
                 clearTimeout(SettingsHandler._graphicsHighlightTimer);
                 SettingsHandler._graphicsHighlightTimer = setTimeout(() => {
+                    row.classList.remove('setting-highlight-pulse');
+                }, 2300);
+            }
+        }
+    },
+
+    async refreshDbEncryptionStatus() {
+        if (typeof ApiService === 'undefined' || typeof ApiService.getDbEncryptionStatus !== 'function') return;
+        try {
+            const status = await ApiService.getDbEncryptionStatus();
+            if (!status || status.success === false) return;
+            SettingsHandler._dbEncryptionState.enabled = Boolean(status.enabled);
+            SettingsHandler._dbEncryptionState.locked = Boolean(status.locked);
+            SettingsHandler._renderDbEncryptionStatus();
+        } catch (err) {
+            console.warn('Failed to load DB encryption status:', err);
+        }
+    },
+
+    _renderDbEncryptionStatus() {
+        const { enabled, locked } = SettingsHandler._dbEncryptionState;
+        const badge = document.getElementById('db-encryption-status-badge');
+        if (badge) {
+            badge.classList.toggle('badge-gpu', enabled);
+            badge.textContent = enabled
+                ? SettingsHandler._t('dialog.settings_db_encryption_status_enabled', 'Enabled')
+                : SettingsHandler._t('dialog.settings_db_encryption_status_disabled', 'Disabled');
+        }
+        const toggle = document.getElementById('db-encryption-toggle');
+        if (toggle) {
+            toggle.checked = enabled;
+            toggle.disabled = locked;
+        }
+        const changeBtn = document.getElementById('db-encryption-change-btn');
+        if (changeBtn) {
+            changeBtn.textContent = enabled
+                ? SettingsHandler._t('dialog.db_encryption_change_btn', 'Change Password')
+                : SettingsHandler._t('dialog.db_encryption_set_btn', 'Set Password');
+            changeBtn.disabled = locked;
+        }
+        SettingsHandler._syncSwitchVisuals();
+    },
+
+    _applyDbEncryptionModalCopy(mode) {
+        const titleEl = document.getElementById('db-encryption-modal-title');
+        const submitBtn = document.getElementById('db-encryption-modal-submit-btn');
+        const warningEl = document.getElementById('db-encryption-warning-text');
+        if (mode === 'disable') {
+            if (titleEl) titleEl.textContent = SettingsHandler._t('dialog.db_encryption_modal_title_disable', 'Disable Database Encryption');
+            if (submitBtn) submitBtn.textContent = SettingsHandler._t('dialog.db_encryption_btn_disable', 'Disable Encryption');
+            if (warningEl) warningEl.textContent = SettingsHandler._t('dialog.db_encryption_disable_warning', '');
+        } else if (mode === 'change') {
+            if (titleEl) titleEl.textContent = SettingsHandler._t('dialog.db_encryption_modal_title_change', 'Change Database Password');
+            if (submitBtn) submitBtn.textContent = SettingsHandler._t('dialog.db_encryption_btn_change', 'Change Password');
+            if (warningEl) warningEl.textContent = SettingsHandler._t('dialog.db_encryption_warning', '');
+        } else {
+            if (titleEl) titleEl.textContent = SettingsHandler._t('dialog.db_encryption_modal_title_set', 'Enable Database Encryption');
+            if (submitBtn) submitBtn.textContent = SettingsHandler._t('dialog.db_encryption_btn_enable', 'Enable Encryption');
+            if (warningEl) warningEl.textContent = SettingsHandler._t('dialog.db_encryption_warning', '');
+        }
+    },
+
+    _clearDbEncryptionInputs() {
+        ['db-encryption-current-password', 'db-encryption-new-password', 'db-encryption-confirm-password'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) {
+                el.value = '';
+                el.classList.remove('input-error');
+            }
+        });
+    },
+
+    _setDbEncryptionModalError(errorCode) {
+        const errEl = document.getElementById('db-encryption-modal-error');
+        if (!errEl) return;
+        if (!errorCode) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+            return;
+        }
+        const key = `errors.${errorCode}`;
+        const translated = typeof window.t === 'function' ? window.t(key) : '';
+        errEl.textContent = translated && translated !== key
+            ? translated
+            : SettingsHandler._t('errors.UNKNOWN', 'An unknown error occurred.');
+        errEl.classList.remove('hidden');
+    },
+
+    openDbEncryptionModal(mode) {
+        const enabled = SettingsHandler._dbEncryptionState.enabled;
+        let resolvedMode = mode;
+        if (!['enable', 'change', 'disable'].includes(resolvedMode)) {
+            resolvedMode = enabled ? 'change' : 'enable';
+        }
+        if (resolvedMode === 'enable' && enabled) resolvedMode = 'change';
+        if (resolvedMode !== 'enable' && !enabled) resolvedMode = 'enable';
+
+        const modal = document.getElementById('db-encryption-config-modal');
+        if (!modal) return;
+        SettingsHandler._dbEncryptionState.modalMode = resolvedMode;
+        SettingsHandler._applyDbEncryptionModalCopy(resolvedMode);
+
+        const showCurrent = resolvedMode === 'change' || resolvedMode === 'disable';
+        const showNew = resolvedMode === 'enable' || resolvedMode === 'change';
+        document.getElementById('db-encryption-current-password-group')?.classList.toggle('hidden', !showCurrent);
+        document.getElementById('db-encryption-new-password-group')?.classList.toggle('hidden', !showNew);
+        document.getElementById('db-encryption-confirm-password-group')?.classList.toggle('hidden', !showNew);
+        SettingsHandler._clearDbEncryptionInputs();
+        SettingsHandler._setDbEncryptionModalError(null);
+        modal.classList.remove('hidden');
+        const focusEl = document.getElementById(showCurrent ? 'db-encryption-current-password' : 'db-encryption-new-password');
+        focusEl?.focus();
+    },
+
+    _closeDbEncryptionModal() {
+        const modal = document.getElementById('db-encryption-config-modal');
+        modal?.classList.add('hidden');
+        SettingsHandler._clearDbEncryptionInputs();
+        SettingsHandler._setDbEncryptionModalError(null);
+        SettingsHandler._dbEncryptionState.submitting = false;
+        SettingsHandler._renderDbEncryptionStatus();
+    },
+
+    async _submitDbEncryptionModal() {
+        if (SettingsHandler._dbEncryptionState.submitting) return;
+        const mode = SettingsHandler._dbEncryptionState.modalMode || 'enable';
+        const enabled = mode !== 'disable';
+        const currentPassword = document.getElementById('db-encryption-current-password')?.value || '';
+        const newPassword = document.getElementById('db-encryption-new-password')?.value || '';
+        const confirmPassword = document.getElementById('db-encryption-confirm-password')?.value || '';
+
+        SettingsHandler._setDbEncryptionModalError(null);
+        if (mode !== 'enable' && !currentPassword) {
+            SettingsHandler._setDbEncryptionModalError('DB_PASSWORD_INVALID');
+            return;
+        }
+        if (enabled) {
+            if (newPassword.length < 6 || newPassword.trim() === '') {
+                SettingsHandler._setDbEncryptionModalError('DB_PASSWORD_TOO_SHORT');
+                return;
+            }
+            if (newPassword !== confirmPassword) {
+                SettingsHandler._setDbEncryptionModalError('DB_PASSWORD_MISMATCH');
+                return;
+            }
+        }
+        if (typeof ApiService === 'undefined' || typeof ApiService.updateDbEncryptionPassword !== 'function') return;
+
+        SettingsHandler._dbEncryptionState.submitting = true;
+        const submitBtn = document.getElementById('db-encryption-modal-submit-btn');
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+            const res = await ApiService.updateDbEncryptionPassword(
+                enabled,
+                enabled ? newPassword : '',
+                currentPassword
+            );
+            if (res && res.success) {
+                SettingsHandler._dbEncryptionState.enabled = Boolean(res.enabled);
+                SettingsHandler._closeDbEncryptionModal();
+                SettingsHandler._renderDbEncryptionStatus();
+                if (typeof ToastManager !== 'undefined' && typeof ToastManager.success === 'function') {
+                    ToastManager.success(
+                        SettingsHandler._t('dialog.db_encryption_success', 'Database encryption settings updated.'),
+                        { duration: 2000 }
+                    );
+                }
+                return;
+            }
+            SettingsHandler._setDbEncryptionModalError((res && res.error_code) || 'INTERNAL_ERROR');
+        } catch (err) {
+            console.error('Failed updating DB encryption password:', err);
+            SettingsHandler._setDbEncryptionModalError('INTERNAL_ERROR');
+        } finally {
+            SettingsHandler._dbEncryptionState.submitting = false;
+            if (submitBtn) submitBtn.disabled = false;
+            SettingsHandler._clearDbEncryptionInputs();
+        }
+    },
+
+    openToSecuritySetting() {
+        const popover = document.getElementById('settings-popover');
+        if (popover && popover.classList) {
+            popover.classList.remove('hidden');
+        }
+        SettingsHandler.switchTab('system');
+        SettingsHandler.refreshDbEncryptionStatus();
+        const row = document.getElementById('db-encryption-setting-row');
+        if (row) {
+            if (typeof row.scrollIntoView === 'function') {
+                row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+            if (row.classList) {
+                row.classList.remove('setting-highlight-pulse');
+                void row.offsetHeight;
+                row.classList.add('setting-highlight-pulse');
+                clearTimeout(SettingsHandler._dbEncryptionHighlightTimer);
+                SettingsHandler._dbEncryptionHighlightTimer = setTimeout(() => {
                     row.classList.remove('setting-highlight-pulse');
                 }, 2300);
             }
@@ -715,6 +922,7 @@ const SettingsHandler = {
             if (useDefaultToggle) useDefaultToggle.checked = useDefault;
             SettingsHandler._syncSwitchVisuals();
             SettingsHandler._syncSelectVisuals();
+            await SettingsHandler.refreshDbEncryptionStatus();
 
             const savedPath = settings.defaultDownloadPath;
             if (pathDisplay) {
@@ -929,6 +1137,11 @@ const SettingsHandler = {
                 const resolved = document.documentElement?.getAttribute?.('data-effects-profile') || null;
                 SettingsHandler._updateGraphicsRuntimeBadge(SettingsHandler._lastGraphicsRuntimeInfo, resolved);
             }
+            SettingsHandler.refreshDbEncryptionStatus();
+            const encModal = document.getElementById('db-encryption-config-modal');
+            if (encModal && !encModal.classList.contains('hidden')) {
+                SettingsHandler._applyDbEncryptionModalCopy(SettingsHandler._dbEncryptionState.modalMode || 'enable');
+            }
         });
 
         const themeSelect = document.getElementById('theme-select');
@@ -1044,6 +1257,39 @@ const SettingsHandler = {
                 SettingsHandler._notifyAutosaved();
             }
         });
+        document.getElementById('db-encryption-toggle')?.addEventListener('change', (e) => {
+            const toggleEl = e.target;
+            const nextEnabled = Boolean(toggleEl.checked);
+            // Keep visual state synced to backend until the user confirms in the modal.
+            toggleEl.checked = SettingsHandler._dbEncryptionState.enabled;
+            SettingsHandler._syncSwitchVisuals();
+            SettingsHandler.openDbEncryptionModal(nextEnabled ? 'enable' : 'disable');
+        });
+        document.getElementById('db-encryption-change-btn')?.addEventListener('click', () => {
+            SettingsHandler.openDbEncryptionModal(SettingsHandler._dbEncryptionState.enabled ? 'change' : 'enable');
+        });
+        document.getElementById('db-encryption-modal-close-btn')?.addEventListener('click', () => {
+            SettingsHandler._closeDbEncryptionModal();
+        });
+        document.getElementById('db-encryption-modal-cancel-btn')?.addEventListener('click', () => {
+            SettingsHandler._closeDbEncryptionModal();
+        });
+        document.getElementById('db-encryption-modal-submit-btn')?.addEventListener('click', () => {
+            SettingsHandler._submitDbEncryptionModal();
+        });
+        document.getElementById('db-encryption-config-modal')?.addEventListener('click', (e) => {
+            if (e.target && e.target.id === 'db-encryption-config-modal') {
+                SettingsHandler._closeDbEncryptionModal();
+            }
+        });
+        ['db-encryption-current-password', 'db-encryption-new-password', 'db-encryption-confirm-password'].forEach((id) => {
+            document.getElementById(id)?.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    SettingsHandler._submitDbEncryptionModal();
+                }
+            });
+        });
         if (!SettingsHandler._switchVisualListenerBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
             SettingsHandler._switchVisualListenerBound = true;
             // Sync .is-checked class on every checkbox change to work around Blink :checked sibling invalidation bug
@@ -1072,7 +1318,15 @@ const SettingsHandler = {
                 SettingsHandler._closeSelectMenu();
             });
             document.addEventListener('keydown', (e) => {
-                if (e.key === 'Escape' && SettingsHandler._openSelectEl) {
+                if (e.key !== 'Escape') return;
+                const encModal = document.getElementById('db-encryption-config-modal');
+                if (encModal && !encModal.classList.contains('hidden')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    SettingsHandler._closeDbEncryptionModal();
+                    return;
+                }
+                if (SettingsHandler._openSelectEl) {
                     e.preventDefault();
                     e.stopPropagation();
                     SettingsHandler._closeSelectMenu({ restoreFocus: true });

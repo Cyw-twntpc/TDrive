@@ -214,7 +214,7 @@ class TestSnapshotCodecValidationErrors:
             _build_header(compression=2),
             _build_header(page_size=3000),
             _build_header(target_pages=0),
-            _build_header(flags=1),
+            _build_header(flags=2),
             _build_header(epoch_id=0),
         ],
     )

@@ -1,11 +1,25 @@
 """Auth, file/folder CRUD, transfer, share, and runtime facade delegates for TDriveService."""
 
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 
 class FilesTransferServiceMixin:
     """Mixin delegating auth, filesystem, transfer, share, and runtime setting facades."""
+
+    if TYPE_CHECKING:
+        _auth_service: Any
+        _create_progress_adapter: Any
+        _file_service: Any
+        _invalidate_media_proxy_caches: Any
+        _preview_cache: Any
+        _schedule_background_task: Any
+        _share_service: Any
+        _shared_state: Any
+        _transfer_service: Any
+        audio_player: Any
+        ingest_service: Any
+        start_background_services: Any
 
     # --- Authentication Service ---
     async def verify_api_credentials(self, api_id: int, api_hash: str) -> Dict[str, Any]:
@@ -50,7 +64,7 @@ class FilesTransferServiceMixin:
             fwd_sync_mgr.set_callback(fwd_meta_mgr._trigger_background_sync, self._shared_state.loop)
 
         result = await self._auth_service.initialize_drive()
-        if result.get("success"):
+        if result.get("success") and not getattr(self._shared_state, "db_locked", False):
             self._schedule_background_task(self.start_background_services())
         return result
 

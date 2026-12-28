@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import sys
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from PySide6.QtCore import QUrl, Slot
 from PySide6.QtGui import QDesktopServices
@@ -25,6 +25,25 @@ logger = logging.getLogger(__name__)
 
 class SystemBridgeMixin:
     """Provides native window/OS dialog helpers, settings, diagnostics, runtime components, and update slots."""
+
+    if TYPE_CHECKING:
+        _service: Any
+        _settings_manager: Any
+        _active_component_requests: dict[str, Any]
+        _run_background_task: Any
+        _fire_and_forget: Any
+        app_restart_requested: Any
+        clipboard_copied_by_app: Any
+        component_operation_finished: Any
+        component_progress_updated: Any
+        drag_end: Any
+        drag_start: Any
+        drag_window: Any
+        queryResultReady: Any
+        update_install_requested: Any
+        update_operation_finished: Any
+        update_progress_updated: Any
+        window_action: Any
 
     @Slot()
     def minimize_window(self):
@@ -48,11 +67,11 @@ class SystemBridgeMixin:
 
     @Slot(bool, str, result=list)
     def select_files(self, multiple=False, title=""):
-        return core_select_files(multiple, title, None)
+        return core_select_files(multiple, title, "")
 
     @Slot(str, result=str)
     def select_directory(self, title=""):
-        return core_select_directory(title, None)
+        return core_select_directory(title, "")
 
     @Slot(result=str)
     def get_os_sep(self):
@@ -172,6 +191,30 @@ class SystemBridgeMixin:
     def force_cloud_sync_async(self, request_id: str):
         """Flush database metadata snapshots to Telegram immediately."""
         self._run_background_task(self._service.force_cloud_sync(), self.queryResultReady, request_id)
+
+    @Slot(str)
+    def get_db_encryption_status_async(self, request_id: str):
+        """Return custom cloud DB encryption enabled/locked status asynchronously."""
+        coro = asyncio.to_thread(self._service.get_db_encryption_status)
+        self._run_background_task(coro, self.queryResultReady, request_id)
+
+    @Slot(str, str)
+    def unlock_db_encryption_async(self, password: str, request_id: str):
+        """Unlock password-protected cloud databases asynchronously."""
+        self._run_background_task(
+            self._service.unlock_db_encryption(password), self.queryResultReady, request_id
+        )
+
+    @Slot(bool, str, str, str)
+    def update_db_encryption_password_async(
+        self, enabled: bool, new_password: str, current_password: str, request_id: str
+    ):
+        """Enable, change, or disable custom cloud DB encryption asynchronously."""
+        self._run_background_task(
+            self._service.update_db_encryption_password(bool(enabled), new_password, current_password),
+            self.queryResultReady,
+            request_id,
+        )
 
     @Slot(str)
     def clear_preview_cache_async(self, request_id: str):

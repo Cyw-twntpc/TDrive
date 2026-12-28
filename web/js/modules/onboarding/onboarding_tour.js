@@ -71,6 +71,16 @@ const OnboardingTour = {
             tipKey: 'onboarding.step_5_tip',
         },
         {
+            id: 'security_encryption',
+            target: '#settings-btn',
+            placement: 'right',
+            requiresSidebar: false,
+            icon: 'fa-shield-alt',
+            titleKey: 'onboarding.step_security_title',
+            descKey: 'onboarding.step_security_desc',
+            tipKey: 'onboarding.step_security_tip',
+        },
+        {
             id: 'settings_help',
             target: '#settings-btn',
             placement: 'right',
@@ -103,7 +113,14 @@ const OnboardingTour = {
         document.getElementById('onboarding-open-settings-btn')?.addEventListener('click', (e) => {
             // Prevent bubbling to UIManager.setupPopovers() document click handler, which closes popovers outside .popover
             e.stopPropagation();
-            OnboardingTour._teardown({ persist: true, showSkipToast: false, openSettings: true });
+            const step = OnboardingTour.STEPS[OnboardingTour._currentStep];
+            const openSecuritySetting = Boolean(step && step.id === 'security_encryption');
+            OnboardingTour._teardown({
+                persist: true,
+                showSkipToast: false,
+                openSettings: true,
+                openSecuritySetting,
+            });
         });
 
         const langSwitcher = document.getElementById('onboarding-lang-switcher');
@@ -329,7 +346,7 @@ const OnboardingTour = {
         expandBtn?.classList.toggle('hidden', expanded);
     },
 
-    _teardown({ persist = true, showSkipToast = false, openSettings = false } = {}) {
+    _teardown({ persist = true, showSkipToast = false, openSettings = false, openSecuritySetting = false } = {}) {
         OnboardingTour._active = false;
         const overlay = document.getElementById('onboarding-overlay');
         overlay?.classList.add('hidden');
@@ -356,7 +373,13 @@ const OnboardingTour = {
             document.querySelectorAll('.popover:not(.hidden)').forEach((p) => p.classList.add('hidden'));
             const settingsPopover = document.getElementById('settings-popover');
             settingsPopover?.classList.remove('hidden');
-            if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.switchTab === 'function') {
+            if (
+                openSecuritySetting
+                && typeof SettingsHandler !== 'undefined'
+                && typeof SettingsHandler.openToSecuritySetting === 'function'
+            ) {
+                SettingsHandler.openToSecuritySetting();
+            } else if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.switchTab === 'function') {
                 SettingsHandler.switchTab('general');
             }
         }
@@ -434,7 +457,7 @@ const OnboardingTour = {
         skipBtn?.classList.toggle('hidden', isLast);
         prevBtn?.classList.toggle('hidden', isWelcome);
         nextBtn?.classList.toggle('hidden', isWelcome || isLast);
-        openSettingsBtn?.classList.toggle('hidden', !isLast);
+        openSettingsBtn?.classList.toggle('hidden', !(isLast || step.id === 'security_encryption'));
         finishBtn?.classList.toggle('hidden', !isLast);
 
         OnboardingTour._positionElements();

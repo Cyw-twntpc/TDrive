@@ -1254,6 +1254,28 @@
                             </div>
                         </div>
                     </div>
+
+                    <div>
+                        <div class="settings-group-title" data-i18n="dialog.settings_db_encryption"></div>
+                        <div class="settings-card">
+                            <div class="setting-item" id="db-encryption-setting-row">
+                                <div class="setting-meta">
+                                    <div class="settings-label-row">
+                                        <label for="db-encryption-toggle" data-i18n="dialog.settings_db_encryption_label"></label>
+                                        <span id="db-encryption-status-badge" class="settings-runtime-badge"></span>
+                                    </div>
+                                    <span class="setting-desc" data-i18n="dialog.settings_db_encryption_desc"></span>
+                                </div>
+                                <div class="setting-control-group">
+                                    <button id="db-encryption-change-btn" type="button" class="btn btn-secondary" style="height: 28px; padding: 0 10px; font-size: 12px;"></button>
+                                    <label class="switch">
+                                        <input type="checkbox" id="db-encryption-toggle">
+                                        <span class="slider round"></span>
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Tab 3: Transfers, Cache & Storage Maintenance -->
@@ -2342,6 +2364,57 @@
                 <button id="update-open-release-btn" type="button" class="btn hidden" data-i18n="update.btn_open_release"></button>
                 <button id="update-download-btn" type="button" class="btn hidden" data-i18n="update.btn_download"></button>
                 <button id="update-install-btn" type="button" class="btn hidden" data-i18n="update.btn_install"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cloud DB Encryption Configuration Modal -->
+    <div id="db-encryption-config-modal" class="modal-overlay hidden unselectable" role="dialog" aria-modal="true" aria-labelledby="db-encryption-modal-title">
+        <div class="modal-content small-modal">
+            <div class="modal-header">
+                <h2 id="db-encryption-modal-title"></h2>
+                <button id="db-encryption-modal-close-btn" type="button" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <div style="display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 8px; background-color: var(--warning-soft); border: 1px solid rgba(245, 158, 11, 0.30); color: var(--warning); font-size: 12.5px; line-height: 1.5;">
+                    <i class="fas fa-exclamation-triangle" style="margin-top: 2px;"></i>
+                    <span id="db-encryption-warning-text"></span>
+                </div>
+                <div id="db-encryption-current-password-group" style="margin-top: 12px;">
+                    <label for="db-encryption-current-password" class="setting-desc" style="display: block; margin-bottom: 6px;" data-i18n="dialog.db_encryption_current_password"></label>
+                    <input type="password" id="db-encryption-current-password" class="modal-input" autocomplete="current-password" spellcheck="false" data-i18n-placeholder="dialog.db_encryption_password_placeholder">
+                </div>
+                <div id="db-encryption-new-password-group" style="margin-top: 12px;">
+                    <label for="db-encryption-new-password" class="setting-desc" style="display: block; margin-bottom: 6px;" data-i18n="dialog.db_encryption_new_password"></label>
+                    <input type="password" id="db-encryption-new-password" class="modal-input" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="dialog.db_encryption_password_placeholder">
+                </div>
+                <div id="db-encryption-confirm-password-group" style="margin-top: 12px;">
+                    <label for="db-encryption-confirm-password" class="setting-desc" style="display: block; margin-bottom: 6px;" data-i18n="dialog.db_encryption_confirm_password"></label>
+                    <input type="password" id="db-encryption-confirm-password" class="modal-input" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="dialog.db_encryption_password_placeholder">
+                </div>
+                <p id="db-encryption-modal-error" class="modal-error hidden"></p>
+            </div>
+            <div class="modal-footer">
+                <button id="db-encryption-modal-cancel-btn" type="button" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+                <button id="db-encryption-modal-submit-btn" type="button" class="btn"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cloud DB Unlock Modal (Blocking on Startup When Locked) -->
+    <div id="db-unlock-modal" class="modal-overlay hidden unselectable" role="dialog" aria-modal="true" aria-labelledby="db-unlock-title" style="z-index: 10200;">
+        <div class="modal-content small-modal">
+            <div class="modal-header">
+                <h2 id="db-unlock-title" data-i18n="dialog.db_unlock_modal_title"></h2>
+            </div>
+            <div class="modal-body">
+                <p data-i18n="dialog.db_unlock_modal_desc"></p>
+                <input type="password" id="db-unlock-password" class="modal-input" autocomplete="current-password" spellcheck="false" data-i18n-placeholder="dialog.db_encryption_password_placeholder">
+                <p id="db-unlock-error" class="modal-error hidden"></p>
+            </div>
+            <div class="modal-footer">
+                <button id="db-unlock-logout-btn" type="button" class="btn btn-secondary" data-i18n="dialog.db_unlock_btn_logout"></button>
+                <button id="db-unlock-submit-btn" type="button" class="btn" data-i18n="dialog.db_unlock_btn_unlock"></button>
             </div>
         </div>
     </div>

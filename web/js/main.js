@@ -205,6 +205,103 @@ document.addEventListener('DOMContentLoaded', () => {
         shell.syncNavRailState();
     }
 
+    /**
+     * Show the blocking unlock modal and resolve once the cloud DB is unlocked.
+     * Resolves false when the user chooses to log out instead.
+     */
+    function waitForDbUnlock() {
+        return new Promise((resolve) => {
+            const modal = document.getElementById('db-unlock-modal');
+            const pwInput = document.getElementById('db-unlock-password');
+            const errEl = document.getElementById('db-unlock-error');
+            const submitBtn = document.getElementById('db-unlock-submit-btn');
+            const logoutBtn = document.getElementById('db-unlock-logout-btn');
+            if (!modal) {
+                resolve(true);
+                return;
+            }
+
+            let settled = false;
+            const showError = (errorCode) => {
+                if (!errEl) return;
+                const key = `errors.${errorCode || 'UNKNOWN'}`;
+                const translated = typeof window.t === 'function' ? window.t(key) : '';
+                errEl.textContent = translated && translated !== key
+                    ? translated
+                    : window.t('errors.UNKNOWN');
+                errEl.classList.remove('hidden');
+            };
+
+            const attemptUnlock = async () => {
+                if (settled || !submitBtn || submitBtn.disabled) return;
+                const password = pwInput ? pwInput.value : '';
+                if (!password || !password.trim()) {
+                    showError('DB_PASSWORD_REQUIRED');
+                    return;
+                }
+                submitBtn.disabled = true;
+                const originalText = submitBtn.textContent;
+                submitBtn.textContent = window.t('dialog.db_unlock_loading');
+                if (errEl) errEl.classList.add('hidden');
+                try {
+                    const res = await ApiService.unlockDbEncryption(password);
+                    if (res && res.success) {
+                        settled = true;
+                        modal.classList.add('hidden');
+                        if (typeof SettingsHandler !== 'undefined' && typeof SettingsHandler.refreshDbEncryptionStatus === 'function') {
+                            SettingsHandler.refreshDbEncryptionStatus();
+                        }
+                        resolve(true);
+                        return;
+                    }
+                    showError(res && res.error_code ? res.error_code : 'DB_PASSWORD_INVALID');
+                } catch (err) {
+                    console.error('Failed to unlock cloud database:', err);
+                    showError('UNKNOWN');
+                } finally {
+                    if (pwInput) pwInput.value = '';
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = originalText;
+                }
+            };
+
+            const handleLogout = async () => {
+                if (settled || !logoutBtn || logoutBtn.disabled) return;
+                logoutBtn.disabled = true;
+                try {
+                    const res = await ApiService.logout();
+                    if (res && res.success === false) {
+                        logoutBtn.disabled = false;
+                        return;
+                    }
+                    settled = true;
+                    modal.classList.add('hidden');
+                    if (window.tdrive_bridge && typeof window.tdrive_bridge.notify_logout_complete === 'function') {
+                        window.tdrive_bridge.notify_logout_complete();
+                    } else {
+                        window.location.href = 'login.html';
+                    }
+                    resolve(false);
+                } catch (err) {
+                    logoutBtn.disabled = false;
+                    console.error('Logout failed from locked DB modal:', err);
+                }
+            };
+
+            submitBtn?.addEventListener('click', attemptUnlock);
+            pwInput?.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    attemptUnlock();
+                }
+            });
+            logoutBtn?.addEventListener('click', handleLogout);
+
+            modal.classList.remove('hidden');
+            pwInput?.focus();
+        });
+    }
+
     async function initialize() {
         const tooltip = document.createElement('div');
         tooltip.id = 'tree-tooltip';
@@ -381,6 +478,15 @@ document.addEventListener('DOMContentLoaded', () => {
         await SettingsHandler.loadAndApply();
         if (typeof SystemManager !== 'undefined') {
             SystemManager.init();
+        }
+        try {
+            const encStatus = await ApiService.getDbEncryptionStatus();
+            if (encStatus && encStatus.locked) {
+                const unlocked = await waitForDbUnlock();
+                if (!unlocked) return;
+            }
+        } catch (err) {
+            console.warn('Failed to query DB encryption status:', err);
         }
         await refreshAll();
         let consumedShareLink = false;

@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import time
+from typing import Optional
 
 os.environ['QT_API'] = 'pyside6'
 
@@ -66,29 +67,29 @@ class AppController(QObject):
         self,
         app: QApplication,
         loop: asyncio.AbstractEventLoop,
-        splash: QWidget = None,
-        single_instance: SingleInstanceBridge = None,
-        clipboard_monitor: ClipboardLinkMonitor = None,
-        tray_manager: SystemTrayManager = None,
-        initial_share_link: str = None,
-        initial_ingest_payload: dict = None,
+        splash: Optional[QWidget] = None,
+        single_instance: Optional[SingleInstanceBridge] = None,
+        clipboard_monitor: Optional[ClipboardLinkMonitor] = None,
+        tray_manager: Optional[SystemTrayManager] = None,
+        initial_share_link: Optional[str] = None,
+        initial_ingest_payload: Optional[dict] = None,
         autostart_launch: bool = False,
     ):
         super().__init__()
         self.app = app
         self.loop = loop
-        self.splash = splash
-        self.login_window = None
-        self.main_window = None
+        self.splash: Optional[QWidget] = splash
+        self.login_window: Optional[LoginWindow] = None
+        self.main_window: Optional[MainWindow] = None
         self._single_instance = single_instance
         self._clipboard_monitor = clipboard_monitor
         self._tray_manager = tray_manager
-        self._pending_share_link = initial_share_link
-        self._pending_ingest_payload = initial_ingest_payload
+        self._pending_share_link: Optional[str] = initial_share_link
+        self._pending_ingest_payload: Optional[dict] = initial_ingest_payload
         self._autostart_launch = bool(autostart_launch)
         self._pending_external_activation = False
         self._startup_aborted = False
-        self._last_tray_audio_sig = None
+        self._last_tray_audio_sig: Optional[tuple] = None
         self.tdrive_service = TDriveService(loop=self.loop)
 
         if self._single_instance is not None:
@@ -306,8 +307,11 @@ class AppController(QObject):
                 and not self._pending_share_link
             )
             self.show_main_window(self.tdrive_service, start_hidden=start_hidden)
-            # Queue background services to start safely AFTER the event loop officially runs forever
-            self.tdrive_service._shared_state.create_background_task(self.tdrive_service.start_background_services())
+            if getattr(self.tdrive_service._shared_state, "db_locked", False) is not True:
+                # Queue background services to start safely AFTER the event loop officially runs forever
+                self.tdrive_service._shared_state.create_background_task(
+                    self.tdrive_service.start_background_services()
+                )
         else:
             # If the session has expired, pass the existing API credentials
             # to the login window for a smoother re-login experience.
@@ -533,7 +537,7 @@ def _run_smoke_test() -> int:
         print(f"TDRIVE_SMOKE_FAIL missing={missing}", file=sys.stderr)
         return 2
 
-    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(sys.argv)
     profile = QWebEngineProfile()
     page = QWebEnginePage(profile)
@@ -556,7 +560,7 @@ def main():
     # Browser/shell URL protocol launches often inherit a read-only CWD such as System32 or Program Files.
     os.chdir(_resolve_app_root())
 
-    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
     app = QApplication(sys.argv)
 

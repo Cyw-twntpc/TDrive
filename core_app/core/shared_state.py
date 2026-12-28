@@ -29,6 +29,14 @@ class SharedState:
         self.channel_id: Optional[int] = None
         self.is_logged_in: bool = False
 
+        # --- Cloud DB custom encryption ---
+        # In-memory active custom password (None when disabled or not yet unlocked).
+        self.db_encryption_password: Optional[str] = None
+        # True when remote snapshots require a custom password that is missing or invalid.
+        self.db_locked: bool = False
+        # Cached discovered storage groups for post-unlock initialization.
+        self.db_unlock_pending_groups: list[tuple[int, int, str]] = []
+
         # --- Temporary data for login flow ---
         self.phone: Optional[str] = None
         self.phone_code_hash: Optional[str] = None

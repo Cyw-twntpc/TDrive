@@ -33,6 +33,7 @@ class RestoreCandidate:
     is_legacy: bool
     has_gap: bool = False
     all_delta_refs: tuple[tuple[int, int, int], ...] = ()
+    password_protected: bool = False
 
     @property
     def latest_msg_id(self) -> int:
@@ -152,6 +153,14 @@ def build_restore_plan(
         all_delta_refs = tuple(
             (d.group_id, d.msg_id, extract_msg_file_size(d.raw_msg)) for _s, d in sorted(seq_map.items())
         )
+        base_parsed = parse_snapshot_caption(base_msg.text, base_tag=base_tag, delta_tag=delta_tag)
+        password_protected = bool(base_parsed is not None and base_parsed.password_protected)
+        if not password_protected:
+            for delta_msg in seq_map.values():
+                delta_parsed = parse_snapshot_caption(delta_msg.text, base_tag=base_tag, delta_tag=delta_tag)
+                if delta_parsed is not None and delta_parsed.password_protected:
+                    password_protected = True
+                    break
         latest_ts = max([base_msg.date_ts, *(d.date_ts for d in contiguous)])
         candidates.append(
             RestoreCandidate(
@@ -163,6 +172,7 @@ def build_restore_plan(
                 is_legacy=False,
                 has_gap=has_gap,
                 all_delta_refs=all_delta_refs,
+                password_protected=password_protected,
             )
         )
 

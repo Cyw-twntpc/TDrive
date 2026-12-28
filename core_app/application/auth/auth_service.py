@@ -63,6 +63,8 @@ class AuthService:
         self._client_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._qr_wait_task: Optional[asyncio.Task] = None
         self._qr_wait_generation: int = 0
+        # Side-channel for the db password loaded by _get_saved_api_credentials (keeps 2-tuple API).
+        self._last_saved_db_password: Optional[str] = None
 
     def _get_client_lock(self) -> asyncio.Lock:
         """Return an asyncio lock bound to the active event loop to serialize client transitions."""
@@ -90,61 +92,107 @@ class AuthService:
 
     # --- Credential Management ---
 
-    def _get_saved_api_credentials(self) -> tuple[Optional[int], Optional[str]]:
+    def _get_saved_credentials_full(self) -> tuple[Optional[int], Optional[str], Optional[str]]:
+        """Read saved api_id, api_hash, and optional cloud DB password from encrypted info.json."""
         try:
             info_path = "./file/user_data/info.json"
             if not os.path.exists(info_path):
                 logger.info("Local credentials file 'info.json' not found.")
-                return None, None
+                return None, None, None
 
             # Migration hook: decrypt (with v2.0.0 fallback) and atomically rewrap legacy payloads.
             api_id, decrypted_data = migrate_info_json_if_legacy(info_path)
             if api_id is not None and decrypted_data:
                 logger.info("Successfully loaded and decrypted API credentials from local storage.")
-                return api_id, decrypted_data.get("api_hash")
+                raw_db_password = decrypted_data.get("db_encryption_password")
+                db_password = raw_db_password if isinstance(raw_db_password, str) and raw_db_password else None
+                return api_id, decrypted_data.get("api_hash"), db_password
             else:
                 logger.warning("Failed to decrypt local API credentials.")
-                return None, None
+                return None, None, None
         except Exception as e:
             logger.error(f"An unexpected error occurred while reading credentials: {e}", exc_info=True)
-            return None, None
+            return None, None, None
+
+    def _get_saved_api_credentials(self) -> tuple[Optional[int], Optional[str]]:
+        api_id, api_hash, db_password = self._get_saved_credentials_full()
+        self._last_saved_db_password = db_password
+        return api_id, api_hash
+
+    def _build_secure_data_payload(self, api_id_str: str) -> dict:
+        """Assemble the secret payload for info.json, preserving group_id and current DB password."""
+        secure_data: Dict[str, Any] = {"api_hash": self.shared_state.api_hash}
+
+        if os.path.exists("./file/user_data/info.json"):
+            try:
+                with open("./file/user_data/info.json", "r", encoding="utf-8") as f:
+                    current_info = json.load(f)
+                existing_blob = current_info.get("secure_data_blob")
+                decrypted_blob = decrypt_secure_data_compat(existing_blob, api_id_str) if existing_blob else None
+                if decrypted_blob and "group_id" in decrypted_blob:
+                    secure_data["group_id"] = decrypted_blob["group_id"]
+            except (json.JSONDecodeError, TypeError, OSError):
+                logger.warning("Could not read existing info.json, it will be overwritten.")
+
+        db_password = getattr(self.shared_state, "db_encryption_password", None)
+        if db_password:
+            secure_data["db_encryption_password"] = db_password
+
+        return secure_data
+
+    def _write_credentials_file(self, *, save_session: bool) -> None:
+        """Encrypt and atomically rewrite info.json so concurrent readers never see partial JSON."""
+        os.makedirs("./file/user_data", exist_ok=True)
+        api_id_str = str(self.shared_state.api_id)
+        secure_data = self._build_secure_data_payload(api_id_str)
+        encrypted_blob = crypto_handler.encrypt_secure_data(secure_data, api_id_str)
+        final_info = {"api_id": self.shared_state.api_id, "secure_data_blob": encrypted_blob}
+
+        info_path = "./file/user_data/info.json"
+        tmp_path = info_path + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(final_info, f)
+            os.replace(tmp_path, info_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        logger.info("API credentials have been successfully encrypted and saved.")
+
+        # Trigger session save on credential update
+        if (
+            save_session
+            and self.shared_state.client
+            and self.shared_state.client.session
+            and self.shared_state.api_id is not None
+        ):
+            SessionManager.save_session(self.shared_state.client.session, self.shared_state.api_id)
 
     def _save_api_credentials(self):
         try:
-            os.makedirs("./file/user_data", exist_ok=True)
-
-            api_id_str = str(self.shared_state.api_id)
-            secure_data = {"api_hash": self.shared_state.api_hash}
-
-            if os.path.exists("./file/user_data/info.json"):
-                try:
-                    with open("./file/user_data/info.json", "r", encoding="utf-8") as f:
-                        current_info = json.load(f)
-                    existing_blob = current_info.get("secure_data_blob")
-                    decrypted_blob = decrypt_secure_data_compat(existing_blob, api_id_str) if existing_blob else None
-                    if decrypted_blob and "group_id" in decrypted_blob:
-                        secure_data["group_id"] = decrypted_blob["group_id"]
-                except (json.JSONDecodeError, TypeError):
-                    logger.warning("Could not read existing info.json, it will be overwritten.")
-
-            encrypted_blob = crypto_handler.encrypt_secure_data(secure_data, api_id_str)
-            final_info = {"api_id": self.shared_state.api_id, "secure_data_blob": encrypted_blob}
-
-            with open("./file/user_data/info.json", "w", encoding="utf-8") as f:
-                json.dump(final_info, f)
-            logger.info("API credentials have been successfully encrypted and saved.")
-
-            # Trigger session save on credential update
-            if self.shared_state.client and self.shared_state.client.session and self.shared_state.api_id is not None:
-                SessionManager.save_session(self.shared_state.client.session, self.shared_state.api_id)
-
+            self._write_credentials_file(save_session=True)
         except Exception as e:
             logger.error(f"Failed to save credentials: {e}", exc_info=True)
+
+    def save_db_encryption_password(self, password: Optional[str]) -> bool:
+        """Update the active DB password and atomically persist it in encrypted info.json."""
+        self.shared_state.db_encryption_password = password if password else None
+        try:
+            self._write_credentials_file(save_session=False)
+            return True
+        except Exception as e:
+            logger.error(f"Failed to persist DB encryption password: {e}", exc_info=True)
+            return False
 
     # --- Core Authentication Logic ---
 
     async def check_startup_login(self) -> Dict[str, Any]:
+        self._last_saved_db_password = None
         api_id, api_hash = await asyncio.to_thread(self._get_saved_api_credentials)
+        self.shared_state.db_encryption_password = self._last_saved_db_password
         if not (api_id and api_hash):
             if not utils.has_network_connectivity():
                 logger.warning("Startup aborted: no network connectivity detected (no saved credentials).")
@@ -594,6 +642,15 @@ class AuthService:
                     self._initialize_share_subsystem(client, group_ids_list),
                     self._initialize_forward_subsystem(client, group_ids_list),
                 )
+                if self._any_manager_requires_db_password():
+                    logger.info("Cloud databases are password-protected and require unlocking.")
+                    self.shared_state.db_encryption_password = None
+                    self.shared_state.db_locked = True
+                    self.shared_state.db_unlock_pending_groups = list(groups)
+                    return {"success": True, "db_locked": True}
+
+                self.shared_state.db_locked = False
+                self.shared_state.db_unlock_pending_groups = []
                 self._sync_storage_groups_table(db, groups)
 
             logger.info("TDrive initialization successful.")
@@ -604,6 +661,77 @@ class AuthService:
         except Exception as e:
             logger.error(f"An error occurred during drive initialization: {e}", exc_info=True)
             return {"success": False, "error_code": ErrorCode.DRIVE_INITIALIZATION_FAILED}
+
+    def _any_manager_requires_db_password(self) -> bool:
+        """Return True when any cloud DB manager reported a snapshot needing a custom password."""
+        for manager in (
+            getattr(self.shared_state, "metadata_manager", None),
+            getattr(self.shared_state, "share_metadata_manager", None),
+            getattr(self.shared_state, "forward_metadata_manager", None),
+        ):
+            if manager is not None and bool(getattr(manager, "last_init_password_required", False)):
+                return True
+        return False
+
+    async def unlock_cloud_db(self, password: str) -> Dict[str, Any]:
+        """Unlock password-protected cloud databases by re-initializing with a custom password."""
+        if not isinstance(password, str) or not password.strip():
+            return {"success": False, "error_code": ErrorCode.DB_PASSWORD_REQUIRED}
+
+        self.shared_state.db_encryption_password = password
+        client = await utils.ensure_client_connected(self.shared_state)
+        if not client or not self.shared_state.api_id:
+            self.shared_state.db_encryption_password = None
+            self.shared_state.db_locked = True
+            logger.error("Cannot unlock cloud databases: client or App API ID is missing.")
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+
+        managers = [
+            manager
+            for manager in (
+                getattr(self.shared_state, "metadata_manager", None),
+                getattr(self.shared_state, "share_metadata_manager", None),
+                getattr(self.shared_state, "forward_metadata_manager", None),
+            )
+            if manager is not None
+        ]
+        if not managers:
+            self.shared_state.db_encryption_password = None
+            return {"success": False, "error_code": ErrorCode.INITIALIZATION_FAILED}
+
+        group_ids_list = list(self.shared_state.group_id_map.values())
+        try:
+            results = await asyncio.gather(
+                *(
+                    manager.initialize_db(client, group_id=group_ids_list, api_id=self.shared_state.api_id)
+                    for manager in managers
+                )
+            )
+        except Exception as e:
+            logger.error(f"Error while unlocking cloud databases: {e}", exc_info=True)
+            results = []
+
+        if self._any_manager_requires_db_password() or not results or not all(bool(r) for r in results):
+            logger.warning("Cloud database unlock failed: invalid password or snapshot restore error.")
+            self.shared_state.db_encryption_password = None
+            self.shared_state.db_locked = True
+            return {"success": False, "error_code": ErrorCode.DB_PASSWORD_INVALID}
+
+        try:
+            from core_app.infrastructure.database.main_db.database import DatabaseConnection
+
+            db = DatabaseConnection()
+            self._sync_storage_groups_table(db, self.shared_state.db_unlock_pending_groups)
+        except Exception as e:
+            logger.error(f"Failed to sync storage groups after unlock: {e}", exc_info=True)
+
+        self.shared_state.db_locked = False
+        self.shared_state.db_unlock_pending_groups = []
+        persisted = await asyncio.to_thread(self.save_db_encryption_password, password)
+        if not persisted:
+            logger.warning("Cloud databases unlocked, but the password could not be persisted to info.json.")
+        logger.info("Cloud databases unlocked successfully.")
+        return {"success": True}
 
     async def get_user_info(self) -> Dict[str, Any]:
         client = await utils.ensure_client_connected(self.shared_state)
@@ -755,6 +883,9 @@ class AuthService:
             self.shared_state.relay_channel_id = None
             self.shared_state.relay_invite_link = None
             self.shared_state.relay_invite_hash = None
+            self.shared_state.db_encryption_password = None
+            self.shared_state.db_locked = False
+            self.shared_state.db_unlock_pending_groups = []
             logger.info("In-memory session state has been cleared.")
             if not cleanup_ok:
                 return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}

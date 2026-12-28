@@ -29,6 +29,10 @@ from core_app.infrastructure.telegram.snapshot_codec import (
 from core_app.migrations import decode_legacy_snapshot_payload, decrypt_with_migrations
 
 
+class _CloudDbDecryptError(ValueError):
+    """Raised when a cloud DB payload cannot be decrypted with the active key."""
+
+
 @dataclass(frozen=True)
 class RestoreOutcome:
     """Structured result of restoring one candidate snapshot for atomic state commit."""
@@ -45,6 +49,7 @@ class RestoreOutcome:
     delta_refs: list[tuple[int, int, int]]
     latest_msg_id: int
     group_id: int
+    password_required: bool = False
 
 
 class SnapshotRestoreHelper:
@@ -149,7 +154,12 @@ class SnapshotRestoreHelper:
         return [(d.group_id, d.msg_id, extract_msg_file_size(d.raw_msg)) for d in deltas]
 
     async def reconstruct_tddb_candidate(
-        self, candidate: RestoreCandidate, api_id: Optional[int], key: bytes
+        self,
+        candidate: RestoreCandidate,
+        api_id: Optional[int],
+        key: bytes,
+        *,
+        custom_password: Optional[str] = None,
     ) -> tuple[SnapshotHeader, bytes, list[tuple[int, int, int]], int]:
         """Reconstruct a TDDB candidate using local cache fast-paths with safe full fallback."""
         target_seq = len(candidate.deltas)
@@ -189,6 +199,7 @@ class SnapshotRestoreHelper:
                         str(api_id),
                         candidate.epoch_id,
                         header.seq + 1,
+                        custom_password=custom_password,
                     )
                 if cache_scope and api_id:
                     await asyncio.to_thread(
@@ -215,7 +226,12 @@ class SnapshotRestoreHelper:
             raise ValueError(f"Empty base snapshot download for msg {candidate.base_msg.msg_id}")
         base_size = len(base_enc)
         header, raw_bytes = await asyncio.to_thread(
-            self._decode_cloud_base, base_enc, key, str(api_id), candidate.epoch_id
+            self._decode_cloud_base,
+            base_enc,
+            key,
+            str(api_id),
+            candidate.epoch_id,
+            custom_password=custom_password,
         )
         delta_refs = []
         for d_msg in candidate.deltas:
@@ -231,6 +247,7 @@ class SnapshotRestoreHelper:
                 str(api_id),
                 candidate.epoch_id,
                 header.seq + 1,
+                custom_password=custom_password,
             )
         if cache_scope and api_id:
             await asyncio.to_thread(
@@ -245,11 +262,28 @@ class SnapshotRestoreHelper:
         return header, raw_bytes, delta_refs, base_size
 
     @staticmethod
+    def _decrypt_cloud_blob(
+        enc: bytes, key: bytes, api_id_str: str, custom_password: Optional[str] = None
+    ) -> bytes:
+        """Decrypt a cloud DB payload; custom-password mode skips legacy api_id-only compat providers."""
+        try:
+            if custom_password:
+                return cr.decrypt(enc, key)
+            return decrypt_with_migrations(enc, key, "cloud_db", api_id_str)
+        except ValueError as exc:
+            raise _CloudDbDecryptError(str(exc)) from exc
+
+    @staticmethod
     def _decode_cloud_base(
-        base_enc: bytes, key: bytes, api_id_str: str, expected_epoch_id: Optional[int]
+        base_enc: bytes,
+        key: bytes,
+        api_id_str: str,
+        expected_epoch_id: Optional[int],
+        *,
+        custom_password: Optional[str] = None,
     ) -> tuple[SnapshotHeader, bytes]:
         header, raw_bytes = decode_base_envelope(
-            decrypt_with_migrations(base_enc, key, "cloud_db", api_id_str),
+            SnapshotRestoreHelper._decrypt_cloud_blob(base_enc, key, api_id_str, custom_password),
             require_seq_zero=True,
         )
         if expected_epoch_id is not None and header.epoch_id != expected_epoch_id:
@@ -266,10 +300,12 @@ class SnapshotRestoreHelper:
         api_id_str: str,
         expected_epoch_id: Optional[int],
         expected_seq: int,
+        *,
+        custom_password: Optional[str] = None,
     ) -> tuple[SnapshotHeader, bytes]:
         return apply_delta_envelope(
             raw_bytes,
-            decrypt_with_migrations(enc, key, "cloud_db", api_id_str),
+            SnapshotRestoreHelper._decrypt_cloud_blob(enc, key, api_id_str, custom_password),
             expected_epoch_id=expected_epoch_id,
             expected_seq=expected_seq,
         )
@@ -306,6 +342,29 @@ class SnapshotRestoreHelper:
         hashes = compute_page_hashes(raw_bytes, tddb_header.page_size) if tddb_header is not None else []
         return change_marker, hashes
 
+    @staticmethod
+    def _password_required_outcome(
+        candidate: RestoreCandidate,
+        base_ref: tuple[int, int],
+        prev_ref: Optional[tuple[int, int]],
+    ) -> RestoreOutcome:
+        """Build a non-mutating RestoreOutcome signalling that a custom password is required."""
+        return RestoreOutcome(
+            succeeded=False,
+            is_tddb=not candidate.is_legacy,
+            has_gap=candidate.has_gap,
+            header=None,
+            change_marker=None,
+            page_hashes=[],
+            base_ref=base_ref,
+            prev_base_ref=prev_ref,
+            base_payload_bytes=0,
+            delta_refs=[],
+            latest_msg_id=candidate.latest_msg_id,
+            group_id=candidate.group_id,
+            password_required=True,
+        )
+
     async def restore_from_candidate(
         self,
         candidate: RestoreCandidate,
@@ -316,10 +375,22 @@ class SnapshotRestoreHelper:
         """Attempt restoring one candidate snapshot and return a structured RestoreOutcome."""
         base_ref = (candidate.base_msg.group_id, candidate.base_msg.msg_id)
         prev_ref = plan_prev_base_ref if plan_prev_base_ref != base_ref else None
+        custom_password = getattr(self.manager.shared_state, "db_encryption_password", None)
+        if candidate.password_protected and not custom_password:
+            self.manager._logger.info(
+                "%s candidate (group=%s, base_msg=%s, epoch=%s) requires a custom encryption password.",
+                self.manager.DB_LABEL,
+                candidate.group_id,
+                candidate.base_msg.msg_id,
+                candidate.epoch_id,
+            )
+            return self._password_required_outcome(candidate, base_ref, prev_ref)
         try:
-            key = cr.generate_key_from_api_id(str(api_id))
+            key = cr.generate_cloud_db_key(str(api_id), custom_password)
             if not candidate.is_legacy and candidate.epoch_id is not None:
-                header, raw_bytes, delta_refs, base_size = await self.reconstruct_tddb_candidate(candidate, api_id, key)
+                header, raw_bytes, delta_refs, base_size = await self.reconstruct_tddb_candidate(
+                    candidate, api_id, key, custom_password=custom_password
+                )
                 change_marker, page_hashes = await asyncio.to_thread(
                     self.apply_binary_to_live_conn, conn, raw_bytes, tddb_header=header
                 )
@@ -345,7 +416,7 @@ class SnapshotRestoreHelper:
                 return None
 
             def _decode_any():
-                decrypted = decrypt_with_migrations(enc, key, "cloud_db", str(api_id))
+                decrypted = self._decrypt_cloud_blob(enc, key, str(api_id), custom_password)
                 if is_tddb_envelope(decrypted):
                     hdr, raw = decode_base_envelope(decrypted, require_seq_zero=True)
                     return ("tddb", hdr, raw)
@@ -389,6 +460,26 @@ class SnapshotRestoreHelper:
                 latest_msg_id=candidate.base_msg.msg_id,
                 group_id=candidate.group_id,
             )
+        except _CloudDbDecryptError as exc:
+            if candidate.password_protected:
+                self.manager._logger.warning(
+                    "Failed to decrypt password-protected %s candidate (group=%s, base_msg=%s, epoch=%s): %s",
+                    self.manager.DB_LABEL,
+                    candidate.group_id,
+                    candidate.base_msg.msg_id,
+                    candidate.epoch_id,
+                    exc,
+                )
+                return self._password_required_outcome(candidate, base_ref, prev_ref)
+            self.manager._logger.warning(
+                "Failed restoring %s candidate (group=%s, base_msg=%s, epoch=%s): %s",
+                self.manager.DB_LABEL,
+                candidate.group_id,
+                candidate.base_msg.msg_id,
+                candidate.epoch_id,
+                exc,
+            )
+            return None
         except Exception as exc:
             self.manager._logger.warning(
                 "Failed restoring %s candidate (group=%s, base_msg=%s, epoch=%s): %s",

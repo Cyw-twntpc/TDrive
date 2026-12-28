@@ -578,6 +578,24 @@ const ApiService = {
             Number(limit || 500)
         ),
     forceCloudSync: () => ApiService._callBridgeSignal('force_cloud_sync_async', 'queryResultReady'),
+    getDbEncryptionStatus: () =>
+        ApiService._callBridgeSignal('get_db_encryption_status_async', 'queryResultReady'),
+    unlockDbEncryption: (password) =>
+        ApiService._callBridgeSignalWithTimeout(
+            'unlock_db_encryption_async',
+            'queryResultReady',
+            60000,
+            String(password || '')
+        ),
+    updateDbEncryptionPassword: (enabled, newPassword = '', currentPassword = '') =>
+        ApiService._callBridgeSignalWithTimeout(
+            'update_db_encryption_password_async',
+            'queryResultReady',
+            120000,
+            Boolean(enabled),
+            String(newPassword || ''),
+            String(currentPassword || '')
+        ),
     clearPreviewCache: () => ApiService._callBridgeSignal('clear_preview_cache_async', 'queryResultReady'),
     openLogsFolder: () => ApiService._callBridge('open_logs_folder'),
 

@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import logging
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from core_app.application.auth.session_manager import SessionManager
 from core_app.application.preview.vlc_runtime import prewarm_vlc_runtime, release_shared_video_instance
@@ -15,6 +15,34 @@ logger = logging.getLogger(__name__)
 
 class LifecycleServiceMixin:
     """Mixin managing TDriveService startup, cache sweeps, graceful close, and logout."""
+
+    if TYPE_CHECKING:
+        _auth_service: Any
+        _file_service: Any
+        _preview_cache: Any
+        _schedule_background_task: Any
+        _share_service: Any
+        _shared_state: Any
+        _transfer_service: Any
+        audio_player: Any
+        buffer: Any
+        db_handler: Any
+        forward_db_handler: Any
+        forward_metadata_manager: Any
+        ingest_service: Any
+        metadata_manager: Any
+        share_db_handler: Any
+        share_metadata_manager: Any
+        stop_audio_stream: Any
+        stop_video_stream: Any
+        update_manager: Any
+        vendor_manager: Any
+        video_player: Any
+        _network_reconnect_task: Any
+        _memory_cache_cleanup_task: Any
+        _network_monitor_task: Any
+        _v230_compat_repair_task: Any
+        _worker_bots_ready_event: Any
 
     MEMORY_CACHE_IDLE_TTL_SECONDS = 300.0
     MEMORY_CACHE_SWEEP_INTERVAL_SECONDS = 60.0
@@ -923,6 +951,7 @@ class LifecycleServiceMixin:
                 and self._shared_state.client
                 and self._shared_state.client.is_connected()
                 and self._shared_state.is_logged_in
+                and getattr(self._shared_state, "db_locked", False) is not True
             ):
                 try:
                     if needs_db_sync and getattr(self, "metadata_manager", None):

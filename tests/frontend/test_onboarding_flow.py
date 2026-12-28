@@ -1,6 +1,7 @@
 """Frontend and settings tests for the Two-Stage Beginner Onboarding Flow."""
 
 import asyncio
+import gc
 import json
 import os
 from pathlib import Path
@@ -171,6 +172,7 @@ def js_env(qapp):
     yield {"main": env_main, "login": env_login, "bridge": bridge}
 
     try:
+        bridge.detach()
         page_main.setWebChannel(None)
         page_login.setWebChannel(None)
         channel_main.deregisterObject(bridge)
@@ -203,6 +205,9 @@ def js_env(qapp):
     t.join(timeout=3)
     if not loop.is_closed():
         loop.close()
+    del env_main, env_login, page_main, page_login, channel_main, channel_login, bridge
+    QCoreApplication.processEvents()
+    gc.collect()
 
 
 def test_onboarding_locale_parity_and_faq_accuracy():
@@ -418,18 +423,45 @@ def test_stage2_onboarding_spotlight_tour_and_help_replay(js_env):
             const cutoutW1 = Number(document.getElementById('onboarding-cutout').getAttribute('width') || 0);
             const cutoutH1 = Number(document.getElementById('onboarding-cutout').getAttribute('height') || 0);
 
-            // Advance through Steps 2..6
+            const totalSteps = OnboardingTour.STEPS.length;
+
+            // Advance through Steps 2..6 -> Step 6 is the dedicated security_encryption step
             for (let i = 0; i < 5; i += 1) OnboardingTour.next();
-            const step6Idx = OnboardingTour._currentStep;
+            const stepSecurityIdx = OnboardingTour._currentStep;
+            const stepSecurityId = OnboardingTour.STEPS[stepSecurityIdx]?.id;
+            const securityTitle = document.getElementById('onboarding-title').textContent;
+            const securityDesc = document.getElementById('onboarding-desc').textContent;
+            const securityTip = document.getElementById('onboarding-tip-text').textContent;
+            const securityFinishHidden = document.getElementById('onboarding-finish-btn').classList.contains('hidden');
+            const securitySkipVisible = !document.getElementById('onboarding-skip-btn').classList.contains('hidden');
+            const securityOpenSettingsVisible = !document.getElementById('onboarding-open-settings-btn').classList.contains('hidden');
+
+            // Click Open Settings CTA on security step -> closes tour and jumps to Settings -> System encryption card
+            document.getElementById('onboarding-open-settings-btn').click();
+            const closedAfterSecurityCta = !OnboardingTour.isActive();
+            const sidebarRestoredAfterSecurityCta = sidebar.classList.contains('collapsed');
+            const securitySettingsOpened = !document.getElementById('settings-popover').classList.contains('hidden');
+            const securityActiveTab = SettingsHandler._activeTab;
+            const securityRowHighlighted = document.getElementById('db-encryption-setting-row')
+                .classList.contains('setting-highlight-pulse');
+            const persistedAfterSecurityCta = AppState.onboardingCompleted === true;
+            document.getElementById('settings-popover').classList.add('hidden');
+
+            // Re-open the tour at the last step (settings_help) and verify the classic Settings CTA
+            OnboardingTour.start({ skipWelcome: true });
+            OnboardingTour.goToStep(7);
+            const stepLastIdx = OnboardingTour._currentStep;
+            const stepLastId = OnboardingTour.STEPS[stepLastIdx]?.id;
             const finishVisible = !document.getElementById('onboarding-finish-btn').classList.contains('hidden');
             const openSettingsVisible = !document.getElementById('onboarding-open-settings-btn').classList.contains('hidden');
             const skipHiddenOnLast = document.getElementById('onboarding-skip-btn').classList.contains('hidden');
 
-            // Click Open Settings CTA on Step 6 -> closes tour, restores collapsed sidebar, opens #settings-popover
+            // Click Open Settings CTA on last step -> closes tour, restores collapsed sidebar, opens #settings-popover
             document.getElementById('onboarding-open-settings-btn').click();
             const closedAfterSettingsCta = !OnboardingTour.isActive();
             const sidebarRestoredCollapsed = sidebar.classList.contains('collapsed');
             const settingsOpened = !document.getElementById('settings-popover').classList.contains('hidden');
+            const generalTabAfterLastCta = SettingsHandler._activeTab;
             const persistedAfterCta = AppState.onboardingCompleted === true;
             document.getElementById('settings-popover').classList.add('hidden');
 
@@ -461,13 +493,30 @@ def test_stage2_onboarding_spotlight_tour_and_help_replay(js_env):
                 sidebarExpandedOnStep1,
                 cutoutW1,
                 cutoutH1,
-                step6Idx,
+                totalSteps,
+                stepSecurityIdx,
+                stepSecurityId,
+                securityTitle,
+                securityDesc,
+                securityTip,
+                securityFinishHidden,
+                securitySkipVisible,
+                securityOpenSettingsVisible,
+                closedAfterSecurityCta,
+                sidebarRestoredAfterSecurityCta,
+                securitySettingsOpened,
+                securityActiveTab,
+                securityRowHighlighted,
+                persistedAfterSecurityCta,
+                stepLastIdx,
+                stepLastId,
                 finishVisible,
                 openSettingsVisible,
                 skipHiddenOnLast,
                 closedAfterSettingsCta,
                 sidebarRestoredCollapsed,
                 settingsOpened,
+                generalTabAfterLastCta,
                 persistedAfterCta,
                 suppressedWhenCompleted,
                 replayHelpClosed,
@@ -492,13 +541,31 @@ def test_stage2_onboarding_spotlight_tour_and_help_replay(js_env):
     assert val["langRowHiddenOnStep1"] is True
     assert val["sidebarExpandedOnStep1"] is True
     assert val["cutoutW1"] > 0 and val["cutoutH1"] > 0
-    assert val["step6Idx"] == 6
+    assert val["totalSteps"] == 8
+    assert val["stepSecurityIdx"] == 6
+    assert val["stepSecurityId"] == "security_encryption"
+    assert "api_id" in val["securityDesc"]
+    assert "Telegram" in val["securityDesc"]
+    assert "Settings -> System" in val["securityDesc"]
+    assert "Settings -> System" in val["securityTip"]
+    assert val["securityFinishHidden"] is True
+    assert val["securitySkipVisible"] is True
+    assert val["securityOpenSettingsVisible"] is True
+    assert val["closedAfterSecurityCta"] is True
+    assert val["sidebarRestoredAfterSecurityCta"] is True
+    assert val["securitySettingsOpened"] is True
+    assert val["securityActiveTab"] == "system"
+    assert val["securityRowHighlighted"] is True
+    assert val["persistedAfterSecurityCta"] is True
+    assert val["stepLastIdx"] == 7
+    assert val["stepLastId"] == "settings_help"
     assert val["finishVisible"] is True
     assert val["openSettingsVisible"] is True
     assert val["skipHiddenOnLast"] is True
     assert val["closedAfterSettingsCta"] is True
     assert val["sidebarRestoredCollapsed"] is True
     assert val["settingsOpened"] is True
+    assert val["generalTabAfterLastCta"] == "general"
     assert val["persistedAfterCta"] is True
     assert val["suppressedWhenCompleted"] is True
     assert val["replayHelpClosed"] is True

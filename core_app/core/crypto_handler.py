@@ -16,6 +16,7 @@ import sys
 import threading
 import machineid
 import keyring
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ def clear_key_caches() -> None:
         _cached_hwid = None
     _derive_pbkdf2_key.cache_clear()
     generate_key_from_api_id.cache_clear()
+    generate_cloud_db_key.cache_clear()
     mig = sys.modules.get("core_app.migrations.crypto_migrations")
     if mig is not None and hasattr(mig, "clear_legacy_key_caches"):
         mig.clear_legacy_key_caches()
@@ -144,6 +146,18 @@ def generate_key_from_api_id(api_id: str) -> bytes:
         algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS, backend=default_backend()
     )
     return kdf.derive(str(api_id).encode("utf-8"))
+
+
+@functools.lru_cache(maxsize=32)
+def generate_cloud_db_key(api_id: str, custom_password: Optional[str] = None) -> bytes:
+    """Derive the cloud DB AES key, using a custom password KDF when provided (empty/None = legacy key)."""
+    if not custom_password:
+        return generate_key_from_api_id(str(api_id))
+    salt = hashlib.sha256(f"tdrive-cloud-db-custom-v1:{api_id}".encode("utf-8")).digest()
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS, backend=default_backend()
+    )
+    return kdf.derive(f"{api_id}:{custom_password}".encode("utf-8"))
 
 
 def encrypt_secure_data(data_dict: dict, api_id: str) -> str:

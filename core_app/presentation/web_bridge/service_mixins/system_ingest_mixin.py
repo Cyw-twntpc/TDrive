@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from core_app.application.preview.vlc_runtime import release_shared_video_instance
 from core_app.core import utils
@@ -19,6 +19,20 @@ logger = logging.getLogger(__name__)
 
 class SystemIngestServiceMixin:
     """Mixin delegating diagnostics, updates, vendor components, TG browser, and ingest."""
+
+    if TYPE_CHECKING:
+        _auth_service: Any
+        _has_unsynced_forward_db_changes: Any
+        _shared_state: Any
+        audio_player: Any
+        forward_metadata_manager: Any
+        ingest_service: Any
+        metadata_manager: Any
+        share_metadata_manager: Any
+        start_background_services: Any
+        update_manager: Any
+        vendor_manager: Any
+        video_player: Any
 
     def get_system_diagnostics(self) -> Dict[str, Any]:
         """Collect sanitized runtime health, storage group, bot pool, and cache metrics."""
@@ -67,6 +81,96 @@ class SystemIngestServiceMixin:
                 "error_code": ErrorCode.INTERNAL_ERROR,
             }
 
+    def get_db_encryption_status(self) -> Dict[str, Any]:
+        """Return whether custom cloud DB encryption is enabled and whether the DB is locked."""
+        state = getattr(self, "_shared_state", None)
+        return {
+            "success": True,
+            "enabled": bool(getattr(state, "db_encryption_password", None)),
+            "locked": bool(getattr(state, "db_locked", False)),
+        }
+
+    async def unlock_db_encryption(self, password: str) -> Dict[str, Any]:
+        """Unlock password-protected cloud DBs, then start deferred background services."""
+        res = await self._auth_service.unlock_cloud_db(password)
+        if isinstance(res, dict) and res.get("success"):
+            await self.start_background_services()
+        return res
+
+    @staticmethod
+    def _should_reencrypt_db_snapshot(manager: Any) -> bool:
+        """Return True when a secondary DB manager is initialized, has data, or has a cloud base."""
+        if manager is None:
+            return False
+        if getattr(manager, "_base_msg_ref", None) is not None:
+            return True
+        if getattr(getattr(manager, "db", None), "_initialized", False):
+            return True
+        try:
+            with manager.db.locked_connection() as conn:
+                for table in manager.ALLOWED_TABLES:
+                    if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None:
+                        return True
+        except Exception:
+            return False
+        return False
+
+    async def update_db_encryption_password(
+        self, enabled: bool, new_password: str = "", current_password: str = ""
+    ) -> Dict[str, Any]:
+        """Enable, change, or disable custom cloud DB encryption with immediate Base re-upload."""
+        state = getattr(self, "_shared_state", None)
+        client = getattr(state, "client", None)
+        if not state or not client or not state.is_logged_in or not client.is_connected():
+            return {"success": False, "error_code": ErrorCode.CLIENT_NOT_CONNECTED}
+        if getattr(state, "db_locked", False):
+            return {"success": False, "error_code": ErrorCode.DB_PASSWORD_REQUIRED}
+
+        prev_password = getattr(state, "db_encryption_password", None)
+        if prev_password:
+            if current_password != prev_password:
+                return {"success": False, "error_code": ErrorCode.DB_PASSWORD_INVALID}
+        if enabled:
+            if not isinstance(new_password, str) or len(new_password) < 6 or new_password.strip() == "":
+                return {"success": False, "error_code": ErrorCode.DB_PASSWORD_TOO_SHORT}
+        else:
+            if not prev_password:
+                return {"success": True, "enabled": False}
+
+        state.db_encryption_password = new_password if enabled else None
+        try:
+            main_ok = bool(
+                await self.metadata_manager.sync_db_to_cloud(
+                    client, state.group_id, state.api_id, force_base=True, purge_old_bases=True
+                )
+            )
+            if not main_ok:
+                raise RuntimeError("Failed to upload main DB snapshot with the new encryption key.")
+            for manager in (
+                getattr(self, "share_metadata_manager", None),
+                getattr(self, "forward_metadata_manager", None),
+            ):
+                if manager is None or not self._should_reencrypt_db_snapshot(manager):
+                    continue
+                ok = bool(
+                    await manager.sync_db_to_cloud(
+                        client, state.group_id, state.api_id, force_base=True, purge_old_bases=True
+                    )
+                )
+                if not ok:
+                    raise RuntimeError(f"Failed to upload {manager.DB_LABEL} snapshot with the new encryption key.")
+        except Exception as exc:
+            logger.error("Failed to update DB encryption password: %s", exc, exc_info=True)
+            state.db_encryption_password = prev_password
+            return {"success": False, "error_code": ErrorCode.INTERNAL_ERROR}
+
+        persisted = await asyncio.to_thread(
+            self._auth_service.save_db_encryption_password, state.db_encryption_password
+        )
+        if not persisted:
+            logger.warning("DB encryption password updated in memory, but failed to persist to info.json.")
+        return {"success": True, "enabled": bool(enabled)}
+
     def clear_preview_cache(self) -> Dict[str, Any]:
         """Purge decrypted/encrypted local preview caches on disk and in memory."""
         return clear_service_preview_cache(self)
@@ -89,6 +193,7 @@ class SystemIngestServiceMixin:
         if component_name == "vlc" and reinstall:
             if getattr(self, "audio_player", None) and hasattr(self.audio_player, "cleanup"):
                 cleanup_fn = self.audio_player.cleanup
+                sig_params: Any
                 try:
                     sig_params = inspect.signature(cleanup_fn).parameters
                 except (TypeError, ValueError):

@@ -27,6 +27,7 @@ from core_app.infrastructure.telegram.snapshot_chain import (
 )
 from core_app.infrastructure.telegram.snapshot_codec import (
     DEFAULT_PAGE_SIZE,
+    FLAG_CUSTOM_PASSWORD,
     KIND_BASE,
     KIND_DELTA,
     compute_page_hashes,
@@ -85,6 +86,7 @@ class BaseCloudSnapshotManager:
         self._epoch_delta_refs: list[tuple[int, int, int]] = []
         self._last_known_msg_id_by_group: dict[int, int] = {}
         self._remote_conflict_detected: bool = False
+        self.last_init_password_required: bool = False
         # Log under the concrete subclass module so module-scoped caplog assertions keep working.
         self._logger = logging.getLogger(type(self).__module__)
         self._restore_helper = SnapshotRestoreHelper(self)
@@ -124,6 +126,7 @@ class BaseCloudSnapshotManager:
         self._epoch_delta_refs = []
         self._last_known_msg_id_by_group = {}
         self._remote_conflict_detected = False
+        self.last_init_password_required = False
 
     def needs_idle_compaction(self) -> bool:
         """Return True when this DB has accumulated enough deltas for idle compaction."""
@@ -153,6 +156,8 @@ class BaseCloudSnapshotManager:
 
     async def _trigger_background_sync(self) -> bool | None:
         """Callback for SyncManager to upload snapshots, coalescing concurrent triggers."""
+        if getattr(self.shared_state, "db_locked", False):
+            return None
         if self._remote_conflict_detected or not self.shared_state.is_logged_in or not self.shared_state.client:
             return None
         if utils.is_client_disconnected(self.shared_state.client):
@@ -236,6 +241,7 @@ class BaseCloudSnapshotManager:
     async def initialize_db(self, client, group_id: int | list[int] | None = None, api_id: int | None = None) -> bool:
         """Restore latest snapshot (cache fast-path + delta catch-up), then handle startup WAL."""
         self._remote_conflict_detected = False
+        self.last_init_password_required = False
         try:
             if api_id is None and self.shared_state:
                 api_id = getattr(self.shared_state, "api_id", None)
@@ -262,6 +268,13 @@ class BaseCloudSnapshotManager:
                     outcome = await self._restore_helper.restore_from_candidate(
                         candidate, api_id, conn, plan.prev_base_ref
                     )
+                    if outcome is not None and outcome.password_required:
+                        self.last_init_password_required = True
+                        self._logger.info(
+                            "%s snapshot requires a custom encryption password; skipping fallback restore.",
+                            self.DB_LABEL,
+                        )
+                        return False
                     if outcome is not None and outcome.succeeded:
                         self._commit_restore_outcome(outcome)
                         restored = True
@@ -523,7 +536,9 @@ class BaseCloudSnapshotManager:
             delta_size_min_bytes=self.DELTA_CUMULATIVE_SIZE_MIN_BYTES,
         )
 
-        key = cr.generate_key_from_api_id(str(api_id))
+        custom_pw = getattr(self.shared_state, "db_encryption_password", None)
+        key = cr.generate_cloud_db_key(str(api_id), custom_pw)
+        env_flags = FLAG_CUSTOM_PASSWORD if custom_pw else 0
         if not self.ENABLE_INCREMENTAL_SYNC:
             return {
                 "mode": "legacy",
@@ -545,9 +560,17 @@ class BaseCloudSnapshotManager:
         if publish_base:
             epoch_id = generate_epoch_id()
             seq = 0
-            envelope = encode_base_envelope(raw_bytes, epoch_id=epoch_id, seq=0, page_size=page_size)
+            envelope = encode_base_envelope(
+                raw_bytes, epoch_id=epoch_id, seq=0, page_size=page_size, flags=env_flags
+            )
             page_hashes = new_hashes if new_hashes else compute_page_hashes(raw_bytes, page_size)
-            caption = format_snapshot_caption(self.SNAPSHOT_TAG, kind=KIND_BASE, epoch_id=epoch_id, seq=0)
+            caption = format_snapshot_caption(
+                self.SNAPSHOT_TAG,
+                kind=KIND_BASE,
+                epoch_id=epoch_id,
+                seq=0,
+                password_protected=bool(custom_pw),
+            )
             mode = "base"
         else:
             assert self._current_epoch_id is not None and self._synced_db_sha256 is not None
@@ -562,9 +585,16 @@ class BaseCloudSnapshotManager:
                 dirty_pages=dirty_pages,
                 target_pages=total_pages,
                 page_size=page_size,
+                flags=env_flags,
             )
             page_hashes = new_hashes
-            caption = format_snapshot_caption(self._resolve_delta_tag(), kind=KIND_DELTA, epoch_id=epoch_id, seq=seq)
+            caption = format_snapshot_caption(
+                self._resolve_delta_tag(),
+                kind=KIND_DELTA,
+                epoch_id=epoch_id,
+                seq=seq,
+                password_protected=bool(custom_pw),
+            )
             mode = "delta"
 
         return {
@@ -584,26 +614,57 @@ class BaseCloudSnapshotManager:
             "vacuumed": vacuumed,
         }
 
-    async def _run_compaction_gc(self, client, group_id: int, new_msg_id: int) -> None:
+    async def _run_compaction_gc(
+        self,
+        client,
+        group_id: int,
+        new_msg_id: int,
+        *,
+        purge_all_previous: bool = False,
+    ) -> None:
         new_ref = (group_id, new_msg_id)
-        gc_plan = plan_compaction_gc(
-            new_base_ref=new_ref,
-            old_base_ref=self._base_msg_ref,
-            prev_base_ref=self._prev_base_msg_ref,
-            old_delta_refs=self._epoch_delta_refs,
-        )
+        old_base_ref = self._base_msg_ref
+        prev_base_ref = self._prev_base_msg_ref
+        old_delta_refs = list(self._epoch_delta_refs)
+
+        if purge_all_previous:
+            # Password rotation: delete every previous Base and Delta, keeping only the new Base.
+            purge_sets: dict[int, set[int]] = {}
+            for ref in (old_base_ref, prev_base_ref):
+                if ref is not None and ref != new_ref:
+                    purge_sets.setdefault(ref[0], set()).add(ref[1])
+            for gid, mid, _size in old_delta_refs:
+                if (gid, mid) != new_ref:
+                    purge_sets.setdefault(gid, set()).add(mid)
+            deletions_by_group = {gid: sorted(ids) for gid, ids in purge_sets.items() if ids}
+            next_prev_base_ref: Optional[tuple[int, int]] = None
+        else:
+            gc_plan = plan_compaction_gc(
+                new_base_ref=new_ref,
+                old_base_ref=old_base_ref,
+                prev_base_ref=prev_base_ref,
+                old_delta_refs=old_delta_refs,
+            )
+            deletions_by_group = gc_plan.deletions_by_group
+            next_prev_base_ref = gc_plan.next_prev_base_ref
+
         self._base_msg_ref = new_ref
-        self._prev_base_msg_ref = gc_plan.next_prev_base_ref
+        self._prev_base_msg_ref = next_prev_base_ref
         self._epoch_delta_refs = []
 
-        for gid, ids in gc_plan.deletions_by_group.items():
+        for gid, ids in deletions_by_group.items():
             for i in range(0, len(ids), 100):
                 batch = ids[i : i + 100]
                 await self._invoke_tg_op(lambda g=gid, b=batch: client.delete_messages(g, b))  # type: ignore[misc]
 
-        if not self._clutter_cleaned:
+        if purge_all_previous or not self._clutter_cleaned:
             self._clutter_cleaned = True
-            keep_ids = {ref[1] for ref in (self._base_msg_ref, self._prev_base_msg_ref) if ref and ref[0] == group_id}
+            if purge_all_previous:
+                keep_ids = {new_ref[1]}
+            else:
+                keep_ids = {
+                    ref[1] for ref in (self._base_msg_ref, self._prev_base_msg_ref) if ref and ref[0] == group_id
+                }
             orphan_ids: set[int] = set()
             for search_tag in (self.SNAPSHOT_TAG, self._resolve_delta_tag()):
                 if not search_tag:
@@ -612,22 +673,33 @@ class BaseCloudSnapshotManager:
                     client, group_id, limit=25, search=search_tag
                 )
                 for m in old_msgs:
-                    mid = getattr(m, "id", None)
+                    search_msg_id = getattr(m, "id", None)
                     # Never delete messages newer than new_msg_id written by another device in a race window.
                     if (
-                        isinstance(mid, int)
-                        and (not isinstance(new_msg_id, int) or mid < new_msg_id)
-                        and mid not in keep_ids
+                        isinstance(search_msg_id, int)
+                        and (not isinstance(new_msg_id, int) or search_msg_id < new_msg_id)
+                        and search_msg_id not in keep_ids
                     ):
-                        orphan_ids.add(mid)
+                        orphan_ids.add(search_msg_id)
             if orphan_ids:
                 sorted_orphans = sorted(orphan_ids)
                 for i in range(0, len(sorted_orphans), 100):
                     batch = sorted_orphans[i : i + 100]
                     await self._invoke_tg_op(lambda b=batch: client.delete_messages(group_id, b))  # type: ignore[misc]
 
-    async def sync_db_to_cloud(self, client, group_id: int, api_id: int, *, force_base: bool = False) -> bool:
+    async def sync_db_to_cloud(
+        self,
+        client,
+        group_id: int,
+        api_id: int,
+        *,
+        force_base: bool = False,
+        purge_old_bases: bool = False,
+    ) -> bool:
         """Upload a TDDB v1 BASE or PAGE_DELTA snapshot with Pre-Push Guard and two-phase safe GC."""
+        if getattr(self.shared_state, "db_locked", False):
+            self._logger.info("Skipping %s cloud sync: cloud database is locked.", self.DB_LABEL)
+            return False
         if not client or not group_id or not api_id or self._remote_conflict_detected:
             return False
         if utils.is_client_disconnected(client):
@@ -725,7 +797,9 @@ class BaseCloudSnapshotManager:
                     try:
                         if bundle["mode"] in ("base", "legacy"):
                             self._base_payload_bytes = len(enc_payload)
-                            await self._run_compaction_gc(client, group_id, msg.id)
+                            await self._run_compaction_gc(
+                                client, group_id, msg.id, purge_all_previous=purge_old_bases
+                            )
                         else:
                             self._epoch_delta_refs.append((group_id, msg.id, len(enc_payload)))
                     except Exception:

@@ -18,6 +18,7 @@ COMPRESSION_GZIP: int = 1
 DEFAULT_PAGE_SIZE: int = 4096
 PAGE_HASH_SIZE: int = 16
 HEADER_SIZE: int = 96
+FLAG_CUSTOM_PASSWORD: int = 0x0001
 
 VALID_PAGE_SIZES: frozenset[int] = frozenset({512, 1024, 2048, 4096, 8192, 16384, 32768, 65536})
 
@@ -26,7 +27,7 @@ VALID_PAGE_SIZES: frozenset[int] = frozenset({512, 1024, 2048, 4096, 8192, 16384
 # + page_size(4) + target_pages(4) + flags(4) + prev_sha256(32) + target_sha256(32)
 _HEADER_STRUCT = struct.Struct("!4sHBBQIIII32s32s")
 _ZERO_SHA256: bytes = b"\x00" * 32
-_CAPTION_KV_RE = re.compile(r"\bv=(\d+)\s+k=(base|delta)\s+e=([0-9a-fA-F]{16})\s+s=(\d+)\b")
+_CAPTION_KV_RE = re.compile(r"\bv=(\d+)\s+k=(base|delta)\s+e=([0-9a-fA-F]{16})\s+s=(\d+)\b(?:\s+p=([01]))?")
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class ParsedCaption:
     epoch_id: Optional[int]
     seq: int
     is_legacy: bool
+    password_protected: bool = False
 
 
 def generate_epoch_id() -> int:
@@ -120,12 +122,15 @@ def encode_base_envelope(
     seq: int = 0,
     page_size: int = DEFAULT_PAGE_SIZE,
     compresslevel: int = 3,
+    flags: int = 0,
 ) -> bytes:
     """Wrap a full SQLite image into a TDDB v1 BASE envelope (header + gzip payload)."""
     if not isinstance(epoch_id, int) or isinstance(epoch_id, bool) or epoch_id < 1 or epoch_id > 0xFFFFFFFFFFFFFFFF:
         raise ValueError(f"Invalid epoch_id: {epoch_id}")
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0 or seq > 0xFFFFFFFF:
         raise ValueError(f"Invalid seq: {seq}")
+    if flags not in (0, FLAG_CUSTOM_PASSWORD):
+        raise ValueError(f"Unsupported TDDB flags: {flags}")
     _validate_sqlite_buffer(raw_sqlite, page_size)
 
     raw_bytes = bytes(raw_sqlite)
@@ -141,7 +146,7 @@ def encode_base_envelope(
         seq,
         page_size,
         target_pages,
-        0,
+        flags,
         _ZERO_SHA256,
         target_sha256,
     )
@@ -159,12 +164,15 @@ def pack_delta_envelope(
     target_pages: int,
     page_size: int = DEFAULT_PAGE_SIZE,
     compresslevel: int = 3,
+    flags: int = 0,
 ) -> bytes:
     """Pack pre-diffed dirty pages into a TDDB v1 DELTA envelope without re-hashing pages."""
     if not isinstance(epoch_id, int) or isinstance(epoch_id, bool) or epoch_id < 1 or epoch_id > 0xFFFFFFFFFFFFFFFF:
         raise ValueError(f"Invalid epoch_id: {epoch_id}")
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1 or seq > 0xFFFFFFFF:
         raise ValueError(f"Invalid delta seq: {seq}")
+    if flags not in (0, FLAG_CUSTOM_PASSWORD):
+        raise ValueError(f"Unsupported TDDB flags: {flags}")
     if not isinstance(prev_sha256, (bytes, bytearray)) or len(prev_sha256) != 32:
         raise ValueError("prev_sha256 must be exactly 32 bytes.")
     if len(dirty_indices) != len(dirty_pages):
@@ -190,7 +198,7 @@ def pack_delta_envelope(
         seq,
         page_size,
         target_pages,
-        0,
+        flags,
         bytes(prev_sha256),
         target_sha256,
     )
@@ -206,6 +214,7 @@ def encode_delta_envelope(
     prev_page_hashes: Sequence[bytes],
     page_size: int = DEFAULT_PAGE_SIZE,
     compresslevel: int = 3,
+    flags: int = 0,
 ) -> tuple[bytes, int, list[bytes]]:
     """Encode dirty pages relative to ``prev_page_hashes`` into a TDDB v1 DELTA envelope.
 
@@ -223,6 +232,7 @@ def encode_delta_envelope(
         target_pages=len(new_hashes),
         page_size=page_size,
         compresslevel=compresslevel,
+        flags=flags,
     )
     return envelope, len(dirty_indices), new_hashes
 
@@ -257,7 +267,7 @@ def parse_envelope_header(envelope: bytes) -> tuple[SnapshotHeader, bytes]:
         raise ValueError(f"Unsupported TDDB page size: {page_size}")
     if target_pages < 1:
         raise ValueError(f"Invalid TDDB target_pages: {target_pages}")
-    if flags != 0:
+    if flags not in (0, FLAG_CUSTOM_PASSWORD):
         raise ValueError(f"Unsupported TDDB flags: {flags}")
     if epoch_id < 1:
         raise ValueError(f"Invalid TDDB epoch_id: {epoch_id}")
@@ -361,12 +371,22 @@ def apply_delta_envelope(
     return header, rebuilt
 
 
-def format_snapshot_caption(tag: str, *, kind: int, epoch_id: int, seq: int) -> str:
+def format_snapshot_caption(
+    tag: str,
+    *,
+    kind: int,
+    epoch_id: int,
+    seq: int,
+    password_protected: bool = False,
+) -> str:
     """Build an untrusted privacy-free Telegram caption for snapshot routing."""
     if kind not in (KIND_BASE, KIND_DELTA):
         raise ValueError(f"Invalid snapshot kind for caption: {kind}")
     kind_label = "base" if kind == KIND_BASE else "delta"
-    return f"{tag} v={TDDB_FORMAT_VERSION} k={kind_label} e={epoch_id:016x} s={seq}"
+    caption = f"{tag} v={TDDB_FORMAT_VERSION} k={kind_label} e={epoch_id:016x} s={seq}"
+    if password_protected:
+        caption += " p=1"
+    return caption
 
 
 def parse_snapshot_caption(
@@ -402,6 +422,7 @@ def parse_snapshot_caption(
                 epoch_id=epoch_id,
                 seq=seq,
                 is_legacy=False,
+                password_protected=(match.group(5) == "1"),
             )
 
     if matched_tag == base_tag:
