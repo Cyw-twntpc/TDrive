@@ -1198,3 +1198,123 @@ class TestHealthLeaseOwnerBotRoutingAndMissingFallback:
         assert (prog_enc, prog_plain) == (None, None)
         assert enc == b"0123456789"
         assert bot.get_messages.await_count == 2
+
+
+class TestStreamBufferMapMetaMoovAndSbParts:
+    @staticmethod
+    def _make_state(chunks, meta):
+        client = MagicMock()
+        client.is_connected.return_value = True
+        client.get_messages = AsyncMock(return_value=[])
+        mm = SimpleNamespace(
+            get_file_map_entry=AsyncMock(return_value=(chunks, meta)),
+            get_file_chunks=AsyncMock(return_value=chunks),
+        )
+        return SimpleNamespace(
+            client=client,
+            clients_pool=[],
+            bot_cooldown_until={},
+            get_telegram_group_id=lambda _g_idx: 10001,
+            metadata_manager=mm,
+            api_id=12345,
+        )
+
+    @pytest.mark.asyncio
+    async def test_prewarm_faststart_and_non_mp4_skip_tail_and_probe(self):
+        chunks = [[i + 1, _g(8000 + i), f"h_{i}"] for i in range(4)]
+        for moov_val, fname in (("faststart", "clip.mp4"), ("non_mp4", "clip.mkv")):
+            state = self._make_state(chunks, {"moov": moov_val, "sb_parts": [1]})
+            buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+            buf.chunk_size = 100
+            fetched: list[int] = []
+
+            async def _fake_get_chunk(_fid, idx, *_args, _fetched=fetched, **_kwargs):
+                _fetched.append(idx)
+                return b"x" * 100
+
+            with (
+                patch.object(buf, "_get_chunk", side_effect=_fake_get_chunk),
+                patch.object(buf, "_wait_for_head_probe_bytes", new_callable=AsyncMock) as probe_mock,
+            ):
+                await buf.prewarm_stream(10, 350, "h", file_name=fname, category="video_chunk")
+
+            assert fetched == [0]
+            probe_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_prewarm_moov_after_mdat_starts_head_and_tail_without_probe(self):
+        chunks = [[i + 1, _g(8100 + i), f"h_{i}"] for i in range(4)]
+        state = self._make_state(chunks, {"moov": "moov_after_mdat", "sb_parts": [1, 4]})
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        buf.chunk_size = 100
+        fetched: list[int] = []
+
+        async def _fake_get_chunk(_fid, idx, *_args, **_kwargs):
+            fetched.append(idx)
+            return b"x" * 100
+
+        with (
+            patch.object(buf, "_get_chunk", side_effect=_fake_get_chunk),
+            patch.object(buf, "_wait_for_head_probe_bytes", new_callable=AsyncMock) as probe_mock,
+        ):
+            await buf.prewarm_stream(11, 350, "h", file_name="slow.mp4", category="video_chunk")
+
+        assert set(fetched) == {0, 3}
+        probe_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_prewarm_unknown_moov_falls_back_to_probe_first(self):
+        chunks = [[i + 1, _g(8200 + i), f"h_{i}"] for i in range(4)]
+        state = self._make_state(chunks, {"moov": "unknown"})
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+        buf.chunk_size = 100
+        fetched: list[int] = []
+
+        async def _fake_get_chunk(_fid, idx, *_args, **_kwargs):
+            fetched.append(idx)
+            return b"x" * 100
+
+        with (
+            patch.object(buf, "_get_chunk", side_effect=_fake_get_chunk),
+            patch.object(buf, "_wait_for_head_probe_bytes", AsyncMock(return_value=b"")) as probe_mock,
+        ):
+            await buf.prewarm_stream(12, 350, "h", file_name="unk.mp4", category="video_chunk")
+
+        probe_mock.assert_awaited_once()
+        assert set(fetched) == {0, 3}
+
+    def test_is_progressive_chunk_target_uses_sb_parts_and_fallback(self):
+        preview_cache = MagicMock()
+        buf = StreamBuffer(shared_state=MagicMock(), cache_size_mb=1, preview_cache=preview_cache)
+        cmap = {1: _g(1), 2: _g(2), 3: _g(3), 4: _g(4)}
+
+        assert buf._is_progressive_chunk_target(1, 0, cmap, "video_chunk", "h", {"sb_parts": [1]}) is True
+        assert buf._is_progressive_chunk_target(1, 3, cmap, "video_chunk", "h", {"sb_parts": [1]}) is False
+        assert buf._is_progressive_chunk_target(1, 0, cmap, "video_chunk", "h", {"sb_parts": [1, 4]}) is True
+        assert buf._is_progressive_chunk_target(1, 3, cmap, "video_chunk", "h", {"sb_parts": [1, 4]}) is True
+        assert buf._is_progressive_chunk_target(1, 1, cmap, "video_chunk", "h", {"sb_parts": [1, 4]}) is False
+
+        # Missing or invalid sb_parts falls back to head + tail heuristic.
+        for bad_meta in ({}, {"sb_parts": []}, {"sb_parts": ["1", True]}):
+            assert buf._is_progressive_chunk_target(1, 0, cmap, "video_chunk", "h", bad_meta) is True
+            assert buf._is_progressive_chunk_target(1, 3, cmap, "video_chunk", "h", bad_meta) is True
+            assert buf._is_progressive_chunk_target(1, 1, cmap, "video_chunk", "h", bad_meta) is False
+
+    @pytest.mark.asyncio
+    async def test_invalidate_file_and_clear_evict_chunk_meta_cache(self):
+        chunks = [[1, _g(8300), "h0"]]
+        state = self._make_state(chunks, {"moov": "faststart", "sb_parts": [1]})
+        buf = StreamBuffer(shared_state=state, cache_size_mb=1)
+
+        cmap, meta = await buf._get_chunk_map_and_meta(77)
+        assert cmap == {1: _g(8300)}
+        assert meta == {"moov": "faststart", "sb_parts": [1]}
+        assert 77 in buf._chunk_meta_cache
+
+        buf.invalidate_file(77)
+        assert 77 not in buf._chunk_meta_cache
+
+        await buf._get_chunk_map_and_meta(78)
+        assert 78 in buf._chunk_meta_cache
+        buf.clear()
+        assert len(buf._chunk_meta_cache) == 0

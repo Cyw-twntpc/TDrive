@@ -467,6 +467,39 @@ class MetadataManager(BaseCloudSnapshotManager):
             logger.debug("get_file_map_msg_id lookup failed for file_id=%s: %s", file_id, exc)
         return None
 
+    async def get_file_map_entry(self, client, api_id: int, file_id: int) -> tuple[List[List[Any]], Dict[str, Any]]:
+        """Retrieve both chunk list and metadata dict for a file from its cloud map entry."""
+        with self.db.locked_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT map_msg_id
+                FROM files
+                WHERE id = ?
+                """,
+                (file_id,),
+            )
+            row = cursor.fetchone()
+
+        if not row or not row['map_msg_id']:
+            logger.warning(f"get_file_map_entry: map_msg_id is null/empty for file {file_id}; file may have been uploaded incompletely")
+            return [], {}
+
+        map_data = await self.fetch_map_file(client, api_id, row['map_msg_id'])
+        if not isinstance(map_data, dict):
+            return [], {}
+
+        file_data = map_data.get(str(file_id))
+        if isinstance(file_data, dict):
+            raw_chunks = file_data.get('c')
+            chunks = raw_chunks if isinstance(raw_chunks, list) else []
+            raw_meta = file_data.get('m')
+            meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            return chunks, meta
+        if isinstance(file_data, list):
+            return file_data, {}
+        return [], {}
+
     async def get_file_chunks(self, client, api_id: int, file_id: int) -> List[List[Any]]:
         """
         Retrieves chunk list for a specific file from its Map.

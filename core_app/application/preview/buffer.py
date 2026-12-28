@@ -52,6 +52,7 @@ class StreamBuffer:
         self._cache: OrderedDict[Tuple[int, int], bytes] = OrderedDict()
         self._cache_timestamps: Dict[Tuple[int, int], float] = {}
         self._chunk_map_cache: OrderedDict[int, Dict[int, int]] = OrderedDict()
+        self._chunk_meta_cache: OrderedDict[int, Dict[str, Any]] = OrderedDict()
         self._chunk_map_cache_limit = 64
         self._client_rr_counter = itertools.count()
 
@@ -510,12 +511,10 @@ class StreamBuffer:
 
             # 4. Miss: load chunk map and download from Telegram.
             cmap = await _ensure_chunk_map()
-            is_progressive_target = (
-                self._preview_cache is not None
-                and category == "video_chunk"
-                and bool(file_hash)
-                and bool(cmap)
-                and (chunk_idx == 0 or chunk_idx == max(cmap) - 1)
+            meta_cache = getattr(self, "_chunk_meta_cache", None)
+            chunk_meta = meta_cache.get(file_id) if isinstance(meta_cache, dict) else None
+            is_progressive_target = self._is_progressive_chunk_target(
+                file_id, chunk_idx, cmap, category, file_hash, chunk_meta=chunk_meta
             )
             if is_progressive_target:
                 get_chunk_kwargs: dict[str, Any] = {"category": category}
@@ -587,14 +586,15 @@ class StreamBuffer:
         *,
         head_only_subblock: bool = False,
     ) -> None:
-        """Prewarm chunk 0 first, then fetch the tail chunk only for moov-after-mdat containers."""
+        """Prewarm chunk 0 first, then fetch the tail chunk using persisted moov metadata or probe."""
         file_size = int(file_size or 0)
         if file_size <= 0:
             return
-        chunk_map = await self._get_chunk_map(file_id)
+        chunk_map, chunk_meta = await self._get_chunk_map_and_meta(file_id)
         if not chunk_map or 1 not in chunk_map:
             return
 
+        known_moov = chunk_meta.get("moov") if isinstance(chunk_meta, dict) else None
         last_chunk_idx = max(0, (file_size - 1) // self.chunk_size)
         ext = os.path.splitext(file_name or "")[1].lower()
         tail_eligible = (
@@ -603,6 +603,8 @@ class StreamBuffer:
             and (last_chunk_idx + 1) in chunk_map
             and ext in _TRAILER_PREWARM_EXTENSIONS
         )
+        if known_moov in ("faststart", "non_mp4"):
+            tail_eligible = False
 
         initial_prefetch_chunks = [0]
         if tail_eligible:
@@ -663,21 +665,28 @@ class StreamBuffer:
         )
         self._persist_sender_hints_background(file_id, chunk_map)
 
-        head_probe_bytes = await self._wait_for_head_probe_bytes(file_id, head_task)
-        layout = inspect_mp4_moov_layout(head_probe_bytes) if head_probe_bytes else "unknown"
         tail_task: Optional[asyncio.Task] = None
-        should_fetch_tail = (
-            tail_eligible
-            and not head_only_subblock
-            and (
-                layout == "moov_after_mdat"
-                or (layout == "unknown" and ext in _TRAILER_PREWARM_EXTENSIONS)
-            )
-        )
-        if should_fetch_tail:
+        if known_moov in ("faststart", "non_mp4"):
+            pass
+        elif known_moov == "moov_after_mdat" and tail_eligible:
             tail_task = asyncio.create_task(
                 self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
             )
+        else:
+            head_probe_bytes = await self._wait_for_head_probe_bytes(file_id, head_task)
+            layout = inspect_mp4_moov_layout(head_probe_bytes) if head_probe_bytes else "unknown"
+            should_fetch_tail = (
+                tail_eligible
+                and not head_only_subblock
+                and (
+                    layout == "moov_after_mdat"
+                    or (layout == "unknown" and ext in _TRAILER_PREWARM_EXTENSIONS)
+                )
+            )
+            if should_fetch_tail:
+                tail_task = asyncio.create_task(
+                    self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
+                )
 
         tasks = [head_task] + ([tail_task] if tail_task is not None else [])
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -808,12 +817,10 @@ class StreamBuffer:
         self._active_downloads[lock_key] = download_future
 
         progressive_state: Optional[_ProgressiveChunkState] = None
-        is_progressive_chunk = (
-            self._preview_cache is not None
-            and category == "video_chunk"
-            and bool(file_hash)
-            and bool(chunk_map)
-            and (chunk_idx == 0 or chunk_idx == max(chunk_map) - 1)
+        meta_cache = getattr(self, "_chunk_meta_cache", None)
+        chunk_meta = meta_cache.get(file_id) if isinstance(meta_cache, dict) else None
+        is_progressive_chunk = self._is_progressive_chunk_target(
+            file_id, chunk_idx, chunk_map, category, file_hash, chunk_meta=chunk_meta
         )
         if is_progressive_chunk:
             progressive_state = _ProgressiveChunkState(file_id, chunk_idx)
@@ -924,6 +931,9 @@ class StreamBuffer:
                 self.current_cache_size = max(0, self.current_cache_size - len(val))
         self._last_chunk_requested.pop(file_id, None)
         self._chunk_map_cache.pop(file_id, None)
+        meta_cache = getattr(self, "_chunk_meta_cache", None)
+        if meta_cache is not None:
+            meta_cache.pop(file_id, None)
 
     @staticmethod
     def _is_client_usable(client) -> bool:
@@ -1007,6 +1017,9 @@ class StreamBuffer:
         self._cache_timestamps.clear()
         self._last_chunk_requested.clear()
         self._chunk_map_cache.clear()
+        meta_cache = getattr(self, "_chunk_meta_cache", None)
+        if meta_cache is not None:
+            meta_cache.clear()
         self._prefetched_msgs.clear()
         sender_cache = getattr(self, "_msg_sender_cache", None)
         if sender_cache is not None:
@@ -1075,18 +1088,50 @@ class StreamBuffer:
         ):
             self._hydrate_sender_hints(persisted[1])
 
-    async def _get_chunk_map(self, file_id: int) -> Dict[int, int]:
-        """
-        Returns { part_num: message_id } for the given file_id via MetadataManager (cached per file_id).
-        """
+    def _is_progressive_chunk_target(
+        self,
+        file_id: int,
+        chunk_idx: int,
+        chunk_map: Dict[int, int],
+        category: str,
+        file_hash: str,
+        chunk_meta: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Return True when chunk_idx should use progressive sub-block decoding."""
+        if (
+            self._preview_cache is None
+            or category != "video_chunk"
+            or not file_hash
+            or not chunk_map
+        ):
+            return False
+        if isinstance(chunk_meta, dict):
+            sb_parts = chunk_meta.get("sb_parts")
+            if isinstance(sb_parts, (list, tuple, set)):
+                valid_parts = {
+                    int(p) for p in sb_parts if isinstance(p, int) and not isinstance(p, bool)
+                }
+                if valid_parts:
+                    return (chunk_idx + 1) in valid_parts
+        return chunk_idx == 0 or chunk_idx == max(chunk_map) - 1
+
+    async def _get_chunk_map_and_meta(self, file_id: int) -> tuple[Dict[int, int], Dict[str, Any]]:
+        """Return ({part_num: message_id}, meta_dict) for file_id via MetadataManager (cached)."""
+        meta_cache = getattr(self, "_chunk_meta_cache", None)
         if file_id in self._chunk_map_cache:
             self._chunk_map_cache.move_to_end(file_id)
-            return self._chunk_map_cache[file_id]
+            if meta_cache is not None and file_id in meta_cache:
+                meta_cache.move_to_end(file_id)
+                return self._chunk_map_cache[file_id], meta_cache[file_id]
+            return self._chunk_map_cache[file_id], {}
 
         while file_id in self._active_map_fetches:
             existing_fut = self._active_map_fetches[file_id]
             try:
-                return await existing_fut
+                cached_result = await existing_fut
+                if isinstance(cached_result, tuple) and len(cached_result) == 2:
+                    return cached_result
+                return cached_result, {}
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1094,9 +1139,10 @@ class StreamBuffer:
                 if existing_fut.done():
                     break
 
-        if not self.shared_state.metadata_manager:
+        mm = self.shared_state.metadata_manager
+        if not mm:
             logger.error("MetadataManager not initialized in SharedState.")
-            return {}
+            return {}, {}
 
         loop = asyncio.get_running_loop()
         fetch_future = loop.create_future()
@@ -1109,12 +1155,28 @@ class StreamBuffer:
             if not client:
                 logger.warning(f"_get_chunk_map: client not connected for file_id={file_id}")
                 if not fetch_future.done():
-                    fetch_future.set_result({})
-                return {}
+                    fetch_future.set_result(({}, {}))
+                return {}, {}
 
-            chunks = await self.shared_state.metadata_manager.get_file_chunks(
-                client, self.shared_state.api_id, file_id
+            mm_dict = getattr(mm, "__dict__", None)
+            has_entry_method = (
+                (isinstance(mm_dict, dict) and "get_file_map_entry" in mm_dict)
+                or any("get_file_map_entry" in getattr(cls, "__dict__", {}) for cls in type(mm).__mro__)
             )
+            get_entry_fn = getattr(mm, "get_file_map_entry", None) if has_entry_method else None
+            if callable(get_entry_fn):
+                entry = await get_entry_fn(client, self.shared_state.api_id, file_id)
+                if isinstance(entry, tuple) and len(entry) == 2:
+                    chunks, raw_meta = entry
+                    meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+                else:
+                    chunks = await mm.get_file_chunks(client, self.shared_state.api_id, file_id)
+                    meta = {}
+            else:
+                chunks = await mm.get_file_chunks(
+                    client, self.shared_state.api_id, file_id
+                )
+                meta = {}
             if not chunks:
                 logger.warning(f"_get_chunk_map: get_file_chunks returned empty for file_id={file_id}")
 
@@ -1126,9 +1188,13 @@ class StreamBuffer:
                 if len(self._chunk_map_cache) >= self._chunk_map_cache_limit:
                     self._chunk_map_cache.popitem(last=False)
                 self._chunk_map_cache[file_id] = result
+                if meta_cache is not None:
+                    while len(meta_cache) >= self._chunk_map_cache_limit:
+                        meta_cache.popitem(last=False)
+                    meta_cache[file_id] = meta
             if not fetch_future.done():
-                fetch_future.set_result(result)
-            return result
+                fetch_future.set_result((result, meta))
+            return result, meta
         except asyncio.CancelledError:
             if not fetch_future.done():
                 fetch_future.set_exception(RuntimeError(f"Chunk map fetch cancelled for file {file_id}"))
@@ -1136,8 +1202,13 @@ class StreamBuffer:
         except Exception as e:
             logger.error(f"Failed to get chunk map for file {file_id}: {e}")
             if not fetch_future.done():
-                fetch_future.set_result({})
-            return {}
+                fetch_future.set_result(({}, {}))
+            return {}, {}
         finally:
             if self._active_map_fetches.get(file_id) is fetch_future:
                 self._active_map_fetches.pop(file_id, None)
+
+    async def _get_chunk_map(self, file_id: int) -> Dict[int, int]:
+        """Returns { part_num: message_id } for the given file_id via MetadataManager (cached per file_id)."""
+        chunk_map, _meta = await self._get_chunk_map_and_meta(file_id)
+        return chunk_map
