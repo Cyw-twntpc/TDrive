@@ -78,7 +78,9 @@ async def test_test_mode_full_lifecycle(tmp_path: Path):
         with main_db.locked_connection() as conn:
             folder_names = {r["name"] for r in conn.execute("SELECT name FROM folders").fetchall()}
             file_names = {r["name"] for r in conn.execute("SELECT name FROM file_folder_map").fetchall()}
-            root_id = int(conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()["id"])
+            root_id = int(
+                conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()["id"]
+            )
         assert {"Documents", "Photos", "Audio"}.issubset(folder_names)
         assert "QuickStart.txt" in file_names
         assert "sunset_gradient.png" in file_names
@@ -93,7 +95,9 @@ async def test_test_mode_full_lifecycle(tmp_path: Path):
         assert shared_state.relay_channel_id not in dialog_ids
 
         # 4. Zero-copy forward ingest from demo channel
-        fwd_service = ForwardIngestService(shared_state, main_db=main_db, forward_db=forward_db, thumb_manager=thumb_mgr)
+        fwd_service = ForwardIngestService(
+            shared_state, main_db=main_db, forward_db=forward_db, thumb_manager=thumb_mgr
+        )
         fwd_res = await fwd_service.ingest_telegram_message(shared_state.client, DEMO_CHANNEL_ID, 1, root_id)
         assert fwd_res.get("success") is True
 
@@ -121,8 +125,12 @@ async def test_test_mode_full_lifecycle(tmp_path: Path):
         main_db2 = DatabaseConnection(db_path=":memory:")
         meta_mgr2 = MetadataManager(main_db2, shared_state2)
         shared_state2.metadata_manager = meta_mgr2
-        shared_state2.share_metadata_manager = ShareMetadataManager(ShareDatabaseConnection(db_path=":memory:"), shared_state2)
-        shared_state2.forward_metadata_manager = ForwardMetadataManager(ForwardDatabaseConnection(db_path=":memory:"), shared_state2)
+        shared_state2.share_metadata_manager = ShareMetadataManager(
+            ShareDatabaseConnection(db_path=":memory:"), shared_state2
+        )
+        shared_state2.forward_metadata_manager = ForwardMetadataManager(
+            ForwardDatabaseConnection(db_path=":memory:"), shared_state2
+        )
         login_res2 = await AuthService(shared_state2).check_startup_login()
         assert login_res2["logged_in"] is True
         with main_db2.locked_connection() as conn:
