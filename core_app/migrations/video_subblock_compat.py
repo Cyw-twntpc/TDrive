@@ -138,6 +138,51 @@ def _query_legacy_video_subblock_candidates(main_db: Any) -> List[Dict[str, Any]
     return candidates
 
 
+_MAP_PREFETCH_BATCH_SIZE: int = 100
+
+
+def _has_legacy_sbv_marker(map_data: Any, file_id: int) -> bool:
+    """Return True when a prefetched map entry already carries legacy m.sb_v >= 1."""
+    if not isinstance(map_data, dict):
+        return False
+    file_entry = map_data.get(str(file_id))
+    if not isinstance(file_entry, dict):
+        return False
+    meta = file_entry.get("m")
+    if not isinstance(meta, dict):
+        return False
+    raw_sb_v = meta.get("sb_v")
+    return isinstance(raw_sb_v, int) and not isinstance(raw_sb_v, bool) and raw_sb_v >= SUBBLOCK_BACKFILL_VERSION
+
+
+async def _prefetch_maps_batched(
+    client: Any,
+    api_id: Any,
+    metadata_manager: Any,
+    map_msg_ids: List[int],
+) -> Dict[int, Dict[str, Any]]:
+    """Batch-fetch up to 100 cloud map entries at once when metadata_manager supports batching."""
+    unique_ids = list(dict.fromkeys(int(mid) for mid in map_msg_ids if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0))
+    if len(unique_ids) < 2:
+        return {}
+    mm_dict = getattr(metadata_manager, "__dict__", None)
+    has_batch = (
+        (isinstance(mm_dict, dict) and "_fetch_map_files_batch" in mm_dict)
+        or any("_fetch_map_files_batch" in getattr(cls, "__dict__", {}) for cls in type(metadata_manager).__mro__)
+    )
+    batch_fn = getattr(metadata_manager, "_fetch_map_files_batch", None) if has_batch else None
+    if not callable(batch_fn):
+        return {}
+    try:
+        fetched = await batch_fn(client, api_id, unique_ids, evict_cache=False)
+        return fetched if isinstance(fetched, dict) else {}
+    except (asyncio.CancelledError, FloodWaitError):
+        raise
+    except Exception as exc:
+        logger.warning("Batched map prefetch failed for %d maps; falling back per-item: %s", len(unique_ids), exc)
+        return {}
+
+
 async def _sync_cloud_db_confirmed(
     client: Any,
     metadata_manager: Any,
@@ -426,6 +471,7 @@ async def upgrade_single_legacy_video_subblocks(
     stream_buffer: Any = None,
     preview_cache: Any = None,
     active_video_content_id: Optional[int] = None,
+    prefetched_map_data: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Upgrade one legacy cloud video's required head/tail chunk(s) to 512 KB sub-block encryption."""
     file_id = int(file_row["file_id"])
@@ -439,7 +485,11 @@ async def upgrade_single_legacy_video_subblocks(
     client = getattr(shared_state, "client", None)
     api_id = getattr(shared_state, "api_id", None)
 
-    map_data = await metadata_manager.fetch_map_file(client, api_id, old_map_msg_id)
+    map_data = (
+        prefetched_map_data
+        if isinstance(prefetched_map_data, dict)
+        else await metadata_manager.fetch_map_file(client, api_id, old_map_msg_id)
+    )
     if not map_data or not isinstance(map_data, dict):
         return "skipped"
 
@@ -711,10 +761,19 @@ async def backfill_legacy_video_subblocks(
         needs_cloud_sync = True
 
     attempted = attempted_file_ids if attempted_file_ids is not None else set()
+    client = getattr(shared_state, "client", None)
+    api_id = getattr(shared_state, "api_id", None)
+    stop_pass = False
 
-    for file_row, applicable_rules in rule_work_items:
-        file_id = int(file_row["file_id"])
-        if file_id in attempted:
+    for batch_start in range(0, len(rule_work_items), _MAP_PREFETCH_BATCH_SIZE):
+        if stop_pass:
+            break
+        slice_items = [
+            (row, rules)
+            for row, rules in rule_work_items[batch_start : batch_start + _MAP_PREFETCH_BATCH_SIZE]
+            if int(row["file_id"]) not in attempted
+        ]
+        if not slice_items:
             continue
 
         can_continue = await _wait_while_busy_or_stopped(
@@ -723,69 +782,141 @@ async def backfill_legacy_video_subblocks(
         if not can_continue:
             break
 
-        attempted.add(file_id)
-        try:
-            any_upgraded = False
-            all_completed = True
-            current_row = dict(file_row)
-            for rule in applicable_rules:
-                outcome = await rule.handler(
-                    current_row,
-                    main_db,
-                    metadata_manager,
-                    shared_state,
-                    stream_buffer=stream_buffer,
-                    preview_cache=preview_cache,
-                    active_video_content_id=getattr(service, "_active_video_content_id", None),
+        # Prefetch maps in batches so already-migrated m.sb_v >= 1 videos skip individual RPCs.
+        slice_map_ids = [
+            int(row["map_msg_id"])
+            for row, rules in slice_items
+            if row.get("map_msg_id") is not None
+            and any(rule.name == "video_512kb_subblocks" for rule in rules)
+        ]
+        prefetched_maps: Dict[int, Dict[str, Any]] = {}
+        if len(slice_map_ids) >= 2:
+            try:
+                prefetched_maps = await _prefetch_maps_batched(
+                    client, api_id, metadata_manager, slice_map_ids
                 )
-                if outcome == "upgraded":
-                    any_upgraded = True
-                    current_row["format_ver"] = rule.target_version
-                elif outcome == "already_upgraded":
-                    needs_cloud_sync = True
-                    current_row["format_ver"] = rule.target_version
+            except asyncio.CancelledError:
+                raise
+            except FloodWaitError as fw:
+                if fw.seconds <= max_flood_wait_sleep_seconds:
+                    logger.info(
+                        "Batched map prefetch hit FloodWait (%ss); sleeping before continuing.",
+                        fw.seconds,
+                    )
+                    await asyncio.sleep(float(fw.seconds) + 1.0)
                 else:
-                    all_completed = False
+                    logger.warning(
+                        "Batched map prefetch hit long FloodWait (%ss > %ss); pausing pass until next login.",
+                        fw.seconds,
+                        max_flood_wait_sleep_seconds,
+                    )
                     break
 
-            if not all_completed:
-                stats["skipped"] += 1
+        batch_sbv_stamps: list[tuple[int, str | None]] = []
+        remaining_items: list[tuple[Dict[str, Any], list[FileFormatRule]]] = []
+        for file_row, applicable_rules in slice_items:
+            fid = int(file_row["file_id"])
+            raw_mid = file_row.get("map_msg_id")
+            prefetched_entry = prefetched_maps.get(int(raw_mid)) if raw_mid is not None else None
+            # Only fast-stamp when video_512kb_subblocks is the sole pending rule so newer rules still execute.
+            if (
+                len(applicable_rules) == 1
+                and applicable_rules[0].name == "video_512kb_subblocks"
+                and _has_legacy_sbv_marker(prefetched_entry, fid)
+            ):
+                attempted.add(fid)
+                batch_sbv_stamps.append((fid, target_version))
+                stats["already_upgraded"] += 1
+            else:
+                remaining_items.append((file_row, applicable_rules))
+
+        if batch_sbv_stamps:
+            await asyncio.to_thread(file_repo.update_file_format_vers_batch, batch_sbv_stamps)
+            needs_cloud_sync = True
+
+        for file_row, applicable_rules in remaining_items:
+            file_id = int(file_row["file_id"])
+            if file_id in attempted:
                 continue
 
-            stored_ver = await asyncio.to_thread(_read_current_format_ver, main_db, file_id)
-            if stored_ver != target_version:
-                await asyncio.to_thread(file_repo.update_file_format_ver, file_id, target_version)
-                needs_cloud_sync = True
-            if any_upgraded:
-                stats["upgraded"] += 1
-                if inter_item_delay_seconds > 0:
-                    await asyncio.sleep(float(inter_item_delay_seconds))
-            else:
-                stats["already_upgraded"] += 1
-        except asyncio.CancelledError:
-            raise
-        except FloodWaitError as fw:
-            if fw.seconds <= max_flood_wait_sleep_seconds:
-                logger.info(
-                    "Legacy video sub-block backfill hit FloodWait (%ss) for file_id=%s; sleeping.",
+            can_continue = await _wait_while_busy_or_stopped(
+                service, transfer_service, shared_state, busy_poll_seconds=busy_poll_seconds
+            )
+            if not can_continue:
+                stop_pass = True
+                break
+
+            attempted.add(file_id)
+            try:
+                any_upgraded = False
+                all_completed = True
+                current_row = dict(file_row)
+                raw_mid = file_row.get("map_msg_id")
+                prefetched_entry = prefetched_maps.get(int(raw_mid)) if raw_mid is not None else None
+                for rule in applicable_rules:
+                    handler_kwargs: Dict[str, Any] = {
+                        "stream_buffer": stream_buffer,
+                        "preview_cache": preview_cache,
+                        "active_video_content_id": getattr(service, "_active_video_content_id", None),
+                    }
+                    if rule.name == "video_512kb_subblocks" and isinstance(prefetched_entry, dict):
+                        handler_kwargs["prefetched_map_data"] = prefetched_entry
+                    outcome = await rule.handler(
+                        current_row,
+                        main_db,
+                        metadata_manager,
+                        shared_state,
+                        **handler_kwargs,
+                    )
+                    if outcome == "upgraded":
+                        any_upgraded = True
+                        current_row["format_ver"] = rule.target_version
+                    elif outcome == "already_upgraded":
+                        needs_cloud_sync = True
+                        current_row["format_ver"] = rule.target_version
+                    else:
+                        all_completed = False
+                        break
+
+                if not all_completed:
+                    stats["skipped"] += 1
+                    continue
+
+                stored_ver = await asyncio.to_thread(_read_current_format_ver, main_db, file_id)
+                if stored_ver != target_version:
+                    await asyncio.to_thread(file_repo.update_file_format_ver, file_id, target_version)
+                    needs_cloud_sync = True
+                if any_upgraded:
+                    stats["upgraded"] += 1
+                    if inter_item_delay_seconds > 0:
+                        await asyncio.sleep(float(inter_item_delay_seconds))
+                else:
+                    stats["already_upgraded"] += 1
+            except asyncio.CancelledError:
+                raise
+            except FloodWaitError as fw:
+                if fw.seconds <= max_flood_wait_sleep_seconds:
+                    logger.info(
+                        "Legacy video sub-block backfill hit FloodWait (%ss) for file_id=%s; sleeping.",
+                        fw.seconds,
+                        file_id,
+                    )
+                    await asyncio.sleep(float(fw.seconds) + 1.0)
+                    continue
+                logger.warning(
+                    "Legacy video sub-block backfill hit long FloodWait (%ss > %ss); pausing pass until next login.",
                     fw.seconds,
-                    file_id,
+                    max_flood_wait_sleep_seconds,
                 )
-                await asyncio.sleep(float(fw.seconds) + 1.0)
-                continue
-            logger.warning(
-                "Legacy video sub-block backfill hit long FloodWait (%ss > %ss); pausing pass until next login.",
-                fw.seconds,
-                max_flood_wait_sleep_seconds,
-            )
-            break
-        except Exception as exc:
-            stats["failed"] += 1
-            logger.warning(
-                "Legacy video sub-block backfill failed for file_id=%s: %s",
-                file_id,
-                exc,
-            )
+                stop_pass = True
+                break
+            except Exception as exc:
+                stats["failed"] += 1
+                logger.warning(
+                    "Legacy video sub-block backfill failed for file_id=%s: %s",
+                    file_id,
+                    exc,
+                )
 
     if needs_cloud_sync and _is_client_connected(getattr(shared_state, "client", None)):
         await _sync_cloud_db_confirmed(

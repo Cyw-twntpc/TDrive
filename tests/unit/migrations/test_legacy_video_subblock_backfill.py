@@ -878,3 +878,79 @@ class TestCandidateFilteringAndBackfillLoop:
             ver_row = conn.execute("SELECT format_ver FROM files WHERE id = ?", (fid,)).fetchone()
         assert ver_row["format_ver"] == APP_VERSION
         assert len(FILE_FORMAT_MIGRATION_RULES) >= 1
+
+    @pytest.mark.asyncio
+    async def test_backfill_batches_map_prefetch_and_fast_stamps_legacy_sbv(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        state = _make_shared_state()
+        fids_sbv: list[int] = []
+        mids_sbv: list[int] = []
+        for idx in range(25):
+            mid = utils.encode_global_msg_id(1, 2000 + idx)
+            fid, _ = _insert_file(main_db, 1, f"done_{idx}.mp4", f"{idx:02x}" * 32, mid)
+            fids_sbv.append(fid)
+            mids_sbv.append(mid)
+
+        mid_upgrade = utils.encode_global_msg_id(1, 3000)
+        fid_upgrade, _ = _insert_file(main_db, 1, "todo.mp4", "ee" * 32, mid_upgrade, size=1024)
+        new_mid = utils.encode_global_msg_id(1, 3001)
+        new_p1 = utils.encode_global_msg_id(1, 3002)
+        key = cr.generate_key(("ee" * 32)[:32], ("ee" * 32)[-32:])
+        enc_p1 = cr.encrypt(_make_faststart_bytes(), key)
+
+        prefetched_payload = {
+            mid: {str(fid): {"c": [[1, utils.encode_global_msg_id(1, 4000 + i), "h"]], "m": {"sb_v": 1}}}
+            for i, (fid, mid) in enumerate(zip(fids_sbv, mids_sbv))
+        }
+        prefetched_payload[mid_upgrade] = {
+            str(fid_upgrade): {"c": [[1, utils.encode_global_msg_id(1, 4999), "h_old"]], "m": {}}
+        }
+
+        mm = MagicMock()
+        mm._map_cache = {}
+        mm._fetch_map_files_batch = AsyncMock(return_value=prefetched_payload)
+        mm.fetch_map_file = AsyncMock()
+        mm.save_map_file = AsyncMock(return_value=new_mid)
+        mm.sync_db_to_cloud = AsyncMock(return_value=True)
+        service = SimpleNamespace(
+            _closed=False,
+            _is_closing=False,
+            _shared_state=state,
+            db_handler=main_db,
+            metadata_manager=mm,
+            buffer=None,
+            preview_cache=None,
+            _active_video_content_id=None,
+            _transfer_service=SimpleNamespace(has_active_transfers=lambda: False, _is_closing=False),
+        )
+
+        with (
+            patch(
+                "core_app.migrations.video_subblock_compat._download_raw_chunk_for_backfill",
+                AsyncMock(return_value=enc_p1),
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._upload_subblocked_chunk_for_backfill",
+                AsyncMock(return_value=(new_p1, "new_h1")),
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat._delete_cloud_messages_best_effort",
+                AsyncMock(return_value=2),
+            ),
+            patch(
+                "core_app.migrations.video_subblock_compat.telegram_comms.check_and_rotate_group_if_needed",
+                new_callable=AsyncMock,
+            ),
+        ):
+            stats = await backfill_legacy_video_subblocks(service, inter_item_delay_seconds=0.0)
+
+        mm._fetch_map_files_batch.assert_awaited_once_with(
+            state.client, state.api_id, mids_sbv + [mid_upgrade], evict_cache=False
+        )
+        mm.fetch_map_file.assert_not_awaited()
+        assert stats["already_upgraded"] == 25
+        assert stats["upgraded"] == 1
+        with main_db.locked_connection() as conn:
+            vers = {row["id"]: row["format_ver"] for row in conn.execute("SELECT id, format_ver FROM files").fetchall()}
+        assert all(vers[fid] == APP_VERSION for fid in fids_sbv)
+        assert vers[fid_upgrade] == APP_VERSION
