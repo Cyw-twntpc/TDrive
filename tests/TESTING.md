@@ -39,7 +39,7 @@ uv run --frozen pytest tests/ -x
 uv run --frozen pytest tests/ --ignore=tests/frontend --randomly-seed=42 -q
 ```
 
-**Requirements:** Use `uv run --frozen ...` (locked to Python `3.12.10` in `.python-version`, `pyproject.toml`, and `uv.lock`).
+**Requirements:** Use `uv run --frozen ...` (locked to Python `3.12.10` in `.python-version`, `pyproject.toml`, and `uv.lock`). On Windows, `tests/conftest.py` automatically sets `QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu"` (matching CI so Chromium GPU/sandbox helpers do not hang at exit) and defaults `QT_QPA_PLATFORM=offscreen` for pure-widget tests (which call `.show()`) so native windows do not pop up; runs that include QtWebEngine (`tests/frontend/`, `test_main_window_frameless.py`, `test_web_browser_workspace.py`, or broad `tests/`/`tests/unit/presentation` runs) keep the `windows` platform to avoid PySide6 6.10.1 offscreen C++ teardown crashes/hangs. Explicit env var overrides are always honored.
 
 ---
 

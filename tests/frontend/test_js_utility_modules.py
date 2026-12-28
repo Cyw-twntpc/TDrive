@@ -1,6 +1,7 @@
 """Explicit behavioral tests for frontend JS utility modules and state transitions (Phase 5)."""
 
 import asyncio
+import gc
 import json
 import os
 import threading
@@ -168,6 +169,9 @@ def js_env(qapp):
     th.join(timeout=3)
     if not loop.is_closed():
         loop.close()
+    del env_main, env_login, page_main, page_login, ch_main, ch_login, bridge
+    QCoreApplication.processEvents()
+    gc.collect()
 
 
 def test_selection_manager_marquee_and_clear(js_env):

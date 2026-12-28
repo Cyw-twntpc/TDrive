@@ -796,6 +796,37 @@ _FRONTEND_E2E_BASENAMES = frozenset(
     }
 )
 
+# On Windows (PySide6 6.10.1), QtWebEngine (both QWebEngineView and multi-page QWebEnginePage
+# fixtures) can crash or hang at C++ teardown under QT_QPA_PLATFORM=offscreen, while pure QWidget
+# tests (which call .show()) run headlessly and exit cleanly offscreen.
+_QTWEBENGINE_TEST_PATHS = (
+    "tests/frontend",
+    "test_main_window_frameless.py",
+    "test_web_browser_workspace.py",
+    "tests/unit/presentation",
+    "tests/integration/presentation",
+)
+
+
+def pytest_configure(config):
+    """Align local Windows Qt/WebEngine test flags with CI and run pure-widget tests offscreen."""
+    if sys.platform != "win32":
+        return
+    # Match Windows CI flags so Chromium GPU/sandbox helpers never hang at pytest exit.
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox --disable-gpu")
+    if os.environ.get("QT_QPA_PLATFORM"):
+        return
+    raw_args = [str(arg).replace("\\", "/") for arg in (config.args or ())]
+    if not raw_args:
+        return
+    uses_webengine = any(
+        any(marker in arg for marker in _QTWEBENGINE_TEST_PATHS)
+        or arg.rstrip("/") in ("tests", "tests/unit", "tests/integration")
+        for arg in raw_args
+    )
+    if not uses_webengine:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
 
 def pytest_collection_modifyitems(config, items):
     """Auto-apply layer markers based on directory layout and fixture usage."""

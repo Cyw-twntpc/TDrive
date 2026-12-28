@@ -7,12 +7,46 @@ Exhaustive unit tests for TDrive presentation layer:
 """
 
 import os
+import gc
 import json
 import asyncio
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
 from core_app.presentation.web_bridge.api_bridge import Bridge
+
+
+def _teardown_qt_window(win, qapp) -> None:
+    """Deterministically detach WebEngine/WebChannel hooks and flush C++ deletion before exit."""
+    if win is None:
+        return
+    if hasattr(win, "_is_logging_out"):
+        win._is_logging_out = True
+    if hasattr(win, "_is_ready_to_close"):
+        win._is_ready_to_close = True
+    for method in (
+        "_disconnect_app_state_signal",
+        "_detach_request_interceptor",
+        "_detach_web_channel",
+        "_dispose_web_view",
+    ):
+        fn = getattr(win, method, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+    try:
+        win.close()
+    except Exception:
+        pass
+    try:
+        win.deleteLater()
+    except Exception:
+        pass
+    if qapp is not None:
+        qapp.processEvents()
+    gc.collect()
 
 
 class TestMainWindowFramelessAndProxy:
@@ -73,8 +107,7 @@ class TestMainWindowFramelessAndProxy:
                 mock_create_task.assert_called_once()
                 web_bridge.shared_state.background_tasks.discard(fake_task_idle)
         finally:
-            win._is_logging_out = True
-            win.close()
+            _teardown_qt_window(win, qapp)
 
     def test_bridge_classify_paths_concurrency_and_reorder(self, web_bridge, tmp_path):
         bridge = web_bridge.bridge
@@ -196,8 +229,7 @@ class TestMainWindowFramelessAndProxy:
                 mock_super_drop.assert_called_once()
             assert len(emitted_payloads) == 1
         finally:
-            win._is_logging_out = True
-            win.close()
+            _teardown_qt_window(win, qapp)
 
     @pytest.mark.asyncio
     async def test_main_window_graceful_shutdown_disconnects_client_without_self_cancelling(self, qapp, web_bridge):
@@ -226,8 +258,7 @@ class TestMainWindowFramelessAndProxy:
             web_bridge.shared_state.client.disconnect.assert_awaited_once()
             mock_app.quit.assert_called_once()
         finally:
-            win._is_logging_out = True
-            win.close()
+            _teardown_qt_window(win, qapp)
 
     @pytest.mark.asyncio
     async def test_login_window_close_event_closes_service_when_loop_running(self, qapp, web_bridge):
@@ -260,8 +291,7 @@ class TestMainWindowFramelessAndProxy:
             web_bridge.shared_state.client.disconnect.assert_awaited_once()
             mock_app.quit.assert_called_once()
         finally:
-            win._is_ready_to_close = True
-            win.close()
+            _teardown_qt_window(win, qapp)
 
     def test_main_window_win32_nccalcsize_and_nchittest(self, qapp, web_bridge):
         """Verify Win32 WM_NCCALCSIZE maximized insets and WM_NCHITTEST edge/caption hit routing."""
@@ -381,8 +411,7 @@ class TestMainWindowFramelessAndProxy:
             msg.wParam = 0
             assert win.nativeEvent(b"windows_generic_MSG", msg_ptr) == (True, 0)
         finally:
-            win._is_logging_out = True
-            win.close()
+            _teardown_qt_window(win, qapp)
 
     def test_local_media_request_interceptor_allowlist(self):
         from PySide6.QtCore import QUrl
@@ -529,10 +558,7 @@ class TestMainWindowFramelessAndProxy:
             assert hits == ["/thumb/1?token=test"]
         finally:
             web_bridge.service.video_player.port = orig_port
-            win._is_logging_out = True
-            win.close()
-            win.deleteLater()
-            QCoreApplication.processEvents()
+            _teardown_qt_window(win, qapp)
             srv.shutdown()
             srv.server_close()
 
@@ -730,10 +756,7 @@ class TestMainWindowFramelessAndProxy:
             assert not any("file origin does not match viewer's" in m for _lvl, m in console_errors)
         finally:
             web_bridge.service.video_player = orig_vp
-            win._is_logging_out = True
-            win.close()
-            win.deleteLater()
-            QCoreApplication.processEvents()
+            _teardown_qt_window(win, qapp)
             asyncio.run_coroutine_threadsafe(streamer.stop(), srv_loop).result(timeout=3)
             srv_loop.call_soon_threadsafe(srv_loop.stop)
             srv_thread.join(timeout=3)
@@ -867,10 +890,7 @@ class TestMainWindowFramelessAndProxy:
                     if getattr(win, "_shutdown_task", None) is not None:
                         await win._shutdown_task
             finally:
-                win._is_logging_out = True
-                win._disconnect_app_state_signal()
-                win.close()
-                win.deleteLater()
+                _teardown_qt_window(win, qapp)
         finally:
             web_bridge.service._shared_state.loop = orig_loop
 
@@ -1033,7 +1053,6 @@ class TestMainWindowVideoFullscreen:
 
     def test_handle_play_video_reuses_widget_and_player_then_close_resets(self, qapp):
         from types import SimpleNamespace
-        from PySide6.QtCore import QCoreApplication
         from PySide6.QtWidgets import QStackedWidget, QWidget
         from core_app.presentation.native_ui.windows.main_window import MainWindow
         from core_app.presentation.native_ui.widgets.video_player_widget import VideoPlayerWidget
@@ -1132,7 +1151,8 @@ class TestMainWindowVideoFullscreen:
                     win.stacked_widget.removeWidget(widget)
                     widget.deleteLater()
                 win.web_view.deleteLater()
-                QCoreApplication.processEvents()
+                qapp.processEvents()
+                gc.collect()
             finally:
                 VideoPlayerWidget._saved_volume = 100
                 VideoPlayerWidget._saved_muted = False
