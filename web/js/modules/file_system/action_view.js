@@ -164,16 +164,21 @@ const ActionView = {
                     onCancel();
                 }
             };
+            const modal = document.getElementById(modalId);
+            const unbindBackdrop = (typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function')
+                ? UIManager.bindBackdropClose(modal, onCancel, { stopPropagation: true })
+                : () => {};
             const cleanup = () => {
                 uiManager.toggleModal(modalId, false);
-                confirmBtn.removeEventListener('click', onConfirm);
-                cancelBtn.removeEventListener('click', onCancel);
-                closeBtn.removeEventListener('click', onCancel);
+                confirmBtn?.removeEventListener('click', onConfirm);
+                cancelBtn?.removeEventListener('click', onCancel);
+                closeBtn?.removeEventListener('click', onCancel);
+                unbindBackdrop();
                 document.removeEventListener('keydown', onKeyDown, true);
             };
-            confirmBtn.addEventListener('click', onConfirm);
-            cancelBtn.addEventListener('click', onCancel);
-            closeBtn.addEventListener('click', onCancel);
+            confirmBtn?.addEventListener('click', onConfirm);
+            cancelBtn?.addEventListener('click', onCancel);
+            closeBtn?.addEventListener('click', onCancel);
             document.addEventListener('keydown', onKeyDown, true);
         });
     },

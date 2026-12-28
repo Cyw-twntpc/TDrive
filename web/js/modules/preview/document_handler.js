@@ -381,6 +381,10 @@ const DocumentHandler = {
 
 document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('doc-close-btn')?.addEventListener('click', () => DocumentHandler.closeDocument());
+    const docModal = document.getElementById('document-modal');
+    if (docModal && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+        UIManager.bindBackdropClose(docModal, () => DocumentHandler.closeDocument(), { stopPropagation: true });
+    }
     document.getElementById('doc-retry-btn')?.addEventListener('click', () => {
         if (DocumentHandler.fileId) DocumentHandler.openDocument(DocumentHandler.fileId);
     });

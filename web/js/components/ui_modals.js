@@ -44,19 +44,24 @@ const UIModals = {
                     onOk();
                 }
             };
-            
+
+            const unbindBackdrop = (typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function')
+                ? UIManager.bindBackdropClose(modal, onClose, { stopPropagation: true })
+                : () => {};
+
             // Removes event listeners to prevent memory leaks.
             const cleanup = () => {
                 UIManager.toggleModal(modalId, false);
-                okBtn.removeEventListener('click', onOk);
-                cancelBtn.removeEventListener('click', onClose);
-                closeBtn.removeEventListener('click', onClose);
+                okBtn?.removeEventListener('click', onOk);
+                cancelBtn?.removeEventListener('click', onClose);
+                closeBtn?.removeEventListener('click', onClose);
+                unbindBackdrop();
                 document.removeEventListener('keydown', onKeyDown, true);
             };
 
-            okBtn.addEventListener('click', onOk);
-            cancelBtn.addEventListener('click', onClose);
-            closeBtn.addEventListener('click', onClose);
+            okBtn?.addEventListener('click', onOk);
+            cancelBtn?.addEventListener('click', onClose);
+            closeBtn?.addEventListener('click', onClose);
             document.addEventListener('keydown', onKeyDown, true);
             
             UIManager.toggleModal(modalId, true);
@@ -127,16 +132,21 @@ const UIModals = {
                 }
             };
             
+            const unbindBackdrop = (typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function')
+                ? UIManager.bindBackdropClose(modal, onOk, { stopPropagation: true })
+                : () => {};
+
             const cleanup = () => {
                 UIManager.toggleModal(modalId, false);
-                okBtn.removeEventListener('click', onOk);
-                closeBtn.removeEventListener('click', onOk);
+                okBtn?.removeEventListener('click', onOk);
+                closeBtn?.removeEventListener('click', onOk);
+                unbindBackdrop();
                 if (extraBtn) extraBtn.remove();
                 document.removeEventListener('keydown', onKeyDown, true);
             };
 
-            okBtn.addEventListener('click', onOk);
-            closeBtn.addEventListener('click', onOk);
+            okBtn?.addEventListener('click', onOk);
+            closeBtn?.addEventListener('click', onOk);
             if (extraBtn) extraBtn.addEventListener('click', onExtra);
             document.addEventListener('keydown', onKeyDown, true);
             
@@ -257,19 +267,26 @@ const UIModals = {
                 }
             };
 
+            const cancelBtn = modal.querySelector('#prompt-cancel-btn');
+            const closeBtn = modal.querySelector('#prompt-close-btn');
+            const unbindBackdrop = (typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function')
+                ? UIManager.bindBackdropClose(modal, onClose, { stopPropagation: true })
+                : () => {};
+
             const cleanup = () => {
                 UIManager.toggleModal(modalId, false);
                 input.removeEventListener('keydown', onKeyPress);
-                okBtn.removeEventListener('click', onOk);
-                modal.querySelector('#prompt-cancel-btn').removeEventListener('click', onClose);
-                modal.querySelector('#prompt-close-btn').removeEventListener('click', onClose);
+                okBtn?.removeEventListener('click', onOk);
+                cancelBtn?.removeEventListener('click', onClose);
+                closeBtn?.removeEventListener('click', onClose);
+                unbindBackdrop();
                 document.removeEventListener('keydown', onDocKeyDown, true);
             };
 
             input.addEventListener('keydown', onKeyPress);
-            okBtn.addEventListener('click', onOk);
-            modal.querySelector('#prompt-cancel-btn').addEventListener('click', onClose);
-            modal.querySelector('#prompt-close-btn').addEventListener('click', onClose);
+            okBtn?.addEventListener('click', onOk);
+            cancelBtn?.addEventListener('click', onClose);
+            closeBtn?.addEventListener('click', onClose);
             document.addEventListener('keydown', onDocKeyDown, true);
 
             UIManager.toggleModal(modalId, true);
@@ -346,6 +363,10 @@ const UIModals = {
                 }
             };
 
+            const unbindBackdrop = (typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function')
+                ? UIManager.bindBackdropClose(modal, onCancel, { stopPropagation: true })
+                : () => {};
+
             const cleanup = () => {
                 UIManager.toggleModal(modalId, false);
                 overwriteBtn?.removeEventListener('click', onOverwrite);
@@ -353,6 +374,7 @@ const UIModals = {
                 skipBtn?.removeEventListener('click', onSkip);
                 cancelBtn?.removeEventListener('click', onCancel);
                 closeBtn?.removeEventListener('click', onCancel);
+                unbindBackdrop();
                 document.removeEventListener('keydown', onDocKeyDown, true);
             };
 

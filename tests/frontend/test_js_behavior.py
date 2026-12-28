@@ -1784,9 +1784,9 @@ class TestShareFrontendBehavior:
                 const collapsedCount = document.querySelectorAll('#share-import-preview-tree .share-preview-folder.is-collapsed').length;
 
                 const importPromise = ShareController.submitImport();
-                const cancelBtn = document.getElementById('share-import-cancel-btn');
-                const cancelBtnEnabledDuringLoad = Boolean(cancelBtn && !cancelBtn.disabled);
-                cancelBtn.click();
+                const closeBtn = document.getElementById('share-import-close-btn');
+                const cancelBtnEnabledDuringLoad = Boolean(closeBtn && !closeBtn.disabled);
+                closeBtn.click();
                 await Promise.resolve();
 
                 resolveImport({ success: false, error_code: 'CANCELLED' });

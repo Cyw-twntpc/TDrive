@@ -1268,20 +1268,30 @@ const SettingsHandler = {
         document.getElementById('db-encryption-change-btn')?.addEventListener('click', () => {
             SettingsHandler.openDbEncryptionModal(SettingsHandler._dbEncryptionState.enabled ? 'change' : 'enable');
         });
-        document.getElementById('db-encryption-modal-close-btn')?.addEventListener('click', () => {
+        document.getElementById('db-encryption-modal-close-btn')?.addEventListener('click', (e) => {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
             SettingsHandler._closeDbEncryptionModal();
         });
-        document.getElementById('db-encryption-modal-cancel-btn')?.addEventListener('click', () => {
+        document.getElementById('db-encryption-modal-cancel-btn')?.addEventListener('click', (e) => {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
             SettingsHandler._closeDbEncryptionModal();
         });
         document.getElementById('db-encryption-modal-submit-btn')?.addEventListener('click', () => {
             SettingsHandler._submitDbEncryptionModal();
         });
-        document.getElementById('db-encryption-config-modal')?.addEventListener('click', (e) => {
-            if (e.target && e.target.id === 'db-encryption-config-modal') {
+        const encConfigModal = document.getElementById('db-encryption-config-modal');
+        if (encConfigModal && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            UIManager.bindBackdropClose(encConfigModal, () => {
                 SettingsHandler._closeDbEncryptionModal();
-            }
-        });
+            }, { stopPropagation: true });
+        } else {
+            encConfigModal?.addEventListener('click', (e) => {
+                if (e.target && e.target.id === 'db-encryption-config-modal') {
+                    if (typeof e.stopPropagation === 'function') e.stopPropagation();
+                    SettingsHandler._closeDbEncryptionModal();
+                }
+            });
+        }
         ['db-encryption-current-password', 'db-encryption-new-password', 'db-encryption-confirm-password'].forEach((id) => {
             document.getElementById(id)?.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {

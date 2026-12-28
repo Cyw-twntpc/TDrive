@@ -1660,7 +1660,6 @@
                 <p id="confirm-message" data-i18n="dialog.confirm_msg"></p>
             </div>
             <div class="modal-footer">
-                <button id="confirm-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="confirm-ok-btn" class="btn btn-danger" data-i18n="dialog.btn_ok"></button>
             </div>
         </div>
@@ -1681,7 +1680,6 @@
                 </label>
             </div>
             <div class="modal-footer" style="flex-wrap: wrap; gap: 8px;">
-                <button id="conflict-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="conflict-skip-btn" class="btn btn-secondary" data-i18n="dialog.conflict_btn_skip"></button>
                 <button id="conflict-rename-btn" class="btn btn-secondary" data-i18n="dialog.conflict_btn_rename"></button>
                 <button id="conflict-overwrite-btn" class="btn btn-danger" data-i18n="dialog.conflict_btn_overwrite"></button>
@@ -1829,7 +1827,6 @@
                 </div>
             </div>
             <div class="modal-footer">
-                <button id="br-cancel-btn" type="button" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="br-confirm-btn" type="button" class="btn btn-primary" disabled data-i18n="batch_rename.btn_apply"></button>
             </div>
         </div>
@@ -1848,7 +1845,6 @@
                 </div>
             </div>
             <div class="modal-footer">
-                <button id="move-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="move-confirm-btn" class="btn" data-i18n="dialog.btn_move_here"></button>
             </div>
         </div>
@@ -1881,7 +1877,6 @@
                 <p id="prompt-error" class="modal-error hidden"></p>
             </div>
             <div class="modal-footer">
-                <button id="prompt-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="prompt-ok-btn" class="btn" data-i18n="dialog.btn_ok"></button>
             </div>
         </div>
@@ -2125,9 +2120,6 @@
                     <button id="playlist-picker-create-btn" class="btn" data-i18n="music.btn_create_and_add"></button>
                 </div>
             </div>
-            <div class="modal-footer">
-                <button id="playlist-picker-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
-            </div>
         </div>
     </div>
 
@@ -2186,7 +2178,6 @@
                 </div>
             </div>
             <div class="modal-footer share-modal-footer">
-                <button id="share-create-cancel-btn" class="btn btn-secondary hidden" type="button" data-i18n="dialog.btn_cancel"></button>
                 <button id="share-goto-manage-btn" class="btn btn-secondary hidden">
                     <i class="fas fa-list-check"></i> <span data-i18n="share.btn_manage_shares"></span>
                 </button>
@@ -2284,7 +2275,6 @@
                 </div>
             </div>
             <div class="modal-footer share-modal-footer">
-                <button id="share-import-cancel-btn" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="share-import-back-btn" class="btn btn-secondary hidden" type="button">
                     <i class="fas fa-arrow-left"></i> <span data-i18n="share.btn_change_link"></span>
                 </button>
@@ -2321,8 +2311,7 @@
                 <div id="comp-dl-metrics" class="system-progress-sub tabular"></div>
                 <p id="comp-dl-error" class="modal-error hidden"></p>
             </div>
-            <div class="modal-footer">
-                <button id="comp-dl-cancel-btn" type="button" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
+            <div class="modal-footer hidden" id="comp-dl-footer">
                 <button id="comp-dl-retry-btn" type="button" class="btn hidden" data-i18n="preview.btn_retry"></button>
             </div>
         </div>
@@ -2359,11 +2348,41 @@
             </div>
             <div class="modal-footer">
                 <button id="update-skip-btn" type="button" class="btn btn-ghost-danger" data-i18n="update.btn_skip"></button>
-                <button id="update-later-btn" type="button" class="btn btn-secondary" data-i18n="update.btn_later"></button>
-                <button id="update-cancel-dl-btn" type="button" class="btn btn-secondary hidden" data-i18n="dialog.btn_cancel"></button>
                 <button id="update-open-release-btn" type="button" class="btn hidden" data-i18n="update.btn_open_release"></button>
                 <button id="update-download-btn" type="button" class="btn hidden" data-i18n="update.btn_download"></button>
                 <button id="update-install-btn" type="button" class="btn hidden" data-i18n="update.btn_install"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Manual File Health Check & Repair Modal -->
+    <div id="file-repair-modal" class="modal-overlay hidden unselectable" role="dialog" aria-modal="true" aria-labelledby="file-repair-title">
+        <div class="modal-content medium-modal file-repair-modal-content">
+            <div class="modal-header">
+                <h2 id="file-repair-title" data-i18n="repair.modal_title"></h2>
+                <button id="file-repair-close-btn" type="button" class="close-btn"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <p class="system-modal-desc" data-i18n="repair.background_hint"></p>
+                <div class="system-progress-meta">
+                    <span id="file-repair-stage-text"></span>
+                    <span id="file-repair-percent" class="tabular">0%</span>
+                </div>
+                <div class="system-progress-track">
+                    <div id="file-repair-progress-fill" class="system-progress-fill"></div>
+                </div>
+                <div class="file-repair-stats">
+                    <span class="file-repair-stat-chip"><span data-i18n="repair.stat_total"></span>: <strong id="file-repair-stat-total" class="tabular">0</strong></span>
+                    <span class="file-repair-stat-chip is-ok"><span data-i18n="repair.stat_healthy"></span>: <strong id="file-repair-stat-healthy" class="tabular">0</strong></span>
+                    <span class="file-repair-stat-chip is-info"><span data-i18n="repair.stat_repaired"></span>: <strong id="file-repair-stat-repaired" class="tabular">0</strong></span>
+                    <span class="file-repair-stat-chip is-danger"><span data-i18n="repair.stat_failed"></span>: <strong id="file-repair-stat-failed" class="tabular">0</strong></span>
+                </div>
+                <div id="file-repair-list" class="file-repair-list"></div>
+            </div>
+            <div class="modal-footer">
+                <button id="file-repair-abort-btn" type="button" class="btn btn-danger" data-i18n="repair.btn_abort"></button>
+                <button id="file-repair-retry-btn" type="button" class="btn btn-secondary hidden" data-i18n="repair.btn_retry_failed"></button>
+                <button id="file-repair-done-btn" type="button" class="btn hidden" data-i18n="share.btn_done"></button>
             </div>
         </div>
     </div>
@@ -2395,7 +2414,6 @@
                 <p id="db-encryption-modal-error" class="modal-error hidden"></p>
             </div>
             <div class="modal-footer">
-                <button id="db-encryption-modal-cancel-btn" type="button" class="btn btn-secondary" data-i18n="dialog.btn_cancel"></button>
                 <button id="db-encryption-modal-submit-btn" type="button" class="btn"></button>
             </div>
         </div>
@@ -2519,6 +2537,7 @@
     <script type="text/javascript" src="js/modules/file_system/file_list_controller.js?v=9"></script>
     <script type="text/javascript" src="js/modules/file_system/batch_rename_engine.js?v=1"></script>
     <script type="text/javascript" src="js/modules/file_system/batch_rename_view.js?v=1"></script>
+    <script type="text/javascript" src="js/modules/file_system/file_repair_view.js?v=1"></script>
     <script type="text/javascript" src="js/modules/file_system/action_view.js?v=9"></script>
     <script type="text/javascript" src="js/modules/file_system/action_controller.js?v=10"></script>
     <script type="text/javascript" src="js/modules/trash/trash_view.js?v=8"></script>

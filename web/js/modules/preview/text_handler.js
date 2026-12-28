@@ -592,6 +592,10 @@ const TextHandler = {
 
 document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('text-close-btn')?.addEventListener('click', () => TextHandler.closePreview());
+    const textModal = document.getElementById('text-modal');
+    if (textModal && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+        UIManager.bindBackdropClose(textModal, () => TextHandler.closePreview(), { stopPropagation: true });
+    }
     document.getElementById('text-retry-btn')?.addEventListener('click', () => {
         if (TextHandler.fileId) TextHandler.openPreview(TextHandler.fileId, TextHandler._fileName);
     });

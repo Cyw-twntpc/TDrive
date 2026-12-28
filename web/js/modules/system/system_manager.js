@@ -78,6 +78,10 @@ const SystemManager = {
         document.getElementById('comp-dl-close-btn')?.addEventListener('click', () => SystemManager._handleComponentModalClose());
         document.getElementById('comp-dl-cancel-btn')?.addEventListener('click', () => SystemManager._handleComponentModalCancel());
         document.getElementById('comp-dl-retry-btn')?.addEventListener('click', () => SystemManager._retryComponentModal());
+        const compDlModal = document.getElementById('component-download-modal');
+        if (compDlModal && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            UIManager.bindBackdropClose(compDlModal, () => SystemManager._handleComponentModalClose(), { stopPropagation: true });
+        }
 
         document.getElementById('check-updates-btn')?.addEventListener('click', () => SystemManager.checkForUpdates(true));
         document.getElementById('settings-open-update-btn')?.addEventListener('click', () => {
@@ -89,6 +93,10 @@ const SystemManager = {
 
         document.getElementById('update-modal-close-btn')?.addEventListener('click', () => SystemManager.closeUpdateModal());
         document.getElementById('update-later-btn')?.addEventListener('click', () => SystemManager.closeUpdateModal());
+        const updateModal = document.getElementById('app-update-modal');
+        if (updateModal && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            UIManager.bindBackdropClose(updateModal, () => SystemManager.closeUpdateModal(), { stopPropagation: true });
+        }
         document.getElementById('update-skip-btn')?.addEventListener('click', () => SystemManager._handleSkipVersion());
         document.getElementById('update-download-btn')?.addEventListener('click', () => SystemManager._handleStartUpdateDownload());
         document.getElementById('update-cancel-dl-btn')?.addEventListener('click', () => SystemManager._handleCancelUpdateDownload());

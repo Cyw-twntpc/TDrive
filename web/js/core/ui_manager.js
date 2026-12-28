@@ -181,6 +181,40 @@ const UIManager = {
         document.getElementById(modalId)?.classList.toggle('hidden', !show);
     },
 
+    /**
+     * Bind drag-safe backdrop click-to-close on a modal overlay.
+     * Ignores clicks that started on inner modal content (e.g. text selection dragging out).
+     * Still supports synthetic click events dispatched directly on modalEl.
+     * @returns {Function} Cleanup function to remove attached listeners.
+     */
+    bindBackdropClose(modalEl, onClose, options = {}) {
+        if (!modalEl || typeof onClose !== 'function' || typeof modalEl.addEventListener !== 'function') {
+            return () => {};
+        }
+        let mouseDownTarget = null;
+        const onMouseDown = (e) => {
+            mouseDownTarget = e.target;
+        };
+        const onClick = (e) => {
+            const canClose = typeof options.canClose === 'function' ? options.canClose() : true;
+            const startedOnBackdrop = mouseDownTarget === null || mouseDownTarget === modalEl;
+            mouseDownTarget = null;
+            if (!canClose) return;
+            if (e.target === modalEl && startedOnBackdrop) {
+                if (options.stopPropagation && typeof e.stopPropagation === 'function') {
+                    e.stopPropagation();
+                }
+                onClose(e);
+            }
+        };
+        modalEl.addEventListener('mousedown', onMouseDown);
+        modalEl.addEventListener('click', onClick);
+        return () => {
+            modalEl.removeEventListener('mousedown', onMouseDown);
+            modalEl.removeEventListener('click', onClick);
+        };
+    },
+
     updateUserAvatar(AppState) {
         const userBtn = document.getElementById('user-btn');
         if (!userBtn) return;
@@ -225,9 +259,23 @@ const UIManager = {
         });
 
         document.addEventListener('click', (e) => {
-            if (!e.target.closest('.popover') && !e.target.closest('[data-popover]')) {
-                document.querySelectorAll('.popover').forEach(p => p.classList.add('hidden'));
+            const target = e.target;
+            if (target && typeof target.closest === 'function') {
+                if (
+                    target.closest('.popover')
+                    || target.closest('[data-popover]')
+                    || target.closest('.modal-overlay')
+                ) {
+                    return;
+                }
             }
+            if (target && target.isConnected === false) {
+                return;
+            }
+            if (typeof document.querySelector === 'function' && document.querySelector('.modal-overlay:not(.hidden)')) {
+                return;
+            }
+            document.querySelectorAll('.popover').forEach(p => p.classList.add('hidden'));
         });
 
         document.getElementById('settings-close-btn')?.addEventListener('click', () => {

@@ -1182,7 +1182,7 @@ def test_p1_text_gallery_updater_and_switch_page(js_env):
             document.getElementById('alert-ok-btn')?.click();
         }
         if (!document.getElementById('confirm-modal')?.classList.contains('hidden')) {
-            document.getElementById('confirm-cancel-btn')?.click();
+            document.getElementById('confirm-close-btn')?.click();
         }
         GalleryHandler.init();
         let spaceLeakedToWindow = false;

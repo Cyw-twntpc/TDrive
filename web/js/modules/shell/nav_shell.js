@@ -16,8 +16,10 @@ window.NavShell = {
             const rect = mainContent.getBoundingClientRect();
             if (rect && rect.width > 0) {
                 const rootStyle = document.documentElement.style;
-                rootStyle.setProperty('--main-center-x', `${(rect.left + rect.width / 2).toFixed(1)}px`);
-                rootStyle.setProperty('--main-avail-width', `${rect.width.toFixed(1)}px`);
+                rootStyle.setProperty('--main-left', `${Math.round(rect.left)}px`);
+                rootStyle.setProperty('--main-right', `${Math.max(0, Math.round(window.innerWidth - rect.right))}px`);
+                rootStyle.setProperty('--main-center-x', `${Math.round(rect.left + rect.width / 2)}px`);
+                rootStyle.setProperty('--main-avail-width', `${Math.round(rect.width)}px`);
             }
         }
 

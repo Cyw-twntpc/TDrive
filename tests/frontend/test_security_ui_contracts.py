@@ -129,7 +129,7 @@ class TestPhase1FrontendSecurityAndReliability:
             const p2 = UIModals.showConfirm('Confirm', '<b data-x=1>Bold</b><img src=x onerror="window.__xssFired=true">');
             const confirmEl = document.getElementById('confirm-message');
             const confirmChildrenDefault = confirmEl.children.length;
-            document.getElementById('confirm-cancel-btn').click();
+            document.getElementById('confirm-close-btn').click();
             await p2;
 
             const p3 = UIModals.showConfirm('ConfirmHtml', '<b>SafeTrusted</b>', 'btn-danger', { allowHtml: true });
@@ -235,7 +235,7 @@ class TestPhase1FrontendSecurityAndReliability:
                 );
                 document.querySelector('#move-tree-container .tree-content[data-id="2"]').click();
                 if (keyCancel === 'btn') {
-                    document.getElementById('move-cancel-btn').click();
+                    document.getElementById('move-close-btn').click();
                 } else {
                     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
                 }

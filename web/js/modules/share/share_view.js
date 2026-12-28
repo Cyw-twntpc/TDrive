@@ -219,6 +219,8 @@ const ShareView = {
         cancelBtn?.classList.toggle('hidden', stage !== 'loading');
         doneBtn?.classList.toggle('hidden', stage === 'loading');
         gotoBtn?.classList.toggle('hidden', stage !== 'success');
+        const footerEl = document.querySelector('#share-create-modal .modal-footer');
+        footerEl?.classList.toggle('hidden', stage === 'loading');
         if (doneBtn) doneBtn.disabled = (stage === 'loading');
 
         if (stage === 'loading') {

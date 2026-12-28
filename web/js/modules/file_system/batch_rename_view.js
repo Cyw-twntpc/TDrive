@@ -805,9 +805,15 @@ const BatchRenameView = {
         });
         bind(elCancelBtn, 'click', closeModal);
         bind(elCloseBtn, 'click', closeModal);
-        bind(modal, 'click', (e) => {
-            if (e.target === modal) closeModal();
-        });
+        if (typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            BatchRenameView._cleanupFns.push(
+                UIManager.bindBackdropClose(modal, closeModal, { canClose: () => !state.busy, stopPropagation: true })
+            );
+        } else {
+            bind(modal, 'click', (e) => {
+                if (e.target === modal && !state.busy) closeModal();
+            });
+        }
         const onKeyDown = (e) => {
             if (e.key === 'Escape' && !state.busy) {
                 e.preventDefault();

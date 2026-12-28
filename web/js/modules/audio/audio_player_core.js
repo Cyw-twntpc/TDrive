@@ -335,6 +335,10 @@ const AudioPlayerHandler = {
     _bindPickerModalEvents() {
         document.getElementById('playlist-picker-close-btn')?.addEventListener('click', () => UIManager.toggleModal('playlist-picker-modal', false));
         document.getElementById('playlist-picker-cancel-btn')?.addEventListener('click', () => UIManager.toggleModal('playlist-picker-modal', false));
+        const pickerModal = document.getElementById('playlist-picker-modal');
+        if (pickerModal && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            UIManager.bindBackdropClose(pickerModal, () => UIManager.toggleModal('playlist-picker-modal', false), { stopPropagation: true });
+        }
         document.getElementById('playlist-picker-create-btn')?.addEventListener('click', () => AudioPlayerHandler._handleCreateAndAddFromPicker());
         document.getElementById('playlist-picker-new-name')?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {

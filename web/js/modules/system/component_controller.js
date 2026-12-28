@@ -327,6 +327,7 @@ const SystemComponentController = {
         document.getElementById('comp-dl-error')?.classList.add('hidden');
         document.getElementById('comp-dl-retry-btn')?.classList.add('hidden');
         document.getElementById('comp-dl-cancel-btn')?.classList.remove('hidden');
+        document.getElementById('comp-dl-footer')?.classList.add('hidden');
 
         modal.classList.remove('hidden');
         return await SystemManager._startComponentDownload(componentName, Boolean(options?.reinstall));
@@ -339,8 +340,10 @@ const SystemComponentController = {
         SystemManager._activeComponentReinstall = Boolean(reinstall);
         const retryBtn = document.getElementById('comp-dl-retry-btn');
         const cancelBtn = document.getElementById('comp-dl-cancel-btn');
+        const footerEl = document.getElementById('comp-dl-footer');
         const errorEl = document.getElementById('comp-dl-error');
         retryBtn?.classList.add('hidden');
+        footerEl?.classList.add('hidden');
         errorEl?.classList.add('hidden');
         if (cancelBtn) cancelBtn.disabled = false;
 
@@ -410,6 +413,7 @@ const SystemComponentController = {
                     ? SystemManager._t('components.btn_resume', 'Resume Download')
                     : SystemManager._t('preview.btn_retry', 'Retry');
                 retryBtn.classList.remove('hidden');
+                footerEl?.classList.remove('hidden');
             }
             return res;
         } catch (err) {
@@ -418,6 +422,7 @@ const SystemComponentController = {
                 errorEl.classList.remove('hidden');
             }
             retryBtn?.classList.remove('hidden');
+            footerEl?.classList.remove('hidden');
             return { success: false };
         } finally {
             SystemManager._componentBusy = false;

@@ -68,6 +68,10 @@ const ShareController = {
         document.getElementById('share-create-close-btn')?.addEventListener('click', () => ShareController._closeCreateModal());
         document.getElementById('share-create-done-btn')?.addEventListener('click', () => ShareController._closeCreateModal());
         document.getElementById('share-create-cancel-btn')?.addEventListener('click', () => ShareController.cancelCurrentOperation());
+        const createModalEl = document.getElementById('share-create-modal');
+        if (createModalEl && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            UIManager.bindBackdropClose(createModalEl, () => ShareController._closeCreateModal(), { stopPropagation: true });
+        }
         document.getElementById('share-goto-manage-btn')?.addEventListener('click', () => {
             ShareController._closeCreateModal();
             if (typeof window.switchPage === 'function') window.switchPage('shared');
@@ -79,6 +83,10 @@ const ShareController = {
 
         document.getElementById('share-import-close-btn')?.addEventListener('click', () => ShareController._closeImportModal());
         document.getElementById('share-import-cancel-btn')?.addEventListener('click', () => ShareController._closeImportModal());
+        const importModalEl = document.getElementById('share-import-modal');
+        if (importModalEl && typeof UIManager !== 'undefined' && typeof UIManager.bindBackdropClose === 'function') {
+            UIManager.bindBackdropClose(importModalEl, () => ShareController._closeImportModal(), { stopPropagation: true });
+        }
         document.getElementById('share-import-back-btn')?.addEventListener('click', () => {
             ShareView.setImportModalStage('input');
             const input = document.getElementById('share-import-input');
@@ -510,7 +518,10 @@ const ShareController = {
     },
 
     _closeCreateModal() {
-        if (ShareController._isOperating) return;
+        if (ShareController._isOperating) {
+            ShareController.cancelCurrentOperation();
+            return;
+        }
         UIManager.toggleModal('share-create-modal', false);
     },
 
