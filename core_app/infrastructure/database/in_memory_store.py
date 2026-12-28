@@ -26,6 +26,7 @@ class InMemorySqliteMixin:
         _savepoint_seq: int
         _initialized: bool
         sync_manager: Any
+
         def _init_db(self) -> None: ...
 
     def _wal_batch_ctx(self):
@@ -45,6 +46,8 @@ class InMemorySqliteMixin:
         if self._connection is None:
             self._connection = sqlite3.connect(":memory:", check_same_thread=False, cached_statements=100)
             self._connection.row_factory = sqlite3.Row
+            # Pin page_size before creating any tables so page-level diffs stay consistent across platforms.
+            self._connection.execute("PRAGMA page_size = 4096")
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._connection.execute("PRAGMA temp_store = MEMORY")
             self._connection.execute("PRAGMA cache_size = -16384")

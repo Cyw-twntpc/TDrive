@@ -51,11 +51,17 @@ def _encode_record(sql: str, params: Tuple[Any, ...]) -> bytes:
 def _decode_record(data: bytes) -> Tuple[str, Tuple[Any, ...]]:
     """Deserialize UTF-8 JSON WAL payload into (sql, params_tuple) after structural validation."""
     payload = json.loads(data.decode("utf-8"))
-    if not isinstance(payload, list) or len(payload) != 2 or not isinstance(payload[0], str) or not isinstance(payload[1], list):
+    if (
+        not isinstance(payload, list)
+        or len(payload) != 2
+        or not isinstance(payload[0], str)
+        or not isinstance(payload[1], list)
+    ):
         raise ValueError("Invalid WAL record structure")
     sql = payload[0]
     params = tuple(_decode_param(v) for v in payload[1])
     return sql, params
+
 
 def _iter_valid_wal_frames(
     stream: BinaryIO,
@@ -76,7 +82,7 @@ def _iter_valid_wal_frames(
                 on_corruption(msg)
             break
 
-        data_len = struct.unpack('<I', header)[0]
+        data_len = struct.unpack("<I", header)[0]
         remaining = max(0, file_size - stream.tell())
         if data_len == 0 or data_len > MAX_WAL_RECORD_BYTES or (data_len + 4) > remaining:
             msg = (
@@ -104,7 +110,7 @@ def _iter_valid_wal_frames(
                 on_corruption(msg)
             break
 
-        expected_crc = struct.unpack('<I', footer)[0]
+        expected_crc = struct.unpack("<I", footer)[0]
         actual_crc = zlib.crc32(data) & 0xFFFFFFFF
         if expected_crc != actual_crc:
             msg = f"CRC32 mismatch detected in {path_label}! Dropping corrupted record and stopping replay."
@@ -117,7 +123,7 @@ def _iter_valid_wal_frames(
 
 
 class TransactionLogger:
-    def __init__(self, log_path: str = './file/user_data/pending_ops.bin'):
+    def __init__(self, log_path: str = "./file/user_data/pending_ops.bin"):
         self.log_path = log_path
         self._lock = threading.RLock()
         self._batch_depth = 0
@@ -154,7 +160,7 @@ class TransactionLogger:
                 return
             payload = bytes(self._batch_buffer)
             try:
-                with open(self.log_path, 'ab') as f:
+                with open(self.log_path, "ab") as f:
                     f.write(payload)
                     f.flush()
                     os.fsync(f.fileno())
@@ -172,8 +178,8 @@ class TransactionLogger:
             crc = zlib.crc32(data) & 0xFFFFFFFF
 
             # Format: <I (length 4 bytes) + data + <I (crc 4 bytes)
-            header = struct.pack('<I', data_len)
-            footer = struct.pack('<I', crc)
+            header = struct.pack("<I", data_len)
+            footer = struct.pack("<I", crc)
             frame = header + data + footer
 
             with self._lock:
@@ -181,30 +187,30 @@ class TransactionLogger:
                     self._batch_buffer.extend(frame)
                     return
 
-                with open(self.log_path, 'ab') as f:
+                with open(self.log_path, "ab") as f:
                     f.write(frame)
                     f.flush()
-                    os.fsync(f.fileno()) # Force write to physical disk
+                    os.fsync(f.fileno())  # Force write to physical disk
         except Exception as e:
             logger.error(f"Log append failed: {e}")
-            raise # Ensure caller (DB Handler) knows the write failed
+            raise  # Ensure caller (DB Handler) knows the write failed
 
     def rotate(self, epoch: int | None = None):
         """Atomic log rotation: append to .bak, tag optional snapshot epoch, then truncate via os.replace."""
         with self._lock:
             if self._batch_buffer:
                 self.flush_batch()
-            bak_path = self.log_path + '.bak'
+            bak_path = self.log_path + ".bak"
             if os.path.exists(self.log_path):
                 try:
                     if os.path.getsize(self.log_path) > 0:
-                        with open(self.log_path, 'rb') as src, open(bak_path, 'ab') as dst:
+                        with open(self.log_path, "rb") as src, open(bak_path, "ab") as dst:
                             shutil.copyfileobj(src, dst, length=65536)
                             dst.flush()
                             os.fsync(dst.fileno())
 
-                        tmp_path = self.log_path + '.tmp'
-                        with open(tmp_path, 'wb') as f:
+                        tmp_path = self.log_path + ".tmp"
+                        with open(tmp_path, "wb") as f:
                             f.flush()
                             os.fsync(f.fileno())
                         os.replace(tmp_path, self.log_path)
@@ -213,10 +219,10 @@ class TransactionLogger:
                     raise
 
             if epoch is not None and os.path.exists(bak_path) and os.path.getsize(bak_path) > 0:
-                epoch_path = self.log_path + '.bak.epoch'
-                epoch_tmp = epoch_path + '.tmp'
+                epoch_path = self.log_path + ".bak.epoch"
+                epoch_tmp = epoch_path + ".tmp"
                 try:
-                    with open(epoch_tmp, 'w', encoding='ascii') as ef:
+                    with open(epoch_tmp, "w", encoding="ascii") as ef:
                         ef.write(str(int(epoch)))
                         ef.flush()
                         os.fsync(ef.fileno())
@@ -231,13 +237,13 @@ class TransactionLogger:
             self.last_replay_count = 0
             self.last_replay_had_corruption = False
 
-            bak_path = self.log_path + '.bak'
-            bak_epoch_path = self.log_path + '.bak.epoch'
+            bak_path = self.log_path + ".bak"
+            bak_epoch_path = self.log_path + ".bak.epoch"
             skip_bak = False
 
             if os.path.exists(bak_epoch_path):
                 try:
-                    with open(bak_epoch_path, 'r', encoding='ascii') as ef:
+                    with open(bak_epoch_path, "r", encoding="ascii") as ef:
                         bak_epoch = int(ef.read().strip())
                     row = conn.execute("PRAGMA user_version").fetchone()
                     db_epoch = int(row[0]) if row else 0
@@ -268,7 +274,7 @@ class TransactionLogger:
         ts = int(time.time())
         with self._lock:
             self._batch_buffer.clear()
-            for candidate in (self.log_path + '.bak', self.log_path + '.bak.epoch', self.log_path):
+            for candidate in (self.log_path + ".bak", self.log_path + ".bak.epoch", self.log_path):
                 if os.path.exists(candidate):
                     quarantined = f"{candidate}.corrupt.{ts}"
                     try:
@@ -292,10 +298,8 @@ class TransactionLogger:
 
         try:
             file_size = os.path.getsize(path)
-            with open(path, 'rb') as f, conn:
-                for data in _iter_valid_wal_frames(
-                    f, file_size, on_corruption=_mark_corrupt, path_label=path
-                ):
+            with open(path, "rb") as f, conn:
+                for data in _iter_valid_wal_frames(f, file_size, on_corruption=_mark_corrupt, path_label=path):
                     try:
                         sql, params = _decode_record(data)
                         conn.execute(sql, params)
@@ -320,13 +324,64 @@ class TransactionLogger:
         with self._lock:
             if self._batch_buffer:
                 return True
-            for candidate in (self.log_path, self.log_path + '.bak'):
+            for candidate in (self.log_path, self.log_path + ".bak"):
                 try:
                     if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
                         return True
                 except OSError:
                     return True
             return False
+
+    @property
+    def conflict_marker_path(self) -> str:
+        """Return the sidecar marker path written when a remote snapshot conflict is detected."""
+        return self.log_path + ".conflict"
+
+    def mark_conflict(self, reason: str = "") -> None:
+        """Atomically record a remote conflict marker so next startup quarantines conflicting WAL."""
+        marker_path = self.conflict_marker_path
+        tmp_path = marker_path + ".tmp"
+        with self._lock:
+            try:
+                os.makedirs(os.path.dirname(marker_path), exist_ok=True)
+                payload = json.dumps({"reason": reason, "timestamp": time.time()}, ensure_ascii=False)
+                with open(tmp_path, "w", encoding="utf-8") as mf:
+                    mf.write(payload)
+                    mf.flush()
+                    os.fsync(mf.fileno())
+                os.replace(tmp_path, marker_path)
+            except OSError as exc:
+                logger.warning("Failed writing WAL conflict marker '%s': %s", marker_path, exc)
+
+    def has_conflict_marker(self) -> bool:
+        """Return True when a prior session flagged a remote snapshot conflict."""
+        return os.path.exists(self.conflict_marker_path)
+
+    def quarantine_conflict_logs(self) -> bool:
+        """Quarantine WAL files from a conflicted session instead of replaying colliding PKs."""
+        ts = int(time.time())
+        moved_any = False
+        with self._lock:
+            self._batch_buffer.clear()
+            for candidate in (
+                self.log_path + ".bak",
+                self.log_path + ".bak.epoch",
+                self.log_path,
+                self.conflict_marker_path,
+            ):
+                if os.path.exists(candidate):
+                    quarantined = f"{candidate}.conflict.{ts}"
+                    try:
+                        os.replace(candidate, quarantined)
+                        moved_any = True
+                        logger.warning("Quarantined conflicted WAL file '%s' -> '%s'", candidate, quarantined)
+                    except OSError:
+                        try:
+                            os.remove(candidate)
+                            moved_any = True
+                        except OSError as rm_err:
+                            logger.warning("Failed to remove conflicted WAL file '%s': %s", candidate, rm_err)
+        return moved_any
 
     def reset_logs(self) -> None:
         """Clear in-memory batch buffer and delete both active and backup WAL files (e.g. on logout)."""
@@ -335,10 +390,12 @@ class TransactionLogger:
             self._batch_depth = 0
             for candidate in (
                 self.log_path,
-                self.log_path + '.bak',
-                self.log_path + '.bak.epoch',
-                self.log_path + '.bak.epoch.tmp',
-                self.log_path + '.tmp',
+                self.log_path + ".bak",
+                self.log_path + ".bak.epoch",
+                self.log_path + ".bak.epoch.tmp",
+                self.log_path + ".tmp",
+                self.conflict_marker_path,
+                self.conflict_marker_path + ".tmp",
             ):
                 if os.path.exists(candidate):
                     try:
@@ -349,7 +406,7 @@ class TransactionLogger:
     def clear(self):
         """Clears backup log and epoch marker after successful cloud sync."""
         with self._lock:
-            for candidate in (self.log_path + '.bak', self.log_path + '.bak.epoch'):
+            for candidate in (self.log_path + ".bak", self.log_path + ".bak.epoch"):
                 if os.path.exists(candidate):
                     try:
                         os.remove(candidate)

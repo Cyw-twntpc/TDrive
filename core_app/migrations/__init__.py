@@ -34,6 +34,11 @@ from core_app.migrations.schema_migrations import (
     migrate_share_db,
     migrate_transfer_db,
 )
+from core_app.migrations.snapshot_compat import (
+    LEGACY_MAIN_FTS_TRIGGERS,
+    decode_legacy_snapshot_payload,
+    strip_legacy_main_fts5_objects,
+)
 from core_app.migrations.thumbnail_compat import (
     IMAGE_THUMBNAIL_EXTENSIONS,
     VIDEO_THUMBNAIL_EXTENSIONS,
@@ -78,6 +83,7 @@ __all__ = [
     "FORWARD_DB_MIGRATIONS",
     "FileFormatRule",
     "MIN_SUPPORTED_DATA_VERSION",
+    "LEGACY_MAIN_FTS_TRIGGERS",
     "MAIN_DB_MIGRATIONS",
     "SHARE_DB_MIGRATIONS",
     "SUBBLOCK_FORMAT_VERSION",
@@ -95,6 +101,7 @@ __all__ = [
     "clear_legacy_key_caches",
     "clear_legacy_key_providers",
     "clear_runtime_schema_migrations",
+    "decode_legacy_snapshot_payload",
     "decrypt_secure_data_compat",
     "decrypt_secure_payload_with_status",
     "decrypt_with_migrations",
@@ -125,6 +132,7 @@ __all__ = [
     "run_schema_migrations",
     "run_v230_post_login_compat_repairs",
     "salvage_from_corrupt_legacy_thumbs_db",
+    "strip_legacy_main_fts5_objects",
     "sync_legacy_thumbnails_to_preview_cache",
     "try_decrypt_legacy_secure_payload",
     "upgrade_single_legacy_video_subblocks",

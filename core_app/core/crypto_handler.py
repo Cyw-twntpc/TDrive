@@ -19,9 +19,9 @@ import keyring
 
 logger = logging.getLogger(__name__)
 
-_KEYRING_SERVICE = 'TDrive'
-_KEYRING_KEY = 'crypto_pepper'
-_KEYRING_FALLBACK_HWID_KEY = 'crypto_fallback_hwid'
+_KEYRING_SERVICE = "TDrive"
+_KEYRING_KEY = "crypto_pepper"
+_KEYRING_FALLBACK_HWID_KEY = "crypto_fallback_hwid"
 _HASH_BUFFER_SIZE = 1024 * 1024  # 1 MB streaming hash buffer
 PBKDF2_ITERATIONS = 600_000
 
@@ -56,10 +56,7 @@ def clear_key_caches() -> None:
 
 
 def _is_real_keyring() -> bool:
-    return (
-        keyring.get_password is _REAL_KEYRING_GET_PASSWORD
-        and keyring.set_password is _REAL_KEYRING_SET_PASSWORD
-    )
+    return keyring.get_password is _REAL_KEYRING_GET_PASSWORD and keyring.set_password is _REAL_KEYRING_SET_PASSWORD
 
 
 def _get_pepper() -> bytes:
@@ -73,7 +70,7 @@ def _get_pepper() -> bytes:
     if pepper is None:
         pepper = secrets.token_hex(32)
         keyring.set_password(_KEYRING_SERVICE, _KEYRING_KEY, pepper)
-    encoded = pepper.encode('utf-8')
+    encoded = pepper.encode("utf-8")
     if use_cache:
         with _KEY_CACHE_LOCK:
             if _cached_pepper is None:
@@ -81,23 +78,21 @@ def _get_pepper() -> bytes:
             return _cached_pepper
     return encoded
 
+
 def _get_fallback_hwid() -> bytes:
     """Retrieves or persists a deterministic fallback HWID in OS keyring when machineid fails."""
     fallback_hwid = keyring.get_password(_KEYRING_SERVICE, _KEYRING_FALLBACK_HWID_KEY)
     if fallback_hwid is None:
         fallback_hwid = secrets.token_hex(32)
         keyring.set_password(_KEYRING_SERVICE, _KEYRING_FALLBACK_HWID_KEY, fallback_hwid)
-    return fallback_hwid.encode('utf-8')
+    return fallback_hwid.encode("utf-8")
+
 
 @functools.lru_cache(maxsize=32)
 def _derive_pbkdf2_key(salt: bytes, machine_specific_pepper: bytes) -> bytes:
     """Cache OWASP-recommended PBKDF2-HMAC-SHA256 derivation by (salt, pepper+hwid)."""
     kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=PBKDF2_ITERATIONS,
-        backend=default_backend()
+        algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS, backend=default_backend()
     )
     return kdf.derive(machine_specific_pepper)
 
@@ -115,7 +110,7 @@ def get_local_kdf_inputs(api_id: str) -> tuple[bytes, bytes]:
 
     if hwid is None:
         try:
-            hwid = machineid.id().encode('utf-8')
+            hwid = machineid.id().encode("utf-8")
         except Exception as e:
             logger.warning(f"Could not retrieve hardware ID, using persistent fallback. Error: {e}")
             hwid = _get_fallback_hwid()
@@ -135,41 +130,44 @@ def _get_encryption_key(api_id: str) -> bytes:
     salt, machine_specific_pepper = get_local_kdf_inputs(api_id)
     return _derive_pbkdf2_key(salt, machine_specific_pepper)
 
+
+def get_local_encryption_key(api_id: str) -> bytes:
+    """Public accessor for the machine-bound local AES-256 key (api_id + pepper + HWID)."""
+    return _get_encryption_key(str(api_id))
+
+
 @functools.lru_cache(maxsize=32)
 def generate_key_from_api_id(api_id: str) -> bytes:
     """Derive a deterministic 32-byte AES key with a domain-separated per-account salt."""
     salt = hashlib.sha256(f"tdrive-cloud-db-v2:{api_id}".encode("utf-8")).digest()
     kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=PBKDF2_ITERATIONS,
-        backend=default_backend()
+        algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS, backend=default_backend()
     )
-    return kdf.derive(str(api_id).encode('utf-8'))
+    return kdf.derive(str(api_id).encode("utf-8"))
 
 
 def encrypt_secure_data(data_dict: dict, api_id: str) -> str:
     """Encrypts data using AES-GCM; returns base64(iv + ciphertext + tag)."""
     key = _get_encryption_key(str(api_id))
-    plaintext = json.dumps(data_dict).encode('utf-8')
-    
+    plaintext = json.dumps(data_dict).encode("utf-8")
+
     iv = os.urandom(12)
     cipher = Cipher(algorithms.AES(key), modes.GCM(iv), backend=default_backend())
     encryptor = cipher.encryptor()
-    
+
     ciphertext = encryptor.update(plaintext) + encryptor.finalize()
     tag = encryptor.tag
-    
+
     encrypted_payload = iv + ciphertext + tag
-    return base64.b64encode(encrypted_payload).decode('utf-8')
+    return base64.b64encode(encrypted_payload).decode("utf-8")
+
 
 def decrypt_secure_data(encrypted_str: str, api_id: str) -> dict | None:
     """Decrypts a base64 credential payload, delegating legacy fallback to core_app.migrations."""
     api_id_str = str(api_id)
     key = _get_encryption_key(api_id_str)
     try:
-        encrypted_payload = base64.b64decode(encrypted_str.encode('utf-8'))
+        encrypted_payload = base64.b64decode(encrypted_str.encode("utf-8"))
         if len(encrypted_payload) < 28:
             raise ValueError("Encrypted credential payload too short.")
         iv = encrypted_payload[:12]
@@ -188,10 +186,11 @@ def decrypt_secure_data(encrypted_str: str, api_id: str) -> dict | None:
                 raise
             plaintext = migrated_plaintext
 
-        return json.loads(plaintext.decode('utf-8'))
+        return json.loads(plaintext.decode("utf-8"))
     except (InvalidTag, ValueError, TypeError, json.JSONDecodeError) as e:
         logger.warning(f"Failed to decrypt user credentials: {e}")
         return None
+
 
 def hash_data(data_source: str) -> str:
     """Computes SHA256 hash of a file."""
@@ -201,8 +200,10 @@ def hash_data(data_source: str) -> str:
             sha256_hash.update(byte_block)
     return sha256_hash.hexdigest()
 
+
 def hash_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
+
 
 def generate_key(password: str, salt: str) -> bytes:
     """Derive a 32-byte domain-separated HMAC-SHA256 key avoiding concatenation ambiguity."""
@@ -212,12 +213,15 @@ def generate_key(password: str, salt: str) -> bytes:
         hashlib.sha256,
     ).digest()
 
+
 def encrypt_subblocked(plaintext: bytes, key: bytes, block_size: int = SUBBLOCK_PLAINTEXT_SIZE) -> bytes:
     """Encrypt plaintext into a 512 KB sub-block framed AES-256-GCM payload for progressive streaming."""
     if not isinstance(plaintext, (bytes, bytearray, memoryview)):
         raise TypeError("plaintext must be bytes-like")
-    if not isinstance(block_size, int) or isinstance(block_size, bool) or not (
-        _SUBBLOCK_MIN_BLOCK_SIZE <= block_size <= _SUBBLOCK_MAX_BLOCK_SIZE
+    if (
+        not isinstance(block_size, int)
+        or isinstance(block_size, bool)
+        or not (_SUBBLOCK_MIN_BLOCK_SIZE <= block_size <= _SUBBLOCK_MAX_BLOCK_SIZE)
     ):
         raise ValueError(f"block_size must be between {_SUBBLOCK_MIN_BLOCK_SIZE} and {_SUBBLOCK_MAX_BLOCK_SIZE} bytes")
     mv_plain = memoryview(plaintext)
@@ -239,9 +243,9 @@ def encrypt_subblocked(plaintext: bytes, key: bytes, block_size: int = SUBBLOCK_
         encryptor.authenticate_additional_data(aad)
         ciphertext = encryptor.update(plain_slice) + encryptor.finalize()
         tag = encryptor.tag
-        out[write_offset:write_offset + 12] = iv
-        out[write_offset + 12:write_offset + 12 + plain_len] = ciphertext
-        out[write_offset + 12 + plain_len:write_offset + 12 + plain_len + 16] = tag
+        out[write_offset : write_offset + 12] = iv
+        out[write_offset + 12 : write_offset + 12 + plain_len] = ciphertext
+        out[write_offset + 12 + plain_len : write_offset + 12 + plain_len + 16] = tag
         write_offset += plain_len + SUBBLOCK_OVERHEAD
     return bytes(out)
 
@@ -257,9 +261,7 @@ def parse_subblocked_header(data: bytes | bytearray | memoryview) -> tuple[int, 
     """Validate and unpack the 16-byte sub-block payload header into (version, block_size, plaintext_total_size)."""
     if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < SUBBLOCK_HEADER_SIZE:
         raise ValueError("Sub-blocked payload is shorter than its header.")
-    magic, version, block_size, plaintext_total_size = _SUBBLOCK_HEADER_STRUCT.unpack_from(
-        memoryview(data), 0
-    )
+    magic, version, block_size, plaintext_total_size = _SUBBLOCK_HEADER_STRUCT.unpack_from(memoryview(data), 0)
     if magic != SUBBLOCK_MAGIC:
         raise ValueError("Invalid sub-blocked payload magic.")
     if version != 1:
@@ -281,8 +283,8 @@ def _decrypt_subblock_frame_raw(
         raise ValueError("Sub-block frame length mismatch.")
     mv = memoryview(frame)
     iv = bytes(mv[:12])
-    ciphertext = mv[12:12 + expected_plain_len]
-    tag = bytes(mv[12 + expected_plain_len:frame_len])
+    ciphertext = mv[12 : 12 + expected_plain_len]
+    tag = bytes(mv[12 + expected_plain_len : frame_len])
     aad = struct.pack("!6sII", SUBBLOCK_MAGIC, subblock_index, expected_plain_len)
     try:
         cipher = Cipher(algorithms.AES(key), modes.GCM(iv, tag), backend=default_backend())
@@ -329,7 +331,7 @@ def _decrypt_subblock_frame(
         raise ValueError("Sub-block frame extends past payload end.")
     mv = memoryview(encrypted_data)
     return _decrypt_subblock_frame_raw(
-        mv[frame_offset:frame_offset + frame_len], key, subblock_index, expected_plain_len
+        mv[frame_offset : frame_offset + frame_len], key, subblock_index, expected_plain_len
     )
 
 
@@ -339,18 +341,14 @@ def decrypt_subblocked(encrypted_data: bytes, key: bytes) -> bytes:
     num_blocks = (plaintext_total_size + block_size - 1) // block_size if plaintext_total_size > 0 else 0
     expected_len = SUBBLOCK_HEADER_SIZE + num_blocks * SUBBLOCK_OVERHEAD + plaintext_total_size
     if len(encrypted_data) != expected_len:
-        raise ValueError(
-            f"Sub-blocked payload length mismatch: expected {expected_len}, got {len(encrypted_data)}."
-        )
+        raise ValueError(f"Sub-blocked payload length mismatch: expected {expected_len}, got {len(encrypted_data)}.")
     if num_blocks == 0:
         return b""
     plaintext = bytearray(plaintext_total_size)
     write_offset = 0
     for index in range(num_blocks):
-        plain_slice = _decrypt_subblock_frame(
-            encrypted_data, key, block_size, plaintext_total_size, index
-        )
-        plaintext[write_offset:write_offset + len(plain_slice)] = plain_slice
+        plain_slice = _decrypt_subblock_frame(encrypted_data, key, block_size, plaintext_total_size, index)
+        plaintext[write_offset : write_offset + len(plain_slice)] = plain_slice
         write_offset += len(plain_slice)
     return bytes(plaintext)
 
@@ -358,9 +356,7 @@ def decrypt_subblocked(encrypted_data: bytes, key: bytes) -> bytes:
 def decrypt_subblock_at(encrypted_data: bytes, key: bytes, subblock_index: int) -> bytes:
     """Decrypt a single sub-block frame at subblock_index using O(1) frame offset math."""
     _version, block_size, plaintext_total_size = parse_subblocked_header(encrypted_data)
-    return _decrypt_subblock_frame(
-        encrypted_data, key, block_size, plaintext_total_size, subblock_index
-    )
+    return _decrypt_subblock_frame(encrypted_data, key, block_size, plaintext_total_size, subblock_index)
 
 
 def encrypt(plaintext: bytes, key: bytes) -> bytes:
@@ -372,8 +368,9 @@ def encrypt(plaintext: bytes, key: bytes) -> bytes:
     mv[:12] = iv
     written = encryptor.update_into(plaintext, mv[12:])
     encryptor.finalize()
-    mv[12 + written:12 + written + 16] = encryptor.tag
+    mv[12 + written : 12 + written + 16] = encryptor.tag
     return bytes(out)
+
 
 def decrypt(encrypted_data: bytes, key: bytes) -> bytes:
     if is_subblocked_payload(encrypted_data):
@@ -394,4 +391,6 @@ def decrypt(encrypted_data: bytes, key: bytes) -> bytes:
         plaintext = decryptor.update(ciphertext) + decryptor.finalize()
         return plaintext
     except InvalidTag as exc:
-        raise ValueError("Decryption failed: The ciphertext is invalid or the key is incorrect. Data may be tampered with.") from exc
+        raise ValueError(
+            "Decryption failed: The ciphertext is invalid or the key is incorrect. Data may be tampered with."
+        ) from exc
