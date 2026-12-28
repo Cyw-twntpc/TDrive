@@ -71,6 +71,7 @@ markers = [
 
 [tool.coverage.run]
 source = ["core_app", "main"]
+relative_files = true
 omit = [
     "core_app/vendor/*",
     "tests/*",
@@ -80,12 +81,10 @@ omit = [
 source = [
     "core_app",
     "*/core_app",
-    "*\\core_app",
 ]
 main_entry = [
     "main.py",
     "*/main.py",
-    "*\\main.py",
 ]
 
 [tool.coverage.report]
