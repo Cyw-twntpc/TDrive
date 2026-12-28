@@ -83,6 +83,7 @@ def isolated_user_data_paths():
     mp.setattr(core_utils, "get_logs_dir", lambda: Path(temp_log_dir))
     os.makedirs(os.path.join(temp_user_data_dir, "browser_profile"), exist_ok=True)
     os.makedirs(os.path.join(temp_user_data_dir, "ingest_temp"), exist_ok=True)
+    os.makedirs(os.path.join(temp_user_data_dir, "db_cache"), exist_ok=True)
 
     orig_tx_init = TransactionLogger.__init__
 
@@ -392,6 +393,17 @@ def _reset_isolated_settings_file(isolated_user_data_paths):
             os.remove(settings_path)
         except OSError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_isolated_db_cache(isolated_user_data_paths):
+    """Ensure local encrypted snapshot caches never leak between tests under randomized ordering."""
+    db_cache_dir = os.path.join(isolated_user_data_paths, "db_cache")
+    if os.path.exists(db_cache_dir):
+        shutil.rmtree(db_cache_dir, ignore_errors=True)
+    yield
+    if os.path.exists(db_cache_dir):
+        shutil.rmtree(db_cache_dir, ignore_errors=True)
 
 
 @pytest.fixture(scope="session", autouse=True)

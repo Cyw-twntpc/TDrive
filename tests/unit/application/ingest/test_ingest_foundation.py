@@ -183,7 +183,7 @@ class TestForwardDatabaseAndRepository:
         ok = await mgr.sync_db_to_cloud(client, state.group_id, state.api_id)
         assert ok is True
         assert len(uploaded_blobs) == 1
-        assert uploaded_blobs[0][1] == FORWARD_SNAPSHOT_TAG
+        assert uploaded_blobs[0][1].startswith(FORWARD_SNAPSHOT_TAG)
 
         # Reset DB and restore from the uploaded snapshot
         fwd_db.reset_in_memory_db()

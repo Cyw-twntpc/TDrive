@@ -9,6 +9,9 @@ class ForwardMetadataManager(BaseCloudSnapshotManager):
     """Manages encrypted cloud snapshots of ForwardDatabaseConnection inside the user's storage group."""
 
     SNAPSHOT_TAG = FORWARD_SNAPSHOT_TAG
+    DELTA_TAG = "#tdrive_forward_db_delta"
+    CACHE_SCOPE = "forward_db"
+    ENABLE_INCREMENTAL_SYNC = True
     ALLOWED_TABLES = frozenset({"forward_channels", "forwarded_media"})
     SNAPSHOT_FILENAME_PREFIX = "tdrive_forward_snapshot"
     DB_LABEL = "forward DB"

@@ -104,18 +104,17 @@ class TestPhase1MetadataSnapshotSafety:
         assert ok is True
         assert len(captured_payloads) == 1
 
-        import gzip
+        from core_app.infrastructure.telegram.snapshot_codec import decode_base_envelope
 
         key = crypto_handler.generate_key_from_api_id("123456")
-        raw_uploaded = gzip.decompress(crypto_handler.decrypt(captured_payloads[0], key))
-        assert len(raw_uploaded) < raw_with_fts_size
+        envelope = crypto_handler.decrypt(captured_payloads[0], key)
+        _header, raw_uploaded = decode_base_envelope(envelope)
+        assert len(raw_uploaded) <= raw_with_fts_size
 
         check_conn = sqlite3.connect(":memory:")
         try:
             check_conn.deserialize(raw_uploaded)
-            freelist = check_conn.execute("PRAGMA freelist_count").fetchone()[0]
             has_fts = check_conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name = 'search_index'").fetchone()[0]
-            assert freelist == 0
             assert has_fts == 0
         finally:
             check_conn.close()

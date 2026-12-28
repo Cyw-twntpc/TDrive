@@ -13,15 +13,17 @@ from collections import OrderedDict as SysOrderedDict, defaultdict
 
 from core_app.core import utils
 from core_app.core import crypto_handler as cr
-from core_app.migrations import decrypt_with_migrations
+from core_app.migrations import decrypt_with_migrations, strip_legacy_main_fts5_objects
 from core_app.infrastructure.telegram import telegram_comms
 from core_app.infrastructure.telegram.base_snapshot_manager import BaseCloudSnapshotManager
 from core_app.infrastructure.database.main_db.database import DatabaseConnection
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.database.main_db.repositories.folder_repository import FolderRepository
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
+
 # Avoid circular import if SharedState is only for typing
 from typing import TYPE_CHECKING
+
 if TYPE_CHECKING:
     from core_app.core.shared_state import SharedState
 
@@ -35,6 +37,9 @@ class MetadataManager(BaseCloudSnapshotManager):
     """
 
     SNAPSHOT_TAG = "#tdrive_db_snapshot"
+    DELTA_TAG = "#tdrive_db_delta"
+    CACHE_SCOPE = "main_db"
+    ENABLE_INCREMENTAL_SYNC = True
     ALLOWED_TABLES = frozenset(
         {"folders", "files", "file_folder_map", "trash_metadata", "worker_bots", "storage_groups"}
     )
@@ -45,7 +50,7 @@ class MetadataManager(BaseCloudSnapshotManager):
 
     _map_rr_counter = itertools.count()
 
-    def __init__(self, db_handler: DatabaseConnection, shared_state: 'SharedState'):
+    def __init__(self, db_handler: DatabaseConnection, shared_state: "SharedState"):
         super().__init__(db_handler, shared_state)
         self.folder_repo = FolderRepository(self.db)
         self.file_repo = FileRepository(self.db)
@@ -79,8 +84,8 @@ class MetadataManager(BaseCloudSnapshotManager):
 
     def _record_group_mapping(self, idx: Any, tg_id: int) -> None:
         """Persist storage group index -> Telegram chat ID mapping into shared_state."""
-        if hasattr(self, 'shared_state') and self.shared_state:
-            if not hasattr(self.shared_state, 'group_id_map') or self.shared_state.group_id_map is None:
+        if hasattr(self, "shared_state") and self.shared_state:
+            if not hasattr(self.shared_state, "group_id_map") or self.shared_state.group_id_map is None:
                 self.shared_state.group_id_map = {}
             self.shared_state.group_id_map[idx] = tg_id
 
@@ -102,8 +107,8 @@ class MetadataManager(BaseCloudSnapshotManager):
             group_ids_to_search.append(group_id)
 
         existing_map = (
-            getattr(self.shared_state, 'group_id_map', None)
-            if hasattr(self, 'shared_state') and self.shared_state
+            getattr(self.shared_state, "group_id_map", None)
+            if hasattr(self, "shared_state") and self.shared_state
             else None
         )
         if existing_map:
@@ -117,7 +122,7 @@ class MetadataManager(BaseCloudSnapshotManager):
             except Exception as ge:
                 logger.warning(f"Could not discover TDrive groups from client: {ge}")
 
-        if hasattr(self, 'shared_state') and self.shared_state and self.shared_state.group_id:
+        if hasattr(self, "shared_state") and self.shared_state and self.shared_state.group_id:
             group_ids_to_search.append(self.shared_state.group_id)
 
         unique_group_ids: list[int] = []
@@ -127,6 +132,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         return unique_group_ids
 
     def _post_binary_restore_locked(self, conn: sqlite3.Connection) -> None:
+        strip_legacy_main_fts5_objects(conn)
         self.db._create_tables()
         self.db._seed_default_data()
         self.db._create_triggers()
@@ -146,11 +152,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         self.db.rebuild_search_index()
 
     def _prepare_snapshot_temp_conn(self, temp_conn: sqlite3.Connection) -> None:
-        """Strip FTS5 shadow tables/triggers and VACUUM outside _db_lock to shrink snapshot ~65%."""
-        for trig in ('folders_ai', 'folders_ad', 'folders_au', 'files_ai', 'files_ad', 'files_au'):
-            temp_conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-        temp_conn.execute("DROP TABLE IF EXISTS search_index")
-        temp_conn.execute("VACUUM")
+        """No-op: temp.search_index lives outside main and compaction controls VACUUM."""
 
     @staticmethod
     def _execute_snapshot_insert(conn: sqlite3.Connection, table_name: str, stmt: str) -> None:
@@ -188,11 +190,11 @@ class MetadataManager(BaseCloudSnapshotManager):
         if is_inline_tdm:
             compressed_data = base64.b64decode(raw_payload)
             decrypted = decrypt_with_migrations(compressed_data, key, "cloud_db", *key_args)
-            json_data = json.loads(zlib.decompress(decrypted).decode('utf-8'))
+            json_data = json.loads(zlib.decompress(decrypted).decode("utf-8"))
         else:
             decrypted = decrypt_with_migrations(raw_payload, key, "cloud_db", *key_args)
             decompressed = gzip.decompress(decrypted)
-            json_data = json.loads(decompressed.decode('utf-8'))
+            json_data = json.loads(decompressed.decode("utf-8"))
 
         if not isinstance(json_data, dict):
             raise ValueError(f"Invalid map file format for {map_msg_id}: expected dict, got {type(json_data)}")
@@ -200,15 +202,11 @@ class MetadataManager(BaseCloudSnapshotManager):
 
     async def _decode_map_message(self, msg, key: bytes, map_msg_id: int, api_id: Any = None) -> Dict:
         """Decode an inline TDM text message or media map message off the event loop."""
-        if getattr(msg, 'text', None) and str(msg.text).startswith("TDM:"):
+        if getattr(msg, "text", None) and str(msg.text).startswith("TDM:"):
             encoded_data = msg.text[4:]
-            return await asyncio.to_thread(
-                self._decode_map_bytes_sync, encoded_data, True, key, map_msg_id, api_id
-            )
+            return await asyncio.to_thread(self._decode_map_bytes_sync, encoded_data, True, key, map_msg_id, api_id)
         enc_data = await msg.download_media(file=bytes)
-        return await asyncio.to_thread(
-            self._decode_map_bytes_sync, enc_data, False, key, map_msg_id, api_id
-        )
+        return await asyncio.to_thread(self._decode_map_bytes_sync, enc_data, False, key, map_msg_id, api_id)
 
     async def fetch_map_file(self, client, api_id: int, map_msg_id: int) -> Dict:
         if map_msg_id in self._map_cache:
@@ -219,14 +217,8 @@ class MetadataManager(BaseCloudSnapshotManager):
         preview_cache = self._get_preview_cache()
         if preview_cache is not None:
             try:
-                persisted = await asyncio.to_thread(
-                    preview_cache.get_chunk_map, int(map_msg_id), api_id
-                )
-                if (
-                    isinstance(persisted, tuple)
-                    and len(persisted) == 2
-                    and isinstance(persisted[0], dict)
-                ):
+                persisted = await asyncio.to_thread(preview_cache.get_chunk_map, int(map_msg_id), api_id)
+                if isinstance(persisted, tuple) and len(persisted) == 2 and isinstance(persisted[0], dict):
                     local_map_data = persisted[0]
                     if len(self._map_cache) >= self._cache_size:
                         self._map_cache.popitem(last=False)
@@ -242,9 +234,11 @@ class MetadataManager(BaseCloudSnapshotManager):
 
             msgs = await client.get_messages(target_gid, ids=[raw_map_msg_id])
             if not msgs or not msgs[0]:
-                logger.warning(f"fetch_map_file: no messages returned for map_msg_id={map_msg_id} (raw={raw_map_msg_id}, group={target_gid})")
+                logger.warning(
+                    f"fetch_map_file: no messages returned for map_msg_id={map_msg_id} (raw={raw_map_msg_id}, group={target_gid})"
+                )
                 return {}
-            
+
             key = cr.generate_key_from_api_id(str(api_id))
             json_data = await self._decode_map_message(msgs[0], key, map_msg_id, api_id=api_id)
 
@@ -255,9 +249,7 @@ class MetadataManager(BaseCloudSnapshotManager):
 
             if preview_cache is not None:
                 try:
-                    await asyncio.to_thread(
-                        preview_cache.put_chunk_map, int(map_msg_id), api_id, json_data
-                    )
+                    await asyncio.to_thread(preview_cache.put_chunk_map, int(map_msg_id), api_id, json_data)
                 except Exception as cache_exc:
                     logger.debug("Local chunk map cache write skipped for %s: %s", map_msg_id, cache_exc)
 
@@ -266,7 +258,9 @@ class MetadataManager(BaseCloudSnapshotManager):
             logger.error(f"Failed to fetch map file {map_msg_id}: {e}")
             return {}
 
-    async def _fetch_maps_individually(self, client, api_id: int, map_msg_ids: List[int], results: Dict[int, Dict]) -> None:
+    async def _fetch_maps_individually(
+        self, client, api_id: int, map_msg_ids: List[int], results: Dict[int, Dict]
+    ) -> None:
         """Fetch map payloads one by one via fetch_map_file and evict them from cache."""
         for mid in map_msg_ids:
             try:
@@ -277,8 +271,14 @@ class MetadataManager(BaseCloudSnapshotManager):
                 self._map_cache.pop(mid, None)
 
     async def _fetch_group_map_batch(
-        self, client, api_id: int, target_gid: int, pairs: List[tuple[int, int]],
-        key: bytes, results: Dict[int, Dict], legacy_downloads: List[tuple[int, Any]]
+        self,
+        client,
+        api_id: int,
+        target_gid: int,
+        pairs: List[tuple[int, int]],
+        key: bytes,
+        results: Dict[int, Dict],
+        legacy_downloads: List[tuple[int, Any]],
     ) -> None:
         """Fetch up to 100 map messages from one Telegram group and queue media map downloads."""
         raw_to_global = {raw_id: gid for raw_id, gid in pairs}
@@ -296,7 +296,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         for idx, msg in enumerate(msgs):
             if msg is None:
                 continue
-            msg_id_val = getattr(msg, 'id', None)
+            msg_id_val = getattr(msg, "id", None)
             if isinstance(msg_id_val, int) and msg_id_val in raw_to_global:
                 global_msg_id = raw_to_global[msg_id_val]
             elif idx < len(pairs):
@@ -304,18 +304,21 @@ class MetadataManager(BaseCloudSnapshotManager):
             else:
                 continue
 
-            if getattr(msg, 'text', None) and str(msg.text).startswith("TDM:"):
+            if getattr(msg, "text", None) and str(msg.text).startswith("TDM:"):
                 try:
-                    results[global_msg_id] = await self._decode_map_message(
-                        msg, key, global_msg_id, api_id=api_id
-                    )
+                    results[global_msg_id] = await self._decode_map_message(msg, key, global_msg_id, api_id=api_id)
                 except Exception as e:
                     logger.error(f"Failed to decode map {global_msg_id} during deletion: {e}")
             else:
                 legacy_downloads.append((global_msg_id, msg))
 
     async def _fetch_map_files_batch(
-        self, client, api_id: int, map_msg_ids: List[int], default_group_id: Optional[int] = None, evict_cache: bool = True
+        self,
+        client,
+        api_id: int,
+        map_msg_ids: List[int],
+        default_group_id: Optional[int] = None,
+        evict_cache: bool = True,
     ) -> Dict[int, Dict]:
         """Fetch map payloads in batched 100-ID Telegram RPCs, optionally keeping them cached."""
         results: Dict[int, Dict] = {}
@@ -347,7 +350,7 @@ class MetadataManager(BaseCloudSnapshotManager):
             g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
             target_gid = (
                 self.shared_state.get_telegram_group_id(g_idx)
-                if hasattr(self, 'shared_state') and self.shared_state
+                if hasattr(self, "shared_state") and self.shared_state
                 else default_group_id
             )
             by_group[target_gid].append((raw_id, global_msg_id))
@@ -356,7 +359,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         for target_gid, pairs in by_group.items():
             for i in range(0, len(pairs), 100):
                 await self._fetch_group_map_batch(
-                    client, api_id, target_gid, pairs[i:i + 100], key, results, legacy_downloads
+                    client, api_id, target_gid, pairs[i : i + 100], key, results, legacy_downloads
                 )
 
         if legacy_downloads:
@@ -365,9 +368,7 @@ class MetadataManager(BaseCloudSnapshotManager):
             async def _download_legacy(gid: int, message):
                 async with sem:
                     try:
-                        results[gid] = await self._decode_map_message(
-                            message, key, gid, api_id=api_id
-                        )
+                        results[gid] = await self._decode_map_message(message, key, gid, api_id=api_id)
                     except Exception as e:
                         logger.error(f"Failed to download legacy map {gid} during deletion: {e}")
 
@@ -385,12 +386,12 @@ class MetadataManager(BaseCloudSnapshotManager):
     @staticmethod
     def _encode_map_payload_sync(map_data: Dict, api_id: int) -> tuple[str, bytes | None]:
         """Serialize, compress, and encrypt map JSON inside worker thread."""
-        json_str = json.dumps(map_data, separators=(',', ':'))
-        json_bytes = json_str.encode('utf-8')
+        json_str = json.dumps(map_data, separators=(",", ":"))
+        json_bytes = json_str.encode("utf-8")
         compressed = zlib.compress(json_bytes)
         key = cr.generate_key_from_api_id(str(api_id))
         encrypted = cr.encrypt(compressed, key)
-        b64_encoded = base64.b64encode(encrypted).decode('utf-8')
+        b64_encoded = base64.b64encode(encrypted).decode("utf-8")
         text_payload = f"TDM:{b64_encoded}"
         if len(text_payload) < 4000:
             return text_payload, None
@@ -403,25 +404,27 @@ class MetadataManager(BaseCloudSnapshotManager):
         Compresses, Encrypts (API_ID Key), Uploads Map. Returns bit-packed global_msg_id.
         """
         try:
-            text_payload, legacy_encrypted = await asyncio.to_thread(
-                self._encode_map_payload_sync, map_data, api_id
-            )
+            text_payload, legacy_encrypted = await asyncio.to_thread(self._encode_map_payload_sync, map_data, api_id)
 
-            available_bots = [
-                b for b in (getattr(self.shared_state, 'clients_pool', None) or [])
-                if b and b.is_connected()
-            ] if hasattr(self, 'shared_state') and self.shared_state else []
+            available_bots = (
+                [b for b in (getattr(self.shared_state, "clients_pool", None) or []) if b and b.is_connected()]
+                if hasattr(self, "shared_state") and self.shared_state
+                else []
+            )
             send_client = (
                 available_bots[next(MetadataManager._map_rr_counter) % len(available_bots)]
-                if available_bots else client
+                if available_bots
+                else client
             )
-            
+
             # Snapshot group index BEFORE sending to prevent rotation races mid-upload
             active_g_idx = 1
-            if hasattr(self, 'shared_state') and self.shared_state:
-                group_map = getattr(self.shared_state, 'group_id_map', None) or {}
+            if hasattr(self, "shared_state") and self.shared_state:
+                group_map = getattr(self.shared_state, "group_id_map", None) or {}
                 matched_idx = next((idx for idx, gid in group_map.items() if gid == group_id), None)
-                active_g_idx = matched_idx if matched_idx is not None else getattr(self.shared_state, 'active_group_index', 1)
+                active_g_idx = (
+                    matched_idx if matched_idx is not None else getattr(self.shared_state, "active_group_index", 1)
+                )
 
             if legacy_encrypted is None:
                 msg = await send_client.send_message(group_id, text_payload)
@@ -431,7 +434,9 @@ class MetadataManager(BaseCloudSnapshotManager):
                 msg = await send_client.send_file(group_id, file=f, force_document=True)
 
             global_msg_id = utils.encode_global_msg_id(active_g_idx, msg.id)
-            logger.debug(f"save_map_file: encoded group_index={active_g_idx}, raw_msg_id={msg.id} -> global={global_msg_id}")
+            logger.debug(
+                f"save_map_file: encoded group_index={active_g_idx}, raw_msg_id={msg.id} -> global={global_msg_id}"
+            )
 
             # Cache the result immediately
             if len(self._map_cache) >= self._cache_size:
@@ -441,14 +446,10 @@ class MetadataManager(BaseCloudSnapshotManager):
             preview_cache = self._get_preview_cache()
             if preview_cache is not None:
                 try:
-                    await asyncio.to_thread(
-                        preview_cache.put_chunk_map, int(global_msg_id), api_id, map_data
-                    )
+                    await asyncio.to_thread(preview_cache.put_chunk_map, int(global_msg_id), api_id, map_data)
                 except Exception as cache_exc:
-                    logger.debug(
-                        "Local chunk map cache write skipped for %s: %s", global_msg_id, cache_exc
-                    )
-            
+                    logger.debug("Local chunk map cache write skipped for %s: %s", global_msg_id, cache_exc)
+
             return global_msg_id
         except Exception as e:
             logger.error(f"Failed to save map file: {e}")
@@ -458,9 +459,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         """Return the cloud map message ID stored for a file ID, or None when unavailable."""
         try:
             with self.db.locked_connection() as conn:
-                row = conn.execute(
-                    "SELECT map_msg_id FROM files WHERE id = ?", (int(file_id),)
-                ).fetchone()
+                row = conn.execute("SELECT map_msg_id FROM files WHERE id = ?", (int(file_id),)).fetchone()
             if row and row["map_msg_id"]:
                 return int(row["map_msg_id"])
         except (sqlite3.Error, TypeError, ValueError) as exc:
@@ -481,19 +480,21 @@ class MetadataManager(BaseCloudSnapshotManager):
             )
             row = cursor.fetchone()
 
-        if not row or not row['map_msg_id']:
-            logger.warning(f"get_file_map_entry: map_msg_id is null/empty for file {file_id}; file may have been uploaded incompletely")
+        if not row or not row["map_msg_id"]:
+            logger.warning(
+                f"get_file_map_entry: map_msg_id is null/empty for file {file_id}; file may have been uploaded incompletely"
+            )
             return [], {}
 
-        map_data = await self.fetch_map_file(client, api_id, row['map_msg_id'])
+        map_data = await self.fetch_map_file(client, api_id, row["map_msg_id"])
         if not isinstance(map_data, dict):
             return [], {}
 
         file_data = map_data.get(str(file_id))
         if isinstance(file_data, dict):
-            raw_chunks = file_data.get('c')
+            raw_chunks = file_data.get("c")
             chunks = raw_chunks if isinstance(raw_chunks, list) else []
-            raw_meta = file_data.get('m')
+            raw_meta = file_data.get("m")
             meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
             return chunks, meta
         if isinstance(file_data, list):
@@ -506,28 +507,35 @@ class MetadataManager(BaseCloudSnapshotManager):
         """
         with self.db.locked_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
+            cursor.execute(
+                """
                 SELECT map_msg_id 
                 FROM files 
                 WHERE id = ?
-            """, (file_id,))
+            """,
+                (file_id,),
+            )
             row = cursor.fetchone()
 
-        if not row or not row['map_msg_id']:
-            logger.warning(f"get_file_chunks: map_msg_id is null/empty for file {file_id}; file may have been uploaded incompletely")
+        if not row or not row["map_msg_id"]:
+            logger.warning(
+                f"get_file_chunks: map_msg_id is null/empty for file {file_id}; file may have been uploaded incompletely"
+            )
             return []
 
-        map_msg_id = row['map_msg_id']
+        map_msg_id = row["map_msg_id"]
 
         map_data = await self.fetch_map_file(client, api_id, map_msg_id)
 
         file_data = map_data.get(str(file_id))
-        if isinstance(file_data, dict) and 'c' in file_data:
-            chunks = file_data['c']
+        if isinstance(file_data, dict) and "c" in file_data:
+            chunks = file_data["c"]
             logger.debug(f"get_file_chunks: retrieved {len(chunks)} chunks for file_id={file_id}")
             return chunks
 
-        logger.warning(f"get_file_chunks: map_data missing or malformed for file_id={file_id}, returning raw={file_data}")
+        logger.warning(
+            f"get_file_chunks: map_data missing or malformed for file_id={file_id}, returning raw={file_data}"
+        )
         return file_data if isinstance(file_data, list) else []
 
     async def get_files_chunks_batch(self, client, api_id: int, file_ids: List[int]) -> Dict[int, List[List[Any]]]:
@@ -539,12 +547,12 @@ class MetadataManager(BaseCloudSnapshotManager):
         with self.db.locked_connection() as conn:
             cursor = conn.cursor()
             for i in range(0, len(unique_fids), 900):
-                batch = unique_fids[i:i + 900]
+                batch = unique_fids[i : i + 900]
                 placeholders = ",".join("?" for _ in batch)
                 cursor.execute(f"SELECT id, map_msg_id FROM files WHERE id IN ({placeholders})", batch)
                 for row in cursor.fetchall():
-                    if row['map_msg_id']:
-                        fid_to_map_id[row['id']] = row['map_msg_id']
+                    if row["map_msg_id"]:
+                        fid_to_map_id[row["id"]] = row["map_msg_id"]
 
         if not fid_to_map_id:
             return {}
@@ -557,25 +565,26 @@ class MetadataManager(BaseCloudSnapshotManager):
             map_data = fetched_maps.get(map_msg_id)
             if isinstance(map_data, dict):
                 file_data = map_data.get(str(fid))
-                if isinstance(file_data, dict) and 'c' in file_data:
-                    chunks_by_fid[fid] = file_data['c']
+                if isinstance(file_data, dict) and "c" in file_data:
+                    chunks_by_fid[fid] = file_data["c"]
                 elif isinstance(file_data, list):
                     chunks_by_fid[fid] = file_data
         return chunks_by_fid
 
     # --- Transfer Integration Logic ---
 
-
-
-    async def process_file_transfer(self, client, api_id: int,
-                                    folder_id: int, file_id: int, chunks: List[List], metadata: Optional[Dict] = None):
+    async def process_file_transfer(
+        self, client, api_id: int, folder_id: int, file_id: int, chunks: List[List], metadata: Optional[Dict] = None
+    ):
         """
         Saves file chunk mapping and metadata to an independent Map File.
         """
-        logger.info(f"process_file_transfer: file_id={file_id}, target_group_index={self.shared_state.active_group_index}")
+        logger.info(
+            f"process_file_transfer: file_id={file_id}, target_group_index={self.shared_state.active_group_index}"
+        )
         target_gid = self.shared_state.active_telegram_group_id
         assert target_gid is not None
-        map_data = {str(file_id): {'c': chunks, 'm': metadata or {}}}
+        map_data = {str(file_id): {"c": chunks, "m": metadata or {}}}
         map_global_msg_id = await self.save_map_file(client, target_gid, api_id, map_data)
         self.shared_state.current_group_msg_count += 1
         await telegram_comms.check_and_rotate_group_if_needed(self.shared_state)
@@ -583,16 +592,17 @@ class MetadataManager(BaseCloudSnapshotManager):
 
     async def handle_deletion(self, client, group_id: int, api_id: int, deletion_results: List[Dict]):
         """
-        Process deletion results from DB. Independent Maps mean we must fetch the map, 
+        Process deletion results from DB. Independent Maps mean we must fetch the map,
         extract chunk and preview IDs, and delete them along with the map itself.
         """
         messages_to_delete = set()
         maps_to_delete_cloud_ids = set()
-        
+
         for res in deletion_results:
-            if not res.get('orphan'): continue
-            
-            cloud_msg_id = res.get('map_msg_id_to_delete')
+            if not res.get("orphan"):
+                continue
+
+            cloud_msg_id = res.get("map_msg_id_to_delete")
             if cloud_msg_id:
                 maps_to_delete_cloud_ids.add(cloud_msg_id)
                 messages_to_delete.add(cloud_msg_id)
@@ -609,9 +619,9 @@ class MetadataManager(BaseCloudSnapshotManager):
                         continue
                     for _file_key, file_info in map_data.items():
                         if isinstance(file_info, dict):
-                            if 'c' in file_info:
+                            if "c" in file_info:
                                 # Handle chunk lists (list of lists)
-                                for chunk_batch in file_info['c']:
+                                for chunk_batch in file_info["c"]:
                                     if isinstance(chunk_batch, list):
                                         if len(chunk_batch) >= 2:
                                             messages_to_delete.add(chunk_batch[1])
@@ -619,18 +629,22 @@ class MetadataManager(BaseCloudSnapshotManager):
                                             messages_to_delete.add(chunk_batch[0])
                                     else:
                                         messages_to_delete.add(chunk_batch)
-                                        
+
                             # Check for preview inside 'm' just in case
-                            if 'm' in file_info and isinstance(file_info['m'], dict):
-                                m_data = file_info['m']
-                                if 'p' in m_data and m_data['p']:
-                                    messages_to_delete.add(m_data['p'])
+                            if "m" in file_info and isinstance(file_info["m"], dict):
+                                m_data = file_info["m"]
+                                if "p" in m_data and m_data["p"]:
+                                    messages_to_delete.add(m_data["p"])
 
                 if messages_to_delete:
                     msgs_by_group = defaultdict(set)
                     for global_msg_id in messages_to_delete:
                         g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
-                        target_gid = self.shared_state.get_telegram_group_id(g_idx) if hasattr(self, 'shared_state') and self.shared_state else group_id
+                        target_gid = (
+                            self.shared_state.get_telegram_group_id(g_idx)
+                            if hasattr(self, "shared_state") and self.shared_state
+                            else group_id
+                        )
                         msgs_by_group[target_gid].add(raw_id)
 
                     total_deleted = 0
@@ -639,8 +653,12 @@ class MetadataManager(BaseCloudSnapshotManager):
                         try:
                             total_deleted += await telegram_comms.delete_messages_batched(client, target_gid, raw_list)
                         except Exception as del_err:
-                            logger.error(f"Failed deleting batch of {len(raw_list)} cloud messages in group {target_gid}: {del_err}")
-                    logger.info(f"Deleted {len(maps_to_delete_cloud_ids)} map files and {max(0, total_deleted - len(maps_to_delete_cloud_ids))} chunks across target groups.")
+                            logger.error(
+                                f"Failed deleting batch of {len(raw_list)} cloud messages in group {target_gid}: {del_err}"
+                            )
+                    logger.info(
+                        f"Deleted {len(maps_to_delete_cloud_ids)} map files and {max(0, total_deleted - len(maps_to_delete_cloud_ids))} chunks across target groups."
+                    )
             except Exception as e:
                 logger.error(f"Failed to delete map files and chunks: {e}", exc_info=True)
 
@@ -661,9 +679,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         """
         async with self._folder_locks[folder_id]:
             try:
-                upload_group_index, target_gid = utils.get_upload_target(
-                    getattr(self, 'shared_state', None), group_id
-                )
+                upload_group_index, target_gid = utils.get_upload_target(getattr(self, "shared_state", None), group_id)
 
                 # 1. Check if DB is loaded; if not, try to download
                 if not thumb_manager.has_db(folder_id):
@@ -671,14 +687,16 @@ class MetadataManager(BaseCloudSnapshotManager):
                         cur = conn.cursor()
                         cur.execute("SELECT thumbs_db_msg_id, thumbs_db_hash FROM folders WHERE id = ?", (folder_id,))
                         db_info = cur.fetchone()
-                    
-                    if db_info and db_info['thumbs_db_msg_id']:
-                        g_idx, old_raw_id = utils.decode_global_msg_id(db_info['thumbs_db_msg_id'])
-                        old_target_gid = self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
+
+                    if db_info and db_info["thumbs_db_msg_id"]:
+                        g_idx, old_raw_id = utils.decode_global_msg_id(db_info["thumbs_db_msg_id"])
+                        old_target_gid = (
+                            self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
+                        )
                         assert old_target_gid is not None
                         logger.debug(f"Downloading existing thumbs.db for folder {folder_id} before update...")
                         old_db_bytes = await telegram_comms.download_data_as_bytes(
-                            client, old_target_gid, [old_raw_id], db_info['thumbs_db_hash']
+                            client, old_target_gid, [old_raw_id], db_info["thumbs_db_hash"]
                         )
                         if old_db_bytes:
                             await asyncio.to_thread(thumb_manager.load_thumbs_db_from_bytes, folder_id, old_db_bytes)
@@ -687,12 +705,12 @@ class MetadataManager(BaseCloudSnapshotManager):
                             logger.warning(
                                 "Aborting thumbs.db update for folder %s: failed to download existing cloud package %s.",
                                 folder_id,
-                                db_info['thumbs_db_msg_id'],
+                                db_info["thumbs_db_msg_id"],
                             )
                             return False
 
                 logger.debug(f"Updating thumbs.db for folder {folder_id} with {len(new_thumbs_map)} new items.")
-                
+
                 db_bytes = await asyncio.to_thread(thumb_manager.update_thumbs_db, folder_id, new_thumbs_map)
                 if not db_bytes:
                     logger.warning("Skipped thumbs.db upload for folder %s: serialized package is empty.", folder_id)
@@ -701,9 +719,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                 loop = asyncio.get_running_loop()
                 db_hash = await loop.run_in_executor(None, cr.hash_bytes, db_bytes)
                 assert target_gid is not None
-                upload_info = await telegram_comms.upload_data_as_file(
-                    client, target_gid, db_bytes, db_hash
-                )
+                upload_info = await telegram_comms.upload_data_as_file(client, target_gid, db_bytes, db_hash)
                 if not upload_info:
                     logger.warning("Failed to upload thumbs.db package for folder %s.", folder_id)
                     return False
@@ -718,23 +734,23 @@ class MetadataManager(BaseCloudSnapshotManager):
                             cur = conn.cursor()
                             cur.execute("SELECT thumbs_db_msg_id FROM folders WHERE id = ?", (folder_id,))
                             row = cur.fetchone()
-                            old_id = row['thumbs_db_msg_id'] if row else None
+                            old_id = row["thumbs_db_msg_id"] if row else None
 
                             self.folder_repo.update_folder_thumbs_info(folder_id, new_msg_id, db_hash)
                             if updated_file_ids is None:
                                 self.db._execute_write(
                                     cur,
-                                    '''
+                                    """
                                     UPDATE files SET thumb_src_folder_id = NULL 
                                     WHERE id IN (SELECT file_id FROM file_folder_map WHERE folder_id = ?)
-                                    ''',
+                                    """,
                                     (folder_id,),
                                     score=1,
                                 )
                             else:
                                 clean_ids = [int(fid) for fid in dict.fromkeys(updated_file_ids)]
                                 for i in range(0, len(clean_ids), 900):
-                                    batch = clean_ids[i:i + 900]
+                                    batch = clean_ids[i : i + 900]
                                     ph = ",".join("?" for _ in batch)
                                     self.db._execute_write(
                                         cur,
@@ -746,15 +762,15 @@ class MetadataManager(BaseCloudSnapshotManager):
 
                 old_msg_id = await asyncio.to_thread(_persist_folder_thumbs_meta)
                 if callable(getattr(thumb_manager, "set_folder_thumbs_version", None)):
-                    await asyncio.to_thread(
-                        thumb_manager.set_folder_thumbs_version, int(folder_id), int(new_msg_id)
-                    )
+                    await asyncio.to_thread(thumb_manager.set_folder_thumbs_version, int(folder_id), int(new_msg_id))
 
                 # 7. Delete Old Cloud Message (best-effort cleanup)
                 if old_msg_id and old_msg_id != new_msg_id and old_msg_id != 0:
                     try:
                         g_idx, old_del_raw_id = utils.decode_global_msg_id(old_msg_id)
-                        old_del_gid = self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
+                        old_del_gid = (
+                            self.shared_state.get_telegram_group_id(g_idx) if self.shared_state else target_gid
+                        )
                         await client.delete_messages(old_del_gid, [old_del_raw_id])
                     except Exception as e:
                         logger.warning(f"Failed to delete old thumbs.db message {old_msg_id}: {e}")

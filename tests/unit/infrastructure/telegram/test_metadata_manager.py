@@ -152,26 +152,36 @@ class TestMetadataManagerMultiGroup:
 
     @pytest.mark.asyncio
     async def test_sync_db_to_cloud_deletes_old_snapshot_from_source_group(self, in_memory_db):
-        """After rotation, sync_db_to_cloud must delete previous snapshot from its original group."""
+        """Two-phase GC keeps previous base on first rotation, then deletes it on next compaction."""
         main_db = in_memory_db["main_db"]
         shared_state = SharedState()
         shared_state.api_id = 123456
         shared_state.loop = asyncio.get_running_loop()
         metadata_mgr = MetadataManager(main_db, shared_state)
+        metadata_mgr._base_msg_ref = (-100111, 202)
         metadata_mgr._last_snapshot_msg_id = 202
         metadata_mgr._last_snapshot_group_id = -100111
 
-        new_msg = MagicMock()
-        new_msg.id = 50
+        msg_ids = iter([50, 60])
+
+        async def _send(*args, **kwargs):
+            return MagicMock(id=next(msg_ids))
+
         client = AsyncMock()
-        client.send_file = AsyncMock(return_value=new_msg)
+        client.send_file = AsyncMock(side_effect=_send)
         client.get_messages = AsyncMock(return_value=[])
         client.delete_messages = AsyncMock()
 
+        # First rotation to group -100222 keeps (-100111, 202) as cold backup.
         await metadata_mgr.sync_db_to_cloud(client, group_id=-100222, api_id=123456)
+        assert metadata_mgr._base_msg_ref == (-100222, 50)
+        assert metadata_mgr._prev_base_msg_ref == (-100111, 202)
+        client.delete_messages.assert_not_awaited()
 
+        # Second compaction deletes the oldest cold backup (-100111, 202) across groups.
+        await metadata_mgr.sync_db_to_cloud(client, group_id=-100222, api_id=123456, force_base=True)
         client.delete_messages.assert_awaited_once_with(-100111, [202])
-        assert metadata_mgr._last_snapshot_msg_id == 50
+        assert metadata_mgr._last_snapshot_msg_id == 60
         assert metadata_mgr._last_snapshot_group_id == -100222
 
     @pytest.mark.asyncio
@@ -194,6 +204,11 @@ class TestMetadataManagerMultiGroup:
             nonlocal send_count
             send_count += 1
             if send_count == 1:
+                main_db._get_conn().execute(
+                    "INSERT INTO folders (parent_id, name, total_size, modif_date) VALUES (?, ?, ?, ?)",
+                    (1, "ConcurrentWrite", 0, 1.0),
+                )
+                main_db._get_conn().commit()
                 metadata_mgr._sync_pending = True
             return MagicMock(id=500 + send_count)
 
