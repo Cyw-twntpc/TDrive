@@ -137,13 +137,14 @@ async def _download_file_bytes_for_repair(
         rec = await asyncio.to_thread(_load_fwd)
         if not rec:
             return None
-        msgs = await client.get_messages(int(rec["telegram_channel_id"]), ids=int(rec["forward_msg_id"]))
+        fwd_client = pick_primary_client([client] if client is not None else (), shared_state) or client
+        msgs = await fwd_client.get_messages(int(rec["telegram_channel_id"]), ids=int(rec["forward_msg_id"]))
         msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
         if not msg or not getattr(msg, "media", None):
             return None
-        if prefix_only and callable(getattr(client, "iter_download", None)):
+        if prefix_only and callable(getattr(fwd_client, "iter_download", None)):
             buf = bytearray()
-            stream = client.iter_download(msg.media, request_size=_PREFIX_PROBE_BYTES)
+            stream = fwd_client.iter_download(msg.media, request_size=_PREFIX_PROBE_BYTES)
             try:
                 async for chunk in stream:
                     if chunk:
@@ -158,7 +159,7 @@ async def _download_file_bytes_for_repair(
             return bytes(buf[:_PREFIX_PROBE_BYTES]) if buf else None
         if file_size > max_bytes:
             return None
-        raw = await client.download_media(msg, file=bytes)
+        raw = await fwd_client.download_media(msg, file=bytes)
         return bytes(raw) if isinstance(raw, (bytes, bytearray)) and raw else None
 
     if not prefix_only and file_size > max_bytes:
@@ -309,9 +310,17 @@ async def migrate_legacy_folder_thumbs_batch(
                                 "thumbnail", fid_to_hash[int(row["file_id"])], "missing_legacy_folder_pkg", now
                             )
                 continue
-            dl_client = download_clients[idx % len(download_clients)] if download_clients else primary_client
+            dl_client = (
+                primary_client
+                if getattr(shared_state, "client_hub", None) is not None
+                else (download_clients[idx % len(download_clients)] if download_clients else primary_client)
+            )
             db_bytes = await download_global_payload(
-                dl_client, shared_state, pkg["thumbs_db_msg_id"], str(pkg.get("thumbs_db_hash") or "")
+                dl_client,
+                shared_state,
+                pkg["thumbs_db_msg_id"],
+                str(pkg.get("thumbs_db_hash") or ""),
+                source="health.legacy_thumb",
             )
             legacy_map = (
                 await asyncio.to_thread(read_legacy_folder_thumbs_package, db_bytes)
@@ -480,7 +489,11 @@ async def repair_missing_thumbnails_batch(
             continue
 
         fid_to_hash[fid] = file_hash
-        dl_client = download_clients[idx % len(download_clients)] if download_clients else primary_client
+        dl_client = (
+            primary_client
+            if getattr(shared_state, "client_hub", None) is not None
+            else (download_clients[idx % len(download_clients)] if download_clients else primary_client)
+        )
         try:
             thumb_bytes: Optional[bytes] = None
             raw_prefix = b""

@@ -439,9 +439,39 @@ async def _hydrate_missing_cloud_thumb_packages(
             target_gid = shared_state.get_telegram_group_id(g_idx) if shared_state else None
             if not target_gid:
                 continue
-            db_bytes = await telegram_comms.download_data_as_bytes(
-                client, target_gid, [raw_id], pkg.get("thumbs_db_hash")
-            )
+            hub = getattr(shared_state, "client_hub", None) if shared_state is not None else None
+            if hub is not None and callable(getattr(hub, "execute", None)):
+                from core_app.infrastructure.telegram.client_hub import (
+                    ClientOp,
+                    ClientPriority,
+                    RequestScope,
+                    RoutingPolicy,
+                )
+
+                db_bytes = await hub.execute(
+                    {
+                        "source": "migration.thumbnail_compat",
+                        "priority": ClientPriority.P5_BACKGROUND_MAINTENANCE,
+                        "op": ClientOp.DOWNLOAD_BYTES,
+                        "target": {
+                            "scope": RequestScope.STORAGE_GROUP,
+                            "group_id": int(target_gid),
+                            "raw_msg_id": int(raw_id),
+                        },
+                        "routing": {
+                            "policy": RoutingPolicy.OWNER_BOT_OR_MAIN,
+                            "allow_main_fallback": True,
+                        },
+                        "payload": {
+                            "encrypt_mode": "decrypt_chunk",
+                            "crypto_hash": str(pkg.get("thumbs_db_hash") or ""),
+                        },
+                    }
+                )
+            else:
+                db_bytes = await telegram_comms.download_data_as_bytes(
+                    client, target_gid, [raw_id], pkg.get("thumbs_db_hash")
+                )
             if db_bytes:
                 await asyncio.to_thread(thumb_manager.import_package_bytes, db_bytes)
         except asyncio.CancelledError:

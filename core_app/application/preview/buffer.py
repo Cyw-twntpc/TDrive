@@ -129,7 +129,6 @@ class StreamBuffer:
         file_size: int,
         *,
         realtime_demand: bool = True,
-        use_health_lease: bool = False,
     ) -> bytes:
         """Delegate forwarded Telegram byte-range reads to ForwardedStreamReader."""
         return await self._get_forwarded_reader().read_forwarded(
@@ -138,7 +137,6 @@ class StreamBuffer:
             length,
             file_size,
             realtime_demand=realtime_demand,
-            use_health_lease=use_health_lease,
         )
 
     def _get_preview_cache(self):
@@ -375,7 +373,6 @@ class StreamBuffer:
         forward_key: str | None = None,
         *,
         realtime_demand: bool = True,
-        use_health_lease: bool = False,
     ) -> bytes:
         """
         Reads a range of bytes from the virtual file.
@@ -385,8 +382,6 @@ class StreamBuffer:
             fwd_kwargs: dict[str, Any] = {}
             if not realtime_demand:
                 fwd_kwargs["realtime_demand"] = False
-            if use_health_lease:
-                fwd_kwargs["use_health_lease"] = True
             return await self.read_forwarded(
                 forward_key, offset, length, file_size, **fwd_kwargs
             )
@@ -520,8 +515,6 @@ class StreamBuffer:
                 get_chunk_kwargs: dict[str, Any] = {"category": category}
                 if not realtime_demand:
                     get_chunk_kwargs["realtime_demand"] = False
-                if use_health_lease:
-                    get_chunk_kwargs["use_health_lease"] = True
                 download_task = asyncio.create_task(
                     self._get_chunk(file_id, chunk_idx, file_hash, cmap, **get_chunk_kwargs)
                 )
@@ -549,8 +542,6 @@ class StreamBuffer:
                 get_chunk_kwargs = {"category": category}
                 if not realtime_demand:
                     get_chunk_kwargs["realtime_demand"] = False
-                if use_health_lease:
-                    get_chunk_kwargs["use_health_lease"] = True
                 chunk_data = await self._get_chunk(
                     file_id, chunk_idx, file_hash, cmap, **get_chunk_kwargs
                 )
@@ -660,36 +651,45 @@ class StreamBuffer:
             except Exception as prefetch_exc:
                 logger.debug("StreamBuffer batched message prefetch skipped: %s", prefetch_exc)
 
-        head_task = asyncio.create_task(
-            self._get_chunk(file_id, 0, file_hash, chunk_map, category=category)
-        )
-        self._persist_sender_hints_background(file_id, chunk_map)
+        try:
+            head_task = asyncio.create_task(
+                self._get_chunk(file_id, 0, file_hash, chunk_map, category=category)
+            )
+            self._persist_sender_hints_background(file_id, chunk_map)
 
-        tail_task: Optional[asyncio.Task] = None
-        if known_moov in ("faststart", "non_mp4"):
-            pass
-        elif known_moov == "moov_after_mdat" and tail_eligible:
-            tail_task = asyncio.create_task(
-                self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
-            )
-        else:
-            head_probe_bytes = await self._wait_for_head_probe_bytes(file_id, head_task)
-            layout = inspect_mp4_moov_layout(head_probe_bytes) if head_probe_bytes else "unknown"
-            should_fetch_tail = (
-                tail_eligible
-                and not head_only_subblock
-                and (
-                    layout == "moov_after_mdat"
-                    or (layout == "unknown" and ext in _TRAILER_PREWARM_EXTENSIONS)
-                )
-            )
-            if should_fetch_tail:
+            tail_task: Optional[asyncio.Task] = None
+            if known_moov in ("faststart", "non_mp4"):
+                pass
+            elif known_moov == "moov_after_mdat" and tail_eligible:
                 tail_task = asyncio.create_task(
                     self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
                 )
+            else:
+                head_probe_bytes = await self._wait_for_head_probe_bytes(file_id, head_task)
+                layout = inspect_mp4_moov_layout(head_probe_bytes) if head_probe_bytes else "unknown"
+                should_fetch_tail = (
+                    tail_eligible
+                    and not head_only_subblock
+                    and (
+                        layout == "moov_after_mdat"
+                        or (layout == "unknown" and ext in _TRAILER_PREWARM_EXTENSIONS)
+                    )
+                )
+                if should_fetch_tail:
+                    tail_task = asyncio.create_task(
+                        self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
+                    )
 
-        tasks = [head_task] + ([tail_task] if tail_task is not None else [])
-        await asyncio.gather(*tasks, return_exceptions=True)
+            tasks = [head_task] + ([tail_task] if tail_task is not None else [])
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in (locals().get("head_task"), locals().get("tail_task")):
+                if t is not None and not t.done():
+                    t.cancel()
+            hub = getattr(self.shared_state, "client_hub", None)
+            if hub is not None and callable(getattr(hub, "cancel_group", None)):
+                hub.cancel_group(f"stream:prewarm:{file_id}", reason="prewarm_cancelled")
+            raise
 
     async def _wait_for_head_probe_bytes(self, file_id: int, head_task: asyncio.Task) -> bytes:
         """Return the first available sub-block (or completed chunk) for MP4 layout inspection."""
@@ -745,7 +745,6 @@ class StreamBuffer:
         category: str,
         *,
         realtime_demand: bool = True,
-        use_health_lease: bool = False,
     ) -> bytes:
         return await self._get_chunk_fetcher().download_chunk_from_candidates(
             file_id,
@@ -754,7 +753,6 @@ class StreamBuffer:
             chunk_map,
             category,
             realtime_demand=realtime_demand,
-            use_health_lease=use_health_lease,
         )
 
     def _track_progressive_task(self, task: asyncio.Task) -> None:
@@ -784,7 +782,6 @@ class StreamBuffer:
         category: str = "video_chunk",
         *,
         realtime_demand: bool = True,
-        use_health_lease: bool = False,
     ) -> bytes:
         cache_key = (file_id, chunk_idx)
 
@@ -846,8 +843,6 @@ class StreamBuffer:
             dl_kwargs: dict[str, Any] = {}
             if not realtime_demand:
                 dl_kwargs["realtime_demand"] = False
-            if use_health_lease:
-                dl_kwargs["use_health_lease"] = True
             decrypted_data = await self._download_chunk_from_candidates(
                 file_id, chunk_idx, file_hash, chunk_map, category, **dl_kwargs
             )
@@ -961,18 +956,11 @@ class StreamBuffer:
     async def _prefetch_sender_metadata(self, target_gid: int, raw_ids: list[int]) -> None:
         await self._get_chunk_fetcher().prefetch_sender_metadata(target_gid, raw_ids)
 
-    def _select_stream_clients_for_chunk(
-        self, target_gid: int, raw_id: int, *, use_health_lease: bool = False
-    ) -> list:
-        return self._get_chunk_fetcher().select_stream_clients_for_chunk(
-            target_gid, raw_id, use_health_lease=use_health_lease
-        )
+    def _select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
+        return self._get_chunk_fetcher().select_stream_clients_for_chunk(target_gid, raw_id)
 
-    def _get_usable_health_leased_clients(self) -> list:
-        return self._get_chunk_fetcher().get_usable_health_leased_clients()
-
-    def _select_stream_clients(self, *, use_health_lease: bool = False) -> list:
-        return self._get_chunk_fetcher().select_stream_clients(use_health_lease=use_health_lease)
+    def _select_stream_clients(self) -> list:
+        return self._get_chunk_fetcher().select_stream_clients()
 
     def evict_idle(self, max_idle_seconds: float = 300.0) -> int:
         """Evict buffered chunks not accessed within max_idle_seconds from memory."""
@@ -995,11 +983,20 @@ class StreamBuffer:
                 task = self._active_readaheads.pop(key, None)
                 if task and not task.done():
                     task.cancel()
+        hub = getattr(self.shared_state, "client_hub", None)
+        if hub is not None:
+            if file_id is not None and callable(getattr(hub, "cancel_group", None)):
+                hub.cancel_group(f"stream:prewarm:{file_id}", reason="readahead_cancelled")
+            elif file_id is None and callable(getattr(hub, "cancel_group_prefix", None)):
+                hub.cancel_group_prefix("stream:prewarm:", reason="readahead_cancelled")
 
     def clear(self) -> None:
         """Cancel all readahead tasks, fail pending downloads, and release buffered chunks from memory."""
         self._clear_epoch += 1
         self.cancel_readaheads()
+        hub = getattr(self.shared_state, "client_hub", None)
+        if hub is not None and callable(getattr(hub, "cancel_group_prefix", None)):
+            hub.cancel_group_prefix("stream:", reason="buffer_cleared")
         for fut in list(self._active_downloads.values()):
             if fut and not fut.done():
                 fut.set_exception(RuntimeError("StreamBuffer cleared"))

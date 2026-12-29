@@ -191,6 +191,11 @@ class ProgressiveChunkFetcher:
                 )
             is_bot_sender = getattr(getattr(msg, "sender", None), "bot", None) is True
             self._buffer._cache_msg_sender(int(target_gid), int(msg_id), sender_id, is_bot_sender=is_bot_sender)
+            client_hub = getattr(shared_state, "client_hub", None) if shared_state is not None else None
+            if client_hub is not None and getattr(client_hub, "sender_cache", None) is not None:
+                client_hub.sender_cache.put(
+                    int(target_gid), int(msg_id), sender_id, is_bot_sender=is_bot_sender
+                )
             if isinstance(prefetched, OrderedDict):
                 pref_key = (id(main_client), int(target_gid), int(msg_id))
                 prefetched[pref_key] = (now, msg)
@@ -198,39 +203,12 @@ class ProgressiveChunkFetcher:
                 while len(prefetched) > prefetched_max:
                     prefetched.popitem(last=False)
 
-    def get_usable_health_leased_clients(self) -> list:
-        lease = getattr(self._buffer.shared_state, "health_client_lease", None)
-        getter = getattr(lease, "get_leased_clients", None)
-        if not callable(getter):
-            return []
-        try:
-            return [c for c in (getter() or ()) if self.is_client_usable(c)]
-        except Exception:
-            return []
-
-    def select_stream_clients(self, *, use_health_lease: bool = False) -> list:
-        """Select up to 3 healthy candidate clients for streaming, respecting health lease."""
-        if use_health_lease:
-            leased = self.get_usable_health_leased_clients()
-            if leased:
-                return leased[:3]
-
+    def select_stream_clients(self) -> list:
+        """Select up to 3 healthy candidate clients for streaming."""
         bot_ordered = []
         raw_pool = getattr(self._buffer.shared_state, "clients_pool", None)
         if isinstance(raw_pool, (list, tuple)):
             worker_bots = [bot for bot in raw_pool if self.is_client_usable(bot)]
-            lease = getattr(self._buffer.shared_state, "health_client_lease", None)
-            get_reserved = getattr(lease, "get_reserved_client_ids", None)
-            reserved_ids: frozenset[int] = frozenset()
-            if callable(get_reserved):
-                try:
-                    reserved_ids = frozenset(get_reserved() or ())
-                except Exception:
-                    reserved_ids = frozenset()
-            if reserved_ids:
-                unreserved = [bot for bot in worker_bots if id(bot) not in reserved_ids]
-                if unreserved:
-                    worker_bots = unreserved
             if worker_bots:
                 offset = next(self._client_rr_counter) % len(worker_bots)
                 bot_ordered.extend(worker_bots[offset:] + worker_bots[:offset])
@@ -259,63 +237,27 @@ class ProgressiveChunkFetcher:
             fallback.extend(bot_ordered[2:3])
         return fallback
 
-    def select_stream_clients_for_chunk(
-        self, target_gid: int, raw_id: int, *, use_health_lease: bool = False
-    ) -> list:
-        """Select stream candidate clients for one chunk, respecting health lease and sender routing."""
-        leased: list = []
-        if use_health_lease:
-            leased = self.get_usable_health_leased_clients()
+    def select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
+        """Select stream candidate clients for one chunk using sender routing."""
         bot_by_id = self.get_worker_bot_by_id()
         sender_cache = self._buffer._get_msg_sender_cache()
         key = (int(target_gid), int(raw_id))
         entry = sender_cache.get(key)
+        if entry is None:
+            shared_state_ref = getattr(self._buffer, "shared_state", None)
+            client_hub = getattr(shared_state_ref, "client_hub", None) if shared_state_ref is not None else None
+            if client_hub is not None and getattr(client_hub, "sender_cache", None) is not None:
+                entry = client_hub.sender_cache.get(int(target_gid), int(raw_id))
         if entry is None or not bot_by_id:
-            if leased:
-                return leased
-            return self._buffer._select_stream_clients(use_health_lease=use_health_lease)
-        sender_cache.move_to_end(key)
+            return self._buffer._select_stream_clients()
+        if key in sender_cache:
+            sender_cache.move_to_end(key)
         sender_id, is_bot_sender = entry
 
         shared_state = getattr(self._buffer, "shared_state", None)
         main_client = getattr(shared_state, "client", None) if shared_state is not None else None
         main_usable = self.is_client_usable(main_client)
         main_user_id = self.extract_positive_int(getattr(main_client, "_self_id", None))
-
-        if leased:
-            leased_ids = {id(c) for c in leased}
-            leased_main = main_client if (main_usable and id(main_client) in leased_ids) else None
-            fallback_main = leased_main if leased_main is not None else (main_client if main_usable else None)
-
-            if sender_id is not None and sender_id in bot_by_id:
-                owner_bot = bot_by_id[sender_id]
-                if id(owner_bot) in leased_ids:
-                    cooldowns = getattr(shared_state, "bot_cooldown_until", None)
-                    owner_healthy = (
-                        not isinstance(cooldowns, dict)
-                        or cooldowns.get(id(owner_bot), 0.0) <= time.monotonic()
-                    )
-                    if owner_healthy or fallback_main is None:
-                        candidates = [owner_bot]
-                        if fallback_main is not None and fallback_main is not owner_bot:
-                            candidates.append(fallback_main)
-                        return candidates
-                    if fallback_main is owner_bot:
-                        return [owner_bot]
-                    return [fallback_main, owner_bot]
-                # Owner bot is not in the health lease; other bots cannot read its messages in supergroups.
-                if fallback_main is not None:
-                    return [fallback_main]
-                return [owner_bot]
-
-            if is_bot_sender or (
-                sender_id is not None and main_user_id is not None and sender_id != main_user_id
-            ):
-                if fallback_main is not None:
-                    return [fallback_main]
-                return leased
-
-            return leased
 
         if sender_id is not None and sender_id in bot_by_id:
             owner_bot = bot_by_id[sender_id]
@@ -336,9 +278,9 @@ class ProgressiveChunkFetcher:
         if is_bot_sender or (sender_id is not None and main_user_id is not None and sender_id != main_user_id):
             if main_usable:
                 return [main_client]
-            return self._buffer._select_stream_clients(use_health_lease=use_health_lease)
+            return self._buffer._select_stream_clients()
 
-        return self._buffer._select_stream_clients(use_health_lease=use_health_lease)
+        return self._buffer._select_stream_clients()
 
     async def download_chunk_from_candidates(
         self,
@@ -349,7 +291,6 @@ class ProgressiveChunkFetcher:
         category: str,
         *,
         realtime_demand: bool = True,
-        use_health_lease: bool = False,
     ) -> bytes:
         """Download and decrypt a single chunk across worker-bot/main candidates with Tier-2 caching."""
         buf = self._buffer
@@ -380,11 +321,9 @@ class ProgressiveChunkFetcher:
                     buf._persist_sender_hints_background(file_id, chunk_map)
 
         if target_gid is not None:
-            candidates = buf._select_stream_clients_for_chunk(
-                int(target_gid), int(raw_id), use_health_lease=use_health_lease
-            )
+            candidates = buf._select_stream_clients_for_chunk(int(target_gid), int(raw_id))
         else:
-            candidates = buf._select_stream_clients(use_health_lease=use_health_lease)
+            candidates = buf._select_stream_clients()
         if not candidates:
             raise ConnectionError("Telegram client not connected")
 

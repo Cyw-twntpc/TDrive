@@ -12,14 +12,12 @@ import pytest
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
 from core_app.application.file_system.thumbnail.pack_publisher import ThumbnailPackPublisher
 from core_app.application.health import (
-    HealthClientLeaseManager,
     HealthMaintenanceService,
     HealthStateStore,
     local_db_repair,
     media_repair_executor,
     pack_gc_executor,
 )
-from core_app.application.transfer.dispatcher import TransferDispatcher
 from core_app.core import logger_config, utils
 from core_app.core.shared_state import SharedState
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
@@ -83,31 +81,6 @@ def test_state_store_atomic_persistence_backoff_and_corrupt_reset(tmp_path):
     recovered = HealthStateStore(state_path=state_path)
     assert recovered.get_cursor("missing_thumb_file_id") == 0
     assert any(".corrupt." in p.name for p in tmp_path.iterdir())
-
-
-@pytest.mark.asyncio
-async def test_client_lease_reserves_two_workers_and_dispatcher_excludes_them():
-    bot1 = MagicMock(name="bot1", is_connected=lambda: True)
-    bot2 = MagicMock(name="bot2", is_connected=lambda: True)
-    bot3 = MagicMock(name="bot3", is_connected=lambda: True)
-    main = MagicMock(name="main", is_connected=lambda: True)
-    state = _make_state(pool=[bot1, bot2, bot3], main_client=main)
-    lease = HealthClientLeaseManager(state, max_reserved_workers=2)
-    state.health_client_lease = lease
-
-    async with lease.acquire_repair_lease(need_main_account=True, max_workers=2) as clients:
-        assert clients == [bot1, bot2, main]
-        assert lease.is_client_reserved(bot1) is True
-        assert lease.is_client_reserved(bot2) is True
-        assert lease.is_client_reserved(main) is True
-        assert lease.is_client_reserved(bot3) is False
-
-        failover = TransferDispatcher._select_failover_clients(state, start_index=0)
-        assert failover == [bot3]
-
-    assert lease.has_active_reservations() is False
-    after = TransferDispatcher._select_failover_clients(state, start_index=0)
-    assert len(after) == 3
 
 
 @pytest.mark.asyncio
@@ -933,43 +906,6 @@ async def test_l2_slice_avoids_double_video_stream_and_skip_starvation(in_memory
         assert seen_video_ids == [vid_id]
     finally:
         preview_cache.close()
-
-
-@pytest.mark.asyncio
-async def test_client_lease_reserve_floor_and_stream_buffer_routing():
-    from core_app.application.preview.buffer import StreamBuffer
-
-    bot1 = MagicMock(name="bot1", is_connected=lambda: True)
-    bot2 = MagicMock(name="bot2", is_connected=lambda: True)
-    main = MagicMock(name="main", is_connected=lambda: True)
-
-    # 2 bots: leaves bot2 unreserved for normal transfers while health leases bot1 + main.
-    state2 = _make_state(pool=[bot1, bot2], main_client=main)
-    lease2 = HealthClientLeaseManager(state2, max_reserved_workers=2)
-    state2.health_client_lease = lease2
-    async with lease2.acquire_repair_lease(need_main_account=True, max_workers=2) as clients2:
-        assert clients2 == [bot1, main]
-        assert lease2.is_client_reserved(bot1) is True
-        assert lease2.is_client_reserved(bot2) is False
-        assert TransferDispatcher._select_failover_clients(state2, start_index=0) == [bot2]
-        buf = StreamBuffer(state2)
-        assert buf._select_stream_clients(use_health_lease=True) == [bot1, main]
-        assert buf._select_stream_clients(use_health_lease=False)[0] is bot2
-
-    # 1 bot: reserves bot1 only, leaving main unreserved for normal transfers.
-    state1 = _make_state(pool=[bot1], main_client=main)
-    lease1 = HealthClientLeaseManager(state1, max_reserved_workers=2)
-    async with lease1.acquire_repair_lease(need_main_account=True, max_workers=2) as clients1:
-        assert clients1 == [bot1, main]
-        assert lease1.is_client_reserved(bot1) is True
-        assert lease1.is_client_reserved(main) is False
-
-    # 0 bots: yields main without exclusively locking it.
-    state0 = _make_state(pool=[], main_client=main)
-    lease0 = HealthClientLeaseManager(state0, max_reserved_workers=2)
-    async with lease0.acquire_repair_lease(need_main_account=True, max_workers=2) as clients0:
-        assert clients0 == [main]
-        assert lease0.has_active_reservations() is False
 
 
 def test_queue_dedup_and_coalesced_l2_folder(in_memory_db, tmp_path):

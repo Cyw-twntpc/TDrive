@@ -136,13 +136,44 @@ class ShareRelayMixin:
                 pack_rows = await asyncio.to_thread(_load_packs_info)
                 sem = asyncio.Semaphore(4)
 
+                hub = getattr(self.shared_state, "client_hub", None)
+
                 async def _pull_pack(pkg):
                     g_idx, raw_id = mod.utils.decode_global_msg_id(int(pkg["msg_id"]))
                     target_gid = self.shared_state.get_telegram_group_id(g_idx)
                     async with sem:
-                        payload = await mod.telegram_comms.download_data_as_bytes(
-                            client, target_gid, [raw_id], pkg["pack_hash"]
-                        )
+                        if hub is not None and callable(getattr(hub, "execute", None)):
+                            from core_app.infrastructure.telegram.client_hub import (
+                                ClientOp,
+                                ClientPriority,
+                                RequestScope,
+                                RoutingPolicy,
+                            )
+
+                            payload = await hub.execute(
+                                {
+                                    "source": "share.thumb_pack",
+                                    "priority": ClientPriority.P3_USER_TRANSFER,
+                                    "op": ClientOp.DOWNLOAD_BYTES,
+                                    "target": {
+                                        "scope": RequestScope.STORAGE_GROUP,
+                                        "group_id": int(target_gid),
+                                        "raw_msg_id": int(raw_id),
+                                    },
+                                    "routing": {
+                                        "policy": RoutingPolicy.OWNER_BOT_OR_MAIN,
+                                        "allow_main_fallback": True,
+                                    },
+                                    "payload": {
+                                        "encrypt_mode": "decrypt_chunk",
+                                        "crypto_hash": str(pkg["pack_hash"] or ""),
+                                    },
+                                }
+                            )
+                        else:
+                            payload = await mod.telegram_comms.download_data_as_bytes(
+                                client, target_gid, [raw_id], pkg["pack_hash"]
+                            )
                     if payload:
                         decoded = await asyncio.to_thread(pack_codec.decode_pack_all, payload)
                         if decoded:
@@ -178,13 +209,44 @@ class ShareRelayMixin:
                 pkg_rows = await asyncio.to_thread(_load_folder_thumbs_info)
                 sem = asyncio.Semaphore(4)
 
+                hub = getattr(self.shared_state, "client_hub", None)
+
                 async def _pull_pkg(pkg):
                     g_idx, raw_id = mod.utils.decode_global_msg_id(pkg["thumbs_db_msg_id"])
                     target_gid = self.shared_state.get_telegram_group_id(g_idx)
                     async with sem:
-                        db_bytes = await mod.telegram_comms.download_data_as_bytes(
-                            client, target_gid, [raw_id], pkg["thumbs_db_hash"]
-                        )
+                        if hub is not None and callable(getattr(hub, "execute", None)):
+                            from core_app.infrastructure.telegram.client_hub import (
+                                ClientOp,
+                                ClientPriority,
+                                RequestScope,
+                                RoutingPolicy,
+                            )
+
+                            db_bytes = await hub.execute(
+                                {
+                                    "source": "share.legacy_thumb_pkg",
+                                    "priority": ClientPriority.P3_USER_TRANSFER,
+                                    "op": ClientOp.DOWNLOAD_BYTES,
+                                    "target": {
+                                        "scope": RequestScope.STORAGE_GROUP,
+                                        "group_id": int(target_gid),
+                                        "raw_msg_id": int(raw_id),
+                                    },
+                                    "routing": {
+                                        "policy": RoutingPolicy.OWNER_BOT_OR_MAIN,
+                                        "allow_main_fallback": True,
+                                    },
+                                    "payload": {
+                                        "encrypt_mode": "decrypt_chunk",
+                                        "crypto_hash": str(pkg["thumbs_db_hash"] or ""),
+                                    },
+                                }
+                            )
+                        else:
+                            db_bytes = await mod.telegram_comms.download_data_as_bytes(
+                                client, target_gid, [raw_id], pkg["thumbs_db_hash"]
+                            )
                     if db_bytes:
                         await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
 
@@ -362,11 +424,44 @@ class ShareRelayMixin:
             return dict(existing_relay)
 
         alive_ids: set[int] = set()
+        hub = getattr(self.shared_state, "client_hub", None)
+        use_hub = (
+            hub is not None
+            and callable(getattr(hub, "execute_batch", None))
+            and isinstance(relay_channel_id, int)
+            and not isinstance(relay_channel_id, bool)
+        )
         for idx in range(0, len(unique_ids), 100):
             batch = unique_ids[idx:idx + 100]
-            msgs = await mod.telegram_comms._retry_with_backoff(
-                lambda b=batch: client.get_messages(relay_channel_id, ids=b)
-            )
+            if use_hub and hub is not None:
+                from core_app.infrastructure.telegram.client_hub import (
+                    ClientOp,
+                    ClientPriority,
+                    RequestScope,
+                    RoutingPolicy,
+                )
+
+                found_map = await hub.execute_batch(
+                    {
+                        "source": "share.relay_alive_check",
+                        "priority": ClientPriority.P3_USER_TRANSFER,
+                        "op": ClientOp.GET_MESSAGES_BATCH,
+                        "target": {
+                            "scope": RequestScope.RELAY_CHANNEL,
+                            "channel_id": relay_channel_id,
+                            "batch_targets": batch,
+                        },
+                        "routing": {
+                            "policy": RoutingPolicy.MAIN_ONLY,
+                            "allow_worker_bots": False,
+                        },
+                    }
+                )
+                msgs = list(found_map.values())
+            else:
+                msgs = await mod.telegram_comms._retry_with_backoff(
+                    lambda b=batch: client.get_messages(relay_channel_id, ids=b)
+                )
             if not isinstance(msgs, (list, tuple)):
                 msgs = [msgs] if msgs is not None else []
             for msg in msgs:

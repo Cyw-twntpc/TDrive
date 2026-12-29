@@ -321,6 +321,70 @@ async def _download_raw_chunk_for_backfill(
     g_idx, raw_id = utils.decode_global_msg_id(global_msg_id)
     target_gid = shared_state.get_telegram_group_id(g_idx)
 
+    hub = getattr(shared_state, "client_hub", None)
+    if hub is not None and callable(getattr(hub, "execute", None)) and target_gid is not None:
+        from core_app.infrastructure.telegram.client_hub import (
+            ClientOp,
+            ClientPriority,
+            ClientRequest,
+            RoutingPolicy,
+        )
+
+        probe_req = ClientRequest.from_dict(
+            {
+                "source": "migration.video_subblock",
+                "priority": ClientPriority.P5_BACKGROUND_MAINTENANCE,
+                "op": ClientOp.GET_MESSAGES,
+                "target": {
+                    "scope": "storage_group",
+                    "group_id": int(target_gid),
+                    "raw_msg_id": int(raw_id),
+                },
+                "routing": {
+                    "policy": RoutingPolicy.OWNER_BOT_OR_MAIN,
+                    "allow_main_fallback": True,
+                },
+                "traffic": {"trigger_bg_throttle": False},
+                "observability": {"tag": f"global_msg_id={global_msg_id}"},
+            }
+        )
+        msg = await hub.execute(probe_req)
+        if msg is None:
+            return None
+        owner_client = hub.resolve_candidates(
+            probe_req,
+            msg_obj=msg,
+            raw_msg_id=int(raw_id),
+            group_id=int(target_gid),
+        )
+        hub_candidates = owner_client or (
+            [getattr(shared_state, "client", None)]
+            if getattr(shared_state, "client", None)
+            else []
+        )
+        hub_main_client = getattr(shared_state, "client", None)
+        hub_prefetched_msg = msg if hub_main_client is not None else None
+        hub_last_exc: Optional[Exception] = None
+        for client in hub_candidates:
+            if client is None:
+                continue
+            try:
+                hub_dl_kwargs: Dict[str, Any] = {"parallel_workers": 1}
+                if client is hub_main_client and hub_prefetched_msg is not None:
+                    hub_dl_kwargs["prefetched_msg"] = hub_prefetched_msg
+                data = await telegram_comms.download_encrypted_chunk(
+                    client, int(target_gid), int(raw_id), **hub_dl_kwargs
+                )
+                if data is not None:
+                    return data
+            except (FloodWaitError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                hub_last_exc = exc
+        if hub_last_exc is not None:
+            raise hub_last_exc
+        return None
+
     candidates: List[Any] = []
     try:
         candidates = list(TransferDispatcher._select_failover_clients(shared_state, start_index=0))

@@ -1110,48 +1110,38 @@ class TestHealthLeaseOwnerBotRoutingAndMissingFallback:
         bot.tdrive_worker_name = name
         return bot
 
-    def test_health_lease_respects_sender_cache_routing(self):
+    def test_sender_cache_routing_owner_cooldown_and_unknown_bot(self):
         main = MagicMock(name="main")
         main.is_connected.return_value = True
         main._self_id = 500
         bot1 = self._make_bot(7001, "bot1")
         bot2 = self._make_bot(7002, "bot2")
         bot3 = self._make_bot(7003, "bot3")
-        leased = [bot1, bot2, main]
-        lease = MagicMock()
-        lease.get_leased_clients.return_value = leased
         state = SimpleNamespace(
             client=main,
             clients_pool=[bot1, bot2, bot3],
             bot_cooldown_until={},
-            health_client_lease=lease,
             get_telegram_group_id=lambda _g_idx: 10001,
         )
         buf = StreamBuffer(shared_state=state, cache_size_mb=1)
 
-        # Uncached chunk falls back to the leased client list unchanged.
-        assert buf._select_stream_clients_for_chunk(10001, 100, use_health_lease=True) == leased
-
-        # Chunk owned by a leased worker bot routes directly to that owner before main.
+        # Chunk owned by a connected worker bot routes directly to that owner before main.
         buf._cache_msg_sender(10001, 101, 7002, is_bot_sender=True)
-        assert buf._select_stream_clients_for_chunk(10001, 101, use_health_lease=True) == [bot2, main]
+        assert buf._select_stream_clients_for_chunk(10001, 101) == [bot2, main]
 
-        # Cooled-down leased owner bot puts main first, then owner bot.
+        # Cooled-down owner bot puts main first, then owner bot.
         state.bot_cooldown_until[id(bot2)] = 9e18
-        assert buf._select_stream_clients_for_chunk(10001, 101, use_health_lease=True) == [main, bot2]
+        assert buf._select_stream_clients_for_chunk(10001, 101) == [main, bot2]
         state.bot_cooldown_until.clear()
 
-        # Chunk owned by an unleased worker bot routes directly to main without hitting blind bots.
-        buf._cache_msg_sender(10001, 102, 7003, is_bot_sender=True)
-        assert buf._select_stream_clients_for_chunk(10001, 102, use_health_lease=True) == [main]
-
-        # Unknown bot sender also routes directly to main.
+        # Unknown/offline bot sender routes directly to main.
         buf._cache_msg_sender(10001, 103, 99999, is_bot_sender=True)
-        assert buf._select_stream_clients_for_chunk(10001, 103, use_health_lease=True) == [main]
+        assert buf._select_stream_clients_for_chunk(10001, 103) == [main]
 
-        # Main-account messages are visible to all bots, so keep the leased list.
+        # Main-account messages are visible to all bots.
         buf._cache_msg_sender(10001, 104, 500, is_bot_sender=False)
-        assert buf._select_stream_clients_for_chunk(10001, 104, use_health_lease=True) == leased
+        cands = buf._select_stream_clients_for_chunk(10001, 104)
+        assert len(cands) == 3 and main in cands
 
     @pytest.mark.asyncio
     async def test_progressive_missing_message_skips_duplicate_encrypted_get_messages(self, caplog):

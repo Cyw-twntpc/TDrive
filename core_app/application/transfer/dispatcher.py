@@ -24,11 +24,6 @@ MAX_INFLIGHT_DOWNLOAD_CHUNKS = 12
 MAX_MAIN_ACCOUNT_FAILOVER_CHUNKS = 2
 MAX_CHUNK_FAILOVER_ATTEMPTS = 3
 PART_SUFFIX = ".tdrive.part"
-LEASE_WAIT_TIMEOUT_SEC = 5.0
-
-
-class _ClientsReservedError(ConnectionError):
-    """Raised internally when health maintenance has reserved all usable clients."""
 
 
 _ORIG_DOWNLOAD_SINGLE_CHUNK = telegram_comms.download_single_chunk
@@ -71,45 +66,16 @@ class TransferDispatcher:
 
     @staticmethod
     def _mark_bot_cooldown(shared_state: 'SharedState', client, seconds: float) -> None:
-        """Record per-client FloodWait cooldown timestamp on shared_state."""
+        """Record per-client FloodWait cooldown timestamp on client_hub or shared_state."""
+        hub = getattr(shared_state, 'client_hub', None)
+        if hub is not None and callable(getattr(hub, 'mark_cooldown', None)):
+            hub.mark_cooldown(client, seconds)
+            return
         cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
         if isinstance(cooldowns, dict) and client is not None and seconds > 0:
             until = time.monotonic() + float(seconds)
             if until > cooldowns.get(id(client), 0.0):
                 cooldowns[id(client)] = until
-
-    @staticmethod
-    def _get_reserved_client_ids(shared_state: 'SharedState') -> frozenset[int]:
-        """Return IDs of clients currently reserved by the health maintenance lease."""
-        lease = getattr(shared_state, 'health_client_lease', None)
-        if lease is None:
-            return frozenset()
-        getter = getattr(lease, 'get_reserved_client_ids', None)
-        if not callable(getter):
-            return frozenset()
-        try:
-            return frozenset(getter() or ())
-        except Exception:
-            return frozenset()
-
-    @staticmethod
-    async def _wait_for_reserved_clients(
-        shared_state: 'SharedState', timeout: float = LEASE_WAIT_TIMEOUT_SEC
-    ) -> bool:
-        """Bounded wait for health maintenance to release reserved Telegram clients."""
-        lease = getattr(shared_state, 'health_client_lease', None)
-        wait_fn = getattr(lease, 'wait_until_released', None)
-        if not callable(wait_fn):
-            return False
-        try:
-            result = wait_fn(timeout=timeout)
-            if asyncio.iscoroutine(result):
-                return bool(await result)
-            return bool(result)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            return False
 
     @staticmethod
     def _select_failover_clients(shared_state: 'SharedState', start_index: int = 0) -> list:
@@ -119,25 +85,6 @@ class TransferDispatcher:
             if bot and bot.is_connected()
         ]
         main_client = getattr(shared_state, 'client', None)
-        reserved_ids = TransferDispatcher._get_reserved_client_ids(shared_state)
-        reservations_active = bool(reserved_ids)
-
-        if reservations_active:
-            # Normal transfers never touch clients reserved by health maintenance.
-            unreserved_bots = [bot for bot in worker_bots if id(bot) not in reserved_ids]
-            main_unreserved = bool(
-                main_client
-                and main_client.is_connected()
-                and id(main_client) not in reserved_ids
-            )
-            if unreserved_bots:
-                # Route exclusively on the unreserved worker bot pool.
-                worker_bots = unreserved_bots
-                main_client = None
-            elif main_unreserved:
-                worker_bots = []
-            else:
-                raise _ClientsReservedError("All connected clients are reserved for health maintenance.")
 
         ordered = []
         if worker_bots:
@@ -207,23 +154,11 @@ class TransferDispatcher:
             return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
 
         main_client = getattr(shared_state, "client", None)
-        reserved_ids = TransferDispatcher._get_reserved_client_ids(shared_state)
-        reservations_active = bool(reserved_ids)
         main_usable = bool(main_client and main_client.is_connected())
-        if reservations_active and main_client is not None and id(main_client) in reserved_ids:
-            main_usable = False
 
         # Case 1: chunk uploaded by a currently connected worker bot.
         if sender_id in bot_by_id:
             owner_bot = bot_by_id[sender_id]
-            owner_reserved = reservations_active and id(owner_bot) in reserved_ids
-            if owner_reserved:
-                # The owner bot is leased; the main account is the only alternate reader.
-                if main_usable:
-                    return [main_client]
-                raise _ClientsReservedError(
-                    "Chunk owner bot and main account are reserved for health maintenance."
-                )
             cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
             owner_healthy = (
                 not isinstance(cooldowns, dict)
@@ -242,10 +177,6 @@ class TransferDispatcher:
         if sender_is_bot or (main_user_id is not None and sender_id != main_user_id):
             if main_usable:
                 return [main_client]
-            if reservations_active and main_client is not None and id(main_client) in reserved_ids:
-                raise _ClientsReservedError(
-                    "Main account is reserved for health maintenance."
-                )
             return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
 
         # Case 3: human-uploaded (main user or unknown non-bot) chunk -> standard worker routing.
@@ -325,11 +256,7 @@ class TransferDispatcher:
     ) -> int:
         """Upload one encrypted chunk, rotating immediately to healthy bots/main client on FloodWait or failure."""
         rr_idx = next(TransferDispatcher._upload_rr_counter)
-        try:
-            candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=rr_idx)
-        except _ClientsReservedError:
-            await TransferDispatcher._wait_for_reserved_clients(shared_state)
-            candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=rr_idx)
+        candidates = TransferDispatcher._select_failover_clients(shared_state, start_index=rr_idx)
         last_exc: Exception | None = None
         cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
         has_fallback = len(candidates) > 1
@@ -348,23 +275,31 @@ class TransferDispatcher:
                 (2, 0) if has_fallback else (5, telegram_comms.MAX_FLOOD_WAIT_SLEEP_SECONDS)
             )
             use_main_sem = main_client is not None and client is main_client
-            main_sem_ctx = (
-                TransferDispatcher._get_main_account_failover_sem(asyncio.get_running_loop())
-                if use_main_sem
-                else contextlib.nullcontext()
-            )
+            client_hub = getattr(shared_state, 'client_hub', None)
+            if client_hub is not None and callable(getattr(client_hub, 'acquire_slot', None)):
+                from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                slot_ctx = client_hub.acquire_slot(client, priority=ClientPriority.P3_USER_TRANSFER)
+            else:
+                slot_ctx = (
+                    TransferDispatcher._get_main_account_failover_sem(asyncio.get_running_loop())
+                    if use_main_sem
+                    else contextlib.nullcontext()
+                )
             try:
                 upload_limiter = getattr(shared_state, 'upload_rate_limiter', None)
                 throttled_cb, accounted_ref = TransferDispatcher._make_throttled_progress_cb(
                     progress_cb, upload_limiter
                 )
-                async with main_sem_ctx:
+                async with slot_ctx:
                     message = await telegram_comms.upload_single_chunk(
                         client, resolved_upload_group_id, part_bytes, throttled_cb
                     )
                     await TransferDispatcher._consume_remaining_throttled_bytes(
                         upload_limiter, len(part_bytes), accounted_ref
                     )
+                if client_hub is not None and callable(getattr(client_hub, 'record_uploaded_message', None)):
+                    client_hub.record_uploaded_message(resolved_upload_group_id, message.id, client)
                 global_msg_id = utils.encode_global_msg_id(target_idx, message.id)
                 logger.debug(f"Upload chunk {part_num} ({client_name}): target_group={resolved_upload_group_id} (idx={target_idx}), global_id={global_msg_id}")
                 shared_state.current_group_msg_count += 1
@@ -408,15 +343,9 @@ class TransferDispatcher:
     ) -> None:
         """Download, verify hash, and write one chunk using prefetched Message handles and bot failover."""
         main_msg = msg_map.get((target_group_id, raw_msg_id)) if msg_map is not None else None
-        try:
-            candidates = TransferDispatcher._resolve_preferred_download_clients(
-                shared_state, start_index=part_num - 1, msg_obj=main_msg
-            )
-        except _ClientsReservedError:
-            await TransferDispatcher._wait_for_reserved_clients(shared_state)
-            candidates = TransferDispatcher._resolve_preferred_download_clients(
-                shared_state, start_index=part_num - 1, msg_obj=main_msg
-            )
+        candidates = TransferDispatcher._resolve_preferred_download_clients(
+            shared_state, start_index=part_num - 1, msg_obj=main_msg
+        )
         last_exc: Exception | None = None
         cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
         has_fallback = len(candidates) > 1
@@ -439,11 +368,17 @@ class TransferDispatcher:
                         worker_message = bot_cache.get((target_group_id, raw_msg_id))
 
                 use_main_sem = main_client is not None and client is main_client
-                main_sem_ctx = (
-                    TransferDispatcher._get_main_account_failover_sem(loop)
-                    if use_main_sem
-                    else contextlib.nullcontext()
-                )
+                client_hub = getattr(shared_state, 'client_hub', None)
+                if client_hub is not None and callable(getattr(client_hub, 'acquire_slot', None)):
+                    from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                    main_sem_ctx = client_hub.acquire_slot(client, priority=ClientPriority.P3_USER_TRANSFER)
+                else:
+                    main_sem_ctx = (
+                        TransferDispatcher._get_main_account_failover_sem(loop)
+                        if use_main_sem
+                        else contextlib.nullcontext()
+                    )
                 async with main_sem_ctx:
                     if worker_message is None:
                         client_msgs = await client.get_messages(target_group_id, ids=[raw_msg_id])
@@ -941,6 +876,11 @@ class TransferDispatcher:
         if len(msg_map) != total_pending:
             raise ValueError(f"Requested {total_pending} chunks but only got {len(msg_map)}. Cloud messages missing.")
 
+        client_hub = getattr(shared_state, 'client_hub', None)
+        if client_hub is not None and getattr(client_hub, 'sender_cache', None) is not None:
+            for (target_gid, _raw_id), msg_obj in msg_map.items():
+                client_hub.sender_cache.put_from_message(target_gid, msg_obj)
+
         active_bots = [b for b in getattr(shared_state, 'clients_pool', []) if b and b.is_connected()]
         max_workers = len(active_bots) if active_bots else 1
 
@@ -954,12 +894,9 @@ class TransferDispatcher:
                     g_idx, raw_id = utils.decode_global_msg_id(chunk['message_id'])
                     target_gid = shared_state.get_telegram_group_id(g_idx)
                     main_msg = msg_map.get((target_gid, raw_id))
-                    try:
-                        preferred = TransferDispatcher._resolve_preferred_download_clients(
-                            shared_state, start_index=p_num - 1, msg_obj=main_msg
-                        )
-                    except _ClientsReservedError:
-                        preferred = []
+                    preferred = TransferDispatcher._resolve_preferred_download_clients(
+                        shared_state, start_index=p_num - 1, msg_obj=main_msg
+                    )
                     if preferred and preferred[0] is not shared_state.client:
                         bot_group_ids[id(preferred[0])][target_gid].append(raw_id)
 

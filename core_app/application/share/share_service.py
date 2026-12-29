@@ -264,16 +264,49 @@ class ShareService(ShareRelayMixin, ShareForwardImportMixin):
         self, client, relay_peer: Any, pkg_msg_id: int, pkg_key: bytes
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Fetch the encrypted package message from relay_peer and decrypt it."""
-        msgs = await telegram_comms._retry_with_backoff(
-            lambda: client.get_messages(relay_peer, ids=[pkg_msg_id])
-        )
-        pkg_msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
-        if not pkg_msg:
-            return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
+        hub = getattr(self.shared_state, "client_hub", None)
+        if (
+            hub is not None
+            and callable(getattr(hub, "execute", None))
+            and isinstance(relay_peer, int)
+            and not isinstance(relay_peer, bool)
+        ):
+            from core_app.infrastructure.telegram.client_hub import (
+                ClientOp,
+                ClientPriority,
+                RequestScope,
+                RoutingPolicy,
+            )
 
-        encrypted_pkg = await telegram_comms._retry_with_backoff(lambda: pkg_msg.download_media(file=bytes))
-        if not encrypted_pkg:
-            return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
+            encrypted_pkg = await hub.execute(
+                {
+                    "source": "share.download_package",
+                    "priority": ClientPriority.P1_INTERACTIVE_UI,
+                    "op": ClientOp.DOWNLOAD_BYTES,
+                    "target": {
+                        "scope": RequestScope.RELAY_CHANNEL,
+                        "channel_id": relay_peer,
+                        "raw_msg_id": int(pkg_msg_id),
+                    },
+                    "routing": {
+                        "policy": RoutingPolicy.MAIN_ONLY,
+                        "allow_worker_bots": False,
+                    },
+                }
+            )
+            if not encrypted_pkg:
+                return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
+        else:
+            msgs = await telegram_comms._retry_with_backoff(
+                lambda: client.get_messages(relay_peer, ids=[pkg_msg_id])
+            )
+            pkg_msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
+            if not pkg_msg:
+                return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
+
+            encrypted_pkg = await telegram_comms._retry_with_backoff(lambda: pkg_msg.download_media(file=bytes))
+            if not encrypted_pkg:
+                return None, ErrorCode.SHARE_PACKAGE_NOT_FOUND
 
         try:
             package_dict = await asyncio.to_thread(share_crypto.decrypt_share_package, encrypted_pkg, pkg_key)

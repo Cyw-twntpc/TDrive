@@ -98,7 +98,7 @@ class TestForwardedStreamReader:
             )
         )
         buf = SimpleNamespace(
-            _select_stream_clients=lambda use_health_lease=False: [client],
+            _select_stream_clients=lambda: [client],
             _get_metadata_port=lambda: metadata_port,
         )
         reader = ForwardedStreamReader(buf)
@@ -119,7 +119,7 @@ class TestForwardedStreamReader:
     @pytest.mark.asyncio
     async def test_read_forwarded_raises_when_disconnected_or_missing_record(self):
         buf = SimpleNamespace(
-            _select_stream_clients=lambda use_health_lease=False: [],
+            _select_stream_clients=lambda: [],
             _get_metadata_port=lambda: SimpleNamespace(get_forwarded_media_by_key=lambda _k: None),
         )
         reader = ForwardedStreamReader(buf)

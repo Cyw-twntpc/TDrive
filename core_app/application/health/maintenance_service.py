@@ -1,12 +1,14 @@
 """Tiered derived-data and local-DB health maintenance coordinator."""
 
 import asyncio
+import contextlib
 import heapq
 import itertools
 import json
 import logging
 import os
 import time
+import uuid
 from typing import Any, Mapping, Optional, Sequence
 
 from core_app.application.file_system.thumbnail import pack_codec
@@ -15,9 +17,9 @@ from core_app.application.health import (
     media_repair_executor,
     pack_gc_executor,
 )
-from core_app.application.health._common import download_global_payload, sync_cloud_db_confirmed
-from core_app.application.health.client_lease import HealthClientLeaseManager
+from core_app.application.health._common import download_global_payload, pick_primary_client, sync_cloud_db_confirmed
 from core_app.application.health.state_store import HealthStateStore
+from core_app.infrastructure.telegram.client_hub import ClientCancelledError
 from core_app.core import utils
 from core_app.core.logger_config import get_health_logger
 from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
@@ -69,7 +71,7 @@ class HealthMaintenanceService:
         stream_buffer: Any,
         video_player: Any,
         *,
-        lease_manager: Optional[HealthClientLeaseManager] = None,
+        client_hub: Optional[Any] = None,
         state_store: Optional[HealthStateStore] = None,
         health_query_repo: Optional[HealthQueryRepository] = None,
     ):
@@ -82,7 +84,7 @@ class HealthMaintenanceService:
         self.metadata_manager = metadata_manager
         self.stream_buffer = stream_buffer
         self.video_player = video_player
-        self.lease_manager = lease_manager or HealthClientLeaseManager(shared_state)
+        self.client_hub = client_hub if client_hub is not None else getattr(shared_state, "client_hub", None)
         self.state_store = state_store or HealthStateStore()
         self._health_query_repo = health_query_repo or HealthQueryRepository(main_db)
         self._health_logger = get_health_logger()
@@ -215,7 +217,13 @@ class HealthMaintenanceService:
             await asyncio.to_thread(self.state_store.save_atomic)
         except Exception as exc:
             logger.debug("Failed saving health state during stop: %s", exc)
-        self.lease_manager.release_all()
+
+    @contextlib.asynccontextmanager
+    async def _acquire_clients(self, *, need_main_account: bool = True, max_workers: int = 2):
+        """Yield available main client; concurrency and routing are managed by TelegramClientHub."""
+        del need_main_account, max_workers
+        main_client = getattr(self.shared_state, "client", None)
+        yield [main_client] if main_client is not None else []
 
     def set_priority_folder(self, folder_id: Optional[int]) -> None:
         """Prioritize health repair for the folder currently being browsed by the user."""
@@ -467,7 +475,7 @@ class HealthMaintenanceService:
 
         deferred_pack_ids: list[int] = []
         lease_workers = 2 if len(pending) >= 2 else 1
-        async with self.lease_manager.acquire_repair_lease(
+        async with self._acquire_clients(
             need_main_account=True, max_workers=lease_workers
         ) as clients:
             if has_deferred_deletes:
@@ -535,7 +543,7 @@ class HealthMaintenanceService:
             return
 
         now = time.time()
-        async with self.lease_manager.acquire_repair_lease(need_main_account=True, max_workers=2) as clients:
+        async with self._acquire_clients(need_main_account=True, max_workers=2) as clients:
             # 1. Legacy folder thumbs.db -> WebP immutable pack migration
             legacy_cursor = 0 if folder_id is not None else self.state_store.get_cursor("legacy_thumb_file_id")
             legacy_scan = await asyncio.to_thread(
@@ -712,7 +720,7 @@ class HealthMaintenanceService:
             return {"success": False, "error": "client_disconnected"}
 
         lease_workers = 2 if kind == "thumb_pack" else 1
-        async with self.lease_manager.acquire_repair_lease(
+        async with self._acquire_clients(
             need_main_account=True, max_workers=lease_workers
         ) as clients:
             if kind == "thumb_pack":
@@ -950,6 +958,7 @@ class HealthMaintenanceService:
         items: Sequence[Mapping[str, Any]],
         *,
         progress_cb: Any = None,
+        background: bool = False,
     ) -> dict[str, Any]:
         """Manually inspect and repair selected active files (files only; folders ignored)."""
         map_ids: list[int] = []
@@ -1017,12 +1026,14 @@ class HealthMaintenanceService:
 
         pack_cache: dict[int, Optional[dict[int, bytes]]] = {}
         repaired_any_db = False
+        run_id = uuid.uuid4().hex
+        cancel_group = f"health:manual:{run_id}"
 
         try:
-            async with self.lease_manager.acquire_repair_lease(
+            async with self._acquire_clients(
                 need_main_account=True, max_workers=2
             ) as clients:
-                primary_client = clients[0] if clients else getattr(self.shared_state, "client", None)
+                primary_client = pick_primary_client(clients, self.shared_state)
                 if not _is_client_connected(primary_client):
                     summary["success"] = False
                     summary["error_code"] = "CLIENT_NOT_CONNECTED"
@@ -1215,7 +1226,9 @@ class HealthMaintenanceService:
                         "manual_repair",
                         repaired=summary["repaired"],
                     )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ClientCancelledError):
+            if self.client_hub is not None and callable(getattr(self.client_hub, "cancel_group", None)):
+                self.client_hub.cancel_group(cancel_group, reason="manual_repair_cancelled")
             summary["cancelled"] = True
             summary["success"] = False
             summary["error_code"] = "CANCELLED"

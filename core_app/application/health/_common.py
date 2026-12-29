@@ -168,14 +168,66 @@ async def download_global_payload(
     shared_state: Any,
     global_msg_id: int,
     expected_hash: str,
+    *,
+    priority: Any = None,
+    source: str = "health",
+    cancel_group: Optional[str] = None,
+    cancel_token: Any = None,
+    file_id: Optional[int] = None,
+    map_id: Optional[int] = None,
 ) -> Optional[bytes]:
-    """Download and decrypt a single global-ID Telegram blob payload."""
+    """Download and decrypt a single global-ID Telegram blob payload.
+
+    Routes through ``shared_state.client_hub`` with ``OWNER_BOT_OR_MAIN`` and main-account
+    fallback whenever a hub is wired, avoiding bot-to-bot ``MessageEmpty`` false positives.
+    """
+    hub = getattr(shared_state, "client_hub", None)
+    if hub is not None and callable(getattr(hub, "execute", None)):
+        from core_app.infrastructure.telegram.client_hub import ClientOp, ClientPriority, RoutingPolicy
+
+        resolved_prio = priority if priority is not None else ClientPriority.P5_BACKGROUND_MAINTENANCE
+        try:
+            g_idx, raw_id = utils.decode_global_msg_id(int(global_msg_id))
+            target_gid = shared_state.get_telegram_group_id(g_idx)
+        except Exception:
+            return None
+        if target_gid is None:
+            return None
+        return await hub.execute(
+            {
+                "source": source,
+                "priority": resolved_prio,
+                "op": ClientOp.DOWNLOAD_BYTES,
+                "target": {
+                    "scope": "storage_group",
+                    "group_id": int(target_gid),
+                    "raw_msg_id": int(raw_id),
+                },
+                "routing": {
+                    "policy": RoutingPolicy.OWNER_BOT_OR_MAIN,
+                    "allow_main_fallback": True,
+                },
+                "payload": {
+                    "encrypt_mode": "decrypt_chunk",
+                    "crypto_hash": str(expected_hash or ""),
+                },
+                "observability": {
+                    "file_id": file_id,
+                    "map_id": map_id,
+                    "cancel_group": cancel_group,
+                    "cancel_token": cancel_token,
+                    "tag": f"global_msg_id={global_msg_id}",
+                },
+            }
+        )
+
     g_idx, raw_id = utils.decode_global_msg_id(int(global_msg_id))
     target_gid = shared_state.get_telegram_group_id(g_idx)
     if target_gid is None:
         return None
+    fallback_client = pick_primary_client([client] if client is not None else (), shared_state) or client
     return await telegram_comms.download_data_as_bytes(
-        client, target_gid, [raw_id], expected_hash
+        fallback_client, target_gid, [raw_id], expected_hash
     )
 
 

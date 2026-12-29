@@ -106,6 +106,63 @@ class PreviewService:
             if pack_codec.validate_thumbnail_bytes(blob)
         }
 
+    def _get_client_hub(self):
+        """Return the active TelegramClientHub only when it has registered clients."""
+        hub = getattr(self.shared_state, "client_hub", None)
+        if hub is None or not callable(getattr(hub, "execute", None)):
+            return None
+        if getattr(hub, "_main_client", None) is None and not getattr(hub, "_worker_bots", None):
+            return None
+        return hub
+
+    async def _download_via_hub(
+        self,
+        hub,
+        *,
+        source: str,
+        priority: Any,
+        group_id: int,
+        raw_ids: list[int],
+        crypto_hash: str,
+        file_id: Optional[int] = None,
+        map_id: Optional[int] = None,
+    ) -> Optional[bytes]:
+        """Download and decrypt one or more storage-group messages via TelegramClientHub."""
+        from core_app.infrastructure.telegram.client_hub import (
+            ClientOp,
+            RequestScope,
+            RoutingPolicy,
+        )
+
+        target: dict[str, Any] = {
+            "scope": RequestScope.STORAGE_GROUP,
+            "group_id": int(group_id),
+        }
+        if len(raw_ids) == 1:
+            target["raw_msg_id"] = int(raw_ids[0])
+        else:
+            target["batch_targets"] = [int(mid) for mid in raw_ids]
+        return await hub.execute(
+            {
+                "source": source,
+                "priority": priority,
+                "op": ClientOp.DOWNLOAD_BYTES,
+                "target": target,
+                "routing": {
+                    "policy": RoutingPolicy.OWNER_BOT_OR_MAIN,
+                    "allow_main_fallback": True,
+                },
+                "payload": {
+                    "encrypt_mode": "decrypt_chunk",
+                    "crypto_hash": str(crypto_hash or ""),
+                },
+                "observability": {
+                    "file_id": file_id,
+                    "map_id": map_id,
+                },
+            }
+        )
+
     async def _download_missing_thumb_packs(
         self, files_info, missing_file_ids: set[int]
     ) -> set[int]:
@@ -135,9 +192,12 @@ class PreviewService:
                 self._schedule_pack_repair(missing_mid, "pack_metadata_missing")
         if not pack_rows:
             return set()
-        client = await port.ensure_client_connected(self.shared_state)
-        if not client:
-            return set()
+        hub = self._get_client_hub()
+        client = None
+        if hub is None:
+            client = await port.ensure_client_connected(self.shared_state)
+            if not client:
+                return set()
 
         sem = asyncio.Semaphore(4)
         hydrated_ids: set[int] = set()
@@ -148,9 +208,21 @@ class PreviewService:
             g_idx, raw_id = utils.decode_global_msg_id(msg_id)
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
             async with sem:
-                payload = await port.download_data_as_bytes(
-                    client, target_gid, [raw_id], pack_hash
-                )
+                if hub is not None:
+                    from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                    payload = await self._download_via_hub(
+                        hub,
+                        source="preview.thumb_pack",
+                        priority=ClientPriority.P1_INTERACTIVE_UI,
+                        group_id=target_gid,
+                        raw_ids=[raw_id],
+                        crypto_hash=pack_hash,
+                    )
+                else:
+                    payload = await port.download_data_as_bytes(
+                        client, target_gid, [raw_id], pack_hash
+                    )
             if not payload:
                 self._schedule_pack_repair(msg_id, "pack_download_failed")
                 return
@@ -180,7 +252,8 @@ class PreviewService:
             for fid in missing_in_valid_pack:
                 self._schedule_reactive_repair("thumbnail", fid, "missing_entry_in_valid_pack")
 
-        async with self._realtime_demand("thumb_package"):
+        demand_ctx = contextlib.nullcontext() if hub is not None else self._realtime_demand("thumb_package")
+        async with demand_ctx:
             results = await asyncio.gather(
                 *(_pull_pack(pkg) for pkg in pack_rows), return_exceptions=True
             )
@@ -388,9 +461,12 @@ class PreviewService:
 
         port = self._get_metadata_port()
         cloud_packages = await asyncio.to_thread(port.get_folder_thumb_packages, list(needed_folders))
-        client = await port.ensure_client_connected(self.shared_state)
-        if not client:
-            return
+        hub = self._get_client_hub()
+        client = None
+        if hub is None:
+            client = await port.ensure_client_connected(self.shared_state)
+            if not client:
+                return
 
         sem = asyncio.Semaphore(4)
 
@@ -399,9 +475,21 @@ class PreviewService:
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
             async with sem:
                 logger.debug(f"Downloading thumbs package for folder {pkg['id']} (msg_id: {pkg['thumbs_db_msg_id']})...")
-                db_bytes = await port.download_data_as_bytes(
-                    client, target_gid, [raw_id], pkg['thumbs_db_hash']
-                )
+                if hub is not None:
+                    from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                    db_bytes = await self._download_via_hub(
+                        hub,
+                        source="preview.legacy_thumb_pkg",
+                        priority=ClientPriority.P1_INTERACTIVE_UI,
+                        group_id=target_gid,
+                        raw_ids=[raw_id],
+                        crypto_hash=pkg['thumbs_db_hash'],
+                    )
+                else:
+                    db_bytes = await port.download_data_as_bytes(
+                        client, target_gid, [raw_id], pkg['thumbs_db_hash']
+                    )
             if db_bytes:
                 await asyncio.to_thread(self.thumb_manager.import_package_bytes, db_bytes)
                 if callable(getattr(self.thumb_manager, "set_folder_thumbs_version", None)):
@@ -417,7 +505,8 @@ class PreviewService:
             if pkg['thumbs_db_msg_id'] and pkg['thumbs_db_msg_id'] != 0
         ]
         if tasks:
-            async with self._realtime_demand("thumb_package"):
+            demand_ctx = contextlib.nullcontext() if hub is not None else self._realtime_demand("thumb_package")
+            async with demand_ctx:
                 results = await asyncio.gather(*tasks, return_exceptions=True)
             for res in results:
                 if isinstance(res, Exception):
@@ -498,10 +587,24 @@ class PreviewService:
         """Download image preview blob or fall back to forwarded media or small original download."""
         content_id = info['content_id']
         port = self._get_metadata_port()
+        hub = self._get_client_hub()
         if info['preview_msg_id']:
             logger.debug(f"Downloading preview for file map {map_id} (content {content_id})...")
             g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
+            if hub is not None:
+                from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                return await self._download_via_hub(
+                    hub,
+                    source="preview.image",
+                    priority=ClientPriority.P1_INTERACTIVE_UI,
+                    group_id=target_gid,
+                    raw_ids=[raw_id],
+                    crypto_hash=info['preview_hash'],
+                    file_id=int(content_id),
+                    map_id=int(map_id),
+                )
             async with self._realtime_demand("image_preview"):
                 return await port.download_data_as_bytes(
                     client, target_gid, [raw_id], info['preview_hash']
@@ -528,6 +631,19 @@ class PreviewService:
             if chunks and len(chunks) == 1:
                 g_idx, raw_id = utils.decode_global_msg_id(chunks[0][1])
                 target_gid = self.shared_state.get_telegram_group_id(g_idx)
+                if hub is not None:
+                    from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                    return await self._download_via_hub(
+                        hub,
+                        source="preview.image_fallback",
+                        priority=ClientPriority.P1_INTERACTIVE_UI,
+                        group_id=target_gid,
+                        raw_ids=[raw_id],
+                        crypto_hash=info['file_hash'],
+                        file_id=int(content_id),
+                        map_id=int(map_id),
+                    )
                 async with self._realtime_demand("image_preview_fallback"):
                     return await port.download_data_as_bytes(
                         client, target_gid, [raw_id], info['file_hash']
@@ -685,10 +801,25 @@ class PreviewService:
 
                 g_idx, raw_id = utils.decode_global_msg_id(info['preview_msg_id'])
                 target_gid = self.shared_state.get_telegram_group_id(g_idx)
-                async with self._realtime_demand("video_preview"):
-                    data = await port.download_data_as_bytes(
-                        client, target_gid, [raw_id], info['preview_hash']
+                hub = self._get_client_hub()
+                if hub is not None:
+                    from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                    data = await self._download_via_hub(
+                        hub,
+                        source="preview.video_webp",
+                        priority=ClientPriority.P2_REALTIME_PREFETCH,
+                        group_id=target_gid,
+                        raw_ids=[raw_id],
+                        crypto_hash=info['preview_hash'],
+                        file_id=int(content_id),
+                        map_id=int(map_id),
                     )
+                else:
+                    async with self._realtime_demand("video_preview"):
+                        data = await port.download_data_as_bytes(
+                            client, target_gid, [raw_id], info['preview_hash']
+                        )
                 if data and self._is_webp_bytes(bytes(data)):
                     raw_webp = bytes(data)
                     if self.preview_cache:
@@ -900,15 +1031,34 @@ class PreviewService:
 
         logger.debug(f"download_full_file: grouped {len(chunks)} chunks into {len(groups_batches)} batches for content_id={content_id}")
         final_bytes = bytearray()
-        async with self._realtime_demand("full_file_preview"):
+        hub = self._get_client_hub()
+        if hub is not None:
+            from core_app.infrastructure.telegram.client_hub import ClientPriority
+
             for target_gid, raw_ids in groups_batches:
-                data_part = await port.download_data_as_bytes(
-                    client, target_gid, raw_ids, file_hash
+                data_part = await self._download_via_hub(
+                    hub,
+                    source="preview.full_file",
+                    priority=ClientPriority.P1_INTERACTIVE_UI,
+                    group_id=target_gid,
+                    raw_ids=raw_ids,
+                    crypto_hash=file_hash,
+                    file_id=int(content_id),
                 )
                 if data_part is None:
                     logger.error(f"download_full_file: download failed for group={target_gid}, content_id={content_id}")
                     raise RuntimeError(f"Download failed for content_id={content_id}")
                 final_bytes.extend(data_part)
+        else:
+            async with self._realtime_demand("full_file_preview"):
+                for target_gid, raw_ids in groups_batches:
+                    data_part = await port.download_data_as_bytes(
+                        client, target_gid, raw_ids, file_hash
+                    )
+                    if data_part is None:
+                        logger.error(f"download_full_file: download failed for group={target_gid}, content_id={content_id}")
+                        raise RuntimeError(f"Download failed for content_id={content_id}")
+                    final_bytes.extend(data_part)
 
         return bytes(final_bytes)
 

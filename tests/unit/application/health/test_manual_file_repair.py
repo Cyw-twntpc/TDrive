@@ -151,22 +151,6 @@ async def test_inspect_and_repair_targets_ignores_folders_and_repairs_missing_th
             root_id, "pic.jpg", file_hash="h_pic", size=100, modif_date_ts=2.0, map_msg_id=102, has_thumb=False
         )
 
-        class _FakeLease:
-            def __init__(self, client):
-                self._client = client
-
-            def acquire_repair_lease(self, **_kwargs):
-                client = self._client
-
-                class _CM:
-                    async def __aenter__(self):
-                        return [client]
-
-                    async def __aexit__(self, *_args):
-                        return False
-
-                return _CM()
-
         fake_client = SimpleNamespace(is_connected=lambda: True)
         mm = SimpleNamespace(get_file_chunks=AsyncMock(return_value=[[0, 1, "h"]]))
         monkeypatch.setattr(
@@ -188,7 +172,6 @@ async def test_inspect_and_repair_targets_ignores_folders_and_repairs_missing_th
             metadata_manager=mm,
             stream_buffer=None,
             video_player=None,
-            lease_manager=_FakeLease(fake_client),
             state_store=MagicMock(),
         )
         summary = await service.inspect_and_repair_targets(

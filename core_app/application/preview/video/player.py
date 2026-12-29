@@ -539,7 +539,6 @@ class VideoStreamer:
                 extra_read_kwargs["readahead"] = False
             if is_background:
                 extra_read_kwargs["realtime_demand"] = False
-                extra_read_kwargs["use_health_lease"] = True
             if forward_key:
                 extra_read_kwargs["forward_key"] = forward_key
 

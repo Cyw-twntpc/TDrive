@@ -61,10 +61,15 @@ async def _load_surviving_blobs_for_pack(
     if not missing_ids:
         return collected, True
 
-    if not is_client_connected(download_client):
+    hub = getattr(shared_state, "client_hub", None)
+    if hub is None and not is_client_connected(download_client):
         return {}, False
     pack_bytes = await download_global_payload(
-        download_client, shared_state, pack_msg_id, str(pack_info.get("pack_hash") or "")
+        download_client,
+        shared_state,
+        pack_msg_id,
+        str(pack_info.get("pack_hash") or ""),
+        source="health.pack_gc",
     )
     if not pack_bytes:
         return {}, False
@@ -147,7 +152,9 @@ async def compact_or_delete_packs(
             _defer([int(item["msg_id"]) for item in compact_candidates])
         else:
             async def _fetch_one(idx: int, item: Mapping[str, Any]):
-                dl_client = download_clients[idx % len(download_clients)] if download_clients else primary_client
+                dl_client = primary_client if getattr(shared_state, "client_hub", None) is not None else (
+                    download_clients[idx % len(download_clients)] if download_clients else primary_client
+                )
                 blobs, complete = await _load_surviving_blobs_for_pack(
                     dl_client, shared_state, main_db, preview_cache, item
                 )
