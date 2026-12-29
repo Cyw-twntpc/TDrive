@@ -114,10 +114,13 @@ class ScheduledEntry:
     finished: bool = False
     runner_task: Optional[asyncio.Task] = None
     _cached_candidates: Optional[list[Any]] = field(default=None, repr=False)
+    _active_preferred: Optional[list[Any]] = field(default=None, repr=False)
     _on_cancel_cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
 
     def get_candidates(self) -> list[Any]:
-        """Return cached candidate clients until invalidated by ``notify()``."""
+        """Return active failover candidates or cached candidates until invalidated by ``notify()``."""
+        if self._active_preferred is not None:
+            return self._active_preferred
         if self._cached_candidates is None:
             self._cached_candidates = list(self.candidate_getter())
         return self._cached_candidates
@@ -220,12 +223,28 @@ class PriorityClientScheduler:
         self.notify()
         return entry
 
+    def requeue(self, entry: ScheduledEntry, *, preferred_clients: Optional[list[Any]] = None) -> None:
+        """Re-insert a previously dispatched entry back into its priority queue for failover waiting."""
+        with self._lock:
+            if entry.finished or entry.cancelled:
+                return
+            entry._active_preferred = list(preferred_clients) if preferred_clients is not None else None
+            if not entry.dispatched:
+                return
+            entry.dispatched = False
+            entry._cached_candidates = None
+            q = self._queues.get(entry.request.priority)
+            if q is not None and entry not in q:
+                # Preserve original enqueued_at so aging/FIFO fairness stays intact across retries.
+                q.appendleft(entry)
+
     def mark_finished(self, request_id: str) -> None:
         """Remove a completed/cancelled entry from scheduler tracking."""
         with self._lock:
             entry = self._entries_by_id.pop(request_id, None)
             if entry is not None:
                 entry.finished = True
+                entry._active_preferred = None
                 group = entry.request.observability.cancel_group
                 if group and group in self._entries_by_group:
                     self._entries_by_group[group].discard(request_id)
@@ -322,6 +341,8 @@ class PriorityClientScheduler:
         timeout: Optional[float] = None,
     ) -> tuple[Any, str]:
         """Wait until ``entry`` wins a client slot respecting priority, aging, and no HoL blocking."""
+        # Re-enqueue failover retries so notify() wakes them and lower-priority peers yield.
+        self.requeue(entry, preferred_clients=preferred_clients)
         event = entry.wake_event
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         is_p0 = entry.request.priority == ClientPriority.P0_CRITICAL_CONTROL
@@ -400,6 +421,7 @@ class PriorityClientScheduler:
                 slot_kind = self._slot_pool.try_acquire(cid, is_main=is_main, is_p0=is_p0)
                 if slot_kind is not None:
                     target_entry.dispatched = True
+                    target_entry._active_preferred = None
                     q = self._queues.get(target_entry.request.priority)
                     if q is not None:
                         try:

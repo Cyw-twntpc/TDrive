@@ -59,6 +59,27 @@ def rotate_bots(
     return healthy + cooled
 
 
+def _order_bots_and_main(
+    bots: list[Any],
+    main_client: Any,
+    *,
+    include_main: bool,
+    is_healthy: Callable[[Any], bool],
+    rr_counter: itertools.count,
+) -> list[Any]:
+    """Place healthy bots, then healthy main, ahead of cooled-down bots and cooled-down main."""
+    rotated = rotate_bots(bots, is_healthy, rr_counter)
+    healthy_bots = [b for b in rotated if is_healthy(b)]
+    cooled_bots = [b for b in rotated if not is_healthy(b)]
+    ordered: list[Any] = list(healthy_bots)
+    if include_main and is_healthy(main_client) and main_client not in ordered:
+        ordered.append(main_client)
+    ordered.extend(b for b in cooled_bots if b not in ordered)
+    if include_main and main_client not in ordered:
+        ordered.append(main_client)
+    return ordered
+
+
 def resolve_candidates(
     req: ClientRequest,
     *,
@@ -89,9 +110,13 @@ def resolve_candidates(
         return [main_client] if main_usable else []
 
     if req.routing.policy == RoutingPolicy.WORKER_ROUND_ROBIN_THEN_MAIN:
-        ordered = rotate_bots(active_bots, _healthy, rr_counter)
-        if main_usable and main_client not in ordered:
-            ordered.append(main_client)
+        ordered = _order_bots_and_main(
+            active_bots,
+            main_client,
+            include_main=main_usable,
+            is_healthy=_healthy,
+            rr_counter=rr_counter,
+        )
         return ordered[:max_attempts]
 
     # OWNER_BOT_OR_MAIN: route bot-uploaded messages to owning bot -> main account.
@@ -124,7 +149,11 @@ def resolve_candidates(
     ):
         return [main_client] if main_usable else []
 
-    ordered = rotate_bots(active_bots, _healthy, rr_counter)
-    if main_usable and req.routing.allow_main_fallback and main_client not in ordered:
-        ordered.append(main_client)
+    ordered = _order_bots_and_main(
+        active_bots,
+        main_client,
+        include_main=bool(main_usable and req.routing.allow_main_fallback),
+        is_healthy=_healthy,
+        rr_counter=rr_counter,
+    )
     return ordered[:max_attempts]

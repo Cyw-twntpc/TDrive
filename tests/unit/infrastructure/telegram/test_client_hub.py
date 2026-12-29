@@ -1117,3 +1117,118 @@ async def test_case20_scheduler_per_entry_wake_and_cached_candidates():
         assert elapsed < 0.045
     finally:
         hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case21_failover_requeue_wakes_immediately_and_blocks_lower_priority():
+    """Failover re-wait must stay in its priority queue so notify() wakes it and P5 cannot jump ahead."""
+    main_msg = SimpleNamespace(id=501, sender_id=101, text="ok")
+    owner_bot = _make_bot("blind_owner", 101, messages={})
+    main = _make_main(9001, messages={501: main_msg})
+    hub = _make_hub(main, [owner_bot], main_data_slots=1)
+    hub.record_uploaded_message(-1003929145314, 501, owner_bot)
+
+    holder_ready = asyncio.Event()
+    release_holder = asyncio.Event()
+    order: list[str] = []
+
+    async def _holder():
+        async with hub.acquire_slot(main, priority=ClientPriority.P3_USER_TRANSFER):
+            holder_ready.set()
+            await release_holder.wait()
+
+    owner_attempted = asyncio.Event()
+    orig_owner_get = owner_bot.get_messages
+
+    async def _owner_get(peer, ids=None):
+        owner_attempted.set()
+        return await orig_owner_get(peer, ids=ids)
+
+    owner_bot.get_messages = AsyncMock(side_effect=_owner_get)
+
+    orig_main_get = main.get_messages
+
+    async def _main_get(peer, ids=None):
+        if ids == [501]:
+            order.append("p1")
+        return await orig_main_get(peer, ids=ids)
+
+    main.get_messages = AsyncMock(side_effect=_main_get)
+
+    try:
+        holder_task = asyncio.create_task(_holder())
+        await asyncio.wait_for(holder_ready.wait(), timeout=1.0)
+
+        p1_task = asyncio.create_task(
+            hub.execute(
+                {
+                    "source": "test.failover_p1",
+                    "priority": ClientPriority.P1_INTERACTIVE_UI,
+                    "op": "get_messages",
+                    "target": {"scope": "storage_group", "group_id": -1003929145314, "raw_msg_id": 501},
+                    "routing": {"policy": "owner_bot_or_main", "allow_main_fallback": True},
+                }
+            )
+        )
+        await asyncio.wait_for(owner_attempted.wait(), timeout=1.0)
+        # Allow P1 to release owner_bot slot and re-enter wait_for_entry_slot([main_client]).
+        await asyncio.sleep(0.02)
+
+        async def _p5_waiter():
+            async with hub.acquire_slot(main, priority=ClientPriority.P5_BACKGROUND_MAINTENANCE):
+                order.append("p5")
+
+        p5_task = asyncio.create_task(_p5_waiter())
+        await asyncio.sleep(0.02)
+
+        t0 = time.monotonic()
+        release_holder.set()
+        res = await asyncio.wait_for(p1_task, timeout=1.0)
+        elapsed = time.monotonic() - t0
+        await asyncio.wait_for(asyncio.gather(holder_task, p5_task), timeout=1.0)
+
+        assert res is main_msg
+        assert order == ["p1", "p5"]
+        assert elapsed < 0.045
+    finally:
+        hub.shutdown()
+
+
+def test_case22_routing_places_healthy_main_ahead_of_cooled_bots():
+    """Healthy main_client must rank ahead of cooled-down bots and not be dropped by max_attempts."""
+    healthy_bot = _make_bot("healthy_bot", 101)
+    cooled_bot_1 = _make_bot("cooled_bot_1", 102)
+    cooled_bot_2 = _make_bot("cooled_bot_2", 103)
+    main = _make_main(9001)
+    hub = _make_hub(main, [healthy_bot, cooled_bot_1, cooled_bot_2])
+    hub.mark_cooldown(cooled_bot_1, 60.0)
+    hub.mark_cooldown(cooled_bot_2, 60.0)
+
+    rr_req = ClientRequest.from_dict(
+        {
+            "source": "test.rr",
+            "op": "get_messages",
+            "target": {"scope": "storage_group", "group_id": -1003929145314, "raw_msg_id": 1},
+            "routing": {"policy": "worker_round_robin_then_main", "max_attempts": 3},
+        }
+    )
+    rr_candidates = hub.resolve_candidates(rr_req)
+    assert rr_candidates[:2] == [healthy_bot, main]
+    assert len(rr_candidates) == 3
+
+    owner_req = ClientRequest.from_dict(
+        {
+            "source": "test.unknown_sender",
+            "op": "get_messages",
+            "target": {"scope": "storage_group", "group_id": -1003929145314, "raw_msg_id": 2},
+            "routing": {"policy": "owner_bot_or_main", "allow_main_fallback": True, "max_attempts": 3},
+        }
+    )
+    owner_candidates = hub.resolve_candidates(owner_req)
+    assert owner_candidates[:2] == [healthy_bot, main]
+    assert len(owner_candidates) == 3
+
+    # When all worker bots are cooling down, healthy main_client must be first.
+    hub.mark_cooldown(healthy_bot, 60.0)
+    all_cooled = hub.resolve_candidates(rr_req)
+    assert all_cooled[0] is main

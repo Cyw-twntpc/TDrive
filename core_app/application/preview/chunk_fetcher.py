@@ -62,7 +62,7 @@ class _ProgressiveChunkState:
 
 
 class ProgressiveChunkFetcher:
-    """Handles sender routing caches, health-lease selection, progressive download, and failover."""
+    """Handles sender routing caches, client_hub slot integration, progressive download, and failover."""
 
     def __init__(self, buffer):
         self._buffer = buffer
