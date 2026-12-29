@@ -1331,3 +1331,159 @@ class TestSeamlessFolderMergeAndHashConflicts:
         )
         assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc (2).txt") is not None
         assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc (1) (1).txt") is None
+
+    def test_upload_conflict_uses_source_hash_and_legacy_faststart_backfill_while_download_stays_exact(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        from core_app.presentation.web_bridge.service_mixins.files_transfer_mixin import FilesTransferServiceMixin
+
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+
+        raw_bytes = b"original-non-faststart-mp4-bytes"
+        remux_bytes = b"remuxed-faststart-mp4-bytes-plus"
+        raw_hash = hashlib.sha256(raw_bytes).hexdigest()
+        remux_hash = hashlib.sha256(remux_bytes).hexdigest()
+
+        legacy_raw_bytes = b"legacy-original-non-faststart-mp4"
+        legacy_remux_bytes = b"legacy-remuxed-faststart-mp4-plus"
+        legacy_raw_hash = hashlib.sha256(legacy_raw_bytes).hexdigest()
+        legacy_remux_hash = hashlib.sha256(legacy_remux_bytes).hexdigest()
+
+        # Case 1: file already has source_hash recorded -> O(1) auto-skip on upload, no remux.
+        file_repo.add_file(
+            root_id,
+            "known.mp4",
+            time.time(),
+            file_hash=remux_hash,
+            size=len(remux_bytes),
+            source_hash=raw_hash,
+        )
+        local_known = tmp_path / "known.mp4"
+        local_known.write_bytes(raw_bytes)
+
+        # Case 2: legacy file without source_hash -> upload calls migration hook and backfills source_hash.
+        legacy_fid, legacy_map_id = file_repo.add_file(
+            root_id,
+            "legacy.mp4",
+            time.time(),
+            file_hash=legacy_remux_hash,
+            size=len(legacy_remux_bytes),
+        )
+        local_legacy = tmp_path / "legacy.mp4"
+        local_legacy.write_bytes(legacy_raw_bytes)
+
+        mixin = FilesTransferServiceMixin()
+        compat_calls = []
+
+        def _fake_compat(
+            local_path,
+            remote_details,
+            *,
+            auto_faststart_enabled,
+            to_extended_fn,
+            local_source_hash=None,
+            hash_fn=None,
+            on_matched_source_hash=None,
+            **_kw,
+        ):
+            compat_calls.append(os.path.basename(local_path))
+            if remote_details.get("file_id") == legacy_fid and on_matched_source_hash is not None:
+                on_matched_source_hash(legacy_fid, legacy_raw_hash)
+                return True
+            return False
+
+        monkeypatch.setattr("core_app.migrations.matches_legacy_faststart_file", _fake_compat)
+        up_res = mixin.check_upload_conflicts(root_id, [str(local_known), str(local_legacy)])
+        assert up_res["success"] is True
+        assert up_res["conflicts"] == []
+        assert {e["name"] for e in up_res["skipped_same_hash"]} == {"known.mp4", "legacy.mp4"}
+        # known.mp4 matched source_hash directly without invoking legacy faststart compat.
+        assert compat_calls == ["legacy.mp4"]
+        assert file_repo.get_file_details(legacy_map_id)["source_hash"] == legacy_raw_hash
+
+        # Download pre-check must NOT auto-skip via source_hash or invoke faststart compat.
+        compat_calls.clear()
+        dl_res = mixin.check_local_download_conflicts(
+            [{"db_id": legacy_map_id, "name": "legacy.mp4", "type": "file"}],
+            str(tmp_path),
+        )
+        assert dl_res["success"] is True
+        assert compat_calls == []
+        assert dl_res["skipped_same_hash"] == []
+        assert [c["name"] for c in dl_res["conflicts"]] == ["legacy.mp4"]
+
+    @pytest.mark.asyncio
+    async def test_check_name_conflicts_cross_matches_source_hash(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        _, src_map = file_repo.add_file(
+            src, "movie.mp4", time.time(), file_hash="h_remux", size=100, source_hash="h_orig"
+        )
+        _, dst_map = file_repo.add_file(dst, "movie.mp4", time.time(), file_hash="h_orig", size=100)
+
+        from core_app.core.shared_state import SharedState
+
+        svc = FileService(shared_state=SharedState(loop=asyncio.get_running_loop()), thumb_manager=MagicMock())
+        try:
+            res = await svc.check_name_conflicts(dst, [{"id": src_map, "name": "movie.mp4", "type": "file"}])
+            assert res["success"] is True
+            assert res["conflicts"] == []
+            assert [s["id"] for s in res["skipped_same_hash"]] == [src_map]
+            assert [s["existing_id"] for s in res["skipped_same_hash"]] == [dst_map]
+        finally:
+            svc.defrag_worker.stop()
+            bg_tasks = list(svc.shared_state.background_tasks)
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_option_b_dedups_via_source_hash_before_remux(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        local_file = tmp_path / "clip.mp4"
+        raw_bytes = b"original-moov-after-mdat-bytes"
+        local_file.write_bytes(raw_bytes)
+        raw_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+        existing_fid, _ = ctx.file_repo.add_file(
+            root_id, "old.mp4", time.time(), file_hash="h_remux_existing", size=30, source_hash=raw_hash
+        )
+        prepare_mock = MagicMock()
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.upload.file_batch.inspect_mp4_moov_layout",
+            lambda _p: "moov_after_mdat",
+        )
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.upload.file_batch.prepare_faststart_upload_file",
+            prepare_mock,
+        )
+        fake_settings = MagicMock()
+        fake_settings.get.return_value = True
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.upload.file_batch.SettingsManager",
+            lambda: fake_settings,
+        )
+
+        await strategy._upload_single_file(
+            client,
+            "task_opt_b",
+            "task_opt_b",
+            str(local_file),
+            folder_id,
+            MagicMock(),
+            known_total_size=len(raw_bytes),
+            is_new_task=True,
+        )
+        prepare_mock.assert_not_called()
+        dispatch_mock.assert_not_awaited()
+        linked_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "clip.mp4")
+        assert linked_map is not None
+        assert ctx.file_repo.get_file_details(linked_map)["file_id"] == existing_fid

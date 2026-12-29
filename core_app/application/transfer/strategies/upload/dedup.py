@@ -244,6 +244,7 @@ class UploadDedupMixin:
         conflict_policy: str = "fail",
         preview_ver: int | None = None,
         format_ver: str | None = None,
+        source_hash: str | None = None,
     ):
         """Insert file record into main_db, reusing existing file_id on concurrent hash collision."""
         try:
@@ -255,6 +256,7 @@ class UploadDedupMixin:
                     map_msg_id=None, has_thumb=has_thumb,
                     preview_ver=preview_ver,
                     format_ver=format_ver,
+                    source_hash=source_hash,
                 )
             else:
                 fid, ui_id = self.context.file_repo.add_file(
@@ -265,11 +267,16 @@ class UploadDedupMixin:
                     conflict_policy=conflict_policy,
                     preview_ver=preview_ver,
                     format_ver=format_ver,
+                    source_hash=source_hash,
                 )
             return fid, ui_id, False
         except sqlite3.IntegrityError:
             existing_id = self.context.file_repo.find_file_by_hash(file_hash)
             if existing_id:
+                if source_hash:
+                    update_src_fn = getattr(self.context.file_repo, "update_file_source_hash", None)
+                    if callable(update_src_fn):
+                        update_src_fn(existing_id, source_hash)
                 if conflict_policy == "fail":
                     fid, ui_id = self.context.file_repo.add_file(
                         parent_id, file_name, time.time(), file_id=existing_id

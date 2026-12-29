@@ -1955,8 +1955,10 @@ class TestTransferAuditRegressions:
             )
 
         mock_prepare.assert_called_once_with(str(src_file))
-        assert hashed_paths == [str(remuxed_file)]
+        assert hashed_paths == [str(src_file), str(remuxed_file)]
         assert seen_paths == [str(remuxed_file)]
+        assert mock_strategy_context.file_repo.add_file.call_args.kwargs["file_hash"] == "hash-video.faststart.mp4"
+        assert mock_strategy_context.file_repo.add_file.call_args.kwargs["source_hash"] == "hash-video.mp4"
         assert not remuxed_file.exists()
 
         # Disabled toggle skips faststart remux completely.

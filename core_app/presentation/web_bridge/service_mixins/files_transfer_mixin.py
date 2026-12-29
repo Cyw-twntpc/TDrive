@@ -200,8 +200,15 @@ class FilesTransferServiceMixin:
         return os.path.normpath(os.path.abspath(cleaned))
 
     @staticmethod
-    def _local_matches_remote_hash(local_path: str, remote_details: Dict[str, Any], to_extended_fn: Callable[[str], str]) -> bool:
-        """Return True when local file size and SHA-256 hash match remote metadata."""
+    def _local_matches_remote_hash(
+        local_path: str,
+        remote_details: Dict[str, Any],
+        to_extended_fn: Callable[[str], str],
+        *,
+        file_repo: Any = None,
+        allow_faststart_compat: bool = False,
+    ) -> bool:
+        """Return True when local file matches remote metadata hash (and source_hash/faststart compat on upload)."""
         try:
             from core_app.core import crypto_handler
 
@@ -209,10 +216,41 @@ class FilesTransferServiceMixin:
             local_size = os.path.getsize(scan_path)
             remote_size = int(remote_details.get("size") or 0)
             remote_hash = str(remote_details.get("hash") or "")
-            if local_size != remote_size or not remote_hash:
+            remote_source_hash = str(remote_details.get("source_hash") or "")
+            local_hash: Optional[str] = None
+
+            if local_size == remote_size and remote_hash:
+                local_hash = crypto_handler.hash_data(scan_path)
+                if local_hash and local_hash == remote_hash:
+                    return True
+
+            if not allow_faststart_compat:
                 return False
-            local_hash = crypto_handler.hash_data(scan_path)
-            return bool(local_hash and local_hash == remote_hash)
+
+            from core_app.core.settings_manager import SettingsManager
+            from core_app.migrations import is_faststart_size_close, matches_legacy_faststart_file
+
+            if remote_source_hash and is_faststart_size_close(local_size, remote_size):
+                if local_hash is None:
+                    local_hash = crypto_handler.hash_data(scan_path)
+                if local_hash and local_hash == remote_source_hash:
+                    return True
+                return False
+
+            def _backfill_source_hash(file_id: int, matched_source_hash: str) -> None:
+                update_fn = getattr(file_repo, "update_file_source_hash", None) if file_repo is not None else None
+                if callable(update_fn):
+                    update_fn(file_id, matched_source_hash)
+
+            return matches_legacy_faststart_file(
+                local_path,
+                remote_details,
+                auto_faststart_enabled=bool(SettingsManager().get("autoFaststartOnUpload", True)),
+                to_extended_fn=to_extended_fn,
+                local_source_hash=local_hash,
+                hash_fn=crypto_handler.hash_data,
+                on_matched_source_hash=_backfill_source_hash if file_repo is not None else None,
+            )
         except OSError:
             return False
 
@@ -268,7 +306,13 @@ class FilesTransferServiceMixin:
                 }
                 if existing_map_id is not None:
                     details = file_repo.get_file_details(existing_map_id)
-                    if details and self._local_matches_remote_hash(norm_path, details, _to_extended_path):
+                    if details and self._local_matches_remote_hash(
+                        norm_path,
+                        details,
+                        _to_extended_path,
+                        file_repo=file_repo,
+                        allow_faststart_compat=True,
+                    ):
                         skipped_same_hash.append(entry)
                     else:
                         conflicts.append(entry)
@@ -332,7 +376,13 @@ class FilesTransferServiceMixin:
                         }
                         if existing_map_id is not None:
                             details = file_repo.get_file_details(existing_map_id)
-                            if details and self._local_matches_remote_hash(full_path, details, _to_extended_path):
+                            if details and self._local_matches_remote_hash(
+                                full_path,
+                                details,
+                                _to_extended_path,
+                                file_repo=file_repo,
+                                allow_faststart_compat=True,
+                            ):
                                 skipped_same_hash.append(entry)
                             else:
                                 conflicts.append(entry)

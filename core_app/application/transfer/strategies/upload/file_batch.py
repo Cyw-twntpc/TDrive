@@ -96,6 +96,7 @@ class UploadFileBatchMixin:
             conflict_policy: str = "fail",
             preview_ver: int | None = None,
             format_ver: str | None = None,
+            source_hash: str | None = None,
         ) -> Any: ...
 
         async def _cleanup_orphan_uploaded_messages(
@@ -398,20 +399,66 @@ class UploadFileBatchMixin:
                         self.context._trigger_folder_refresh([parent_id])
 
                     upload_source_path = file_path
+                    source_file_hash: Optional[str] = None
+                    stored_source_hash: Optional[str] = None
+                    original_file_hash = pre_calculated_hash
+                    # Pass original_file_name (not the pre-renamed UI label) when policy == "rename"
+                    # so add_file resolves unique numbering exactly once under the DB lock.
+                    db_file_name = original_file_name if policy == "rename" else file_name
+
                     if (
                         is_new_task
                         and not resume_context
                         and bool(SettingsManager().get("autoFaststartOnUpload", True))
                     ):
+                        # Option B: hash pre-remux moov_after_mdat MP4s before remuxing so known
+                        # source_hash hits can skip both FFmpeg remux and chunk upload entirely.
+                        upload_ext = os.path.splitext(file_path)[1].lower()
+                        if (
+                            not original_file_hash
+                            and upload_ext in FASTSTART_EXTENSIONS
+                            and await loop.run_in_executor(None, inspect_mp4_moov_layout, file_path) == "moov_after_mdat"
+                        ):
+                            pre_remux_hash: str = await loop.run_in_executor(
+                                None, mod.crypto_handler.hash_data, file_path
+                            )
+                            source_file_hash = pre_remux_hash
+                            find_by_src_fn = getattr(self.context.file_repo, "find_file_by_source_hash", None)
+                            existing_by_source = (
+                                await loop.run_in_executor(None, find_by_src_fn, pre_remux_hash)
+                                if callable(find_by_src_fn)
+                                else None
+                            )
+                            if existing_by_source:
+                                await self.context.controller.set_file_hash_async(sub_task_id, pre_remux_hash)
+                                src_size = await loop.run_in_executor(None, os.path.getsize, file_path)
+                                dedup_total_size = (
+                                    known_total_size
+                                    if (known_total_size is not None and known_total_size > 0)
+                                    else src_size
+                                )
+                                await self._try_dedup_upload(
+                                    client, main_task_id, sub_task_id, parent_id, db_file_name,
+                                    existing_by_source, pre_remux_hash, dedup_total_size, split_files_info,
+                                    last_uploaded, is_new_task, progress_callback,
+                                    file_path=file_path,
+                                    conflict_policy=policy,
+                                )
+                                return None
+
                         candidate_path = await loop.run_in_executor(
                             None, prepare_faststart_upload_file, file_path
                         )
                         if candidate_path:
                             faststart_tmp_path = candidate_path
                             upload_source_path = candidate_path
+                            if not source_file_hash and not original_file_hash:
+                                source_file_hash = await loop.run_in_executor(
+                                    None, mod.crypto_handler.hash_data, file_path
+                                )
+                            stored_source_hash = source_file_hash
 
                     actual_size = await loop.run_in_executor(None, os.path.getsize, upload_source_path)
-                    original_file_hash = pre_calculated_hash
 
                     if (
                         not is_new_task
@@ -443,19 +490,25 @@ class UploadFileBatchMixin:
                         total_size = known_total_size if (known_total_size is not None and known_total_size > 0) else actual_size
 
                     if not original_file_hash:
-                        computed_hash: str = await loop.run_in_executor(
-                            None, mod.crypto_handler.hash_data, upload_source_path
-                        )
-                        original_file_hash = computed_hash
+                        if upload_source_path == file_path and source_file_hash:
+                            original_file_hash = source_file_hash
+                        else:
+                            computed_hash: str = await loop.run_in_executor(
+                                None, mod.crypto_handler.hash_data, upload_source_path
+                            )
+                            original_file_hash = computed_hash
                         await self.context.controller.set_file_hash_async(sub_task_id, original_file_hash)
 
-                    # Pass original_file_name (not the pre-renamed UI label) when policy == "rename"
-                    # so add_file resolves unique numbering exactly once under the DB lock.
-                    db_file_name = original_file_name if policy == "rename" else file_name
                     existing_file_id = await loop.run_in_executor(
                         None, self.context.file_repo.find_file_by_hash, original_file_hash
                     )
                     if existing_file_id:
+                        if stored_source_hash:
+                            update_src_fn = getattr(self.context.file_repo, "update_file_source_hash", None)
+                            if callable(update_src_fn):
+                                await loop.run_in_executor(
+                                    None, update_src_fn, existing_file_id, stored_source_hash
+                                )
                         await self._try_dedup_upload(
                             client, main_task_id, sub_task_id, parent_id, db_file_name,
                             existing_file_id, original_file_hash, total_size, split_files_info,
@@ -512,6 +565,7 @@ class UploadFileBatchMixin:
                         policy,
                         preview_ver,
                         APP_VERSION,
+                        stored_source_hash,
                     )
                     await self.context.controller.record_created_artifact_async(main_task_id, 'file', ui_id)
                     if policy == "overwrite":

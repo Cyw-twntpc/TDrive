@@ -419,9 +419,13 @@ class FileService:
                     }
                     src_details = file_repo.get_file_details(src_map_id) if src_map_id is not None else None
                     dst_details = file_repo.get_file_details(dst_map_id)
-                    src_hash = (src_details or {}).get("hash") or ""
-                    dst_hash = (dst_details or {}).get("hash") or ""
-                    if src_details and dst_details and src_hash and src_hash == dst_hash:
+                    src_hashes = {
+                        h for h in ((src_details or {}).get("hash"), (src_details or {}).get("source_hash")) if h
+                    }
+                    dst_hashes = {
+                        h for h in ((dst_details or {}).get("hash"), (dst_details or {}).get("source_hash")) if h
+                    }
+                    if src_details and dst_details and src_hashes and (src_hashes & dst_hashes):
                         skipped_same_hash.append(entry)
                     else:
                         conflicts.append(entry)
