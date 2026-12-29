@@ -557,12 +557,14 @@ class UploadFileBatchMixin:
                     from core_app.application.transfer.dispatcher import TransferDispatcher
 
                     skip_chunk_db_cb = is_new_task and main_task_id != sub_task_id and total_size <= mod.fp.CHUNK_SIZE
+                    chunk_senders: dict[int, int] = {}
                     split_files_info = await TransferDispatcher.dispatch_upload(
                         self.context.shared_state, self.context.shared_state.group_id,
                         upload_source_path, original_file_hash,
                         progress_callback=ui_cb,
                         resume_context=split_files_info,
                         chunk_callback=None if skip_chunk_db_cb else chunk_cb,
+                        chunk_senders_out=chunk_senders,
                     )
                     if pending_chunk_writes:
                         await asyncio.gather(*pending_chunk_writes, return_exceptions=True)
@@ -644,6 +646,7 @@ class UploadFileBatchMixin:
                         await self.context.metadata_manager.process_file_transfer(
                             client, self.context.shared_state.api_id,
                             parent_id, fid, split_files_info, metadata=file_details,
+                            chunk_senders=chunk_senders,
                         )
                     await self.context.controller.mark_sub_task_completed_async(main_task_id, sub_task_id)
 

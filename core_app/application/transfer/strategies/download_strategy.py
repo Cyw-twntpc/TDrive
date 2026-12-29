@@ -95,7 +95,7 @@ class DownloadStrategy(TransferStrategy):
                 if conflict_policy == "skip":
                     safe_name = fp.sanitize_local_filename(file_details['name'])
                     candidate_path = os.path.join(destination_dir, safe_name)
-                    if os.path.exists(candidate_path):
+                    if await asyncio.to_thread(os.path.exists, candidate_path):
                         progress_callback(
                             task_id, file_details['name'], file_details['size'], file_details['size'],
                             'completed', 0, is_folder=False,
@@ -193,7 +193,7 @@ class DownloadStrategy(TransferStrategy):
                 local_root_path = await loop.run_in_executor(
                     None, fp.get_unique_dirpath, dest_path, root_folder_name, reserved_paths
                 )
-            os.makedirs(local_root_path, exist_ok=True)
+            await asyncio.to_thread(os.makedirs, local_root_path, exist_ok=True)
             
             total_size = 0
             file_items = []
@@ -205,31 +205,31 @@ class DownloadStrategy(TransferStrategy):
                 full_local_path = fp.safe_join_under_root(local_root_path, relative_path)
 
                 if item['type'] == 'folder':
-                    os.makedirs(full_local_path, exist_ok=True)
+                    await asyncio.to_thread(os.makedirs, full_local_path, exist_ok=True)
                 elif item['type'] == 'file':
                     item_id_str = str(item['id'])
                     item_policy = file_policies.get(item_id_str, conflict_policy)
                     norm_local = os.path.normcase(os.path.abspath(full_local_path))
                     parent_local_dir = os.path.dirname(full_local_path)
-                    exists_on_disk = os.path.exists(full_local_path)
+                    exists_on_disk = await asyncio.to_thread(os.path.exists, full_local_path)
                     collides_in_batch = norm_local in local_reserved
 
                     if item_policy == "skip" and (exists_on_disk or collides_in_batch):
                         continue
                     if item_policy == "rename" and (exists_on_disk or collides_in_batch):
-                        os.makedirs(parent_local_dir, exist_ok=True)
+                        await asyncio.to_thread(os.makedirs, parent_local_dir, exist_ok=True)
                         full_local_path = await loop.run_in_executor(
                             None, fp.get_unique_filepath, parent_local_dir, item['name'], local_reserved
                         )
                     elif collides_in_batch:
                         # Avoid two concurrent subtasks in the same batch clobbering one .tdrive.part file.
-                        os.makedirs(parent_local_dir, exist_ok=True)
+                        await asyncio.to_thread(os.makedirs, parent_local_dir, exist_ok=True)
                         full_local_path = await loop.run_in_executor(
                             None, fp.get_unique_filepath, parent_local_dir, item['name'], local_reserved
                         )
                     elif has_explicit_file_policies and item_id_str not in file_policies and exists_on_disk:
                         # Pre-check ran, so preserve unexpected post-check collisions via non-destructive rename.
-                        os.makedirs(parent_local_dir, exist_ok=True)
+                        await asyncio.to_thread(os.makedirs, parent_local_dir, exist_ok=True)
                         full_local_path = await loop.run_in_executor(
                             None, fp.get_unique_filepath, parent_local_dir, item['name'], local_reserved
                         )
@@ -431,12 +431,12 @@ class DownloadStrategy(TransferStrategy):
 
         parent_dir = os.path.dirname(os.path.abspath(save_path))
         if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
+            await asyncio.to_thread(os.makedirs, parent_dir, exist_ok=True)
         part_path = f"{save_path}.tdrive.part"
 
         align = 4096
         aligned_offset = 0
-        if os.path.exists(part_path):
+        if await asyncio.to_thread(os.path.exists, part_path):
             existing_size = await loop.run_in_executor(None, os.path.getsize, part_path)
             if total_size > 0 and existing_size == total_size:
                 await loop.run_in_executor(None, os.replace, part_path, save_path)
@@ -500,9 +500,9 @@ class DownloadStrategy(TransferStrategy):
                 except Exception:
                     is_cancelled = False
             # Preserve .tdrive.part on pause or network disconnect so resume continues from aligned_offset.
-            if is_cancelled and os.path.exists(part_path):
+            if is_cancelled and await asyncio.to_thread(os.path.exists, part_path):
                 try:
-                    os.remove(part_path)
+                    await asyncio.to_thread(os.remove, part_path)
                 except OSError:
                     pass
             raise

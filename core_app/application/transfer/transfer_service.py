@@ -10,6 +10,7 @@ from collections import defaultdict
 if TYPE_CHECKING:
     from core_app.core.shared_state import SharedState
     from core_app.application.file_system.thumbnail.manager import ThumbnailManager
+    from core_app.application.file_system.thumbnail.pack_publisher import ThumbnailPackPublisher
     from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 
 from core_app.application.transfer.priority_semaphore import PrioritySemaphore
@@ -67,19 +68,22 @@ class TransferService:
         watcher: Optional[FileStatusWatcher] = None,
         settings_manager: Optional[SettingsManager] = None,
         sleep_inhibitor: Optional[SleepInhibitor] = None,
+        pack_publisher: Optional['ThumbnailPackPublisher'] = None,
+        health_service: Optional[Any] = None,
     ):
         self.shared_state = shared_state
         self.db = db if db is not None else DatabaseConnection()
         self.file_repo = file_repo if file_repo is not None else FileRepository(self.db)
         self.folder_repo = folder_repo if folder_repo is not None else FolderRepository(self.db)
         self.trash_repo = trash_repo if trash_repo is not None else TrashRepository(self.db)
+        self.pack_publisher: Optional['ThumbnailPackPublisher'] = pack_publisher
+        self.health_service: Optional[Any] = health_service
 
         self.metadata_manager = metadata_manager
         self.controller = controller if controller is not None else TransferController()
-        # FileStatusWatcher calls FolderRepository methods despite stale DatabaseConnection type hint.
         self.watcher = watcher if watcher is not None else FileStatusWatcher(
             self.shared_state.loop,
-            self.folder_repo,  # type: ignore[arg-type]
+            self.folder_repo,
             status_change_callback=lambda x: None,
         )
         self.thumb_manager = thumb_manager
@@ -141,6 +145,10 @@ class TransferService:
         self.controller.reset_zombie_tasks()
         all_tasks = self.controller.get_incomplete_transfers()
         self.watcher.load_initial_watches(all_tasks['uploads'], all_tasks['downloads'])
+
+    def set_health_service(self, health_service: Optional[Any]) -> None:
+        """Attach or replace the HealthMaintenanceService reference."""
+        self.health_service = health_service
 
     def shutdown(self):
         """Stops the watcher and cancels all active tasks during shutdown."""

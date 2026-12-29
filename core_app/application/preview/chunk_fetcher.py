@@ -271,28 +271,58 @@ class ProgressiveChunkFetcher:
             fallback.extend(bot_ordered[2:3])
         return fallback
 
-    def select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
-        """Select stream candidate clients for one chunk using sender routing."""
-        bot_by_id = self.get_worker_bot_by_id()
+    def select_stream_clients_for_chunk(
+        self, target_gid: int, raw_id: int, *, priority: Any = None
+    ) -> list:
+        """Select stream candidate clients using sender ownership and priority-gated main fallback."""
+        from core_app.infrastructure.telegram.client_hub import (
+            ClientOp,
+            ClientPriority,
+            ClientRequest,
+            ClientRouting,
+            ClientTarget,
+            RoutingPolicy,
+        )
+        from core_app.infrastructure.telegram.client_hub.routing import HIGH_PRIORITY_MAIN_SPILL
+
+        effective_priority = (
+            priority if priority is not None else ClientPriority.P1_INTERACTIVE_UI
+        )
+        shared_state = getattr(self._buffer, "shared_state", None)
+        client_hub = self._get_real_client_hub(shared_state)
+
         sender_cache = self._buffer._get_msg_sender_cache()
         key = (int(target_gid), int(raw_id))
         entry = sender_cache.get(key)
-        if entry is None:
-            shared_state_ref = getattr(self._buffer, "shared_state", None)
-            client_hub = getattr(shared_state_ref, "client_hub", None) if shared_state_ref is not None else None
-            if client_hub is not None and getattr(client_hub, "sender_cache", None) is not None:
-                entry = client_hub.sender_cache.get(int(target_gid), int(raw_id))
-        if entry is None or not bot_by_id:
-            return self._buffer._select_stream_clients()
-        if key in sender_cache:
+        if entry is not None and key in sender_cache:
             sender_cache.move_to_end(key)
-        sender_id, is_bot_sender = entry
 
-        shared_state = getattr(self._buffer, "shared_state", None)
+        if client_hub is not None:
+            known_sender_id = entry[0] if entry is not None else None
+            known_is_bot = bool(entry[1]) if entry is not None else False
+            req = ClientRequest(
+                source="preview.stream_chunk",
+                op=ClientOp.DOWNLOAD_BYTES,
+                priority=effective_priority,
+                target=ClientTarget(group_id=int(target_gid), raw_msg_id=int(raw_id)),
+                routing=ClientRouting(
+                    policy=RoutingPolicy.OWNER_BOT_OR_MAIN,
+                    allow_main_fallback=True,
+                    known_sender_id=known_sender_id,
+                    known_sender_is_bot=known_is_bot,
+                ),
+            )
+            return client_hub.resolve_candidates(
+                req, group_id=int(target_gid), raw_msg_id=int(raw_id)
+            )
+
         main_client = getattr(shared_state, "client", None) if shared_state is not None else None
         main_usable = self.is_client_usable(main_client)
-        main_user_id = self.extract_positive_int(getattr(main_client, "_self_id", None))
+        if entry is None:
+            return [main_client] if main_usable else []
 
+        sender_id, _is_bot_sender = entry
+        bot_by_id = self.get_worker_bot_by_id()
         if sender_id is not None and sender_id in bot_by_id:
             owner_bot = bot_by_id[sender_id]
             cooldowns = getattr(shared_state, "bot_cooldown_until", None)
@@ -300,21 +330,21 @@ class ProgressiveChunkFetcher:
                 not isinstance(cooldowns, dict)
                 or cooldowns.get(id(owner_bot), 0.0) <= time.monotonic()
             )
-            if owner_healthy or not main_usable:
-                candidates = [owner_bot]
-                if main_usable and main_client is not owner_bot:
-                    candidates.append(main_client)
-                return candidates
-            if main_client is owner_bot:
-                return [owner_bot]
-            return [main_client, owner_bot]
+            can_use_main = main_usable and main_client is not owner_bot
+            if effective_priority in HIGH_PRIORITY_MAIN_SPILL:
+                if owner_healthy:
+                    candidates = [owner_bot]
+                    if can_use_main:
+                        candidates.append(main_client)
+                    return candidates
+                return [main_client, owner_bot] if can_use_main else [owner_bot]
+            if effective_priority == ClientPriority.P3_USER_TRANSFER:
+                if owner_healthy:
+                    return [owner_bot]
+                return [main_client, owner_bot] if can_use_main else [owner_bot]
+            return [owner_bot]
 
-        if is_bot_sender or (sender_id is not None and main_user_id is not None and sender_id != main_user_id):
-            if main_usable:
-                return [main_client]
-            return self._buffer._select_stream_clients()
-
-        return self._buffer._select_stream_clients()
+        return [main_client] if main_usable else []
 
     async def download_chunk_from_candidates(
         self,
@@ -386,7 +416,13 @@ class ProgressiveChunkFetcher:
                     buf._persist_sender_hints_background(file_id, chunk_map)
 
         if target_gid is not None:
-            candidates = buf._select_stream_clients_for_chunk(int(target_gid), int(raw_id))
+            selector = buf._select_stream_clients_for_chunk
+            try:
+                candidates = selector(
+                    int(target_gid), int(raw_id), priority=effective_priority
+                )
+            except TypeError:
+                candidates = selector(int(target_gid), int(raw_id))
         else:
             candidates = buf._select_stream_clients()
         if not candidates:

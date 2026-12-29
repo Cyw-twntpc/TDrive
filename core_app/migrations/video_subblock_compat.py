@@ -1,6 +1,7 @@
 """Idempotent post-login background migration for legacy video 512 KB sub-block encryption."""
 
 import asyncio
+import inspect
 import logging
 import os
 from collections import defaultdict
@@ -492,6 +493,8 @@ async def _upload_subblocked_chunk_for_backfill(
     group_id: int,
     part_num: int,
     encrypted_bytes: bytes,
+    *,
+    chunk_senders_out: Optional[Dict[int, int]] = None,
 ) -> tuple[int, str]:
     """Hash and upload a single re-encrypted sub-blocked chunk via TransferDispatcher failover."""
     part_hash = await asyncio.to_thread(cr.hash_bytes, encrypted_bytes)
@@ -501,6 +504,7 @@ async def _upload_subblocked_chunk_for_backfill(
         part_num,
         encrypted_bytes,
         progress_cb=lambda _c, _t: None,
+        chunk_senders_out=chunk_senders_out,
     )
     return new_global_msg_id, part_hash
 
@@ -704,16 +708,41 @@ async def upgrade_single_legacy_video_subblocks(
     replaced_old_msg_ids: List[int] = []
     new_encrypted_by_part: Dict[int, bytes] = {}
     new_map_msg_id: Optional[int] = None
+    existing_senders = file_entry.get("s")
+    senders_map: Dict[str, int] = (
+        {
+            str(k): int(v)
+            for k, v in existing_senders.items()
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0
+        }
+        if isinstance(existing_senders, dict)
+        else {}
+    )
+    chunk_senders_out: Dict[int, int] = {}
 
     try:
         for part_num, plain_bytes in targets.items():
             enc_bytes = await asyncio.to_thread(cr.encrypt_subblocked, plain_bytes, key)
+            upload_kwargs: Dict[str, Any] = {}
+            try:
+                if "chunk_senders_out" in inspect.signature(_upload_subblocked_chunk_for_backfill).parameters:
+                    upload_kwargs["chunk_senders_out"] = chunk_senders_out
+            except (TypeError, ValueError):
+                pass
             new_gid, new_hash = await _upload_subblocked_chunk_for_backfill(
-                shared_state, shared_state.group_id, part_num, enc_bytes
+                shared_state,
+                shared_state.group_id,
+                part_num,
+                enc_bytes,
+                **upload_kwargs,
             )
             newly_uploaded_msg_ids.append(new_gid)
             chunk_idx = part_to_idx[part_num]
-            replaced_old_msg_ids.append(int(chunks[chunk_idx][1]))
+            old_gid = int(chunks[chunk_idx][1])
+            replaced_old_msg_ids.append(old_gid)
+            senders_map.pop(str(old_gid), None)
+            if int(new_gid) in chunk_senders_out:
+                senders_map[str(int(new_gid))] = chunk_senders_out[int(new_gid)]
             chunks[chunk_idx] = [part_num, new_gid, new_hash]
             new_encrypted_by_part[part_num] = enc_bytes
 
@@ -722,13 +751,45 @@ async def upgrade_single_legacy_video_subblocks(
         meta["sb_parts"] = sorted(set([1] + ([last_part_num] if needs_tail else [])))
         meta["moov"] = moov_layout
 
+        # Backfill missing chunk senders so upgraded maps never leave partial 's' with non-null map_sender_id.
+        if len(senders_map) < len(chunks):
+            build_senders_fn = getattr(metadata_manager, "_build_chunk_senders_map", None)
+            if inspect.iscoroutinefunction(build_senders_fn):
+                provided_int_map: Dict[int, int] = {}
+                for k_str, v_sid in senders_map.items():
+                    try:
+                        provided_int_map[int(k_str)] = int(v_sid)
+                    except (TypeError, ValueError):
+                        continue
+                try:
+                    senders_map = await build_senders_fn(chunks, provided_int_map)
+                except Exception as exc:
+                    logger.debug("Chunk sender backfill during sub-block upgrade skipped for file %s: %s", file_id, exc)
+
         _target_idx, target_gid = utils.get_upload_target(shared_state, shared_state.group_id)
         resolved_target_gid = target_gid if target_gid is not None else shared_state.group_id
-        new_map_msg_id = await metadata_manager.save_map_file(
-            client,
-            resolved_target_gid,
-            api_id,
-            {str(file_id): {"c": chunks, "m": meta}},
+        new_entry: Dict[str, Any] = {"c": chunks, "m": meta}
+        if senders_map:
+            new_entry["s"] = senders_map
+        save_with_sender = getattr(metadata_manager, "save_map_file_with_sender", None)
+        if inspect.iscoroutinefunction(save_with_sender):
+            new_map_msg_id, new_map_sender_id = await save_with_sender(
+                client,
+                resolved_target_gid,
+                api_id,
+                {str(file_id): new_entry},
+            )
+        else:
+            new_map_msg_id = await metadata_manager.save_map_file(
+                client,
+                resolved_target_gid,
+                api_id,
+                {str(file_id): new_entry},
+            )
+            new_map_sender_id = None
+        # Only stamp map_sender_id when 's' covers all chunks; otherwise keep NULL so L2 backfills it.
+        persisted_map_sender_id = (
+            new_map_sender_id if len(senders_map) >= len(chunks) else None
         )
         shared_state.current_group_msg_count += 1
         await telegram_comms.check_and_rotate_group_if_needed(shared_state)
@@ -745,6 +806,7 @@ async def upgrade_single_legacy_video_subblocks(
             file_id,
             new_map_msg_id,
             app_info.APP_VERSION,
+            persisted_map_sender_id,
         )
     except (Exception, asyncio.CancelledError):
         rollback_ids = newly_uploaded_msg_ids + ([new_map_msg_id] if new_map_msg_id else [])

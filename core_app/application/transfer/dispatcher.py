@@ -154,37 +154,52 @@ class TransferDispatcher:
 
     @staticmethod
     def _resolve_preferred_download_clients(
-        shared_state: 'SharedState', start_index: int, msg_obj: Any = None
+        shared_state: 'SharedState',
+        start_index: int,
+        msg_obj: Any = None,
+        *,
+        priority: Any = None,
     ) -> list:
-        """Order download clients by message sender to avoid megagroup bot-to-bot MessageEmpty failures.
+        """Order download clients by message sender and priority without worker-bot round-robin.
 
-        Bot-uploaded chunks are readable only by their owning worker bot (or the main user account);
-        chunks uploaded by an offline/deleted bot route directly to the main account; human-uploaded
-        chunks preserve standard round-robin worker routing.
+        Bot-uploaded chunks route to their owning worker bot first; unknown, main-user, and
+        offline/deleted-bot chunks route directly to Main_Account to avoid bot-to-bot MessageEmpty.
         """
-        hub = getattr(shared_state, 'client_hub', None)
-        if hub is not None:
-            from core_app.infrastructure.telegram.client_hub import (
-                ClientOp,
-                ClientRequest,
-                ClientRouting,
-                RoutingPolicy,
-                TelegramClientHub,
-            )
+        from core_app.infrastructure.telegram.client_hub import (
+            ClientOp,
+            ClientPriority,
+            ClientRequest,
+            ClientRouting,
+            RoutingPolicy,
+            TelegramClientHub,
+        )
+        from core_app.infrastructure.telegram.client_hub.routing import HIGH_PRIORITY_MAIN_SPILL
 
-            if isinstance(hub, TelegramClientHub):
-                req = ClientRequest(
-                    source="transfer.preferred_download_clients",
-                    op=ClientOp.DOWNLOAD_BYTES,
-                    routing=ClientRouting(
-                        policy=RoutingPolicy.OWNER_BOT_OR_MAIN,
-                        allow_main_fallback=True,
-                        max_attempts=MAX_CHUNK_FAILOVER_ATTEMPTS,
-                    ),
-                )
-                hub_candidates = hub.resolve_candidates(req, msg_obj=msg_obj)
-                if hub_candidates:
-                    return hub_candidates[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+        _ = start_index
+        effective_priority = (
+            priority if priority is not None else ClientPriority.P3_USER_TRANSFER
+        )
+        hub = getattr(shared_state, 'client_hub', None)
+        if hub is not None and isinstance(hub, TelegramClientHub):
+            req = ClientRequest(
+                source="transfer.preferred_download_clients",
+                op=ClientOp.DOWNLOAD_BYTES,
+                priority=effective_priority,
+                routing=ClientRouting(
+                    policy=RoutingPolicy.OWNER_BOT_OR_MAIN,
+                    allow_main_fallback=True,
+                    max_attempts=MAX_CHUNK_FAILOVER_ATTEMPTS,
+                ),
+            )
+            hub_candidates = hub.resolve_candidates(req, msg_obj=msg_obj)
+            if hub_candidates:
+                return hub_candidates[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+
+        main_client = getattr(shared_state, "client", None)
+        main_usable = bool(main_client and main_client.is_connected())
+        sender_id = TransferDispatcher._resolve_msg_sender_id(msg_obj)
+        if sender_id is None:
+            return [main_client] if main_usable else []
 
         active_bots = [
             bot for bot in getattr(shared_state, 'clients_pool', [])
@@ -196,14 +211,6 @@ class TransferDispatcher:
             if isinstance(bid, int) and not isinstance(bid, bool) and bid > 0:
                 bot_by_id[bid] = bot
 
-        sender_id = TransferDispatcher._resolve_msg_sender_id(msg_obj)
-        if sender_id is None or not bot_by_id:
-            return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
-
-        main_client = getattr(shared_state, "client", None)
-        main_usable = bool(main_client and main_client.is_connected())
-
-        # Case 1: chunk uploaded by a currently connected worker bot.
         if sender_id in bot_by_id:
             owner_bot = bot_by_id[sender_id]
             cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
@@ -211,23 +218,22 @@ class TransferDispatcher:
                 not isinstance(cooldowns, dict)
                 or cooldowns.get(id(owner_bot), 0.0) <= time.monotonic()
             )
-            if owner_healthy or not main_usable:
-                preferred = [owner_bot]
-                if main_usable and main_client is not owner_bot:
-                    preferred.append(main_client)
-                return preferred[:MAX_CHUNK_FAILOVER_ATTEMPTS]
-            return [main_client, owner_bot][:MAX_CHUNK_FAILOVER_ATTEMPTS]
+            can_use_main = main_usable and main_client is not owner_bot
+            if effective_priority in HIGH_PRIORITY_MAIN_SPILL:
+                if owner_healthy:
+                    preferred = [owner_bot]
+                    if can_use_main:
+                        preferred.append(main_client)
+                    return preferred[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+                return [main_client, owner_bot][:MAX_CHUNK_FAILOVER_ATTEMPTS] if can_use_main else [owner_bot]
+            if effective_priority == ClientPriority.P3_USER_TRANSFER:
+                if owner_healthy:
+                    return [owner_bot]
+                return [main_client, owner_bot][:MAX_CHUNK_FAILOVER_ATTEMPTS] if can_use_main else [owner_bot]
+            return [owner_bot]
 
-        # Case 2: chunk uploaded by an offline/deleted worker bot -> main account only.
-        sender_is_bot = getattr(getattr(msg_obj, "sender", None), "bot", None) is True
-        main_user_id = TransferDispatcher._resolve_main_user_id(main_client)
-        if sender_is_bot or (main_user_id is not None and sender_id != main_user_id):
-            if main_usable:
-                return [main_client]
-            return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
-
-        # Case 3: human-uploaded (main user or unknown non-bot) chunk -> standard worker routing.
-        return TransferDispatcher._select_failover_clients(shared_state, start_index=start_index)
+        # Main user, offline/deleted bot, or other sender routes directly to Main_Account.
+        return [main_client] if main_usable else []
 
     @staticmethod
     def _make_progress_tracker(
@@ -300,6 +306,8 @@ class TransferDispatcher:
         part_num: int,
         part_bytes: bytes,
         progress_cb: Callable,
+        *,
+        chunk_senders_out: Optional[dict[int, int]] = None,
     ) -> int:
         """Upload one encrypted chunk, rotating immediately to healthy bots/main client on FloodWait or failure."""
         rr_idx = next(TransferDispatcher._upload_rr_counter)
@@ -348,6 +356,15 @@ class TransferDispatcher:
                 if client_hub is not None and callable(getattr(client_hub, 'record_uploaded_message', None)):
                     client_hub.record_uploaded_message(resolved_upload_group_id, message.id, client)
                 global_msg_id = utils.encode_global_msg_id(target_idx, message.id)
+                if chunk_senders_out is not None:
+                    from core_app.infrastructure.telegram.client_hub.routing import resolve_client_sender_id
+
+                    main_uid = TransferDispatcher._resolve_main_user_id(main_client)
+                    sender_id, _ = resolve_client_sender_id(
+                        client, main_user_id=main_uid if client is main_client else None
+                    )
+                    if sender_id is not None:
+                        chunk_senders_out[int(global_msg_id)] = int(sender_id)
                 logger.debug(f"Upload chunk {part_num} ({client_name}): target_group={resolved_upload_group_id} (idx={target_idx}), global_id={global_msg_id}")
                 shared_state.current_group_msg_count += 1
                 await telegram_comms.check_and_rotate_group_if_needed(shared_state)
@@ -397,8 +414,21 @@ class TransferDispatcher:
         cooldowns = getattr(shared_state, 'bot_cooldown_until', None)
         has_fallback = len(candidates) > 1
         main_client = getattr(shared_state, 'client', None)
+        tried_ids: set[int] = set()
+        attempt_idx = 0
 
-        for attempt_idx, client in enumerate(candidates):
+        def _append_main_if_needed() -> None:
+            if (
+                main_client is not None
+                and main_client.is_connected()
+                and id(main_client) not in tried_ids
+                and all(c is not main_client for c in candidates)
+            ):
+                candidates.append(main_client)
+
+        while attempt_idx < len(candidates):
+            client = candidates[attempt_idx]
+            tried_ids.add(id(client))
             client_name = getattr(client, 'tdrive_worker_name', 'Main_Account')
             if isinstance(cooldowns, dict):
                 remaining = cooldowns.get(id(client), 0.0) - time.monotonic()
@@ -449,6 +479,7 @@ class TransferDispatcher:
                             and getattr(worker_message, 'media', None) is not None
                         )
                         if can_stream_tdsb:
+                            streamed_bytes_ref = [0]
                             streamed_ok, encrypted_bytes = await TransferDispatcher._try_stream_tdsb_chunk(
                                 client=client,
                                 message=worker_message,
@@ -460,12 +491,12 @@ class TransferDispatcher:
                                 part_hash=part_hash,
                                 file_handle=file_handle,
                                 write_lock=write_lock,
+                                streamed_bytes_ref=streamed_bytes_ref,
                             )
                             if streamed_ok:
-                                if accounted_ref is not None:
-                                    await TransferDispatcher._consume_remaining_throttled_bytes(
-                                        download_limiter, accounted_ref[0], accounted_ref
-                                    )
+                                await TransferDispatcher._consume_remaining_throttled_bytes(
+                                    download_limiter, streamed_bytes_ref[0], accounted_ref
+                                )
                                 return
                         else:
                             encrypted_bytes = await telegram_comms.download_single_chunk(
@@ -514,15 +545,18 @@ class TransferDispatcher:
             except FloodWaitError as exc:
                 last_exc = exc
                 TransferDispatcher._mark_bot_cooldown(shared_state, client, exc.seconds + 1.0)
+                _append_main_if_needed()
                 logger.warning(
                     f"Download chunk {part_num} hit FloodWait ({exc.seconds}s) on {client_name} "
                     f"(attempt {attempt_idx + 1}/{len(candidates)})"
                 )
             except Exception as exc:
                 last_exc = exc
+                _append_main_if_needed()
                 logger.warning(f"Download chunk {part_num} failed on {client_name} (attempt {attempt_idx + 1}/{len(candidates)}): {exc}")
                 if attempt_idx + 1 < len(candidates):
                     await asyncio.sleep(0.05)
+            attempt_idx += 1
 
         raise last_exc  # type: ignore[misc]
 
@@ -539,6 +573,7 @@ class TransferDispatcher:
         part_hash: str,
         file_handle,
         write_lock,
+        streamed_bytes_ref: Optional[list[int]] = None,
     ) -> tuple[bool, bytes]:
         """Stream and decrypt a TD512 sub-block chunk directly to disk, lowering peak RAM usage.
 
@@ -549,6 +584,7 @@ class TransferDispatcher:
 
         hasher = hashlib.sha256()
         raw_buf = bytearray()
+        total_streamed = 0
         is_td512: bool | None = None
         block_size = 0
         plaintext_total = 0
@@ -557,6 +593,7 @@ class TransferDispatcher:
         write_offset = base_offset
 
         async for piece in telegram_comms.download_chunk_streaming(client, message, progress_cb):
+            total_streamed += len(piece)
             hasher.update(piece)
             raw_buf.extend(piece)
 
@@ -606,6 +643,8 @@ class TransferDispatcher:
         actual_hash = hasher.hexdigest()
         if actual_hash != part_hash:
             raise ValueError(f"Hash mismatch for chunk {part_num}. Expected {part_hash}, got {actual_hash}")
+        if streamed_bytes_ref is not None:
+            streamed_bytes_ref[0] = total_streamed
         return True, b""
 
     @staticmethod
@@ -632,6 +671,7 @@ class TransferDispatcher:
         resume_context: Optional[List] = None,
         chunk_callback: Optional[Callable[[int, int, str], None]] = None,
         log_label: str = "Upload",
+        chunk_senders_out: Optional[dict[int, int]] = None,
     ) -> list:
         """Shared bounded-RAM producer/worker upload loop with bot failover."""
         split_files_info = list(resume_context) if resume_context else []
@@ -664,7 +704,12 @@ class TransferDispatcher:
                 try:
                     part_hash = await loop.run_in_executor(None, cr.hash_bytes, part_bytes)
                     global_msg_id = await TransferDispatcher._upload_chunk_with_failover(
-                        shared_state, group_id, part_num, part_bytes, get_progress_cb(part_num)
+                        shared_state,
+                        group_id,
+                        part_num,
+                        part_bytes,
+                        get_progress_cb(part_num),
+                        chunk_senders_out=chunk_senders_out,
                     )
                     split_files_info.append([part_num, global_msg_id, part_hash])
 
@@ -723,6 +768,7 @@ class TransferDispatcher:
         progress_callback: Callable | None = None,
         resume_context: Optional[List] = None,
         chunk_callback: Optional[Callable[[int, int, str], None]] = None,
+        chunk_senders_out: Optional[dict[int, int]] = None,
     ) -> list:
         """Stream-encrypt a file and upload parts concurrently with bot failover and bounded RAM."""
         loop = asyncio.get_running_loop()
@@ -781,6 +827,7 @@ class TransferDispatcher:
             resume_context=resume_context,
             chunk_callback=chunk_callback,
             log_label="Upload",
+            chunk_senders_out=chunk_senders_out,
         )
 
     @staticmethod
@@ -795,6 +842,7 @@ class TransferDispatcher:
         resume_context: Optional[List] = None,
         chunk_callback: Optional[Callable[[int, int, str], None]] = None,
         chunk_encryptor: Optional[Callable[[int, bytes, bytes], bytes]] = None,
+        chunk_senders_out: Optional[dict[int, int]] = None,
     ) -> list:
         """Encrypt and upload an unbounded async stream of <=8 MB plaintext chunks without touching local disk."""
         async def producer_factory(cur_loop, key, completed_parts, chunk_buf_sem, queue, max_workers):
@@ -843,6 +891,7 @@ class TransferDispatcher:
             resume_context=resume_context,
             chunk_callback=chunk_callback,
             log_label="Stream upload",
+            chunk_senders_out=chunk_senders_out,
         )
 
     @staticmethod

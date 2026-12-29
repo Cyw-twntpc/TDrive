@@ -1,15 +1,25 @@
 import asyncio
 import os
 import logging
-from typing import Dict, Callable, Optional, List, Any, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    pass
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 logger = logging.getLogger(__name__)
 
+
+class FolderExistenceChecker(Protocol):
+    """Minimal repository contract required by FileStatusWatcher for remote folder checks."""
+
+    def check_folder_exists(self, folder_id: int) -> bool: ...
+
+
 class FileStatusWatcher:
-    def __init__(self, loop: asyncio.AbstractEventLoop, db_handler: Any, status_change_callback: Callable[[List[Dict]], None], check_interval: float = 3.0):
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        db_handler: FolderExistenceChecker,
+        status_change_callback: Callable[[List[Dict]], None],
+        check_interval: float = 3.0,
+    ):
         self._loop = loop
         self._db = db_handler
         self._callback = status_change_callback
@@ -111,7 +121,7 @@ class FileStatusWatcher:
                             unique_remote_ids.append(fid)
             if unique_remote_ids:
                 try:
-                    existing_ids = self._db.check_folders_exist_batch(unique_remote_ids)
+                    existing_ids = batch_fn(self._db, unique_remote_ids)
                     for _, info in items:
                         if info['type'] == 'remote':
                             target = info['target']

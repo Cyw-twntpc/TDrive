@@ -73,7 +73,7 @@ class TestDispatcherSharedLoop:
 
         uploaded_calls = []
 
-        async def fake_upload_chunk(_ss, _gid, part_num, part_bytes, _progress_cb):
+        async def fake_upload_chunk(_ss, _gid, part_num, part_bytes, _progress_cb, **_kwargs):
             uploaded_calls.append((part_num, len(part_bytes)))
             return 100 + part_num
 
@@ -241,8 +241,17 @@ class TestPreferredDownloadClientRouting:
 
         preferred = TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=msg)
 
-        assert preferred == [bot1, main_client]
+        # Default P3 transfer waits on healthy owner_bot without grabbing Main_Account.
+        assert preferred == [bot1]
         assert bot2 not in preferred
+
+        from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+        interactive = TransferDispatcher._resolve_preferred_download_clients(
+            state, start_index=0, msg_obj=msg, priority=ClientPriority.P1_INTERACTIVE_UI
+        )
+        assert interactive == [bot1, main_client]
+        assert bot2 not in interactive
 
     def test_cooled_down_owner_swaps_main_before_owner(self):
         bot1 = _make_worker_bot(7001, "bot1")
@@ -282,15 +291,12 @@ class TestPreferredDownloadClientRouting:
         human_msg = SimpleNamespace(sender_id=500, sender=SimpleNamespace(bot=False))
         untagged_msg = MagicMock()  # sender_id is a MagicMock, not a valid int
 
+        # Read routing no longer uses worker-bot round-robin for human or unknown senders.
         assert TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=human_msg) == [
-            bot1,
-            bot2,
-            main_client,
+            main_client
         ]
         assert TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=untagged_msg) == [
-            bot1,
-            bot2,
-            main_client,
+            main_client
         ]
 
     def test_untagged_worker_bots_fall_back_to_standard_failover(self):
@@ -302,9 +308,9 @@ class TestPreferredDownloadClientRouting:
         state = _make_download_state([bot1], main_client)
         msg = SimpleNamespace(sender_id=7001, sender=SimpleNamespace(bot=True))
 
+        # No matching connected owner_bot -> route directly to Main_Account.
         assert TransferDispatcher._resolve_preferred_download_clients(state, start_index=0, msg_obj=msg) == [
-            bot1,
-            main_client,
+            main_client
         ]
 
     @pytest.mark.asyncio
@@ -651,3 +657,50 @@ class TestStreamingTdsbDownload:
         )
         assert ok is False
         assert buffered == legacy_blob
+
+    @pytest.mark.asyncio
+    async def test_tdsb_streaming_reports_streamed_bytes_for_throttle_accounting(self, tmp_path):
+        import io
+        from core_app.core import crypto_handler as cr
+
+        key = cr.generate_key("e" * 32, "f" * 32)
+        plaintext = b"T" * 1024
+        blob = cr.encrypt_subblocked(plaintext, key)
+        blob_hash = cr.hash_bytes(blob)
+
+        async def _iter_download(_media, request_size=524288):
+            yield blob[:200]
+            yield blob[200:]
+
+        client = SimpleNamespace(iter_download=_iter_download)
+        msg = SimpleNamespace(id=3, media=object())
+        streamed_bytes_ref = [0]
+        ok, _buf = await TransferDispatcher._try_stream_tdsb_chunk(
+            client=client,
+            message=msg,
+            progress_cb=None,
+            loop=asyncio.get_running_loop(),
+            key=key,
+            base_offset=0,
+            part_num=1,
+            part_hash=blob_hash,
+            file_handle=io.BytesIO(),
+            write_lock=None,
+            streamed_bytes_ref=streamed_bytes_ref,
+        )
+        assert ok is True
+        assert streamed_bytes_ref[0] == len(blob)
+
+        consumed = []
+
+        class _Limiter:
+            @staticmethod
+            def is_enabled():
+                return True
+
+            @staticmethod
+            async def consume(n):
+                consumed.append(n)
+
+        await TransferDispatcher._consume_remaining_throttled_bytes(_Limiter(), streamed_bytes_ref[0], [200])
+        assert consumed == [len(blob) - 200]

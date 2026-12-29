@@ -63,6 +63,12 @@ class ThumbnailPackPublisher:
         self._flush_timer: Optional[asyncio.Task] = None
         self._stopped: bool = False
 
+    def set_health_notifier(
+        self, notifier: Optional[Callable[[Sequence[int]], Any]]
+    ) -> None:
+        """Register or replace the callback notified when existing packs are overwritten."""
+        self._health_notifier = notifier
+
     async def publish_thumbnails(
         self,
         client: Any,
@@ -99,13 +105,35 @@ class ThumbnailPackPublisher:
                 )
                 break
             try:
-                upload_info = await telegram_comms.upload_data_as_file(
-                    client, target_gid, pack.payload, pack.pack_hash
+                from core_app.infrastructure.telegram.client_hub import (
+                    ClientPriority,
+                    TelegramClientHub,
+                    ThrottleLane,
                 )
+
+                raw_hub = getattr(shared_state, "client_hub", None)
+                client_hub = raw_hub if isinstance(raw_hub, TelegramClientHub) else None
+                if client_hub is not None:
+                    async with client_hub.acquire_slot(
+                        client,
+                        priority=ClientPriority.P3_USER_TRANSFER,
+                        source="thumbnail.pack_publish",
+                        throttle_lane=ThrottleLane.UPLOAD,
+                        trigger_bg_throttle=False,
+                    ):
+                        upload_info = await telegram_comms.upload_data_as_file(
+                            client, target_gid, pack.payload, pack.pack_hash
+                        )
+                else:
+                    upload_info = await telegram_comms.upload_data_as_file(
+                        client, target_gid, pack.payload, pack.pack_hash
+                    )
                 if not upload_info:
                     logger.warning("Thumbnail pack upload returned no message info; stopping batch.")
                     break
                 raw_msg_id = int(upload_info[0][1])
+                if client_hub is not None:
+                    client_hub.record_uploaded_message(int(target_gid), raw_msg_id, client)
                 global_msg_id = utils.encode_global_msg_id(group_index, raw_msg_id)
                 shared_state.current_group_msg_count += len(upload_info)
                 await telegram_comms.check_and_rotate_group_if_needed(shared_state)

@@ -28,6 +28,7 @@ from core_app.infrastructure.telegram import telegram_comms
 
 if TYPE_CHECKING:
     from core_app.application.file_system.thumbnail.manager import ThumbnailManager
+    from core_app.application.file_system.thumbnail.pack_publisher import ThumbnailPackPublisher
     from core_app.core.shared_state import SharedState
     from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
 
@@ -50,12 +51,15 @@ class ShareService(ShareRelayMixin, ShareForwardImportMixin):
         share_db: ShareDatabaseConnection,
         share_metadata_manager: "ShareMetadataManager",
         thumb_manager: "ThumbnailManager",
+        *,
+        pack_publisher: Optional["ThumbnailPackPublisher"] = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db
         self.share_db = share_db
         self.share_metadata_manager = share_metadata_manager
         self.thumb_manager = thumb_manager
+        self.pack_publisher: Optional["ThumbnailPackPublisher"] = pack_publisher
         self.share_repo = ShareRepository(self.share_db)
         self._refresh_callback: Optional[Callable[[List[int]], None]] = None
         # Short-lived cache of decrypted package_dict keyed by canonical share link so preview -> confirm avoids double download

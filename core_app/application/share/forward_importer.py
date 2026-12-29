@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import inspect
 import logging
 import os
 import sqlite3
@@ -127,6 +128,18 @@ class ShareForwardImportMixin:
         new_file_id = await asyncio.to_thread(_insert_or_lookup_content)
 
         sanitized_meta = {k: v for k, v in raw_meta.items() if k != "sb_v"}
+        from core_app.infrastructure.telegram.client_hub.routing import resolve_client_sender_id
+
+        main_uid, _ = resolve_client_sender_id(client)
+        chunk_senders = (
+            {
+                int(c[1]): main_uid
+                for c in new_chunks
+                if isinstance(c, (list, tuple)) and len(c) >= 2 and c[1]
+            }
+            if main_uid is not None
+            else None
+        )
         await self.shared_state.metadata_manager.process_file_transfer(
             client,
             self.shared_state.api_id,
@@ -134,6 +147,7 @@ class ShareForwardImportMixin:
             new_file_id,
             new_chunks,
             metadata=sanitized_meta,
+            chunk_senders=chunk_senders,
         )
         return new_file_id, thumb_bytes
 
@@ -435,7 +449,10 @@ class ShareForwardImportMixin:
         api_id = self.shared_state.api_id
         sem = asyncio.Semaphore(4)
         target_lock = asyncio.Lock()
-        map_updates: List[Tuple[int, int]] = []
+        map_updates: List[Tuple[int, int, Optional[int]]] = []
+        from core_app.infrastructure.telegram.client_hub.routing import resolve_client_sender_id
+
+        main_uid, _ = resolve_client_sender_id(client)
 
         async def _upload_one_map(fhash: str, fid: int) -> None:
             raw_meta = files_map[fhash].get("meta")
@@ -444,20 +461,35 @@ class ShareForwardImportMixin:
                 if isinstance(raw_meta, dict)
                 else {}
             )
-            map_data = {str(fid): {"c": new_chunks_by_hash[fhash], "m": sanitized_meta}}
+            chunks_list = new_chunks_by_hash[fhash]
+            file_entry: Dict[str, Any] = {"c": chunks_list, "m": sanitized_meta}
+            if main_uid is not None:
+                file_entry["s"] = {
+                    str(int(c[1])): main_uid
+                    for c in chunks_list
+                    if isinstance(c, (list, tuple)) and len(c) >= 2 and c[1]
+                }
+            map_data = {str(fid): file_entry}
             async with sem:
                 async with target_lock:
                     await mod.telegram_comms.check_and_rotate_group_if_needed(self.shared_state)
                     _, map_tg_gid = mod.utils.get_upload_target(self.shared_state, self.shared_state.group_id)
                     self.shared_state.current_group_msg_count += 1
-                map_global_id = await mm.save_map_file(client, map_tg_gid, api_id, map_data)
+                save_with_sender = getattr(mm, "save_map_file_with_sender", None)
+                if inspect.iscoroutinefunction(save_with_sender):
+                    map_global_id, map_sender_id = await save_with_sender(
+                        client, map_tg_gid, api_id, map_data
+                    )
+                else:
+                    map_global_id = await mm.save_map_file(client, map_tg_gid, api_id, map_data)
+                    map_sender_id = None
                 if rollback_msgs_by_group is not None and map_tg_gid:
                     try:
                         _, raw_mid = mod.utils.decode_global_msg_id(map_global_id)
                         rollback_msgs_by_group[map_tg_gid].append(raw_mid)
                     except (TypeError, ValueError):
                         pass
-                map_updates.append((fid, map_global_id))
+                map_updates.append((fid, map_global_id, map_sender_id))
 
         async with asyncio.TaskGroup() as tg:
             for fhash, fid in newly_created_files:

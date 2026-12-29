@@ -901,6 +901,7 @@ class TestTransferQueueControls:
             progress_callback=None,
             resume_context=None,
             chunk_callback=None,
+            chunk_senders_out=None,
         ):
             nonlocal in_flight, max_seen_in_flight
             captured_chunk_cbs.append(chunk_callback)
@@ -965,6 +966,7 @@ class TestTransferQueueControls:
             progress_callback=None,
             resume_context=None,
             chunk_callback=None,
+            chunk_senders_out=None,
         ):
             assert chunk_callback is not None
             chunk_callback(1, 901, "ph_1")
@@ -1174,16 +1176,21 @@ class TestTransferQueueControls:
         bot1 = MagicMock()
         bot1.is_connected.return_value = True
         bot1.tdrive_worker_name = "bot1"
+        bot1.tdrive_worker_id = 7001
         bot1.get_messages = AsyncMock(return_value=[MagicMock(id=401)])
 
         bot2 = MagicMock()
         bot2.is_connected.return_value = True
         bot2.tdrive_worker_name = "bot2"
+        bot2.tdrive_worker_id = 7002
         bot2.get_messages = AsyncMock(return_value=[MagicMock(id=401)])
 
         main_client = MagicMock()
         main_client.is_connected.return_value = True
-        main_client.get_messages = AsyncMock(return_value=[MagicMock(id=401)])
+        main_client.tdrive_worker_name = "main"
+        main_client.get_messages = AsyncMock(
+            return_value=[MagicMock(id=401, sender_id=7001, sender=MagicMock(bot=True))]
+        )
 
         ss = SharedState()
         ss.group_id_map = {1: -100888}
@@ -1216,7 +1223,7 @@ class TestTransferQueueControls:
                 save_path,
             )
 
-        assert attempted_bots == ["bot1", "bot2"]
+        assert attempted_bots == ["bot1", "main"]
         with open(save_path, "rb") as fh:
             assert fh.read() == raw_chunk
 
@@ -1910,6 +1917,7 @@ class TestTransferAuditRegressions:
             progress_callback=None,
             resume_context=None,
             chunk_callback=None,
+            chunk_senders_out=None,
         ):
             seen_paths.append(file_path)
             return [[1, 4294967301, "ph"]]

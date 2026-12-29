@@ -352,7 +352,10 @@ class TestStreamBufferSeekAndDeduplication:
         bot1 = AsyncMock()
         bot1.is_connected = MagicMock(return_value=True)
         bot1.tdrive_worker_name = "bot1"
+        bot1.tdrive_worker_id = 7001
         mock_shared_state.clients_pool = [bot1]
+        mock_shared_state.get_telegram_group_id = lambda _idx: 10001
+        buffer._cache_msg_sender(10001, 9123, 7001, is_bot_sender=True)
 
         seen_clients = []
 
@@ -562,11 +565,15 @@ class TestStreamBufferSeekAndDeduplication:
             bot1 = AsyncMock()
             bot1.is_connected = MagicMock(return_value=True)
             bot1.tdrive_worker_name = "bot1"
+            bot1.tdrive_worker_id = 7001
             bot2 = AsyncMock()
             bot2.is_connected = MagicMock(return_value=True)
             bot2.tdrive_worker_name = "bot2"
+            bot2.tdrive_worker_id = 7002
             mock_shared_state.clients_pool = [bot1, bot2]
             mock_shared_state.bot_cooldown_until = {}
+            mock_shared_state.get_telegram_group_id = lambda _idx: 10001
+            buf._cache_msg_sender(10001, 9500, 7001, is_bot_sender=True)
 
             file_hash = "e" * 64
             plaintext = b"fast_failover_payload"
@@ -586,9 +593,12 @@ class TestStreamBufferSeekAndDeduplication:
                 res = await buf._get_chunk(50, 0, file_hash, {1: _g(9500)})
 
             assert res == plaintext
-            assert seen == [bot1, bot2]
+            assert seen == [bot1, mock_shared_state.client]
             assert id(bot1) in mock_shared_state.bot_cooldown_until
-            assert bot1 not in buf._select_stream_clients()
+            assert buf._select_stream_clients_for_chunk(10001, 9500) == [
+                mock_shared_state.client,
+                bot1,
+            ]
         finally:
             pcm.close()
 
@@ -881,9 +891,10 @@ class TestStreamBufferSenderMetadataRouting:
             result = await buf._download_chunk_from_candidates(3, 0, "hash", {1: _g(9901)}, "video_chunk")
 
         assert result == b"fallback-chunk"
-        buf._select_stream_clients.assert_called_once()
+        # Unknown sender after failed probe routes directly to main_client (no read round-robin).
+        buf._select_stream_clients.assert_not_called()
         assert (10001, 9901) not in buf._msg_sender_cache
-        download_mock.assert_awaited_once_with(bot2, 10001, [9901], "hash")
+        download_mock.assert_awaited_once_with(main_client, 10001, [9901], "hash")
 
     @pytest.mark.asyncio
     async def test_chunk_zero_cold_start_reuses_main_prefetched_msg_without_second_probe(self):
@@ -1140,10 +1151,9 @@ class TestHealthLeaseOwnerBotRoutingAndMissingFallback:
         buf._cache_msg_sender(10001, 103, 99999, is_bot_sender=True)
         assert buf._select_stream_clients_for_chunk(10001, 103) == [main]
 
-        # Main-account messages are visible to all bots.
+        # Main-account messages route directly to main (no read round-robin).
         buf._cache_msg_sender(10001, 104, 500, is_bot_sender=False)
-        cands = buf._select_stream_clients_for_chunk(10001, 104)
-        assert len(cands) == 3 and main in cands
+        assert buf._select_stream_clients_for_chunk(10001, 104) == [main]
 
     @pytest.mark.asyncio
     async def test_progressive_missing_message_skips_duplicate_encrypted_get_messages(self, caplog):

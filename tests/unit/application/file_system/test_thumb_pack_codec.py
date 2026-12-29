@@ -105,3 +105,51 @@ def test_classify_media_decode_failure_disguised_vs_transient():
         pack_codec.classify_media_decode_failure(b"\xff\xd8\xff\xe0\x00\x10JFIF", ".jpg", TimeoutError("net")) is False
     )
     assert pack_codec.classify_media_decode_failure(b"\x00\x01\x02\x03", ".mp4", ConnectionError("drop")) is False
+
+
+@pytest.mark.asyncio
+async def test_pack_publisher_uses_client_hub_slot_and_records_sender(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core_app.application.file_system.thumbnail.pack_publisher import ThumbnailPackPublisher
+    from core_app.infrastructure.database.main_db.database import DatabaseConnection
+    from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+    from core_app.infrastructure.telegram.client_hub import TelegramClientHub
+
+    DatabaseConnection._instance = None
+    db = DatabaseConnection(":memory:")
+    try:
+        repo = FileRepository(db)
+        with db.locked_connection() as conn:
+            root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()[0]
+        fid, _ = repo.add_file(root_id, "img.webp", file_hash="h_img", size=128, modif_date_ts=1.0)
+
+        main = SimpleNamespace(_self_id=9001, is_connected=lambda: True)
+        hub = TelegramClientHub()
+        hub.attach_main_client(main, user_id=9001)
+        shared_state = SimpleNamespace(
+            client=main,
+            client_hub=hub,
+            group_id=-100777,
+            active_group_index=1,
+            active_telegram_group_id=-100777,
+            current_group_msg_count=0,
+        )
+        upload_mock = AsyncMock(return_value=[[1, 612, "hash_val"]])
+        monkeypatch.setattr(
+            "core_app.application.file_system.thumbnail.pack_publisher.telegram_comms.upload_data_as_file",
+            upload_mock,
+        )
+        monkeypatch.setattr(
+            "core_app.application.file_system.thumbnail.pack_publisher.telegram_comms.check_and_rotate_group_if_needed",
+            AsyncMock(),
+        )
+        publisher = ThumbnailPackPublisher(db, MagicMock(), shared_state)
+        published = await publisher.publish_thumbnails(main, {fid: _make_webp_bytes()})
+
+        assert fid in published
+        assert hub.sender_cache.get(-100777, 612) == (9001, False)
+        assert hub.slot_pool.snapshot() == {}
+    finally:
+        DatabaseConnection._instance = None

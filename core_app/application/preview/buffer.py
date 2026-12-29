@@ -221,9 +221,11 @@ class StreamBuffer:
         return gid, raw_id
 
     def _hydrate_sender_hints(self, sender_hints: Any) -> None:
-        """Hydrate the in-memory sender routing cache from persisted local hints."""
+        """Hydrate both StreamBuffer and client_hub sender caches from persisted local hints."""
         if not isinstance(sender_hints, dict):
             return
+        shared_state = getattr(self, "shared_state", None)
+        client_hub = ProgressiveChunkFetcher._get_real_client_hub(shared_state)
         for raw_key, value in sender_hints.items():
             parsed = self._parse_sender_hint_key(raw_key)
             if parsed is None or not isinstance(value, (list, tuple)) or len(value) < 2:
@@ -232,6 +234,10 @@ class StreamBuffer:
             if sender_id is not None and (isinstance(sender_id, bool) or not isinstance(sender_id, int)):
                 sender_id = None
             self._cache_msg_sender(parsed[0], parsed[1], sender_id, is_bot_sender=is_bot_sender)
+            if client_hub is not None:
+                client_hub.sender_cache.put(
+                    parsed[0], parsed[1], sender_id, is_bot_sender=is_bot_sender
+                )
 
     def _collect_sender_hints_for_map(self, chunk_map: Dict[int, int]) -> dict[str, tuple[Optional[int], bool]]:
         """Collect cached sender hints for every chunk message referenced by a chunk map."""
@@ -1043,8 +1049,12 @@ class StreamBuffer:
             target_gid, raw_ids, priority=priority, cancel_group=cancel_group
         )
 
-    def _select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
-        return self._get_chunk_fetcher().select_stream_clients_for_chunk(target_gid, raw_id)
+    def _select_stream_clients_for_chunk(
+        self, target_gid: int, raw_id: int, *, priority: Any = None
+    ) -> list:
+        return self._get_chunk_fetcher().select_stream_clients_for_chunk(
+            target_gid, raw_id, priority=priority
+        )
 
     def _select_stream_clients(self) -> list:
         return self._get_chunk_fetcher().select_stream_clients()
