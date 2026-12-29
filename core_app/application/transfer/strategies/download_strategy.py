@@ -197,23 +197,44 @@ class DownloadStrategy(TransferStrategy):
             
             total_size = 0
             file_items = []
-            
+            local_reserved = reserved_paths if reserved_paths is not None else set()
+            has_explicit_file_policies = isinstance(raw_file_policies, dict)
+
             for item in contents['items']:
                 relative_path = item['relative_path']
                 full_local_path = fp.safe_join_under_root(local_root_path, relative_path)
-                
+
                 if item['type'] == 'folder':
                     os.makedirs(full_local_path, exist_ok=True)
                 elif item['type'] == 'file':
-                    item_policy = file_policies.get(str(item['id']), conflict_policy)
-                    if item_policy == "skip" and os.path.exists(full_local_path):
+                    item_id_str = str(item['id'])
+                    item_policy = file_policies.get(item_id_str, conflict_policy)
+                    norm_local = os.path.normcase(os.path.abspath(full_local_path))
+                    parent_local_dir = os.path.dirname(full_local_path)
+                    exists_on_disk = os.path.exists(full_local_path)
+                    collides_in_batch = norm_local in local_reserved
+
+                    if item_policy == "skip" and (exists_on_disk or collides_in_batch):
                         continue
-                    if item_policy == "rename" and os.path.exists(full_local_path):
-                        parent_local_dir = os.path.dirname(full_local_path)
+                    if item_policy == "rename" and (exists_on_disk or collides_in_batch):
                         os.makedirs(parent_local_dir, exist_ok=True)
                         full_local_path = await loop.run_in_executor(
-                            None, fp.get_unique_filepath, parent_local_dir, item['name'], reserved_paths
+                            None, fp.get_unique_filepath, parent_local_dir, item['name'], local_reserved
                         )
+                    elif collides_in_batch:
+                        # Avoid two concurrent subtasks in the same batch clobbering one .tdrive.part file.
+                        os.makedirs(parent_local_dir, exist_ok=True)
+                        full_local_path = await loop.run_in_executor(
+                            None, fp.get_unique_filepath, parent_local_dir, item['name'], local_reserved
+                        )
+                    elif has_explicit_file_policies and item_id_str not in file_policies and exists_on_disk:
+                        # Pre-check ran, so preserve unexpected post-check collisions via non-destructive rename.
+                        os.makedirs(parent_local_dir, exist_ok=True)
+                        full_local_path = await loop.run_in_executor(
+                            None, fp.get_unique_filepath, parent_local_dir, item['name'], local_reserved
+                        )
+                    else:
+                        local_reserved.add(norm_local)
                     total_size += item['size']
                     file_items.append({
                         "db_id": item['id'],

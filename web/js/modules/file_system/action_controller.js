@@ -147,14 +147,25 @@ const ActionController = {
         let resolvedItems = items;
         let hasPolicy = false;
         if (typeof ActionController._apiService.checkNameConflicts === 'function') {
-            const checkRes = await ActionController._apiService.checkNameConflicts(
-                targetFolderId,
-                items.map(it => ({ id: it.id, name: it.name, type: it.type }))
-            );
-            const rawConflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
+            let checkRes;
+            try {
+                checkRes = await ActionController._apiService.checkNameConflicts(
+                    targetFolderId,
+                    items.map(it => ({ id: it.id, name: it.name, type: it.type }))
+                );
+            } catch (err) {
+                console.error('checkNameConflicts failed:', err);
+                ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                return;
+            }
+            if (!checkRes || checkRes.success === false) {
+                ActionController._uiManager.handleBackendError(checkRes || { message: window.t('dialog.err_backend') });
+                return;
+            }
+            const rawConflicts = Array.isArray(checkRes.conflicts) ? checkRes.conflicts : [];
             // Folders always merge seamlessly without prompting; only file conflicts trigger dialogs.
             const fileConflicts = rawConflicts.filter(c => (c.type || 'file') !== 'folder');
-            const skippedSameHash = (checkRes && checkRes.success && Array.isArray(checkRes.skipped_same_hash)) ? checkRes.skipped_same_hash : [];
+            const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
 
             let decisions = new Map();
             if (fileConflicts.length > 0) {
@@ -177,17 +188,19 @@ const ActionController = {
                 }
             }
 
-            const hasFilePolicies = Object.keys(filePolicyById).length > 0;
             const hasFolderItem = items.some(it => it.type === 'folder');
             if (fileConflicts.length > 0 || skippedSameHash.length > 0 || hasFolderItem) {
                 resolvedItems = [];
                 for (const item of items) {
                     if (item.type === 'folder') {
                         hasPolicy = true;
-                        const folderEntry = { ...item, conflict_policy: 'overwrite' };
-                        if (hasFilePolicies) {
-                            folderEntry.file_conflict_policies = { ...filePolicyById };
-                        }
+                        // Always attach file_conflict_policies (even empty) so backend fails closed
+                        // on any unexpected collision that appears after pre-check.
+                        const folderEntry = {
+                            ...item,
+                            conflict_policy: 'overwrite',
+                            file_conflict_policies: { ...filePolicyById },
+                        };
                         resolvedItems.push(folderEntry);
                         continue;
                     }
@@ -217,7 +230,11 @@ const ActionController = {
                 : await ActionController._apiService.moveItems(resolvedItems, targetFolderId);
             if (result.success) {
                 await ActionController._refreshAllCallback();
-                ActionController._notify('success', window.t('ux.toast_moved').replace('{count}', String(resolvedItems.length)));
+                const movedTotal =
+                    typeof result.moved === 'number' || typeof result.merged === 'number' || typeof result.overwritten === 'number'
+                        ? (Number(result.moved || 0) + Number(result.merged || 0) + Number(result.overwritten || 0))
+                        : resolvedItems.length;
+                ActionController._notify('success', window.t('ux.toast_moved').replace('{count}', String(movedTotal)));
             } else {
                 ActionController._uiManager.handleBackendError(result);
             }
@@ -556,10 +573,21 @@ const ActionController = {
 
         let resolvedDownloads = itemsToDownload;
         if (resolvedDownloads.length > 0 && typeof ActionController._apiService.checkLocalDownloadConflicts === 'function') {
-            const checkRes = await ActionController._apiService.checkLocalDownloadConflicts(resolvedDownloads, destinationDir);
-            const rawConflicts = (checkRes && checkRes.success && Array.isArray(checkRes.conflicts)) ? checkRes.conflicts : [];
+            let checkRes;
+            try {
+                checkRes = await ActionController._apiService.checkLocalDownloadConflicts(resolvedDownloads, destinationDir);
+            } catch (err) {
+                console.error('checkLocalDownloadConflicts failed:', err);
+                ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                return;
+            }
+            if (!checkRes || checkRes.success === false) {
+                ActionController._uiManager.handleBackendError(checkRes || { message: window.t('dialog.err_backend') });
+                return;
+            }
+            const rawConflicts = Array.isArray(checkRes.conflicts) ? checkRes.conflicts : [];
             const fileConflicts = rawConflicts.filter(c => (c.type || 'file') !== 'folder');
-            const skippedSameHash = (checkRes && checkRes.success && Array.isArray(checkRes.skipped_same_hash)) ? checkRes.skipped_same_hash : [];
+            const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
 
             let decisions = new Map();
             if (fileConflicts.length > 0) {
@@ -593,12 +621,13 @@ const ActionController = {
             resolvedDownloads = [];
             for (const item of itemsToDownload) {
                 if (item.type === 'folder') {
-                    // Always merge folders seamlessly into existing local folders.
-                    const folderEntry = { ...item, conflict_policy: 'overwrite' };
-                    const perFile = folderFilePolicies[String(item.db_id)];
-                    if (perFile && Object.keys(perFile).length > 0) {
-                        folderEntry.file_conflict_policies = perFile;
-                    }
+                    // Always merge folders seamlessly and pass an explicit policy map (even empty)
+                    // so backend avoids silently overwriting unexpected post-check collisions.
+                    const folderEntry = {
+                        ...item,
+                        conflict_policy: 'overwrite',
+                        file_conflict_policies: folderFilePolicies[String(item.db_id)] || {},
+                    };
                     resolvedDownloads.push(folderEntry);
                     continue;
                 }
@@ -662,26 +691,33 @@ const ActionController = {
 
         let allFilePolicies = {};
         if (folderCandidates.length > 0 && typeof ActionController._apiService.checkUploadConflicts === 'function') {
-            const checkRes = await ActionController._apiService.checkUploadConflicts(targetFolderId, folders);
-            if (checkRes && checkRes.success) {
-                const fileConflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
-                const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
-                for (const entry of skippedSameHash) {
-                    const p = entry.local_path || entry.key;
-                    if (p) allFilePolicies[p] = 'skip';
+            let checkRes;
+            try {
+                checkRes = await ActionController._apiService.checkUploadConflicts(targetFolderId, folders);
+            } catch (err) {
+                console.error('checkUploadConflicts failed for dropped folders:', err);
+                ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                return;
+            }
+            if (!checkRes || checkRes.success === false) {
+                ActionController._uiManager.handleBackendError(checkRes || { message: window.t('dialog.err_backend') });
+                return;
+            }
+            const fileConflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
+            const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
+            for (const entry of skippedSameHash) {
+                const p = entry.local_path || entry.key;
+                if (p) allFilePolicies[p] = 'skip';
+            }
+            if (fileConflicts.length > 0) {
+                const decisions = await ActionController._resolveConflictPolicies(fileConflicts, 'upload');
+                if (decisions === null) return;
+                for (const conflict of fileConflicts) {
+                    const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                    const action = decisions.get(key);
+                    const p = conflict.local_path || conflict.key;
+                    if (action && p) allFilePolicies[p] = action;
                 }
-                if (fileConflicts.length > 0) {
-                    const decisions = await ActionController._resolveConflictPolicies(fileConflicts, 'upload');
-                    if (decisions === null) return;
-                    for (const conflict of fileConflicts) {
-                        const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
-                        const action = decisions.get(key);
-                        const p = conflict.local_path || conflict.key;
-                        if (action && p) allFilePolicies[p] = action;
-                    }
-                }
-            } else if (checkRes && checkRes.success === false) {
-                console.warn('checkUploadConflicts failed for dropped folders:', checkRes.error_code);
             }
         }
 
@@ -758,16 +794,23 @@ const ActionController = {
             let conflicts = [];
             const skippedPathKeys = new Set();
             if (typeof ActionController._apiService.checkUploadConflicts === 'function') {
-                const checkRes = await ActionController._apiService.checkUploadConflicts(parentId, localPaths);
-                if (checkRes && checkRes.success) {
-                    conflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
-                    const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
-                    for (const entry of skippedSameHash) {
-                        const k = entry.local_path || entry.key;
-                        if (k) skippedPathKeys.add(ActionController._normalizeLocalPathKey(k));
-                    }
-                } else if (checkRes && checkRes.success === false) {
-                    console.warn('checkUploadConflicts failed for files:', checkRes.error_code);
+                let checkRes;
+                try {
+                    checkRes = await ActionController._apiService.checkUploadConflicts(parentId, localPaths);
+                } catch (err) {
+                    console.error('checkUploadConflicts failed for files:', err);
+                    ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                    return;
+                }
+                if (!checkRes || checkRes.success === false) {
+                    ActionController._uiManager.handleBackendError(checkRes || { message: window.t('dialog.err_backend') });
+                    return;
+                }
+                conflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
+                const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
+                for (const entry of skippedSameHash) {
+                    const k = entry.local_path || entry.key;
+                    if (k) skippedPathKeys.add(ActionController._normalizeLocalPathKey(k));
                 }
             } else {
                 conflicts = candidates
@@ -854,26 +897,33 @@ const ActionController = {
             // Folders always merge seamlessly; only nested differing-hash files prompt.
             const filePolicies = {};
             if (typeof ActionController._apiService.checkUploadConflicts === 'function') {
-                const checkRes = await ActionController._apiService.checkUploadConflicts(parentId, [folderPath]);
-                if (checkRes && checkRes.success) {
-                    const fileConflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
-                    const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
-                    for (const entry of skippedSameHash) {
-                        const p = entry.local_path || entry.key;
-                        if (p) filePolicies[p] = 'skip';
+                let checkRes;
+                try {
+                    checkRes = await ActionController._apiService.checkUploadConflicts(parentId, [folderPath]);
+                } catch (err) {
+                    console.error('checkUploadConflicts failed for folder:', err);
+                    ActionController._uiManager.handleBackendError({ message: window.t('dialog.err_backend') });
+                    return;
+                }
+                if (!checkRes || checkRes.success === false) {
+                    ActionController._uiManager.handleBackendError(checkRes || { message: window.t('dialog.err_backend') });
+                    return;
+                }
+                const fileConflicts = (Array.isArray(checkRes.conflicts) ? checkRes.conflicts : []).filter(c => (c.type || 'file') !== 'folder');
+                const skippedSameHash = Array.isArray(checkRes.skipped_same_hash) ? checkRes.skipped_same_hash : [];
+                for (const entry of skippedSameHash) {
+                    const p = entry.local_path || entry.key;
+                    if (p) filePolicies[p] = 'skip';
+                }
+                if (fileConflicts.length > 0) {
+                    const decisions = await ActionController._resolveConflictPolicies(fileConflicts, 'upload');
+                    if (decisions === null) return;
+                    for (const conflict of fileConflicts) {
+                        const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
+                        const action = decisions.get(key);
+                        const p = conflict.local_path || conflict.key;
+                        if (action && p) filePolicies[p] = action;
                     }
-                    if (fileConflicts.length > 0) {
-                        const decisions = await ActionController._resolveConflictPolicies(fileConflicts, 'upload');
-                        if (decisions === null) return;
-                        for (const conflict of fileConflicts) {
-                            const key = conflict.key || `${conflict.type || 'file'}:${conflict.name}`;
-                            const action = decisions.get(key);
-                            const p = conflict.local_path || conflict.key;
-                            if (action && p) filePolicies[p] = action;
-                        }
-                    }
-                } else if (checkRes && checkRes.success === false) {
-                    console.warn('checkUploadConflicts failed for folder:', checkRes.error_code);
                 }
             }
 

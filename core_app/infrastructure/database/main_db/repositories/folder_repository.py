@@ -290,8 +290,10 @@ class FolderRepository(BaseRepository):
         cursor.execute("SELECT id FROM file_folder_map WHERE folder_id = ?", (src_folder_id,))
         child_files = [int(row['id']) for row in cursor.fetchall()]
         for child_map_id in child_files:
+            # When explicit per-file decisions were provided, fail closed on unlisted collisions
+            # instead of silently overwriting a file that appeared after pre-check.
             child_policy = (
-                normalized_policies.get(child_map_id, conflict_policy)
+                normalized_policies.get(child_map_id, "fail")
                 if normalized_policies is not None
                 else conflict_policy
             )
@@ -311,9 +313,15 @@ class FolderRepository(BaseRepository):
         remaining_files = int(cursor.fetchone()[0])
         cursor.execute("SELECT COUNT(*) FROM folders WHERE parent_id = ?", (src_folder_id,))
         remaining_folders = int(cursor.fetchone()[0])
+        self._execute_write(
+            cursor, "UPDATE folders SET modif_date = ? WHERE id = ?", (time.time(), dest_folder_id), score=1
+        )
         if remaining_files > 0 or remaining_folders > 0:
-            # Preserve source folder containing only intentionally skipped nested items.
-            if normalized_policies is not None:
+            # Preserve source folder only when explicit skip policies could explain remaining items.
+            has_skip_policy = normalized_policies is not None and any(
+                v == "skip" for v in normalized_policies.values()
+            )
+            if has_skip_policy:
                 return
             raise errors.InvalidOperationError(
                 f"Cannot remove source folder {src_folder_id} after merge: "

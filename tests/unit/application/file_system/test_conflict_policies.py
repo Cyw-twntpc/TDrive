@@ -1117,3 +1117,217 @@ class TestSeamlessFolderMergeAndHashConflicts:
         assert len(dl_calls) == 1
         assert os.path.basename(dl_calls[0][0]) == "ren (1).txt"
         assert (merged_dir / "skip.txt").read_bytes() == b"KEEP"
+
+    def test_move_folder_explicit_empty_policies_fails_closed_and_updates_dest_mtime(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        src = folder_repo.add_folder(root_id, "src")
+        dst = folder_repo.add_folder(root_id, "dst")
+        src_proj = folder_repo.add_folder(src, "Proj")
+        dst_proj = folder_repo.add_folder(dst, "Proj")
+        _, src_f = file_repo.add_file(src_proj, "a.txt", time.time(), file_hash="h_new", size=12)
+        _, dst_f = file_repo.add_file(dst_proj, "a.txt", time.time(), file_hash="h_old", size=8)
+
+        with in_memory_db.main_db.transaction() as conn:
+            conn.execute("UPDATE folders SET modif_date = ? WHERE id = ?", (1000.0, dst_proj))
+
+        # Empty explicit map means pre-check approved zero overwrites: unlisted collision must fail closed.
+        with pytest.raises(errors.ItemAlreadyExistsError):
+            folder_repo.move_folder(src_proj, dst, conflict_policy="overwrite", file_conflict_policies={})
+        assert file_repo.find_file_by_name_in_folder(src_proj, "a.txt") == src_f
+        assert file_repo.find_file_by_name_in_folder(dst_proj, "a.txt") == dst_f
+
+        # Explicit overwrite succeeds and bumps destination folder modif_date.
+        assert (
+            folder_repo.move_folder(
+                src_proj, dst, conflict_policy="overwrite", file_conflict_policies={src_f: "overwrite"}
+            )
+            == "merged"
+        )
+        with in_memory_db.main_db.locked_connection() as conn:
+            modif = conn.execute("SELECT modif_date FROM folders WHERE id = ?", (dst_proj,)).fetchone()["modif_date"]
+        assert float(modif) > 1000.0
+
+    @pytest.mark.asyncio
+    async def test_check_name_conflicts_detects_intra_batch_file_and_folder_collisions(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        src_a = folder_repo.add_folder(root_id, "src_a")
+        src_b = folder_repo.add_folder(root_id, "src_b")
+        dst = folder_repo.add_folder(root_id, "dst")
+        proj_a = folder_repo.add_folder(src_a, "Proj")
+        proj_b = folder_repo.add_folder(src_b, "Proj")
+
+        _, f_top_a = file_repo.add_file(src_a, "top.txt", time.time(), file_hash="ht1", size=5)
+        _, f_top_b = file_repo.add_file(src_b, "top.txt", time.time(), file_hash="ht2", size=5)
+        same_fid, _ = file_repo.add_file(proj_a, "same.txt", time.time(), file_hash="hs", size=5)
+        _, f_same_b = file_repo.add_file(proj_b, "same.txt", time.time(), file_id=same_fid, size=5)
+        file_repo.add_file(proj_a, "diff.txt", time.time(), file_hash="hd1", size=5)
+        _, f_diff_b = file_repo.add_file(proj_b, "diff.txt", time.time(), file_hash="hd2", size=5)
+
+        from core_app.core.shared_state import SharedState
+
+        svc = FileService(shared_state=SharedState(loop=asyncio.get_running_loop()), thumb_manager=MagicMock())
+        try:
+            res = await svc.check_name_conflicts(
+                dst,
+                [
+                    {"id": f_top_a, "name": "top.txt", "type": "file"},
+                    {"id": f_top_b, "name": "top.txt", "type": "file"},
+                    {"id": proj_a, "name": "Proj", "type": "folder"},
+                    {"id": proj_b, "name": "Proj", "type": "folder"},
+                ],
+            )
+            assert res["success"] is True
+            assert {c["id"] for c in res["conflicts"]} == {f_top_b, f_diff_b}
+            assert {s["id"] for s in res["skipped_same_hash"]} == {f_same_b}
+        finally:
+            svc.defrag_worker.stop()
+            bg_tasks = list(svc.shared_state.background_tasks)
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    def test_check_upload_and_download_conflicts_intra_batch_and_blocking_dir(self, tmp_path, in_memory_db):
+        from core_app.presentation.web_bridge.service_mixins.files_transfer_mixin import FilesTransferServiceMixin
+
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        dir_a = tmp_path / "a" / "Docs"
+        dir_b = tmp_path / "b" / "Docs"
+        dir_a.mkdir(parents=True)
+        dir_b.mkdir(parents=True)
+        (dir_a / "same.txt").write_bytes(b"SAME")
+        (dir_b / "same.txt").write_bytes(b"SAME")
+        (dir_a / "diff.txt").write_bytes(b"ONE")
+        (dir_b / "diff.txt").write_bytes(b"TWO")
+
+        mixin = FilesTransferServiceMixin()
+        up_res = mixin.check_upload_conflicts(root_id, [str(dir_a), str(dir_b)])
+        assert up_res["success"] is True
+        assert [e["display_name"] for e in up_res["skipped_same_hash"]] == ["Docs/same.txt"]
+        assert [e["display_name"] for e in up_res["conflicts"]] == ["Docs/diff.txt"]
+
+        # Local extended-length prefix normalization handles \\?\ cleanly
+        normed = mixin._normalize_conflict_local_path(r"\\?\C:\some\folder\file.txt")
+        assert not normed.startswith("\\\\?\\")
+
+        # Download detects a local directory blocking a file path AND intra-batch duplicate folders
+        cloud_a = folder_repo.add_folder(root_id, "BundleA")
+        cloud_b = folder_repo.add_folder(root_id, "BundleB")
+        sub_a = folder_repo.add_folder(cloud_a, "Pack")
+        sub_b = folder_repo.add_folder(cloud_b, "Pack")
+        _, f_blocked = file_repo.add_file(sub_a, "blocked.txt", time.time(), file_hash="hb", size=4)
+        _, f_dup_a = file_repo.add_file(sub_a, "dup.txt", time.time(), file_hash="hd1", size=4)
+        _, f_dup_b = file_repo.add_file(sub_b, "dup.txt", time.time(), file_hash="hd2", size=4)
+
+        dl_dest = tmp_path / "dl"
+        (dl_dest / "Pack" / "blocked.txt").mkdir(parents=True)
+
+        dl_res = mixin.check_local_download_conflicts(
+            [
+                {"db_id": sub_a, "name": "Pack", "type": "folder"},
+                {"db_id": sub_b, "name": "Pack", "type": "folder"},
+            ],
+            str(dl_dest),
+        )
+        assert dl_res["success"] is True
+        assert {c["db_id"] for c in dl_res["conflicts"]} == {f_blocked, f_dup_b}
+        assert f_dup_a not in {c["db_id"] for c in dl_res["conflicts"]}
+
+    @pytest.mark.asyncio
+    async def test_download_folder_reserves_paths_and_protects_unlisted_existing_files(self, tmp_path, monkeypatch):
+        dest_root = tmp_path / "dest"
+        merged_dir = dest_root / "Docs"
+        merged_dir.mkdir(parents=True)
+        (merged_dir / "unlisted.txt").write_bytes(b"KEEP_LOCAL")
+
+        contents = {
+            "folder_name": "Docs",
+            "items": [
+                {
+                    "id": 1,
+                    "file_id": 11,
+                    "type": "file",
+                    "name": "unlisted.txt",
+                    "relative_path": "unlisted.txt",
+                    "size": 5,
+                    "hash": "h1",
+                },
+                {
+                    "id": 2,
+                    "file_id": 12,
+                    "type": "file",
+                    "name": "dup.txt",
+                    "relative_path": "dup.txt",
+                    "size": 5,
+                    "hash": "h2",
+                },
+                {
+                    "id": 3,
+                    "file_id": 13,
+                    "type": "file",
+                    "name": "DUP.txt",
+                    "relative_path": "DUP.txt",
+                    "size": 5,
+                    "hash": "h3",
+                },
+            ],
+        }
+        dl_ctx = _make_download_context(contents=contents)
+        dl_strategy = DownloadStrategy(dl_ctx)
+        dl_paths = []
+
+        async def _fake_dl(_client, _mid, _sid, save_path, _details, _cb, **_kw):
+            dl_paths.append(os.path.basename(save_path))
+
+        monkeypatch.setattr(dl_strategy, "_download_single_item", _fake_dl)
+        await dl_strategy._download_folder(
+            MagicMock(),
+            "dl_res",
+            {"db_id": 99, "name": "Docs", "conflict_policy": "overwrite", "file_conflict_policies": {}},
+            str(dest_root),
+            MagicMock(),
+        )
+        # Unlisted existing file is renamed instead of silently overwritten;
+        # case-variant dup.txt / DUP.txt do not collide on the same reserved path.
+        assert dl_paths[0] == "unlisted (1).txt"
+        assert len({p.lower() for p in dl_paths}) == 3
+        assert (merged_dir / "unlisted.txt").read_bytes() == b"KEEP_LOCAL"
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_rename_avoids_double_suffix_on_race(self, tmp_path, in_memory_db, monkeypatch):
+        ctx, strategy, client, _dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        ctx.file_repo.add_file(folder_id, "doc.txt", time.time(), file_hash="h_orig", size=5)
+        local_file = tmp_path / "doc.txt"
+        content = b"brand-new-content"
+        local_file.write_bytes(content)
+
+        # Simulate a concurrent upload grabbing "doc (1).txt" right after pre-rename calculation.
+        orig_dispatch = strategy._insert_or_dedup_uploaded_file
+
+        def _insert_with_race(*args, **kwargs):
+            ctx.file_repo.add_file(folder_id, "doc (1).txt", time.time(), file_hash="h_race", size=6)
+            return orig_dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(strategy, "_insert_or_dedup_uploaded_file", _insert_with_race)
+        await strategy._upload_single_file(
+            client,
+            "task_race",
+            "task_race",
+            str(local_file),
+            folder_id,
+            MagicMock(),
+            known_total_size=len(content),
+            is_new_task=True,
+            conflict_policy="rename",
+        )
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc (2).txt") is not None
+        assert ctx.file_repo.find_file_by_name_in_folder(folder_id, "doc (1) (1).txt") is None

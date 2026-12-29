@@ -314,7 +314,8 @@ class UploadFileBatchMixin:
         """Upload one file (with deduplication, preview generation, chunk dispatch, and DB persistence)."""
         mod = _facade()
         details_dict = known_file_details if isinstance(known_file_details, dict) else {}
-        file_name = target_name or details_dict.get("_target_name") or os.path.basename(file_path)
+        original_file_name = target_name or details_dict.get("_target_name") or os.path.basename(file_path)
+        file_name = original_file_name
         policy = conflict_policy if conflict_policy != "fail" else str(details_dict.get("_conflict_policy") or "fail")
         pending_chunk_writes: List[asyncio.Future] = []
         last_uploaded = mod.fp.compute_completed_parts_bytes(resume_context, known_total_size)
@@ -448,12 +449,15 @@ class UploadFileBatchMixin:
                         original_file_hash = computed_hash
                         await self.context.controller.set_file_hash_async(sub_task_id, original_file_hash)
 
+                    # Pass original_file_name (not the pre-renamed UI label) when policy == "rename"
+                    # so add_file resolves unique numbering exactly once under the DB lock.
+                    db_file_name = original_file_name if policy == "rename" else file_name
                     existing_file_id = await loop.run_in_executor(
                         None, self.context.file_repo.find_file_by_hash, original_file_hash
                     )
                     if existing_file_id:
                         await self._try_dedup_upload(
-                            client, main_task_id, sub_task_id, parent_id, file_name,
+                            client, main_task_id, sub_task_id, parent_id, db_file_name,
                             existing_file_id, original_file_hash, total_size, split_files_info,
                             last_uploaded, is_new_task, progress_callback,
                             file_path=file_path,
@@ -503,7 +507,7 @@ class UploadFileBatchMixin:
                     fid, ui_id, reused_existing = await loop.run_in_executor(
                         None,
                         self._insert_or_dedup_uploaded_file,
-                        parent_id, file_name, original_file_hash, total_size,
+                        parent_id, db_file_name, original_file_hash, total_size,
                         preview_msg_id, preview_hash, bool(thumb_bytes),
                         policy,
                         preview_ver,

@@ -330,6 +330,75 @@ test('ActionController.executeMove merges folders seamlessly and applies file co
     assert.equal(uiCalls.stopProgress, 1);
 });
 
+test('ActionController fails closed on conflict pre-check errors and attaches empty policy maps on folders', async () => {
+    // executeMove aborts when checkNameConflicts returns success: false
+    {
+        const { ctx, apiCalls, uiCalls } = createActionHarness({
+            apiService: {
+                checkNameConflicts: async () => ({ success: false, error_code: 'INTERNAL_ERROR' }),
+            },
+        });
+        await ctx.ActionController.executeMove([{ id: 20, name: 'Folder', type: 'folder' }], 2);
+        assert.equal(apiCalls.moves.length, 0);
+        assert.equal(uiCalls.backendErrors.length, 1);
+    }
+
+    // executeMove attaches empty file_conflict_policies on folders when pre-check succeeds with 0 conflicts
+    {
+        const { ctx, apiCalls, notifications } = createActionHarness({
+            apiService: {
+                checkNameConflicts: async () => ({ success: true, conflicts: [], skipped_same_hash: [] }),
+                moveItems: async (...args) => {
+                    apiCalls.moves.push(args);
+                    return { success: true, moved: 0, merged: 1, overwritten: 0, skipped: 0 };
+                },
+            },
+        });
+        await ctx.ActionController.executeMove([{ id: 20, name: 'Folder', type: 'folder' }], 2);
+        assert.equal(apiCalls.moves.length, 1);
+        assert.deepEqual({ ...apiCalls.moves[0][0][0].file_conflict_policies }, {});
+        assert.equal(notifications.some((n) => n.type === 'success'), true);
+    }
+
+    // handleFolderUpload aborts when checkUploadConflicts throws
+    {
+        const { ctx, apiCalls, uiCalls, transfer } = createActionHarness({
+            apiService: {
+                selectDirectory: async () => '/tmp/Folder',
+                checkUploadConflicts: async () => { throw new Error('network'); },
+            },
+        });
+        await ctx.ActionController.handleFolderUpload();
+        assert.equal(apiCalls.folders.length, 0);
+        assert.equal(transfer.uploads.length, 0);
+        assert.equal(uiCalls.backendErrors.length, 1);
+    }
+
+    // handleDownload aborts when checkLocalDownloadConflicts fails, and passes {} when clean
+    {
+        const { ctx, apiCalls, uiCalls } = createActionHarness({
+            appState: { selectedItems: [{ id: 50, type: 'folder', name: 'Docs', raw_size: 100 }] },
+            apiService: {
+                checkLocalDownloadConflicts: async () => ({ success: false, error_code: 'INTERNAL_ERROR' }),
+            },
+        });
+        await ctx.ActionController.handleDownload();
+        assert.equal(apiCalls.downloads.length, 0);
+        assert.equal(uiCalls.backendErrors.length, 1);
+    }
+    {
+        const { ctx, apiCalls } = createActionHarness({
+            appState: { selectedItems: [{ id: 50, type: 'folder', name: 'Docs', raw_size: 100 }] },
+            apiService: {
+                checkLocalDownloadConflicts: async () => ({ success: true, conflicts: [], skipped_same_hash: [] }),
+            },
+        });
+        await ctx.ActionController.handleDownload();
+        assert.equal(apiCalls.downloads.length, 1);
+        assert.deepEqual({ ...apiCalls.downloads[0][0][0].file_conflict_policies }, {});
+    }
+});
+
 test('ActionController.executeMove omits skipped items, aborts on cancel, and notifies all-skipped', async () => {
     // skip omits only the conflicted item and keeps the 2-argument moveItems call.
     {

@@ -455,6 +455,49 @@ class FileService:
                             _scan_folder_conflicts(sub_id, dest_sub_id, f"{rel_prefix}/{sub_name}", visited)
 
                 visited_folders: set[tuple[int, int]] = set()
+                # Track earlier candidates in the same move batch to catch intra-batch collisions
+                # (e.g. moving A/Proj and B/Proj from search results into the same target).
+                batch_top_files: dict[str, int] = {}
+                batch_folder_roots: dict[str, list[int]] = {}
+                recorded_conflict_keys: set[str] = set()
+
+                def _record_unique_collision(
+                    src_map_id: int | None, dst_map_id: int, name: str, display_name: str
+                ) -> None:
+                    key = f"file:{src_map_id}" if src_map_id is not None else f"file:{name}"
+                    if key in recorded_conflict_keys:
+                        return
+                    recorded_conflict_keys.add(key)
+                    _record_file_collision(src_map_id, dst_map_id, name, display_name)
+
+                def _scan_folder_pair_conflicts(
+                    src_fid: int, other_fid: int, rel_prefix: str
+                ) -> None:
+                    pair = (src_fid, other_fid)
+                    if pair in visited_folders:
+                        return
+                    visited_folders.add(pair)
+                    with db._db_lock:
+                        cursor = db._get_conn().cursor()
+                        cursor.execute("SELECT id, name FROM file_folder_map WHERE folder_id = ?", (src_fid,))
+                        child_files = [(int(r["id"]), str(r["name"] or "")) for r in cursor.fetchall()]
+                        cursor.execute("SELECT id, name FROM folders WHERE parent_id = ?", (src_fid,))
+                        child_folders = [(int(r["id"]), str(r["name"] or "")) for r in cursor.fetchall()]
+                    for child_map_id, child_name in child_files:
+                        if not child_name:
+                            continue
+                        other_map_id = file_repo.find_file_by_name_in_folder(other_fid, child_name)
+                        if other_map_id is not None and other_map_id != child_map_id:
+                            _record_unique_collision(
+                                child_map_id, other_map_id, child_name, f"{rel_prefix}/{child_name}"
+                            )
+                    for sub_id, sub_name in child_folders:
+                        if not sub_name:
+                            continue
+                        other_sub_id = folder_repo.find_folder_by_name_in_parent(other_fid, sub_name)
+                        if other_sub_id is not None and other_sub_id != sub_id:
+                            _scan_folder_pair_conflicts(sub_id, other_sub_id, f"{rel_prefix}/{sub_name}")
+
                 for cand in candidates or []:
                     if not isinstance(cand, dict):
                         continue
@@ -471,12 +514,21 @@ class FileService:
                         # Same-name folders always merge seamlessly; only nested file collisions are checked.
                         if existing_folder_id is not None and exclude_int is not None:
                             _scan_folder_conflicts(exclude_int, existing_folder_id, name, visited_folders)
+                        if exclude_int is not None:
+                            for prev_folder_id in batch_folder_roots.get(name, ()):
+                                if prev_folder_id != exclude_int:
+                                    _scan_folder_pair_conflicts(exclude_int, prev_folder_id, name)
+                            batch_folder_roots.setdefault(name, []).append(exclude_int)
                     else:
                         existing_id = file_repo.find_file_by_name_in_folder(
                             target_folder_id, name, exclude_id=exclude_int
                         )
                         if existing_id is not None:
-                            _record_file_collision(exclude_int, existing_id, name, name)
+                            _record_unique_collision(exclude_int, existing_id, name, name)
+                        elif name in batch_top_files and batch_top_files[name] != exclude_int:
+                            _record_unique_collision(exclude_int, batch_top_files[name], name, name)
+                        if exclude_int is not None and name not in batch_top_files:
+                            batch_top_files[name] = exclude_int
                 return conflicts, skipped_same_hash
 
             conflicts, skipped_same_hash = await asyncio.to_thread(_sync_check)

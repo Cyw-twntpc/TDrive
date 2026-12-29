@@ -196,7 +196,7 @@ class FilesTransferServiceMixin:
     @staticmethod
     def _normalize_conflict_local_path(path: str) -> str:
         """Normalize a local path without Windows extended-length prefixes."""
-        cleaned = str(path or "").replace(r'\\?\\', '').replace('\\\\?\\', '')
+        cleaned = str(path or "").replace('\\\\?\\', '')
         return os.path.normpath(os.path.abspath(cleaned))
 
     @staticmethod
@@ -216,6 +216,22 @@ class FilesTransferServiceMixin:
         except OSError:
             return False
 
+    @staticmethod
+    def _local_files_match_hash(path_a: str, path_b: str, to_extended_fn: Callable[[str], str]) -> bool:
+        """Return True when two local files have identical size and SHA-256 hash."""
+        try:
+            from core_app.core import crypto_handler
+
+            scan_a = to_extended_fn(path_a)
+            scan_b = to_extended_fn(path_b)
+            if os.path.getsize(scan_a) != os.path.getsize(scan_b):
+                return False
+            hash_a = crypto_handler.hash_data(scan_a)
+            hash_b = crypto_handler.hash_data(scan_b)
+            return bool(hash_a and hash_b and hash_a == hash_b)
+        except OSError:
+            return False
+
     def check_upload_conflicts(self, parent_id: int, local_paths: List[str]) -> Dict[str, Any]:
         """Inspect local files/folders against remote DB, auto-skipping matching SHA-256 hashes."""
         from core_app.application.transfer.strategies.upload.folder_upload import _to_extended_path
@@ -228,6 +244,9 @@ class FilesTransferServiceMixin:
         folder_repo = FolderRepository(db)
         conflicts: List[Dict[str, Any]] = []
         skipped_same_hash: List[Dict[str, Any]] = []
+        # Track normalized target paths across dropped folders/files in the same batch.
+        seen_batch_files: Dict[str, str] = {}
+        seen_batch_dirs: Dict[str, bool] = {}
 
         for raw_path in local_paths or []:
             if not raw_path or not isinstance(raw_path, str):
@@ -238,10 +257,8 @@ class FilesTransferServiceMixin:
                 file_name = os.path.basename(norm_path)
                 if not file_name:
                     continue
+                target_key = os.path.normcase(file_name)
                 existing_map_id = file_repo.find_file_by_name_in_folder(parent_id, file_name)
-                if existing_map_id is None:
-                    continue
-                details = file_repo.get_file_details(existing_map_id)
                 entry = {
                     "key": norm_path,
                     "local_path": norm_path,
@@ -249,39 +266,63 @@ class FilesTransferServiceMixin:
                     "display_name": file_name,
                     "type": "file",
                 }
-                if details and self._local_matches_remote_hash(norm_path, details, _to_extended_path):
-                    skipped_same_hash.append(entry)
-                else:
-                    conflicts.append(entry)
+                if existing_map_id is not None:
+                    details = file_repo.get_file_details(existing_map_id)
+                    if details and self._local_matches_remote_hash(norm_path, details, _to_extended_path):
+                        skipped_same_hash.append(entry)
+                    else:
+                        conflicts.append(entry)
+                elif target_key in seen_batch_files and os.path.normcase(seen_batch_files[target_key]) != os.path.normcase(norm_path):
+                    if self._local_files_match_hash(norm_path, seen_batch_files[target_key], _to_extended_path):
+                        skipped_same_hash.append(entry)
+                    else:
+                        conflicts.append(entry)
+                seen_batch_files.setdefault(target_key, norm_path)
             elif os.path.isdir(scan_path):
                 base_name = os.path.basename(norm_path)
                 if not base_name:
                     continue
-                # Same-name folders always merge seamlessly; inspect only nested files inside matched dirs.
+                # Same-name folders always merge seamlessly; inspect nested files against both
+                # remote folders and earlier same-name folders in this upload batch.
                 remote_root_id = folder_repo.find_folder_by_name_in_parent(parent_id, base_name)
-                if remote_root_id is None:
+                root_batch_key = os.path.normcase(base_name)
+                has_batch_collision = root_batch_key in seen_batch_dirs
+                if remote_root_id is None and not has_batch_collision:
+                    for root, _dirs, files in os.walk(scan_path):
+                        norm_root = self._normalize_conflict_local_path(root)
+                        for fname in files:
+                            full_path = os.path.join(norm_root, fname)
+                            rel_posix = os.path.relpath(full_path, norm_path).replace("\\", "/")
+                            rel_key = os.path.normcase(f"{base_name}/{rel_posix}")
+                            seen_batch_files.setdefault(rel_key, full_path)
+                    seen_batch_dirs[root_batch_key] = True
                     continue
-                dir_to_remote_id: Dict[str, int] = {os.path.normcase(norm_path): remote_root_id}
+
+                dir_to_remote_id: Dict[str, Optional[int]] = {os.path.normcase(norm_path): remote_root_id}
                 for root, dirs, files in os.walk(scan_path):
                     norm_root = self._normalize_conflict_local_path(root)
                     cur_remote_id = dir_to_remote_id.get(os.path.normcase(norm_root))
-                    if cur_remote_id is None:
-                        dirs[:] = []
-                        continue
-                    matched_dirs = []
+                    next_dirs = []
                     for d in dirs:
-                        sub_remote_id = folder_repo.find_folder_by_name_in_parent(cur_remote_id, d)
-                        if sub_remote_id is not None:
-                            matched_dirs.append(d)
-                            dir_to_remote_id[os.path.normcase(os.path.join(norm_root, d))] = sub_remote_id
-                    dirs[:] = matched_dirs
+                        sub_norm = os.path.normcase(os.path.join(norm_root, d))
+                        sub_remote_id = (
+                            folder_repo.find_folder_by_name_in_parent(cur_remote_id, d)
+                            if cur_remote_id is not None
+                            else None
+                        )
+                        if sub_remote_id is not None or has_batch_collision:
+                            next_dirs.append(d)
+                            dir_to_remote_id[sub_norm] = sub_remote_id
+                    dirs[:] = next_dirs
                     for fname in files:
-                        existing_map_id = file_repo.find_file_by_name_in_folder(cur_remote_id, fname)
-                        if existing_map_id is None:
-                            continue
                         full_path = os.path.join(norm_root, fname)
                         rel_posix = os.path.relpath(full_path, norm_path).replace("\\", "/")
-                        details = file_repo.get_file_details(existing_map_id)
+                        rel_key = os.path.normcase(f"{base_name}/{rel_posix}")
+                        existing_map_id = (
+                            file_repo.find_file_by_name_in_folder(cur_remote_id, fname)
+                            if cur_remote_id is not None
+                            else None
+                        )
                         entry = {
                             "key": full_path,
                             "local_path": full_path,
@@ -289,10 +330,19 @@ class FilesTransferServiceMixin:
                             "display_name": f"{base_name}/{rel_posix}",
                             "type": "file",
                         }
-                        if details and self._local_matches_remote_hash(full_path, details, _to_extended_path):
-                            skipped_same_hash.append(entry)
-                        else:
-                            conflicts.append(entry)
+                        if existing_map_id is not None:
+                            details = file_repo.get_file_details(existing_map_id)
+                            if details and self._local_matches_remote_hash(full_path, details, _to_extended_path):
+                                skipped_same_hash.append(entry)
+                            else:
+                                conflicts.append(entry)
+                        elif rel_key in seen_batch_files and os.path.normcase(seen_batch_files[rel_key]) != os.path.normcase(full_path):
+                            if self._local_files_match_hash(full_path, seen_batch_files[rel_key], _to_extended_path):
+                                skipped_same_hash.append(entry)
+                            else:
+                                conflicts.append(entry)
+                        seen_batch_files.setdefault(rel_key, full_path)
+                seen_batch_dirs[root_batch_key] = True
 
         return {"success": True, "conflicts": conflicts, "skipped_same_hash": skipped_same_hash}
 
@@ -312,6 +362,16 @@ class FilesTransferServiceMixin:
         folder_repo = FolderRepository(db)
         conflicts: List[Dict[str, Any]] = []
         skipped_same_hash: List[Dict[str, Any]] = []
+        # Track normalized local output paths across the whole download batch (catches Windows
+        # case-insensitive collisions, sanitized-name collisions, and duplicate cloud folder names).
+        seen_local_targets: Dict[str, Dict[str, Any]] = {}
+
+        def _same_remote_entry(entry_a: Dict[str, Any], entry_b: Dict[str, Any]) -> bool:
+            hash_a = str(entry_a.get("hash") or "")
+            hash_b = str(entry_b.get("hash") or "")
+            size_a = int(entry_a.get("size") or 0)
+            size_b = int(entry_b.get("size") or 0)
+            return bool(hash_a and hash_b and size_a == size_b and hash_a == hash_b)
 
         for item in items or []:
             if not isinstance(item, dict):
@@ -326,12 +386,13 @@ class FilesTransferServiceMixin:
             db_id = item.get("db_id")
 
             if item_type == "folder":
-                if not os.path.isdir(candidate) or db_id is None:
+                if db_id is None:
                     continue
                 folder_db_id = int(db_id)
                 contents = folder_repo.get_folder_contents_recursive(folder_db_id)
                 if not contents:
                     continue
+                dir_exists = os.path.isdir(candidate)
                 for entry in contents.get("items") or []:
                     if entry.get("type") != "file":
                         continue
@@ -339,8 +400,7 @@ class FilesTransferServiceMixin:
                     if not rel_path:
                         continue
                     full_local = fp.safe_join_under_root(candidate, rel_path)
-                    if not os.path.isfile(full_local):
-                        continue
+                    norm_local = os.path.normcase(os.path.abspath(full_local))
                     col_entry = {
                         "key": f"folder:{folder_db_id}:{entry['id']}",
                         "folder_db_id": folder_db_id,
@@ -350,11 +410,20 @@ class FilesTransferServiceMixin:
                         "type": "file",
                         "local_path": full_local,
                     }
-                    if self._local_matches_remote_hash(full_local, entry, _to_extended_path):
-                        skipped_same_hash.append(col_entry)
-                    else:
-                        conflicts.append(col_entry)
-            elif os.path.isfile(candidate):
+                    # Use os.path.exists (not isfile) so a blocking local directory is also reported.
+                    if dir_exists and os.path.exists(full_local):
+                        if os.path.isfile(full_local) and self._local_matches_remote_hash(full_local, entry, _to_extended_path):
+                            skipped_same_hash.append(col_entry)
+                        else:
+                            conflicts.append(col_entry)
+                    elif norm_local in seen_local_targets:
+                        if _same_remote_entry(entry, seen_local_targets[norm_local]):
+                            skipped_same_hash.append(col_entry)
+                        else:
+                            conflicts.append(col_entry)
+                    seen_local_targets.setdefault(norm_local, entry)
+            else:
+                norm_local = os.path.normcase(os.path.abspath(candidate))
                 details = file_repo.get_file_details(int(db_id)) if db_id is not None else None
                 col_entry = {
                     "key": f"file:{db_id}",
@@ -364,10 +433,18 @@ class FilesTransferServiceMixin:
                     "type": "file",
                     "local_path": candidate,
                 }
-                if details and self._local_matches_remote_hash(candidate, details, _to_extended_path):
-                    skipped_same_hash.append(col_entry)
-                else:
-                    conflicts.append(col_entry)
+                if os.path.exists(candidate):
+                    if os.path.isfile(candidate) and details and self._local_matches_remote_hash(candidate, details, _to_extended_path):
+                        skipped_same_hash.append(col_entry)
+                    else:
+                        conflicts.append(col_entry)
+                elif norm_local in seen_local_targets:
+                    if details and _same_remote_entry(details, seen_local_targets[norm_local]):
+                        skipped_same_hash.append(col_entry)
+                    else:
+                        conflicts.append(col_entry)
+                if details is not None:
+                    seen_local_targets.setdefault(norm_local, details)
 
         return {"success": True, "conflicts": conflicts, "skipped_same_hash": skipped_same_hash}
 
