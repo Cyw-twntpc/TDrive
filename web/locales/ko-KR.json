@@ -1314,6 +1314,7 @@
         "issue_empty_file": "Empty file (0 bytes)",
         "issue_missing_forward_record": "Missing forward record",
         "issue_missing_chunk_map": "Missing cloud chunk map",
+        "issue_missing_map_sender": "Missing chunk sender index",
         "issue_chunk_map_unreadable": "Unreadable cloud chunk map",
         "issue_legacy_thumb": "Legacy thumbnail format",
         "issue_missing_thumb": "Missing thumbnail",

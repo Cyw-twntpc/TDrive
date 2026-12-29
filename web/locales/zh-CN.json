@@ -1314,6 +1314,7 @@
         "issue_empty_file": "文件大小为 0",
         "issue_missing_forward_record": "缺少转发记录",
         "issue_missing_chunk_map": "缺少云端分片索引",
+        "issue_missing_map_sender": "缺少分片上传者索引",
         "issue_chunk_map_unreadable": "云端分片索引无法读取",
         "issue_legacy_thumb": "旧版缩略图格式",
         "issue_missing_thumb": "缺少缩略图",
