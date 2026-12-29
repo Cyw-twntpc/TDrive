@@ -11,6 +11,7 @@ import pytest
 
 from core_app.core import crypto_handler as cr
 from core_app.core.shared_state import SharedState
+from core_app.infrastructure.database.main_db.transaction_logger import TransactionLogger
 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 from core_app.infrastructure.telegram.snapshot_codec import parse_snapshot_caption
 from core_app.migrations import (
@@ -193,8 +194,12 @@ class TestSnapshotCompatHooks:
 
 class TestV290SnapshotRestoreRegressions:
     @pytest.mark.asyncio
-    async def test_restore_v290_binary_strips_main_fts5_preserves_thumb_packs_and_upgrades_to_tddb(self, in_memory_db):
+    async def test_restore_v290_binary_strips_main_fts5_preserves_thumb_packs_and_upgrades_to_tddb(
+        self, in_memory_db, tmp_path
+    ):
         db = in_memory_db["main_db"]
+        # Isolate WAL so session-scoped pending_ops.bin written by earlier tests is never replayed here.
+        db.transaction_logger = TransactionLogger(str(tmp_path / "pending_ops.bin"))
         state = _make_state()
         mgr = MetadataManager(db, state)
 
