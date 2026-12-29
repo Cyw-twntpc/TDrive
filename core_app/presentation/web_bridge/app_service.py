@@ -41,7 +41,6 @@ class TDriveService(
         self.forward_metadata_manager = deps.forward_metadata_manager
         self.thumb_manager = deps.thumb_manager
         self._preview_cache = deps.preview_cache
-        self.health_client_lease = deps.health_client_lease
         self.pack_publisher = deps.pack_publisher
         self.health_service = deps.health_service
         self._metadata_port = deps.metadata_port

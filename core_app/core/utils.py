@@ -372,6 +372,9 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
         new_client = active_test.create_main_client()
         await new_client.connect()
         shared_state.client = new_client
+        hub = getattr(shared_state, "client_hub", None)
+        if hub is not None and callable(getattr(hub, "attach_main_client", None)):
+            hub.attach_main_client(new_client)
         if shared_state.connection_emitter:
             shared_state.connection_emitter('restored')
         _flush_pending_db_syncs(shared_state)
@@ -415,6 +418,9 @@ async def _reconnect_client_locked(shared_state: 'SharedState') -> Optional[Tele
                 if await new_client.is_user_authorized():
                     logger.info("Successfully reconnected to Telegram.")
                     shared_state.client = new_client
+                    hub = getattr(shared_state, "client_hub", None)
+                    if hub is not None and callable(getattr(hub, "attach_main_client", None)):
+                        hub.attach_main_client(new_client)
 
                     if shared_state.connection_emitter:
                         shared_state.connection_emitter('restored')

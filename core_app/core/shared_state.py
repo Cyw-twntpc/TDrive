@@ -74,7 +74,7 @@ class SharedState:
         self.upload_rate_limiter: Optional[Any] = None
         self.download_rate_limiter: Optional[Any] = None
         self.realtime_demand_controller: Optional[Any] = None
-        self.health_client_lease: Optional[Any] = None
+        self.client_hub: Optional[Any] = None
         self.health_service: Optional[Any] = None
 
         # --- Share Relay Channel ---

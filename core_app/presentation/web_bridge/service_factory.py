@@ -10,7 +10,7 @@ from core_app.application.file_system.file_service import FileService
 from core_app.application.file_system.preview_cache_manager import PreviewCacheManager
 from core_app.application.file_system.thumbnail.manager import ThumbnailManager
 from core_app.application.file_system.thumbnail.pack_publisher import ThumbnailPackPublisher
-from core_app.application.health import HealthClientLeaseManager, HealthMaintenanceService
+from core_app.application.health import HealthMaintenanceService
 from core_app.application.ingest.ingest_service import IngestService
 from core_app.application.preview.audio.player import AudioPlayerManager
 from core_app.application.preview.audio.playlist_manager import PlaylistManager
@@ -29,6 +29,7 @@ from core_app.infrastructure.database.main_db.repositories.folder_repository imp
 from core_app.infrastructure.database.main_db.repositories.trash_repository import TrashRepository
 from core_app.infrastructure.database.share_db.share_database import ShareDatabaseConnection
 from core_app.infrastructure.media_metadata_adapter import DefaultMediaChunkMetadataAdapter
+from core_app.infrastructure.telegram.client_hub import TelegramClientHub
 from core_app.infrastructure.telegram.forward_metadata_manager import ForwardMetadataManager
 from core_app.infrastructure.telegram.metadata_manager import MetadataManager
 from core_app.infrastructure.telegram.share_metadata_manager import ShareMetadataManager
@@ -53,7 +54,6 @@ class ServiceDependencies:
     forward_metadata_manager: ForwardMetadataManager
     thumb_manager: ThumbnailManager
     preview_cache: PreviewCacheManager
-    health_client_lease: HealthClientLeaseManager
     pack_publisher: ThumbnailPackPublisher
     health_service: HealthMaintenanceService
     metadata_port: DefaultMediaChunkMetadataAdapter
@@ -103,8 +103,11 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
     preview_cache = PreviewCacheManager()
     thumb_manager = ThumbnailManager(preview_cache=preview_cache)
     metadata_manager.attach_preview_cache(preview_cache)
-    health_client_lease = HealthClientLeaseManager(shared_state)
-    shared_state.health_client_lease = health_client_lease
+    client_hub = TelegramClientHub(
+        group_id_resolver=lambda g_idx: shared_state.get_telegram_group_id(g_idx)
+    )
+    client_hub.bind_cooldown_store(shared_state.bot_cooldown_until)
+    shared_state.client_hub = client_hub
     pack_publisher = ThumbnailPackPublisher(db_handler, preview_cache, shared_state)
 
     metadata_port = DefaultMediaChunkMetadataAdapter()
@@ -174,7 +177,7 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         metadata_manager=metadata_manager,
         stream_buffer=buffer,
         video_player=video_player,
-        lease_manager=health_client_lease,
+        client_hub=client_hub,
         health_query_repo=health_query_repo,
     )
     shared_state.health_service = health_service
@@ -205,7 +208,6 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         forward_metadata_manager=forward_metadata_manager,
         thumb_manager=thumb_manager,
         preview_cache=preview_cache,
-        health_client_lease=health_client_lease,
         pack_publisher=pack_publisher,
         health_service=health_service,
         metadata_port=metadata_port,

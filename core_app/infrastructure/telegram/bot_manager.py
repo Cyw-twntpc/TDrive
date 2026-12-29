@@ -143,6 +143,9 @@ class BotManager:
             if not hasattr(shared_state, 'clients_pool'):
                 shared_state.clients_pool = []
             shared_state.clients_pool.append(bot_client)
+            hub = getattr(shared_state, "client_hub", None)
+            if hub is not None and callable(getattr(hub, "register_worker_bot", None)):
+                hub.register_worker_bot(bot_client)
             added = True
             return True, False
         except asyncio.CancelledError:
@@ -223,6 +226,9 @@ class BotManager:
             bot_client = active_test.create_worker_client(bid, bot_info["username"], bot_info["token"])
             await bot_client.connect()
             shared_state.clients_pool.append(bot_client)
+            hub = getattr(shared_state, "client_hub", None)
+            if hub is not None and callable(getattr(hub, "register_worker_bot", None)):
+                hub.register_worker_bot(bot_client)
             added_count += 1
         if added_count > 0:
             logger.info("[test-mode] Synced %d mock worker bots into pool.", len(shared_state.clients_pool))
@@ -387,6 +393,9 @@ class BotManager:
 
             if success:
                 shared_state.clients_pool.append(bot_client)
+                hub = getattr(shared_state, "client_hub", None)
+                if hub is not None and callable(getattr(hub, "register_worker_bot", None)):
+                    hub.register_worker_bot(bot_client)
                 bot_info = next((b for b in self.get_all_bots() if b['username'] == username), None)
                 if bot_info:
                     self.mark_bot_joined(bot_info['bot_id'])

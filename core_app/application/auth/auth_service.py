@@ -63,6 +63,12 @@ class AuthService:
         self._client_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._qr_wait_task: Optional[asyncio.Task] = None
         self._qr_wait_generation: int = 0
+
+    def _sync_hub_main_client(self, client: Any) -> None:
+        """Mirror main client mutations into TelegramClientHub when wired."""
+        hub = getattr(self.shared_state, "client_hub", None)
+        if hub is not None and callable(getattr(hub, "attach_main_client", None)):
+            hub.attach_main_client(client)
         # Side-channel for the db password loaded by _get_saved_api_credentials (keeps 2-tuple API).
         self._last_saved_db_password: Optional[str] = None
 
@@ -225,6 +231,7 @@ class AuthService:
             if await client.is_user_authorized():
                 logger.info("Valid session detected. Proceeding with startup initialization.")
                 self.shared_state.client = client
+                self._sync_hub_main_client(client)
                 self.shared_state.api_id = api_id
                 self.shared_state.api_hash = api_hash
                 self.shared_state.is_logged_in = True
@@ -241,6 +248,7 @@ class AuthService:
                     if client and client.is_connected():
                         await utils.safe_disconnect_client(client)
                     self.shared_state.client = None
+                    self._sync_hub_main_client(None)
                     self.shared_state.is_logged_in = False
                     return {"logged_in": False, "expired_session": True, "api_id": api_id, "api_hash": api_hash}
             else:
@@ -255,6 +263,7 @@ class AuthService:
             if client and client.is_connected():
                 await utils.safe_disconnect_client(client)
             self.shared_state.client = None
+            self._sync_hub_main_client(None)
             self.shared_state.is_logged_in = False
             if utils.is_network_disconnect_error(e):
                 logger.warning("Startup login aborted due to network connectivity failure.")
@@ -277,6 +286,7 @@ class AuthService:
         await client.connect()
 
         self.shared_state.client = client
+        self._sync_hub_main_client(client)
         self.shared_state.api_id = runtime.config.account.api_id
         self.shared_state.api_hash = runtime.config.account.api_hash
         self.shared_state.is_logged_in = True
@@ -312,6 +322,7 @@ class AuthService:
                 mock_client = active_test.create_main_client()
                 await mock_client.connect()
                 self.shared_state.client = mock_client
+                self._sync_hub_main_client(mock_client)
                 self.shared_state.api_id = api_id or active_test.config.account.api_id
                 self.shared_state.api_hash = api_hash or active_test.config.account.api_hash
                 return {"success": True, "authorized": False}
@@ -329,6 +340,7 @@ class AuthService:
                         )
                     finally:
                         self.shared_state.client = None
+                        self._sync_hub_main_client(None)
 
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, lambda: os.makedirs("./file/user_data", exist_ok=True))
@@ -340,6 +352,7 @@ class AuthService:
                 await client.connect()
 
                 self.shared_state.client = client
+                self._sync_hub_main_client(client)
                 self.shared_state.api_id = api_id
                 self.shared_state.api_hash = api_hash
 
@@ -542,6 +555,7 @@ class AuthService:
                 mock_client = active_test.create_main_client()
                 await mock_client.connect()
                 self.shared_state.client = mock_client
+                self._sync_hub_main_client(mock_client)
                 return {"success": True}
 
             new_client = None
@@ -552,6 +566,7 @@ class AuthService:
                             await utils.safe_disconnect_client(self.shared_state.client)
                     finally:
                         self.shared_state.client = None
+                        self._sync_hub_main_client(None)
 
                 api_id = self.shared_state.api_id
                 api_hash = self.shared_state.api_hash
@@ -565,6 +580,7 @@ class AuthService:
                 new_client = TelegramClient(session, api_id, api_hash)
                 await new_client.connect()
                 self.shared_state.client = new_client
+                self._sync_hub_main_client(new_client)
                 logger.info("Client has been reset for a new login method.")
                 return {"success": True}
             except Exception as e:
@@ -942,6 +958,9 @@ class AuthService:
             cleanup_ok, _failed = await asyncio.to_thread(self._cleanup_local_user_data)
 
             self.shared_state.client = None
+            hub = getattr(self.shared_state, "client_hub", None)
+            if hub is not None and callable(getattr(hub, "reset_session", None)):
+                hub.reset_session()
             self.shared_state.api_id = None
             self.shared_state.api_hash = None
             self.shared_state.is_logged_in = False

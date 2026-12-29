@@ -100,14 +100,25 @@ class TransferService:
         )
         self.shared_state.upload_rate_limiter = self.upload_rate_limiter
         self.shared_state.download_rate_limiter = self.download_rate_limiter
-        self.realtime_demand_controller = RealtimeDemandController(
-            self.upload_rate_limiter,
-            self.download_rate_limiter,
-            loop=getattr(self.shared_state, "loop", None),
-            enabled=bool(settings.get("realtimeDemandThrottleEnabled", True)),
-            throttle_mbps=settings.get("realtimeDemandThrottleMbps", DEFAULT_REALTIME_THROTTLE_MBPS),
-            idle_seconds=settings.get("realtimeDemandIdleSeconds", DEFAULT_REALTIME_IDLE_SECONDS),
-        )
+        client_hub = getattr(self.shared_state, "client_hub", None)
+        if client_hub is not None and callable(getattr(client_hub, "attach_rate_limiters", None)):
+            self.realtime_demand_controller = client_hub.attach_rate_limiters(
+                self.upload_rate_limiter,
+                self.download_rate_limiter,
+                loop=getattr(self.shared_state, "loop", None),
+                enabled=bool(settings.get("realtimeDemandThrottleEnabled", True)),
+                throttle_mbps=settings.get("realtimeDemandThrottleMbps", DEFAULT_REALTIME_THROTTLE_MBPS),
+                idle_seconds=settings.get("realtimeDemandIdleSeconds", DEFAULT_REALTIME_IDLE_SECONDS),
+            )
+        else:
+            self.realtime_demand_controller = RealtimeDemandController(
+                self.upload_rate_limiter,
+                self.download_rate_limiter,
+                loop=getattr(self.shared_state, "loop", None),
+                enabled=bool(settings.get("realtimeDemandThrottleEnabled", True)),
+                throttle_mbps=settings.get("realtimeDemandThrottleMbps", DEFAULT_REALTIME_THROTTLE_MBPS),
+                idle_seconds=settings.get("realtimeDemandIdleSeconds", DEFAULT_REALTIME_IDLE_SECONDS),
+            )
         self.shared_state.realtime_demand_controller = self.realtime_demand_controller
         self.sleep_inhibitor = sleep_inhibitor if sleep_inhibitor is not None else SleepInhibitor(
             enabled=bool(settings.get("preventSleepDuringTransfer", True))
@@ -137,6 +148,9 @@ class TransferService:
         demand_ctrl = getattr(self, "realtime_demand_controller", None)
         if demand_ctrl is not None:
             demand_ctrl.shutdown()
+        client_hub = getattr(getattr(self, "shared_state", None), "client_hub", None)
+        if client_hub is not None and callable(getattr(client_hub, "shutdown", None)):
+            client_hub.shutdown()
         sleep_inhibitor = getattr(self, "sleep_inhibitor", None)
         if sleep_inhibitor is not None:
             sleep_inhibitor.release()
@@ -212,6 +226,13 @@ class TransferService:
         idle_seconds: Optional[float] = None,
     ) -> None:
         """Update realtime frontend-demand throttling settings on the active controller."""
+        client_hub = getattr(getattr(self, "shared_state", None), "client_hub", None)
+        if client_hub is not None and callable(getattr(client_hub, "configure_throttle", None)):
+            client_hub.configure_throttle(
+                enabled=enabled,
+                throttle_mbps=throttle_mbps,
+                idle_seconds=idle_seconds,
+            )
         ctrl = getattr(self, "realtime_demand_controller", None)
         if ctrl is not None:
             ctrl.configure(
