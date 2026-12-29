@@ -141,12 +141,14 @@ class MetadataManager(BaseCloudSnapshotManager):
     def _drop_objects_before_sql_restore(self, conn: sqlite3.Connection) -> None:
         cursor = conn.cursor()
         for obj_type in ("trigger", "view"):
-            cursor.execute(f"SELECT name FROM sqlite_master WHERE type='{obj_type}'")
+            cursor.execute(f"SELECT name FROM main.sqlite_master WHERE type='{obj_type}'")
             for row in cursor.fetchall():
-                cursor.execute(f"DROP {obj_type.upper()} IF EXISTS {row[0]}")
+                escaped = str(row[0]).replace('"', '""')
+                cursor.execute(f'DROP {obj_type.upper()} IF EXISTS main."{escaped}"')
         super()._drop_objects_before_sql_restore(conn)
 
     def _post_sql_restore_locked(self, conn: sqlite3.Connection) -> None:
+        strip_legacy_main_fts5_objects(conn)
         self.db._seed_default_data()
         self.db._create_triggers()
         self.db.rebuild_search_index()

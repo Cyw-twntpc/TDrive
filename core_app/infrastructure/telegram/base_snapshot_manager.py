@@ -374,9 +374,10 @@ class BaseCloudSnapshotManager:
 
     def _drop_objects_before_sql_restore(self, conn: sqlite3.Connection) -> None:
         cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        cursor.execute("SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
         for table in cursor.fetchall():
-            cursor.execute(f"DROP TABLE IF EXISTS {table[0]}")
+            escaped = str(table[0]).replace('"', '""')
+            cursor.execute(f'DROP TABLE IF EXISTS main."{escaped}"')
 
     def _execute_snapshot_insert(self, conn: sqlite3.Connection, table_name: str, stmt: str) -> None:
         conn.execute(stmt)
@@ -659,33 +660,37 @@ class BaseCloudSnapshotManager:
 
         if purge_all_previous or not self._clutter_cleaned:
             self._clutter_cleaned = True
-            if purge_all_previous:
-                keep_ids = {new_ref[1]}
-            else:
-                keep_ids = {
-                    ref[1] for ref in (self._base_msg_ref, self._prev_base_msg_ref) if ref and ref[0] == group_id
-                }
-            orphan_ids: set[int] = set()
-            for search_tag in (self.SNAPSHOT_TAG, self._resolve_delta_tag()):
-                if not search_tag:
-                    continue
-                old_msgs = await self._restore_helper.fetch_search_messages(
-                    client, group_id, limit=25, search=search_tag
-                )
-                for m in old_msgs:
-                    search_msg_id = getattr(m, "id", None)
-                    # Never delete messages newer than new_msg_id written by another device in a race window.
-                    if (
-                        isinstance(search_msg_id, int)
-                        and (not isinstance(new_msg_id, int) or search_msg_id < new_msg_id)
-                        and search_msg_id not in keep_ids
-                    ):
-                        orphan_ids.add(search_msg_id)
-            if orphan_ids:
-                sorted_orphans = sorted(orphan_ids)
-                for i in range(0, len(sorted_orphans), 100):
-                    batch = sorted_orphans[i : i + 100]
-                    await self._invoke_tg_op(lambda b=batch: client.delete_messages(group_id, b))  # type: ignore[misc]
+            target_groups = self._collect_group_ids(group_id) if purge_all_previous else [group_id]
+            for scan_gid in target_groups:
+                if purge_all_previous:
+                    keep_ids = {new_ref[1]} if scan_gid == new_ref[0] else set()
+                else:
+                    keep_ids = {
+                        ref[1] for ref in (self._base_msg_ref, self._prev_base_msg_ref) if ref and ref[0] == scan_gid
+                    }
+                orphan_ids: set[int] = set()
+                for search_tag in (self.SNAPSHOT_TAG, self._resolve_delta_tag()):
+                    if not search_tag:
+                        continue
+                    old_msgs = await self._restore_helper.fetch_search_messages(
+                        client, scan_gid, limit=25, search=search_tag
+                    )
+                    for m in old_msgs:
+                        search_msg_id = getattr(m, "id", None)
+                        if not isinstance(search_msg_id, int) or search_msg_id in keep_ids:
+                            continue
+                        # Never delete messages newer than the known high-water mark written in a race window.
+                        if scan_gid == new_ref[0]:
+                            is_older = not isinstance(new_msg_id, int) or search_msg_id < new_msg_id
+                        else:
+                            is_older = search_msg_id <= self._last_known_msg_id_by_group.get(scan_gid, 0)
+                        if is_older:
+                            orphan_ids.add(search_msg_id)
+                if orphan_ids:
+                    sorted_orphans = sorted(orphan_ids)
+                    for i in range(0, len(sorted_orphans), 100):
+                        batch = sorted_orphans[i : i + 100]
+                        await self._invoke_tg_op(lambda g=scan_gid, b=batch: client.delete_messages(g, b))  # type: ignore[misc]
 
     async def sync_db_to_cloud(
         self,

@@ -589,6 +589,51 @@ class TestUpdateDbEncryptionPassword:
         assert Path(info_path).read_bytes() == info_before
         assert auth._get_saved_credentials_full()[2] == "keep-pass"
 
+    @pytest.mark.asyncio
+    async def test_purge_old_bases_cleans_known_legacy_snapshots_across_rotated_groups(self, in_memory_db):
+        db = in_memory_db["main_db"]
+        state = _make_state(group_id=-1002)
+        state.group_id_map = {1: -1001, 2: -1002}
+        mgr = MetadataManager(db, state)
+        store = _FakeTelegramStore()
+        client = store.build_client()
+
+        raw_sqlite = db._get_conn().serialize(name="main")
+        legacy_enc = cr.encrypt(
+            encode_base_envelope(raw_sqlite, epoch_id=0x1111, seq=0),
+            cr.generate_cloud_db_key("123456", None),
+        )
+        old_group_legacy = store._make_msg(
+            -1001,
+            20,
+            format_snapshot_caption(MetadataManager.SNAPSHOT_TAG, kind=KIND_BASE, epoch_id=0x1111, seq=0),
+            legacy_enc,
+            20.0,
+        )
+        old_group_orphan = store._make_msg(-1001, 10, MetadataManager.SNAPSHOT_TAG, legacy_enc, 10.0)
+        old_group_race_newer = store._make_msg(
+            -1001,
+            30,
+            format_snapshot_caption(
+                MetadataManager.SNAPSHOT_TAG, kind=KIND_BASE, epoch_id=0x2222, seq=0, password_protected=True
+            ),
+            legacy_enc,
+            30.0,
+        )
+        store.messages[-1001] = [old_group_orphan, old_group_legacy]
+
+        assert await mgr.initialize_db(client, group_id=[-1001, -1002], api_id=123456) is True
+        # Inject a newer message written on another device after initialization; purge must keep it.
+        store.messages[-1001].append(old_group_race_newer)
+
+        state.db_encryption_password = "rotated-pass"
+        assert await mgr.sync_db_to_cloud(client, -1002, 123456, force_base=True, purge_old_bases=True) is True
+
+        remaining_old_group_ids = [m.id for m in store.messages[-1001]]
+        assert remaining_old_group_ids == [30]
+        assert len(store.messages[-1002]) == 1
+        assert store.messages[-1002][0].text.endswith(" p=1")
+
 
 class TestLogoutClearsDbPassword:
     @pytest.mark.asyncio
