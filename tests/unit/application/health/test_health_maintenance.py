@@ -1,4 +1,4 @@
-"""Unit tests for the independent health maintenance subsystem, leases, Pack GC, and salvage."""
+"""Unit tests for the independent health maintenance subsystem, TelegramClientHub integration, Pack GC, and salvage."""
 
 import asyncio
 import io

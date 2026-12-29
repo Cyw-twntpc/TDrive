@@ -43,7 +43,7 @@ def is_client_connected(client: Any) -> bool:
 
 
 def pick_client(clients: Sequence[Any], shared_state: Any) -> Any:
-    """Choose the first connected leased client, falling back to shared_state.client."""
+    """Choose the first connected client candidate, falling back to shared_state.client."""
     for candidate in clients or ():
         if is_client_connected(candidate):
             return candidate
@@ -52,7 +52,7 @@ def pick_client(clients: Sequence[Any], shared_state: Any) -> Any:
 
 
 def pick_primary_client(clients: Sequence[Any], shared_state: Any) -> Any:
-    """Prefer the main account client for DB sync/delete ops, falling back to leased clients."""
+    """Prefer the main account client for DB sync/delete ops, falling back to candidate clients."""
     main_client = getattr(shared_state, "client", None)
     if is_client_connected(main_client):
         return main_client
@@ -60,7 +60,7 @@ def pick_primary_client(clients: Sequence[Any], shared_state: Any) -> Any:
 
 
 def select_download_clients(clients: Sequence[Any], shared_state: Any) -> list[Any]:
-    """Return all unique connected leased clients suitable for parallel/round-robin downloads."""
+    """Return unique connected clients for fallback downloads when TelegramClientHub is absent."""
     selected: list[Any] = []
     seen_ids: set[int] = set()
     for candidate in clients or ():

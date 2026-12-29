@@ -59,9 +59,9 @@ def _make_main(user_id: int = 9001, *, messages: dict[int, object] | None = None
     return main
 
 
-def _make_hub(main=None, bots=()):
+def _make_hub(main=None, bots=(), *, main_data_slots: int = 2):
     hub = TelegramClientHub(
-        main_data_slots=2,
+        main_data_slots=main_data_slots,
         main_control_reserve_slots=1,
         worker_slots_per_bot=4,
         group_id_resolver=lambda g_idx: -1003929145314 if g_idx == 1 else None,
@@ -744,3 +744,376 @@ def test_case16_get_diagnostics_snapshot_structure():
     assert snap["sender_cache"]["hits"] == 1
     assert snap["sender_cache"]["misses"] == 1
     assert snap["throttle"] is None
+
+
+@pytest.mark.asyncio
+async def test_case17_stream_buffer_prewarm_cancel_isolated_from_active_read():
+    """Follow-up Case 15: cancel_readaheads cancels stream:prewarm:{id} without killing stream:active:{id}."""
+    from core_app.application.preview.buffer import StreamBuffer
+
+    main = _make_main(9001)
+    hub = _make_hub(main, [], main_data_slots=2)
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    ctrl = hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+
+    prewarm_started = asyncio.Event()
+    active_started = asyncio.Event()
+    active_release = asyncio.Event()
+    prewarm_cancelled = False
+
+    class _FakePort:
+        def set_chunk_retry_policy(self, _policy):
+            return None
+
+        def reset_chunk_retry_policy(self, _token):
+            pass
+
+        def supports_progressive_download(self):
+            return False
+
+        async def ensure_client_connected(self, _ss):
+            return main
+
+        async def download_data_as_bytes(self, _client, _gid, msg_ids, _hash):
+            nonlocal prewarm_cancelled
+            raw_id = msg_ids[0]
+            if raw_id == 1001:
+                prewarm_started.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    prewarm_cancelled = True
+                    raise
+            active_started.set()
+            await active_release.wait()
+            return b"active-chunk-ok"
+
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[],
+        client_hub=hub,
+        api_id=123,
+        bot_cooldown_until={},
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        metadata_manager=None,
+    )
+    buf = StreamBuffer(shared_state, cache_size_mb=1, preview_cache=None, metadata_port=_FakePort())
+    buf.chunk_size = 100
+    chunk_map = {1: utils.encode_global_msg_id(1, 1001), 2: utils.encode_global_msg_id(1, 1002)}
+    buf._chunk_map_cache[42] = chunk_map
+
+    try:
+        prewarm_task = asyncio.create_task(
+            buf.prewarm_stream(42, 200, "h42", file_name="video.mkv", category="video_chunk")
+        )
+        active_task = asyncio.create_task(
+            buf.read(
+                file_id=42,
+                offset=100,
+                length=15,
+                file_size=200,
+                file_hash="h42",
+                readahead=False,
+                realtime_demand=True,
+            )
+        )
+        await asyncio.wait_for(asyncio.gather(prewarm_started.wait(), active_started.wait()), timeout=2.0)
+        assert ctrl.active_count(ThrottleLane.DOWNLOAD) == 2
+
+        buf.cancel_readaheads(42)
+        await asyncio.sleep(0.05)
+        assert prewarm_cancelled is True
+        assert not active_task.done()
+        assert ctrl.active_count(ThrottleLane.DOWNLOAD) == 1
+
+        active_release.set()
+        active_data = await asyncio.wait_for(active_task, timeout=2.0)
+        assert active_data == b"active-chunk-ok"
+
+        await asyncio.wait_for(prewarm_task, timeout=2.0)
+
+        assert ctrl.active_count(ThrottleLane.DOWNLOAD) == 0
+        assert up.temporary_cap_mbps is None
+        assert hub.slot_pool.snapshot() == {}
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case18_stream_buffer_background_read_p5_no_throttle():
+    """Follow-up Case 16: StreamBuffer.read(realtime_demand=False) runs at P5 without throttling."""
+    from core_app.application.preview.buffer import StreamBuffer
+
+    main = _make_main(9001)
+    hub = _make_hub(main, [], main_data_slots=2)
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+
+    recorded_calls: list[dict[str, object]] = []
+    orig_acquire = hub.acquire_slot
+
+    def _spy_acquire(client, **kwargs):
+        recorded_calls.append(dict(kwargs))
+        return orig_acquire(client, **kwargs)
+
+    hub.acquire_slot = _spy_acquire  # type: ignore[method-assign]
+
+    class _FakePort:
+        def set_chunk_retry_policy(self, _policy):
+            return None
+
+        def reset_chunk_retry_policy(self, _token):
+            pass
+
+        def supports_progressive_download(self):
+            return False
+
+        async def ensure_client_connected(self, _ss):
+            return main
+
+        async def download_data_as_bytes(self, _client, _gid, _msg_ids, _hash):
+            return b"bg123"
+
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[],
+        client_hub=hub,
+        api_id=123,
+        bot_cooldown_until={},
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        metadata_manager=None,
+    )
+    buf = StreamBuffer(shared_state, cache_size_mb=1, preview_cache=None, metadata_port=_FakePort())
+    buf.chunk_size = 100
+    buf._chunk_map_cache[77] = {1: utils.encode_global_msg_id(1, 2001)}
+
+    try:
+        out = await buf.read(
+            file_id=77,
+            offset=0,
+            length=5,
+            file_size=5,
+            file_hash="h77",
+            readahead=False,
+            realtime_demand=False,
+        )
+        assert out == b"bg123"
+        assert len(recorded_calls) == 1
+        call = recorded_calls[0]
+        assert call["priority"] == ClientPriority.P5_BACKGROUND_MAINTENANCE
+        assert call["cancel_group"] == "stream:bg:77"
+        assert call["throttle_lane"] == ThrottleLane.NONE
+        assert call["trigger_bg_throttle"] is False
+        assert down.temporary_cap_mbps is None
+        assert up.temporary_cap_mbps is None
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case19_media_repair_priority_cancel_group_and_forward_key_via_hub(monkeypatch):
+    """Follow-up Case 17: media_repair_executor routes forward_key via hub and propagates cancel_group."""
+    from core_app.application.health import media_repair_executor
+    from core_app.infrastructure.database import forward_db
+
+    bot = _make_bot("should_not_read_fwd", 101)
+    closed_flag = False
+    prefix_payload = b"A" * 5000
+
+    class _FakeStream:
+        async def __aiter__(self):
+            yield prefix_payload[:2048]
+            yield prefix_payload[2048:]
+
+        async def aclose(self):
+            nonlocal closed_flag
+            closed_flag = True
+
+    fwd_msg = SimpleNamespace(
+        id=321,
+        sender_id=9001,
+        media=object(),
+        download_media=AsyncMock(return_value=b"full-fwd-bytes"),
+    )
+    main = _make_main(9001, messages={321: fwd_msg})
+    main.iter_download = lambda _media, **_kw: _FakeStream()
+    hub = _make_hub(main, [bot])
+
+    class _FakeFwdRepo:
+        def __init__(self, _db):
+            pass
+
+        def get_media_by_key(self, _key):
+            return {"telegram_channel_id": -100555, "forward_msg_id": 321}
+
+    monkeypatch.setattr(forward_db, "ForwardDatabaseConnection", lambda: object())
+    monkeypatch.setattr(forward_db, "ForwardRepository", _FakeFwdRepo)
+
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[bot],
+        client_hub=hub,
+        api_id=123,
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        metadata_manager=None,
+    )
+    fwd_row = {
+        "file_id": 88,
+        "map_id": 188,
+        "name": "photo.jpg",
+        "size": 100,
+        "hash": "f" * 64,
+        "forward_key": "fwd_88",
+    }
+
+    try:
+        prefix = await media_repair_executor._download_file_bytes_for_repair(
+            bot,
+            shared_state,
+            None,
+            fwd_row,
+            max_bytes=4096,
+            prefix_only=True,
+            priority=ClientPriority.P1_INTERACTIVE_UI,
+            cancel_group="health:manual:test",
+        )
+        assert prefix == prefix_payload[:4096]
+        assert closed_flag is True
+        assert bot.get_messages.await_count == 0
+        assert main.get_messages.await_count == 1
+
+        full = await media_repair_executor._download_file_bytes_for_repair(
+            bot,
+            shared_state,
+            None,
+            fwd_row,
+            max_bytes=4096,
+            prefix_only=False,
+            priority=ClientPriority.P1_INTERACTIVE_UI,
+            cancel_group="health:manual:test",
+        )
+        assert full == b"full-fwd-bytes"
+        assert bot.get_messages.await_count == 0
+
+        # Cancellation path: must raise ClientCancelledError and NOT call record_transient_failure.
+        started = asyncio.Event()
+
+        async def _hang_get_messages(_peer, ids=None, **_kw):
+            started.set()
+            await asyncio.sleep(10)
+            return []
+
+        main.get_messages = AsyncMock(side_effect=_hang_get_messages)
+        state_store = MagicMock()
+        state_store.is_item_skipped.return_value = False
+        repair_task = asyncio.create_task(
+            media_repair_executor.repair_missing_thumbnails_batch(
+                main_db=None,
+                preview_cache=None,
+                pack_publisher=None,
+                stream_buffer=None,
+                video_player=None,
+                shared_state=shared_state,
+                clients=[main, bot],
+                file_rows=[fwd_row],
+                state_store=state_store,
+                health_logger=None,
+                priority=ClientPriority.P1_INTERACTIVE_UI,
+                cancel_group="health:manual:test",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        cancelled_count = hub.cancel_group("health:manual:test", reason="user_abort")
+        assert cancelled_count >= 1
+        with pytest.raises((asyncio.CancelledError, ClientCancelledError)):
+            await asyncio.wait_for(repair_task, timeout=2.0)
+        assert state_store.record_transient_failure.call_count == 0
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case20_scheduler_per_entry_wake_and_cached_candidates():
+    """Follow-up Case 18: releasing a slot wakes highest-priority waiter fast without polling candidate_getter."""
+    main = _make_main(9001)
+    hub = _make_hub(main, [], main_data_slots=1)
+
+    holder_ready = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def _holder():
+        async with hub.acquire_slot(main, priority=ClientPriority.P3_USER_TRANSFER):
+            holder_ready.set()
+            await release_holder.wait()
+
+    p4_calls = 0
+    p1_calls = 0
+    order: list[str] = []
+
+    def _p4_candidates():
+        nonlocal p4_calls
+        p4_calls += 1
+        return [main]
+
+    def _p1_candidates():
+        nonlocal p1_calls
+        p1_calls += 1
+        return [main]
+
+    p4_req = ClientRequest.from_dict(
+        {
+            "source": "test.p4",
+            "op": "get_messages",
+            "priority": ClientPriority.P4_REACTIVE_MAINTENANCE,
+            "target": {"scope": "storage_group", "group_id": -1003929145314, "raw_msg_id": 1},
+        }
+    )
+    p1_req = ClientRequest.from_dict(
+        {
+            "source": "test.p1",
+            "op": "get_messages",
+            "priority": ClientPriority.P1_INTERACTIVE_UI,
+            "target": {"scope": "storage_group", "group_id": -1003929145314, "raw_msg_id": 2},
+        }
+    )
+
+    try:
+        holder_task = asyncio.create_task(_holder())
+        await asyncio.wait_for(holder_ready.wait(), timeout=1.0)
+
+        p4_entry = hub.scheduler.register(p4_req, candidate_getter=_p4_candidates, is_main_fn=hub.is_main_client)
+        p1_entry = hub.scheduler.register(p1_req, candidate_getter=_p1_candidates, is_main_fn=hub.is_main_client)
+
+        async def _wait_and_hold(name: str, entry):
+            client, slot_kind = await hub.scheduler.wait_for_entry_slot(entry)
+            order.append(name)
+            hub.slot_pool.release(id(client), slot_kind)
+            hub.scheduler.mark_finished(entry.request.request_id)
+            hub.scheduler.notify()
+
+        t_p4 = asyncio.create_task(_wait_and_hold("p4", p4_entry))
+        t_p1 = asyncio.create_task(_wait_and_hold("p1", p1_entry))
+
+        # Wait longer than 2x the 50ms fallback poll interval; cached candidates must prevent repeated lookups.
+        await asyncio.sleep(0.14)
+        p4_calls_before_release = p4_calls
+        p1_calls_before_release = p1_calls
+        assert p4_calls_before_release <= 3
+        assert p1_calls_before_release <= 3
+
+        t0 = time.monotonic()
+        release_holder.set()
+        await asyncio.wait_for(asyncio.gather(holder_task, t_p1, t_p4), timeout=1.0)
+        elapsed = time.monotonic() - t0
+
+        assert order[0] == "p1"
+        assert order[1] == "p4"
+        assert elapsed < 0.045
+    finally:
+        hub.shutdown()

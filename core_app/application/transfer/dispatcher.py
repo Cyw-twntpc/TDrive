@@ -80,6 +80,29 @@ class TransferDispatcher:
     @staticmethod
     def _select_failover_clients(shared_state: 'SharedState', start_index: int = 0) -> list:
         """Build ordered failover list: healthy rotated worker bots first, cooled-down bots only as fallback."""
+        hub = getattr(shared_state, 'client_hub', None)
+        if hub is not None:
+            from core_app.infrastructure.telegram.client_hub import (
+                ClientOp,
+                ClientRequest,
+                ClientRouting,
+                RoutingPolicy,
+                TelegramClientHub,
+            )
+
+            if isinstance(hub, TelegramClientHub):
+                req = ClientRequest(
+                    source="transfer.select_failover_clients",
+                    op=ClientOp.DOWNLOAD_BYTES,
+                    routing=ClientRouting(
+                        policy=RoutingPolicy.WORKER_ROUND_ROBIN_THEN_MAIN,
+                        max_attempts=MAX_CHUNK_FAILOVER_ATTEMPTS,
+                    ),
+                )
+                hub_candidates = hub.resolve_candidates(req)
+                if hub_candidates:
+                    return hub_candidates[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+
         worker_bots = [
             bot for bot in getattr(shared_state, 'clients_pool', [])
             if bot and bot.is_connected()
@@ -139,6 +162,30 @@ class TransferDispatcher:
         chunks uploaded by an offline/deleted bot route directly to the main account; human-uploaded
         chunks preserve standard round-robin worker routing.
         """
+        hub = getattr(shared_state, 'client_hub', None)
+        if hub is not None:
+            from core_app.infrastructure.telegram.client_hub import (
+                ClientOp,
+                ClientRequest,
+                ClientRouting,
+                RoutingPolicy,
+                TelegramClientHub,
+            )
+
+            if isinstance(hub, TelegramClientHub):
+                req = ClientRequest(
+                    source="transfer.preferred_download_clients",
+                    op=ClientOp.DOWNLOAD_BYTES,
+                    routing=ClientRouting(
+                        policy=RoutingPolicy.OWNER_BOT_OR_MAIN,
+                        allow_main_fallback=True,
+                        max_attempts=MAX_CHUNK_FAILOVER_ATTEMPTS,
+                    ),
+                )
+                hub_candidates = hub.resolve_candidates(req, msg_obj=msg_obj)
+                if hub_candidates:
+                    return hub_candidates[:MAX_CHUNK_FAILOVER_ATTEMPTS]
+
         active_bots = [
             bot for bot in getattr(shared_state, 'clients_pool', [])
             if bot and bot.is_connected()
