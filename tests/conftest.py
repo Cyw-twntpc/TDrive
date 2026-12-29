@@ -617,6 +617,9 @@ def web_bridge(qapp, mock_telethon_client, in_memory_db):
         if hasattr(service._transfer_service.controller, "artifact_repo"):
             service._transfer_service.controller.artifact_repo.db = in_memory_db.transfer_db
     service._shared_state.client = mock_telethon_client
+    client_hub = getattr(service._shared_state, "client_hub", None)
+    if client_hub is not None:
+        client_hub.attach_main_client(mock_telethon_client)
     service._shared_state.is_logged_in = True
 
     bridge = Bridge(tdrive_service=service, loop=loop)

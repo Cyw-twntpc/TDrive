@@ -149,7 +149,11 @@ async def execute_client_op(
         dl_kwargs: dict[str, Any] = {"file": bytes}
         if payload.thumb is not None:
             dl_kwargs["thumb"] = payload.thumb
-        data = await client.download_media(msg, **dl_kwargs)
+        msg_dl = getattr(msg, "download_media", None)
+        if callable(msg_dl):
+            data = await msg_dl(**dl_kwargs)
+        else:
+            data = await client.download_media(msg, **dl_kwargs)
         if not isinstance(data, (bytes, bytearray)) or not data:
             return None
         result = bytes(data)
