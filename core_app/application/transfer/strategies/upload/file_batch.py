@@ -430,16 +430,36 @@ class UploadFileBatchMixin:
                                 else None
                             )
                             if existing_by_source:
-                                await self.context.controller.set_file_hash_async(sub_task_id, pre_remux_hash)
+                                get_meta_fn = getattr(self.context.file_repo, "get_file_content_meta", None)
+                                content_meta = (
+                                    await loop.run_in_executor(None, get_meta_fn, existing_by_source)
+                                    if callable(get_meta_fn)
+                                    else None
+                                )
+                                canonical_hash = (
+                                    str(content_meta.get("hash") or "")
+                                    if isinstance(content_meta, dict)
+                                    else ""
+                                ) or pre_remux_hash
+                                canonical_size = (
+                                    int(content_meta.get("size") or 0)
+                                    if isinstance(content_meta, dict)
+                                    else 0
+                                )
+                                await self.context.controller.set_file_hash_async(sub_task_id, canonical_hash)
                                 src_size = await loop.run_in_executor(None, os.path.getsize, file_path)
                                 dedup_total_size = (
-                                    known_total_size
-                                    if (known_total_size is not None and known_total_size > 0)
-                                    else src_size
+                                    canonical_size
+                                    if canonical_size > 0
+                                    else (
+                                        known_total_size
+                                        if (known_total_size is not None and known_total_size > 0)
+                                        else src_size
+                                    )
                                 )
                                 await self._try_dedup_upload(
                                     client, main_task_id, sub_task_id, parent_id, db_file_name,
-                                    existing_by_source, pre_remux_hash, dedup_total_size, split_files_info,
+                                    existing_by_source, canonical_hash, dedup_total_size, split_files_info,
                                     last_uploaded, is_new_task, progress_callback,
                                     file_path=file_path,
                                     conflict_policy=policy,
@@ -452,7 +472,11 @@ class UploadFileBatchMixin:
                         if candidate_path:
                             faststart_tmp_path = candidate_path
                             upload_source_path = candidate_path
-                            if not source_file_hash and not original_file_hash:
+                            if original_file_hash:
+                                # Preserve a caller-supplied pre-remux hash as source_hash and re-hash remuxed bytes.
+                                source_file_hash = original_file_hash
+                                original_file_hash = None
+                            elif not source_file_hash:
                                 source_file_hash = await loop.run_in_executor(
                                     None, mod.crypto_handler.hash_data, file_path
                                 )

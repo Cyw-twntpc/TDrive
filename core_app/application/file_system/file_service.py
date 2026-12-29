@@ -430,6 +430,17 @@ class FileService:
                     else:
                         conflicts.append(entry)
 
+                recorded_conflict_keys: set[str] = set()
+
+                def _record_unique_collision(
+                    src_map_id: int | None, dst_map_id: int, name: str, display_name: str
+                ) -> None:
+                    key = f"file:{src_map_id}" if src_map_id is not None else f"file:{name}"
+                    if key in recorded_conflict_keys:
+                        return
+                    recorded_conflict_keys.add(key)
+                    _record_file_collision(src_map_id, dst_map_id, name, display_name)
+
                 def _scan_folder_conflicts(
                     src_fid: int, dst_fid: int, rel_prefix: str, visited: set[tuple[int, int]]
                 ) -> None:
@@ -448,7 +459,7 @@ class FileService:
                             continue
                         dest_map_id = file_repo.find_file_by_name_in_folder(dst_fid, child_name)
                         if dest_map_id is not None:
-                            _record_file_collision(
+                            _record_unique_collision(
                                 child_map_id, dest_map_id, child_name, f"{rel_prefix}/{child_name}"
                             )
                     for sub_id, sub_name in child_folders:
@@ -463,16 +474,6 @@ class FileService:
                 # (e.g. moving A/Proj and B/Proj from search results into the same target).
                 batch_top_files: dict[str, int] = {}
                 batch_folder_roots: dict[str, list[int]] = {}
-                recorded_conflict_keys: set[str] = set()
-
-                def _record_unique_collision(
-                    src_map_id: int | None, dst_map_id: int, name: str, display_name: str
-                ) -> None:
-                    key = f"file:{src_map_id}" if src_map_id is not None else f"file:{name}"
-                    if key in recorded_conflict_keys:
-                        return
-                    recorded_conflict_keys.add(key)
-                    _record_file_collision(src_map_id, dst_map_id, name, display_name)
 
                 def _scan_folder_pair_conflicts(
                     src_fid: int, other_fid: int, rel_prefix: str

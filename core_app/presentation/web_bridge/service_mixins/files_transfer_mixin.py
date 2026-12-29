@@ -230,6 +230,10 @@ class FilesTransferServiceMixin:
             from core_app.core.settings_manager import SettingsManager
             from core_app.migrations import is_faststart_size_close, matches_legacy_faststart_file
 
+            auto_faststart_enabled = bool(SettingsManager().get("autoFaststartOnUpload", True))
+            if not auto_faststart_enabled:
+                return False
+
             if remote_source_hash and is_faststart_size_close(local_size, remote_size):
                 if local_hash is None:
                     local_hash = crypto_handler.hash_data(scan_path)
@@ -245,7 +249,7 @@ class FilesTransferServiceMixin:
             return matches_legacy_faststart_file(
                 local_path,
                 remote_details,
-                auto_faststart_enabled=bool(SettingsManager().get("autoFaststartOnUpload", True)),
+                auto_faststart_enabled=auto_faststart_enabled,
                 to_extended_fn=to_extended_fn,
                 local_source_hash=local_hash,
                 hash_fn=crypto_handler.hash_data,

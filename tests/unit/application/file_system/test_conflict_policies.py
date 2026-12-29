@@ -1484,6 +1484,121 @@ class TestSeamlessFolderMergeAndHashConflicts:
         )
         prepare_mock.assert_not_called()
         dispatch_mock.assert_not_awaited()
+        ctx.controller.set_file_hash_async.assert_awaited_once_with("task_opt_b", "h_remux_existing")
         linked_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "clip.mp4")
         assert linked_map is not None
         assert ctx.file_repo.get_file_details(linked_map)["file_id"] == existing_fid
+
+    @pytest.mark.asyncio
+    async def test_check_name_conflicts_deduplicates_folder_collision_against_target_and_batch(self, in_memory_db):
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+        folder_repo = FolderRepository(in_memory_db.main_db)
+
+        target = folder_repo.add_folder(root_id, "T")
+        target_proj = folder_repo.add_folder(target, "Proj")
+        src_a = folder_repo.add_folder(root_id, "A")
+        a_proj = folder_repo.add_folder(src_a, "Proj")
+        src_b = folder_repo.add_folder(root_id, "B")
+        b_proj = folder_repo.add_folder(src_b, "Proj")
+
+        file_repo.add_file(target_proj, "a.txt", time.time(), file_hash="h_t", size=1)
+        _, a_map = file_repo.add_file(a_proj, "a.txt", time.time(), file_hash="h_a", size=1)
+        _, b_map = file_repo.add_file(b_proj, "a.txt", time.time(), file_hash="h_b", size=1)
+
+        from core_app.core.shared_state import SharedState
+
+        svc = FileService(shared_state=SharedState(loop=asyncio.get_running_loop()), thumb_manager=MagicMock())
+        try:
+            res = await svc.check_name_conflicts(
+                target,
+                [
+                    {"id": a_proj, "name": "Proj", "type": "folder"},
+                    {"id": b_proj, "name": "Proj", "type": "folder"},
+                ],
+            )
+            assert res["success"] is True
+            assert [c["key"] for c in res["conflicts"]] == [f"file:{a_map}", f"file:{b_map}"]
+        finally:
+            svc.defrag_worker.stop()
+            bg_tasks = list(svc.shared_state.background_tasks)
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    def test_upload_conflict_respects_disabled_auto_faststart_for_source_hash(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        from core_app.presentation.web_bridge.service_mixins.files_transfer_mixin import FilesTransferServiceMixin
+
+        root_id = _get_root_id(in_memory_db)
+        file_repo = FileRepository(in_memory_db.main_db)
+
+        raw_bytes = b"raw-video-content-bytes"
+        remux_bytes = b"remuxed-video-content-bytes-ok"
+        file_repo.add_file(
+            root_id,
+            "movie.mp4",
+            time.time(),
+            file_hash=hashlib.sha256(remux_bytes).hexdigest(),
+            size=len(remux_bytes),
+            source_hash=hashlib.sha256(raw_bytes).hexdigest(),
+        )
+        local_file = tmp_path / "movie.mp4"
+        local_file.write_bytes(raw_bytes)
+
+        fake_settings = MagicMock()
+        fake_settings.get.return_value = False
+        monkeypatch.setattr("core_app.core.settings_manager.SettingsManager", lambda: fake_settings)
+
+        mixin = FilesTransferServiceMixin()
+        res = mixin.check_upload_conflicts(root_id, [str(local_file)])
+        assert res["success"] is True
+        assert res["skipped_same_hash"] == []
+        assert [c["name"] for c in res["conflicts"]] == ["movie.mp4"]
+
+    @pytest.mark.asyncio
+    async def test_upload_single_file_rehashes_when_pre_calculated_hash_meets_faststart_remux(
+        self, tmp_path, in_memory_db, monkeypatch
+    ):
+        ctx, strategy, client, dispatch_mock = _prepare_upload_strategy(monkeypatch, in_memory_db)
+        root_id = _get_root_id(in_memory_db)
+        folder_id = ctx.folder_repo.add_folder(root_id, "target")
+        local_file = tmp_path / "raw.mp4"
+        raw_bytes = b"original-raw-mp4-bytes"
+        local_file.write_bytes(raw_bytes)
+        raw_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+        remux_file = tmp_path / "remuxed.mp4"
+        remux_bytes = b"remuxed-faststart-mp4-bytes-longer"
+        remux_file.write_bytes(remux_bytes)
+        remux_hash = hashlib.sha256(remux_bytes).hexdigest()
+
+        fake_settings = MagicMock()
+        fake_settings.get.return_value = True
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.upload.file_batch.SettingsManager",
+            lambda: fake_settings,
+        )
+        monkeypatch.setattr(
+            "core_app.application.transfer.strategies.upload.file_batch.prepare_faststart_upload_file",
+            lambda _p: str(remux_file),
+        )
+
+        await strategy._upload_single_file(
+            client,
+            "task_rehash",
+            "task_rehash",
+            str(local_file),
+            folder_id,
+            MagicMock(),
+            pre_calculated_hash=raw_hash,
+            known_total_size=len(raw_bytes),
+            is_new_task=True,
+        )
+        dispatch_mock.assert_awaited_once()
+        ctx.controller.set_file_hash_async.assert_awaited_once_with("task_rehash", remux_hash)
+        uploaded_map = ctx.file_repo.find_file_by_name_in_folder(folder_id, "raw.mp4")
+        assert uploaded_map is not None
+        details = ctx.file_repo.get_file_details(uploaded_map)
+        assert details["hash"] == remux_hash
+        assert details["source_hash"] == raw_hash

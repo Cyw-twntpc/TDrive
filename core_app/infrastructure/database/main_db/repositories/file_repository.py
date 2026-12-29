@@ -63,6 +63,22 @@ class FileRepository(BaseRepository):
             row = cursor.fetchone()
             return int(row['id']) if row else None
 
+    def get_file_content_meta(self, file_id: int) -> dict | None:
+        """Return canonical hash/size/source_hash metadata for a content row in files."""
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, hash, size, source_hash FROM files WHERE id = ? LIMIT 1", (file_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "id": int(row["id"]),
+                "hash": str(row["hash"] or ""),
+                "size": int(row["size"] or 0),
+                "source_hash": row["source_hash"],
+            }
+
     def update_file_source_hash(self, file_id: int, source_hash: str | None) -> None:
         """Backfill files.source_hash only when currently NULL."""
         if not source_hash:
