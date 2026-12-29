@@ -11,7 +11,7 @@ Welcome to the developer and architecture documentation for **TDrive** — a des
 | Document | Scope |
 | :--- | :--- |
 | [**System Architecture**](ARCHITECTURE.md) | PySide6 + Qt WebEngine shell, `QWebChannel` bridge patterns, `SharedState`, `VideoStreamer` HTTP proxy, preview pipelines, and frontend performance design |
-| [**Storage & Transfer Engine**](STORAGE_AND_TRANSFER.md) | Cloud-as-Database (`main_db`, `share_db`, `transfer_db`), WAL crash recovery, adaptive sync, 64-bit multi-group rotation, `TransferDispatcher`, and Worker Bot pooling |
+| [**Storage & Transfer Engine**](STORAGE_AND_TRANSFER.md) | Cloud-as-Database (`main_db`, `share_db`, `forward_db`, `transfer_db`), WAL crash recovery, adaptive sync, 64-bit multi-group rotation, `TelegramClientHub`, `TransferDispatcher`, and Worker Bot pooling |
 | [**Security & Cryptography**](SECURITY.md) | Zero-server threat model, PBKDF2 + AES-256-GCM key hierarchy, `tdrive://s/` binary share encryption, supply-chain SHA-256 verification, and UI hardening |
 | [**Development & Release**](DEVELOPMENT.md) | Source setup, frozen vs dev data paths, PyInstaller Onedir + Inno Setup 6 packaging, `runtime-assets`, pytest test suite, and localization |
 
@@ -56,7 +56,7 @@ TDrive/
 │   ├── application/
 │   │   ├── auth/                        # AuthService, SessionManager
 │   │   ├── file_system/                 # FileService, TrashService, PreviewService, PreviewCacheManager, DefragWorker, thumbnail/
-│   │   ├── health/                      # HealthMaintenanceService, media repair, pack GC, local DB repair, client lease
+│   │   ├── health/                      # HealthMaintenanceService, media & map-sender repair, pack GC, local DB repair
 │   │   ├── ingest/                      # IngestService, URL router, yt-dlp/MSE runners, TelegramBrowserService
 │   │   ├── preview/                     # StreamBuffer, audio/, document/, image/, text/, video/
 │   │   ├── share/                       # ShareService, share_packager
@@ -66,7 +66,7 @@ TDrive/
 │   ├── infrastructure/
 │   │   ├── database/                    # main_db/, share_db/, forward_db/, transfer_db/
 │   │   ├── local_fs/                    # file_processor (8 MB chunking, NTFS sparse I/O)
-│   │   └── telegram/                    # BotManager, BotRepository, BotFatherClient, BaseCloudSnapshotManager, telegram_comms
+│   │   └── telegram/                    # client_hub/, BotManager, BotRepository, BotFatherClient, BaseCloudSnapshotManager, telegram_comms
 │   └── presentation/
 │       ├── native_ui/                   # link_handler, gui_utils, widgets/, windows/, workspace/
 │       └── web_bridge/                  # app_service.py (TDriveService), api_bridge.py (Bridge), bridge_mixins/, service_mixins/
