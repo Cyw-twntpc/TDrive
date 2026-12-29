@@ -14,7 +14,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import QCursor, QPalette
-from PySide6.QtWidgets import (  # noqa: F401
+from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QGridLayout,
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (  # noqa: F401
 
 from core_app.application.preview import vlc_runtime
 from core_app.core.settings_manager import get_localized_text
-from core_app.presentation.native_ui.widgets.video_player_controls import (  # noqa: F401
+from core_app.presentation.native_ui.widgets.video_player_controls import (
     PLAYBACK_SPEED_PRESETS as PLAYBACK_SPEED_PRESETS,
     LoadingOverlay as LoadingOverlay,
     LoadingSpinner as LoadingSpinner,
@@ -41,7 +41,7 @@ from core_app.presentation.native_ui.widgets.video_player_controls import (  # n
     _PlayerOsdOverlay,
     _TimePreviewOverlay as _TimePreviewOverlay,
 )
-from core_app.presentation.native_ui.widgets.video_player_icons import (  # noqa: F401
+from core_app.presentation.native_ui.widgets.video_player_icons import (
     _PlayPauseGlyph as _PlayPauseGlyph,
     _VectorIconButton as _VectorIconButton,
     _render_player_icon as _render_player_icon,
@@ -56,6 +56,23 @@ from core_app.presentation.native_ui.widgets.video_player_vlc_controller import 
 from core_app.presentation.native_ui.widgets.video_subtitle_support import is_subtitle_file
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "PLAYBACK_SPEED_PRESETS",
+    "LoadingOverlay",
+    "LoadingSpinner",
+    "QMenu",
+    "StateOverlay",
+    "VideoPlayerWidget",
+    "_CinemaBottomCapsule",
+    "_CinemaBottomOverlay",
+    "_CinemaSlider",
+    "_CinemaTopBar",
+    "_PlayPauseGlyph",
+    "_TimePreviewOverlay",
+    "_VectorIconButton",
+    "_render_player_icon",
+]
 
 
 def _load_vlc_module():

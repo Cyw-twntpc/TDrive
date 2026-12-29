@@ -294,13 +294,10 @@ def test_preview_cache_separate_quotas_corrupt_chunk_and_disk_fail_open(tmp_path
 
 
 def test_thumbnail_manager_disk_space_guard_fail_open(tmp_path, monkeypatch):
-    import core_app.application.file_system.thumbnail.manager as tm_mod
-
     tm = ThumbnailManager(db_path=str(tmp_path / "thumbs.db"))
     try:
         monkeypatch.setattr(
-            tm_mod.shutil,
-            "disk_usage",
+            "shutil.disk_usage",
             lambda _path: type("DiskUsage", (), {"total": 10**9, "used": 10**9 - 1024, "free": 1024})(),
         )
         # Should fail-open without raising when disk is full and DB is empty

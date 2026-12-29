@@ -337,7 +337,6 @@ class TransferController:
         await loop.run_in_executor(None, lambda: self.mark_sub_task_failed(*args, **kwargs))
 
     async def mark_paused_async(self, *args, **kwargs):
-        # Reserved for future async callers; currently unused.
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: self.mark_paused(*args, **kwargs))
 
@@ -352,11 +351,6 @@ class TransferController:
     async def update_task_total_size_async(self, *args, **kwargs):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: self.update_task_total_size(*args, **kwargs))
-
-    async def remove_task_async(self, *args, **kwargs):
-        # Reserved for future async callers; currently unused.
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, lambda: self.remove_task(*args, **kwargs))
 
     async def get_task_async(self, *args, **kwargs):
         loop = asyncio.get_running_loop()

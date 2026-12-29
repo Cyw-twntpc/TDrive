@@ -3,7 +3,6 @@
 import base64
 import logging
 import os
-import shutil  # noqa: F401 - kept for backward-compatible test monkeypatching
 import sqlite3
 import threading
 import time

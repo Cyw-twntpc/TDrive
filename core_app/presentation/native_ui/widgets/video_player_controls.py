@@ -34,7 +34,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
-    QToolTip as _QtToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -55,13 +54,6 @@ from core_app.presentation.native_ui.widgets.video_player_theme import (
 logger = logging.getLogger(__name__)
 
 PLAYBACK_SPEED_PRESETS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
-
-
-def _resolve_tooltip():
-    mod = sys.modules.get("core_app.presentation.native_ui.widgets.video_player_widget")
-    if mod is not None and hasattr(mod, "QToolTip"):
-        return mod.QToolTip
-    return _QtToolTip
 
 
 def _resolve_qmenu():

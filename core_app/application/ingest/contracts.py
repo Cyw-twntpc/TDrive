@@ -53,14 +53,3 @@ class IngestProgressEvent(TypedDict, total=False):
     error_detail: str
     last_log: str
     log_available: bool
-
-
-class FormatOptionSpec(TypedDict, total=False):
-    """Structured option dictionary stored on DownloadPanelWidget format items and submitted to IngestService."""
-
-    label: str
-    format_id: str
-    vcodec: str
-    acodec: str
-    track_mode: str
-    estimated_bytes: int
