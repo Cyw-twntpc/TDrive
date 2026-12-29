@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-30
+
+### New Features
+- **Sender-Aware Persistent Routing & Map `"s"` Field (`main_db` Schema v8)**: Added idempotent `main_add_files_map_sender_id` migration (`version=8`) appending nullable `files.map_sender_id` at the tail of `files` (preserving legacy positional SQL dump restores) with partial index `idx_files_missing_map_sender`. Map JSON entries now record an optional sibling `"s": {"<global_msg_id>": <sender_id>}` chunk-sender map across all upload paths (`file_batch.py`, `stream_ingest.py`, `forward_importer.py`, and `video_subblock_compat.py`), automatically hydrated into `client_hub.sender_cache` on read so restarts hit the owning bot directly with zero probe RPCs.
+- **Priority-Gated Read Routing (No Read Round-Robin)**: Removed blind worker-bot round-robin polling for all cloud reads while preserving round-robin for uploads. Unknown senders now route directly to `Main_Account` (never truncated by `max_attempts`), while known bot-owned messages gate `Main_Account` borrowing/failover by `ClientPriority` (`P0`-`P2` spill/failover, `P3` fail over on cooldown/error, `P4`-`P5` fall back only on `MessageNotVisibleError` or offline sender).
+- **Legacy Map Sender Backfill Executor & Localization**: Added `core_app/application/health/map_sender_repair_executor.py` wired into both L2 background slices (`P5`) and manual file repair (`P1`), supporting DB-only backfill (Case A) and safe Map re-upload with optimistic `map_msg_id` locking and sync-before-delete (Case B). Added `issue_missing_map_sender` across all 11 locale files.
+
+### Bug Fixes & Stability
+- **`TelegramClientHub.open_stream` Lifecycle & `FloodWaitError` Cooldown**: Hardened `open_stream()` with `handed_off` / `held_slot` outer `try ... finally` cleanup so cancellations, timeouts, and exceptions always release slots, scheduler entries, and download throttle refcounts; added dedicated `FloodWaitError` cooldown marking and main-account failover.
+- **Off-Loop MSE Capture & Proxy Credential Redaction**: Moved MSE Base64 decoding, per-track chunk disk writes, and temporary directory cleanup off the Qt UI / `qasync` event loop using a thread-safe per-session FIFO background queue (`enqueue_b64_batch`, `flush_pending_writes`, `acleanup`/`cleanup_async`). Redacted `userinfo@` credentials (including malformed ports) in `apply_ingest_proxy()` warning logs.
+- **Map & Thumbnail Pack Hub Routing, TD512 Throttling & Async FS I/O**: Routed `MetadataManager.save_map_file_with_sender()` (`ClientOp.SEND_TEXT` / `ClientOp.UPLOAD_BYTES`, `ThrottleLane.UPLOAD`, `hub._main_user_id` fallback) and `ThumbnailPackPublisher.publish_thumbnails()` through `TelegramClientHub` with `FloodWaitError` failover and `record_uploaded_message()`. Fixed TD512 streaming download tail-byte rate-limiter accounting via `streamed_bytes_ref`, moved synchronous filesystem calls in `DownloadStrategy` to `asyncio.to_thread()`, promoted `retire_messages_after_sync()` to `health/_common.py`, replaced dynamic `# type: ignore[attr-defined]` injections in `service_factory.py` with explicit constructor/public-method DI, added `FolderExistenceChecker` `Protocol` for `FileStatusWatcher`, and synced `docs/README.md` and `docs/STORAGE_AND_TRANSFER.md` to the four-database v2.13 architecture.
+
+### Compatibility & Testing
+- **Sub-Block Upgrade & Regression Coverage**: Updated `video_subblock_compat.py` to backfill missing chunk senders before stamping `map_sender_id` (keeping `NULL` when incomplete so L2 picks it up). Added unit tests covering Schema v8 trailing-column positional restore, 5-bot unknown sender routing, full `P0`-`P5` matrix, Map `"s"` zero-probe reads, `map_sender_repair_executor` Case A/B/optimistic rollback, `open_stream` timeout/FloodWait cleanup, Map upload failover, proxy credential redaction, async MSE FIFO ordering, TD512 tail-byte throttling, and thumbnail pack Hub slot recording.
+
 ## [2.12.1] - 2026-12-29
 
 ### Bug Fixes & Stability
