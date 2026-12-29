@@ -920,3 +920,55 @@ test('TransferManager.resumeAll resumes tasks by descending progress ratio with 
     ctx.TransferManager.resumeAll();
     assert.deepEqual(resumed, ['u_high_a', 'd_high_b', 'd_mid', 'u_zero', 'u_bad_size']);
 });
+
+test('SystemManager schedules hourly background update check and deduplicates repeat toasts', async () => {
+    const intervals = [];
+    const timeouts = [];
+    const toasts = [];
+    const ctx = createBrowserContext({
+        ToastManager: {
+            info: (msg) => toasts.push(msg),
+            warning: () => {},
+            success: () => {},
+        },
+        ApiService: {
+            getSettings: async () => ({ autoCheckUpdates: true }),
+            checkForUpdates: async () => ({
+                success: true,
+                current_version: '2.10.0',
+                latest_version: '2.11.0',
+                update_available: true,
+                is_skipped: false,
+            }),
+        },
+    });
+    ctx.setTimeout = (fn, ms) => {
+        timeouts.push({ fn, ms });
+        return timeouts.length;
+    };
+    ctx.setInterval = (fn, ms) => {
+        intervals.push({ fn, ms });
+        return intervals.length;
+    };
+    ctx.clearInterval = () => {};
+    ctx.document._registerElement('settings-update-badge');
+    ctx.document._registerElement('settings-tab-update-dot');
+    ctx.document._registerElement('settings-app-version');
+    ctx.document._registerElement('settings-update-status');
+    ctx.document._registerElement('settings-open-update-btn');
+
+    loadScript(ctx, 'web/js/modules/system/update_controller.js', 'SystemUpdateController');
+    loadScript(ctx, 'web/js/modules/system/system_manager.js', 'SystemManager');
+    ctx.SystemManager.refreshSettingsComponents = () => {};
+
+    ctx.SystemManager.init();
+    assert.equal(timeouts.length, 1);
+    assert.equal(timeouts[0].ms, 2000);
+    assert.equal(intervals.length, 1);
+    assert.equal(intervals[0].ms, 60 * 60 * 1000);
+
+    await ctx.SystemManager._runStartupUpdateCheck();
+    await ctx.SystemManager._runStartupUpdateCheck();
+    assert.equal(toasts.length, 1);
+    assert.equal(ctx.document.getElementById('settings-update-badge').classList.contains('hidden'), false);
+});

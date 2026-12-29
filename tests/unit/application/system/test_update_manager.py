@@ -547,3 +547,91 @@ class TestDeltaUpdateAssetSelection:
         ok = mgr.launch_prepared_installer(str(installer))
         assert ok["success"] is True
         assert called_exec == [installer.resolve()]
+
+    @pytest.mark.asyncio
+    async def test_check_for_updates_uses_etag_and_handles_304(self, tmp_path):
+        seen_headers: list[dict] = []
+        payload = [
+            {
+                "tag_name": "v2.11.0",
+                "draft": False,
+                "prerelease": False,
+                "body": "Notes",
+                "assets": [
+                    {
+                        "name": "TDrive-Setup-2.11.0.exe",
+                        "size": 100,
+                        "browser_download_url": "https://github.com/Cyw-twntpc/TDrive/releases/download/v2.11.0/TDrive-Setup-2.11.0.exe",
+                    }
+                ],
+            }
+        ]
+        responses = [
+            _FakeResponse(200, json_data=payload, headers={"ETag": '"abc123"'}),
+            _FakeResponse(304, headers={"ETag": '"abc123"'}),
+            _FakeResponse(200, json_data=payload, headers={"ETag": '"def456"'}),
+        ]
+
+        def handler(_url, kwargs):
+            seen_headers.append(dict(kwargs.get("headers") or {}))
+            return responses.pop(0)
+
+        settings = SettingsManager(settings_dir=str(tmp_path / "settings"))
+        mgr = UpdateManager(
+            current_version="2.10.0",
+            updates_dir=tmp_path / "updates",
+            settings_manager=settings,
+            session_factory=lambda: _FakeSession(handler),
+        )
+
+        first = await mgr.check_for_updates(force=False)
+        assert first["success"] is True
+        assert first["latest_version"] == "2.11.0"
+        assert first["is_skipped"] is False
+        assert seen_headers[0] == {}
+
+        mgr.skip_version("2.11.0")
+        second = await mgr.check_for_updates(force=False)
+        assert seen_headers[1] == {"If-None-Match": '"abc123"'}
+        assert second["success"] is True
+        assert second["latest_version"] == "2.11.0"
+        assert second["is_skipped"] is True
+
+        # Manual check bypasses ETag cache and fetches fresh metadata.
+        third = await mgr.check_for_updates(force=True)
+        assert seen_headers[2] == {}
+        assert third["success"] is True
+        assert third["is_skipped"] is False
+
+    @pytest.mark.asyncio
+    async def test_check_for_updates_respects_retry_after_on_auto_check(self, tmp_path):
+        calls = 0
+
+        def handler(_url, _kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return _FakeResponse(429, headers={"Retry-After": "120"})
+            return _FakeResponse(200, json_data=[])
+
+        settings = SettingsManager(settings_dir=str(tmp_path / "settings"))
+        mgr = UpdateManager(
+            current_version="2.10.0",
+            updates_dir=tmp_path / "updates",
+            settings_manager=settings,
+            session_factory=lambda: _FakeSession(handler),
+        )
+
+        first = await mgr.check_for_updates(force=False)
+        assert first["success"] is False
+        assert calls == 1
+
+        # Background check during backoff skips HTTP request.
+        skipped = await mgr.check_for_updates(force=False)
+        assert skipped["success"] is False
+        assert calls == 1
+
+        # Manual check ignores backoff.
+        manual = await mgr.check_for_updates(force=True)
+        assert manual["success"] is True
+        assert calls == 2

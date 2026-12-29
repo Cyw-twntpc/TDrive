@@ -4,6 +4,8 @@
  */
 const SystemUpdateController = {
     async _runStartupUpdateCheck() {
+        if (SystemManager._updateCheckInFlight) return;
+        SystemManager._updateCheckInFlight = true;
         try {
             if (typeof ApiService?.getSettings !== 'function') return;
             const settings = await ApiService.getSettings();
@@ -12,6 +14,8 @@ const SystemUpdateController = {
             await SystemManager.checkForUpdates(false);
         } catch (err) {
             console.debug('Startup update check skipped:', err);
+        } finally {
+            SystemManager._updateCheckInFlight = false;
         }
     },
 
@@ -56,7 +60,8 @@ const SystemUpdateController = {
                 if (manual) {
                     document.getElementById('settings-popover')?.classList.add('hidden');
                     SystemManager.openUpdateModal(res);
-                } else if (!res.is_skipped) {
+                } else if (!res.is_skipped && SystemManager._lastNotifiedUpdateVersion !== res.latest_version) {
+                    SystemManager._lastNotifiedUpdateVersion = res.latest_version;
                     ToastManager?.info?.(
                         SystemManager._t('update.toast_available', 'New version v{ver} is available')
                             .replace('{ver}', res.latest_version),
@@ -68,6 +73,7 @@ const SystemUpdateController = {
                     );
                 }
             } else {
+                SystemManager._lastNotifiedUpdateVersion = null;
                 document.getElementById('settings-update-badge')?.classList.add('hidden');
                 document.getElementById('settings-tab-update-dot')?.classList.add('hidden');
                 if (manual) {

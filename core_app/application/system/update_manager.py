@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -122,6 +123,9 @@ class UpdateManager:
         self._active_download_task: Optional[asyncio.Task] = None
         self._downloaded_installer_path: Optional[Path] = None
         self._expected_installer_sha256: str = ""
+        self._last_api_url: str = ""
+        self._last_etag: str = ""
+        self._rate_limit_until: float = 0.0
 
     @property
     def updates_dir(self) -> Path:
@@ -189,11 +193,57 @@ class UpdateManager:
                 "current_version": self.current_version,
             }
 
+        if not force and time.monotonic() < self._rate_limit_until:
+            return {
+                "success": False,
+                "error_code": ErrorCode.UPDATE_CHECK_FAILED,
+                "error_message": "Rate limit backoff active.",
+                "current_version": self.current_version,
+            }
+
+        req_headers: Dict[str, str] = {}
+        can_use_etag = (
+            not force
+            and api_url == self._last_api_url
+            and bool(self._last_etag)
+            and self._last_check_result is not None
+        )
+        if can_use_etag:
+            req_headers["If-None-Match"] = self._last_etag
+
+        response_etag = ""
         try:
             async with self._build_session() as session:
                 timeout = aiohttp.ClientTimeout(total=15)
-                async with session.get(api_url, timeout=timeout, allow_redirects=True) as resp:
+                get_kwargs: Dict[str, Any] = {"timeout": timeout, "allow_redirects": True}
+                if req_headers:
+                    get_kwargs["headers"] = req_headers
+                async with session.get(api_url, **get_kwargs) as resp:
+                    headers = getattr(resp, "headers", None) or {}
+                    if resp.status == 304 and can_use_etag and self._last_check_result is not None:
+                        cached = dict(self._last_check_result)
+                        skipped_version = str(self._get_settings().get("skippedUpdateVersion", "") or "").lstrip("vV")
+                        cached["is_skipped"] = bool(
+                            cached.get("update_available") and skipped_version == cached.get("latest_version")
+                        )
+                        self._last_check_result = cached
+                        return dict(cached)
                     if resp.status != 200:
+                        if resp.status in (403, 429):
+                            retry_after_raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+                            reset_raw = str(
+                                headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset") or ""
+                            ).strip()
+                            remaining_raw = str(
+                                headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining") or ""
+                            ).strip()
+                            backoff_sec = 0.0
+                            if retry_after_raw.isdigit():
+                                backoff_sec = float(int(retry_after_raw))
+                            elif (resp.status == 429 or remaining_raw == "0") and reset_raw.isdigit():
+                                backoff_sec = max(0.0, float(int(reset_raw)) - time.time())
+                            if backoff_sec > 0:
+                                self._rate_limit_until = time.monotonic() + min(backoff_sec, 6 * 3600.0)
                         logger.warning("Update check HTTP %s from %s", resp.status, api_url)
                         return {
                             "success": False,
@@ -201,6 +251,7 @@ class UpdateManager:
                             "error_message": f"HTTP {resp.status}",
                             "current_version": self.current_version,
                         }
+                    response_etag = str(headers.get("ETag") or headers.get("etag") or "").strip()
                     releases = await resp.json()
         except asyncio.CancelledError:
             raise
@@ -212,6 +263,9 @@ class UpdateManager:
                 "error_message": str(exc),
                 "current_version": self.current_version,
             }
+        self._last_api_url = api_url
+        self._last_etag = response_etag
+        self._rate_limit_until = 0.0
 
         if isinstance(releases, dict):
             releases = [releases]

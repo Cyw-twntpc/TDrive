@@ -11,9 +11,13 @@ const SystemManager = {
     _activeComponentRetryFn: null,
     _componentBusy: false,
     _latestUpdateInfo: null,
+    _lastNotifiedUpdateVersion: null,
+    _updateCheckInFlight: false,
     _updateDownloading: false,
     _settingsRefreshPromise: null,
     _startupUpdateTimer: null,
+    _periodicUpdateTimer: null,
+    UPDATE_CHECK_INTERVAL_MS: 60 * 60 * 1000,
 
     _t(key, fallback = '') {
         if (typeof window.t === 'function') {
@@ -59,6 +63,12 @@ const SystemManager = {
             SystemManager._startupUpdateTimer = null;
             SystemManager._runStartupUpdateCheck();
         }, 2000);
+        if (SystemManager._periodicUpdateTimer) {
+            clearInterval(SystemManager._periodicUpdateTimer);
+        }
+        SystemManager._periodicUpdateTimer = setInterval(() => {
+            SystemManager._runStartupUpdateCheck();
+        }, SystemManager.UPDATE_CHECK_INTERVAL_MS);
     },
 
     _bindBridgeSignals() {
