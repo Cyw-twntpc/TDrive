@@ -34,6 +34,7 @@ class ForwardIngestService:
         rotation_limit: int = DEFAULT_FORWARD_CHANNEL_ROTATION_LIMIT,
         thumb_manager: Any = None,
         metadata_manager: Any = None,
+        pack_publisher: Any = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db if main_db is not None else DatabaseConnection()
@@ -43,6 +44,7 @@ class ForwardIngestService:
         self.rotation_limit = max(1, int(rotation_limit))
         self.thumb_manager = thumb_manager
         self.metadata_manager = metadata_manager
+        self.pack_publisher: Any = pack_publisher
         self._channel_lock = asyncio.Lock()
 
     async def _fetch_normalized_tg_thumbnail(self, client, message) -> Optional[bytes]:

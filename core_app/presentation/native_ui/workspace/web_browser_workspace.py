@@ -520,7 +520,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         mse_sess = rec.pop("mse_session", None)
         if isinstance(mse_sess, MseCaptureSession):
             mse_sess.active = False
-            mse_sess.cleanup()
+            mse_sess.cleanup_async(loop=self._loop)
         page = rec.get("page")
         view = rec.get("view")
         widget = rec.get("widget")
@@ -581,7 +581,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
             mse_sess = rec.pop("mse_session", None)
             if isinstance(mse_sess, MseCaptureSession):
                 mse_sess.active = False
-                mse_sess.cleanup()
+                mse_sess.cleanup_async(loop=self._loop)
             if rec in self._tabs and self._tabs.index(rec) == self._current_tab_index:
                 self._mse_drain_timer.stop()
             rec["candidates"] = []

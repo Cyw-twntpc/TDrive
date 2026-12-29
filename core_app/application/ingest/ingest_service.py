@@ -63,6 +63,7 @@ class IngestService(
         metadata_manager,
         video_streamer=None,
         settings_manager: Optional[SettingsManager] = None,
+        pack_publisher: Optional[Any] = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db
@@ -91,6 +92,7 @@ class IngestService(
             transfer_db=self.transfer_db,
             upload_strategy=upload_strategy,
             metadata_manager=self.metadata_manager,
+            pack_publisher=pack_publisher,
         )
         self.forward_service = ForwardIngestService(
             shared_state=self.shared_state,
@@ -98,6 +100,7 @@ class IngestService(
             forward_db=self.forward_db,
             thumb_manager=getattr(transfer_service, "thumb_manager", None) if transfer_service else None,
             metadata_manager=self.metadata_manager,
+            pack_publisher=pack_publisher,
         )
         self.tg_browser_service = TelegramBrowserService(
             shared_state=self.shared_state,

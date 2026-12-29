@@ -152,6 +152,9 @@ class MseMuxRunnerMixin:
             return {"success": False, "error_code": ErrorCode.INGEST_DRM_UNSUPPORTED}
 
         session.active = False
+        flush_fn = getattr(session, "flush_pending_writes", None)
+        if inspect.iscoroutinefunction(flush_fn):
+            await flush_fn()
         stats = session.get_stats()
         if int(stats.get("total_bytes") or 0) <= 0:
             session.cleanup()

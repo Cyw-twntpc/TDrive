@@ -510,6 +510,25 @@ class BrowserSniffInterceptor(QWebEngineUrlRequestInterceptor):
             self.candidate_captured.emit(first_party, url_str)
 
 
+def _redact_proxy_url_for_log(raw: str) -> str:
+    """Mask optional userinfo credentials in a proxy URL without parsing invalid ports."""
+    text = str(raw or "")
+    if "://" in text:
+        scheme_prefix, rest = text.split("://", 1)
+        scheme_prefix = f"{scheme_prefix}://"
+    else:
+        scheme_prefix, rest = "", text
+    slash_idx = rest.find("/")
+    if slash_idx >= 0:
+        authority, suffix = rest[:slash_idx], rest[slash_idx:]
+    else:
+        authority, suffix = rest, ""
+    at_idx = authority.rfind("@")
+    if at_idx >= 0:
+        authority = f"***@{authority[at_idx + 1:]}"
+    return f"{scheme_prefix}{authority}{suffix}"
+
+
 def apply_ingest_proxy(proxy_url: Optional[str]) -> QNetworkProxy:
     """Apply the configured ingestProxy (HTTP/HTTPS/SOCKS5) to Qt WebEngine via QNetworkProxy.
 
@@ -543,7 +562,10 @@ def apply_ingest_proxy(proxy_url: Optional[str]) -> QNetworkProxy:
     except ValueError:
         port = -1
     if not host or not (1 <= port <= 65535):
-        logger.warning("Invalid ingestProxy URL %r; falling back to NoProxy.", raw)
+        logger.warning(
+            "Invalid ingestProxy URL %r; falling back to NoProxy.",
+            _redact_proxy_url_for_log(raw),
+        )
         no_proxy = QNetworkProxy(QNetworkProxy.ProxyType.NoProxy)
         QNetworkProxy.setApplicationProxy(no_proxy)
         return no_proxy

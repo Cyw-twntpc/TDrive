@@ -139,16 +139,16 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         file_repo=file_repo,
         folder_repo=folder_repo,
         trash_repo=trash_repo,
+        pack_publisher=pack_publisher,
     )
-    transfer_service.pack_publisher = pack_publisher  # type: ignore[attr-defined]
     share_service = ShareService(
         shared_state,
         db_handler,
         share_db_handler,
         share_metadata_manager,
         thumb_manager,
+        pack_publisher=pack_publisher,
     )
-    share_service.pack_publisher = pack_publisher  # type: ignore[attr-defined]
     vendor_manager = VendorComponentManager()
     update_manager = UpdateManager()
     ingest_service = IngestService(
@@ -160,9 +160,8 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         vendor_manager=vendor_manager,
         metadata_manager=metadata_manager,
         video_streamer=video_player,
+        pack_publisher=pack_publisher,
     )
-    ingest_service.stream_pipeline.pack_publisher = pack_publisher  # type: ignore[attr-defined]
-    ingest_service.forward_service.pack_publisher = pack_publisher  # type: ignore[attr-defined]
 
     from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
 
@@ -181,9 +180,9 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
         health_query_repo=health_query_repo,
     )
     shared_state.health_service = health_service
-    pack_publisher._health_notifier = health_service.notify_packs_mutated
+    pack_publisher.set_health_notifier(health_service.notify_packs_mutated)
     file_service.preview_service.health_service = health_service
-    transfer_service.health_service = health_service  # type: ignore[attr-defined]
+    transfer_service.set_health_service(health_service)
 
     def _on_transfer_db_corrupt(exc: BaseException):
         return health_service.request_reactive_repair(
@@ -192,8 +191,9 @@ def build_service_dependencies(loop: Optional[asyncio.AbstractEventLoop] = None)
             reason=f"runtime_corruption:{exc}",
         )
 
-    _on_transfer_db_corrupt._tdrive_loop = resolved_loop  # type: ignore[attr-defined]
-    transfer_service.controller.transfer_db.set_corruption_handler(_on_transfer_db_corrupt)
+    transfer_service.controller.transfer_db.set_corruption_handler(
+        _on_transfer_db_corrupt, loop=resolved_loop
+    )
 
     return ServiceDependencies(
         shared_state=shared_state,

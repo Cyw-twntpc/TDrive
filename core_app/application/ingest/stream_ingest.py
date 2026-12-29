@@ -67,12 +67,14 @@ class StreamIngestPipeline:
         upload_strategy,
         metadata_manager,
         session_factory: Optional[Callable[[], aiohttp.ClientSession]] = None,
+        pack_publisher: Optional[Any] = None,
     ):
         self.shared_state = shared_state
         self.main_db = main_db
         self.transfer_db = transfer_db
         self.upload_strategy = upload_strategy
         self.metadata_manager = metadata_manager
+        self.pack_publisher: Optional[Any] = pack_publisher
         self.queue_repo = QueueRepository(self.transfer_db)
         self.file_repo = FileRepository(self.main_db)
         self._session_factory = session_factory
@@ -321,6 +323,7 @@ class StreamIngestPipeline:
                 "moov": stream_moov_layout,
                 "sb_parts": subblock_parts_used,
                 "is_last": False,
+                "chunk_senders": {},
             }
 
             offset = k * fp.CHUNK_SIZE
@@ -521,6 +524,7 @@ class StreamIngestPipeline:
                 file_id,
                 new_parts,
                 metadata=transfer_metadata,
+                chunk_senders=stream_state.get("chunk_senders") or None,
             )
             await asyncio.to_thread(
                 self.queue_repo.add_ingest_history,
@@ -682,6 +686,7 @@ class StreamIngestPipeline:
                 resume_context=resume_context,
                 chunk_callback=_chunk_cb,
                 chunk_encryptor=chunk_encryptor,
+                chunk_senders_out=state.setdefault("chunk_senders", {}),
             )
         finally:
             # Flush any call_soon_threadsafe(_submit) callbacks queued by executor threads before gathering.

@@ -1,7 +1,6 @@
 """MSE live capture lifecycle mixin for WebBrowserWorkspace."""
 
 import asyncio
-import base64
 import json
 import secrets
 from typing import TYPE_CHECKING, Any, Dict
@@ -62,7 +61,7 @@ class BrowserMseMixin:
             return
         old = rec.pop("mse_session", None)
         if isinstance(old, MseCaptureSession):
-            old.cleanup()
+            old.cleanup_async(loop=self._loop)
         sess = MseCaptureSession(
             session_id=f"{int(self._current_tab_index)}_{secrets.token_hex(4)}",
             temp_root=self._resolve_mse_temp_root(),
@@ -107,25 +106,30 @@ class BrowserMseMixin:
         if payload.get("drm"):
             self._on_tab_drm_detected(rec, "DRM detected during MSE capture")
             return
-        for ch in payload.get("chunks") or []:
-            if not isinstance(ch, dict):
-                continue
-            b64 = ch.get("b64") or ""
-            if not b64:
-                continue
-            try:
-                raw_bytes = base64.b64decode(b64)
-            except Exception:
-                continue
-            sess.append_chunk(str(ch.get("trackId") or "t_0"), str(ch.get("mime") or ""), raw_bytes)
-        if self._tabs.index(rec) == self._current_tab_index and sess.active:
-            st = sess.get_stats()
-            self.download_panel.set_mse_capture_state(
-                True,
-                video_bytes=st["video_bytes"],
-                audio_bytes=st["audio_bytes"],
-                total_bytes=st["total_bytes"],
-            )
+        chunks = payload.get("chunks") or []
+        if not isinstance(chunks, list) or not chunks:
+            return
+        active_sess: MseCaptureSession = sess
+
+        def _on_written(
+            st: Dict[str, Any],
+            r: Dict[str, Any] = rec,
+            s: MseCaptureSession = active_sess,
+        ) -> None:
+            if (
+                not self._disposed
+                and r in self._tabs
+                and self._tabs.index(r) == self._current_tab_index
+                and s.active
+            ):
+                self.download_panel.set_mse_capture_state(
+                    True,
+                    video_bytes=st["video_bytes"],
+                    audio_bytes=st["audio_bytes"],
+                    total_bytes=st["total_bytes"],
+                )
+
+        sess.enqueue_b64_batch(chunks, loop=self._loop, on_written=_on_written)
 
     def _stop_and_save_mse_capture(self, save_opts: Dict[str, Any]) -> None:
         if not (0 <= self._current_tab_index < len(self._tabs)):
@@ -158,7 +162,7 @@ class BrowserMseMixin:
             self.download_panel.set_mse_capture_state(False)
             return
         if sess.drm_aborted:
-            sess.cleanup()
+            sess.cleanup_async(loop=self._loop)
             self.download_panel.set_mse_capture_state(
                 False,
                 note=get_localized_text(
@@ -167,9 +171,35 @@ class BrowserMseMixin:
                 ),
             )
             return
+
+        if self._loop and self._loop.is_running():
+            async def _flush_and_enqueue() -> None:
+                await sess.flush_pending_writes()
+                st = sess.get_stats()
+                if int(st.get("total_bytes") or 0) <= 0:
+                    await sess.acleanup()
+                    if not self._disposed:
+                        self.download_panel.set_mse_capture_state(
+                            False,
+                            note=get_localized_text(
+                                "browser.mse_capture_empty",
+                                "No MSE segments captured yet. Play the video while capturing first.",
+                            ),
+                        )
+                    return
+                if not self._disposed:
+                    self.download_panel.set_mse_capture_state(False)
+                if self._service and hasattr(self._service, "enqueue_mse_mux_ingest"):
+                    await self._service.enqueue_mse_mux_ingest(sess, **save_opts)
+                else:
+                    await sess.acleanup()
+
+            asyncio.run_coroutine_threadsafe(_flush_and_enqueue(), self._loop)
+            return
+
         st = sess.get_stats()
         if int(st.get("total_bytes") or 0) <= 0:
-            sess.cleanup()
+            sess.cleanup_async(loop=self._loop)
             self.download_panel.set_mse_capture_state(
                 False,
                 note=get_localized_text(
@@ -179,18 +209,7 @@ class BrowserMseMixin:
             )
             return
         self.download_panel.set_mse_capture_state(False)
-        if (
-            self._service
-            and hasattr(self._service, "enqueue_mse_mux_ingest")
-            and self._loop
-            and self._loop.is_running()
-        ):
-            asyncio.run_coroutine_threadsafe(
-                self._service.enqueue_mse_mux_ingest(sess, **save_opts),
-                self._loop,
-            )
-        else:
-            sess.cleanup()
+        sess.cleanup_async(loop=self._loop)
 
     def _cancel_mse_capture(self) -> None:
         self._mse_drain_timer.stop()
@@ -199,7 +218,7 @@ class BrowserMseMixin:
             sess = rec.pop("mse_session", None)
             if isinstance(sess, MseCaptureSession):
                 sess.active = False
-                sess.cleanup()
+                sess.cleanup_async(loop=self._loop)
             page = rec.get("page")
             if page is not None:
                 page.runJavaScript("if (window.__tdriveMseSetEnabled) window.__tdriveMseSetEnabled(false);")

@@ -154,7 +154,7 @@ class BrowserParseMixin:
         )
         mse_sess = rec.get("mse_session")
         if isinstance(mse_sess, MseCaptureSession):
-            mse_sess.abort_for_drm(_msg or "EME DRM detected")
+            mse_sess.abort_for_drm(_msg or "EME DRM detected", async_cleanup=True, loop=self._loop)
             rec["mse_session"] = None
             page = rec.get("page")
             if page is not None:
