@@ -98,7 +98,8 @@ class DatabaseConnection(InMemorySqliteMixin):
             has_thumb BOOLEAN DEFAULT 0,
             thumb_pack_msg_id INTEGER DEFAULT NULL,
             thumb_offset INTEGER DEFAULT NULL,
-            thumb_length INTEGER DEFAULT NULL
+            thumb_length INTEGER DEFAULT NULL,
+            map_sender_id INTEGER DEFAULT NULL
         )
         """)
 

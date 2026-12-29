@@ -44,6 +44,18 @@ def _migrate_main_add_files_source_hash(cursor: sqlite3.Cursor) -> None:
     )
 
 
+def _migrate_main_add_files_map_sender_id(cursor: sqlite3.Cursor) -> None:
+    """Idempotently add nullable files.map_sender_id and partial index for legacy map backfill."""
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
+    if "map_sender_id" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN map_sender_id INTEGER DEFAULT NULL")
+    if "map_msg_id" in existing_cols and "forward_key" in existing_cols:
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_missing_map_sender "
+            "ON files(id) WHERE map_msg_id IS NOT NULL AND map_sender_id IS NULL AND forward_key IS NULL"
+        )
+
+
 def _migrate_main_add_thumb_packs(cursor: sqlite3.Cursor) -> None:
     """Idempotently add thumb_packs table, files pack pointers, and partial pack index."""
     cursor.execute(
@@ -97,6 +109,11 @@ MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
         version=7,
         name="main_add_files_source_hash",
         apply=_migrate_main_add_files_source_hash,
+    ),
+    SchemaMigration(
+        version=8,
+        name="main_add_files_map_sender_id",
+        apply=_migrate_main_add_files_map_sender_id,
     ),
 )
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()

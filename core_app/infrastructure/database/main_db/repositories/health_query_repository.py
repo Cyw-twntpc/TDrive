@@ -66,6 +66,12 @@ class HealthQueryRepository(BaseRepository):
                 IMAGE_THUMBNAIL_EXTENSIONS | VIDEO_THUMBNAIL_EXTENSIONS | {".pdf"}
             )
             return "COALESCE(f.has_thumb, 0) = 0 AND f.thumb_pack_msg_id IS NULL", ext_clause, ext_params
+        if category == "missing_map_sender":
+            return (
+                "f.forward_key IS NULL AND f.map_msg_id IS NOT NULL AND f.map_sender_id IS NULL",
+                "",
+                [],
+            )
         ext_clause, ext_params = _build_ext_like_clause(VIDEO_THUMBNAIL_EXTENSIONS)
         return (
             "f.forward_key IS NULL AND (f.preview_msg_id IS NULL OR COALESCE(f.preview_ver, 0) < 2)",
@@ -88,8 +94,8 @@ class HealthQueryRepository(BaseRepository):
         sql = f"""
         {_ACTIVE_FILES_CTE}
         SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-               f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-               f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
+               f.map_msg_id, f.map_sender_id, f.forward_key, f.thumb_src_folder_id,
+               f.thumb_pack_msg_id, f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
         FROM files f
         JOIN file_folder_map m ON m.file_id = f.id
         WHERE f.size > 0
@@ -149,8 +155,8 @@ class HealthQueryRepository(BaseRepository):
         sql = f"""
         {_ACTIVE_FILES_CTE}
         SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-               f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-               f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
+               f.map_msg_id, f.map_sender_id, f.forward_key, f.thumb_src_folder_id,
+               f.thumb_pack_msg_id, f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
         FROM files f
         JOIN file_folder_map m ON m.file_id = f.id
         WHERE f.id = ? AND {_ACTIVE_FILES_FILTER}
@@ -165,8 +171,8 @@ class HealthQueryRepository(BaseRepository):
         sql = f"""
         {_ACTIVE_FILES_CTE}
         SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-               f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-               f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
+               f.map_msg_id, f.map_sender_id, f.forward_key, f.thumb_src_folder_id,
+               f.thumb_pack_msg_id, f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
         FROM files f
         JOIN file_folder_map m ON m.file_id = f.id
         WHERE f.thumb_pack_msg_id = ? AND {_ACTIVE_FILES_FILTER}
@@ -201,8 +207,8 @@ class HealthQueryRepository(BaseRepository):
                 sql = f"""
                 {_ACTIVE_FILES_CTE}
                 SELECT f.id AS file_id, m.id AS map_id, m.folder_id, m.name, f.size, f.hash,
-                       f.map_msg_id, f.forward_key, f.thumb_src_folder_id, f.thumb_pack_msg_id,
-                       f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
+                       f.map_msg_id, f.map_sender_id, f.forward_key, f.thumb_src_folder_id,
+                       f.thumb_pack_msg_id, f.preview_msg_id, f.preview_ver, COALESCE(f.has_thumb, 0) AS has_thumb
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id IN ({placeholders})

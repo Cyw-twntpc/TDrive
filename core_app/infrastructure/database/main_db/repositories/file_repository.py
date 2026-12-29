@@ -30,6 +30,7 @@ class FileRepository(BaseRepository):
         preview_ver: int | None = None,
         format_ver: str | None = None,
         source_hash: str | None = None,
+        map_sender_id: int | None = None,
     ) -> int:
         """Create a standalone content record in files table and return its file_id."""
         with self.db.batch_write():
@@ -37,9 +38,9 @@ class FileRepository(BaseRepository):
                 cursor = conn.cursor()
                 self._execute_write(
                     cursor,
-                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver, format_ver, source_hash) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver, format_ver, source_hash),
+                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, map_sender_id, has_thumb, forward_key, preview_ver, format_ver, source_hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, map_sender_id, 1 if has_thumb else 0, forward_key, preview_ver, format_ver, source_hash),
                     score=1,
                 )
                 return cursor.lastrowid
@@ -188,7 +189,8 @@ class FileRepository(BaseRepository):
                  thumb_offset: int | None = None,
                  thumb_length: int | None = None,
                  format_ver: str | None = None,
-                 source_hash: str | None = None):
+                 source_hash: str | None = None,
+                 map_sender_id: int | None = None):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
@@ -227,10 +229,10 @@ class FileRepository(BaseRepository):
                         raise ValueError("file_hash and size are required when creating new file content.")
                     
                     self._execute_write(cursor,
-                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver, "
+                        "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, map_sender_id, has_thumb, forward_key, preview_ver, "
                         "thumb_pack_msg_id, thumb_offset, thumb_length, format_ver, source_hash) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver,
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (file_hash, size, preview_msg_id, preview_hash, map_msg_id, map_sender_id, 1 if has_thumb else 0, forward_key, preview_ver,
                          thumb_pack_msg_id, thumb_offset, thumb_length, format_ver, source_hash), score=1
                     )
                     target_file_id = cursor.lastrowid
@@ -329,9 +331,37 @@ class FileRepository(BaseRepository):
                 "format_ver": row['format_ver'],
             }
 
-    def update_file_map_msg_id(self, file_id: int, msg_id: int | None):
+    def update_file_map_msg_id(
+        self, file_id: int, msg_id: int | None, map_sender_id: int | None = None
+    ):
+        """Update files.map_msg_id and replace map_sender_id so stale sender hints never linger."""
         with self.db.transaction() as conn:
-            self._execute_write(conn, "UPDATE files SET map_msg_id = ? WHERE id = ?", (msg_id, file_id), score=1)
+            self._execute_write(
+                conn,
+                "UPDATE files SET map_msg_id = ?, map_sender_id = ? WHERE id = ?",
+                (msg_id, map_sender_id, file_id),
+                score=1,
+            )
+
+    def update_file_map_sender_id(self, file_id: int, map_sender_id: int | None) -> None:
+        """Backfill files.map_sender_id without modifying map_msg_id."""
+        with self.db.transaction() as conn:
+            self._execute_write(
+                conn,
+                "UPDATE files SET map_sender_id = ? WHERE id = ?",
+                (map_sender_id, file_id),
+                score=1,
+            )
+
+    def get_file_map_info(self, file_id: int) -> tuple[int | None, int | None]:
+        """Return (map_msg_id, map_sender_id) for the given file_id."""
+        with self._db_lock:
+            cursor = self._get_conn().cursor()
+            cursor.execute("SELECT map_msg_id, map_sender_id FROM files WHERE id = ?", (file_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None, None
+            return row["map_msg_id"], row["map_sender_id"]
 
     def update_file_format_ver(self, file_id: int, format_ver: str | None) -> None:
         """Persist format_ver for a single file record."""
@@ -359,29 +389,40 @@ class FileRepository(BaseRepository):
                     )
 
     def update_file_map_and_format_ver(
-        self, file_id: int, map_msg_id: int | None, format_ver: str | None
+        self,
+        file_id: int,
+        map_msg_id: int | None,
+        format_ver: str | None,
+        map_sender_id: int | None = None,
     ) -> None:
-        """Atomically persist map_msg_id and format_ver for a single file record."""
+        """Atomically persist map_msg_id, map_sender_id, and format_ver for a single file record."""
         with self.db.transaction() as conn:
             self._execute_write(
                 conn,
-                "UPDATE files SET map_msg_id = ?, format_ver = ? WHERE id = ?",
-                (map_msg_id, format_ver, file_id),
+                "UPDATE files SET map_msg_id = ?, map_sender_id = ?, format_ver = ? WHERE id = ?",
+                (map_msg_id, map_sender_id, format_ver, file_id),
                 score=1,
             )
 
-    def update_file_map_msg_ids_batch(self, updates: list[tuple[int, int]]) -> None:
-        """Persist map_msg_id values for multiple file records inside one batch transaction."""
+    def update_file_map_msg_ids_batch(
+        self, updates: list[tuple[int, int]] | list[tuple[int, int, int | None]]
+    ) -> None:
+        """Persist map_msg_id (and optional map_sender_id) values inside one batch transaction."""
         if not updates:
             return
         with self.db.batch_write():
             with self.db.transaction() as conn:
                 cursor = conn.cursor()
-                for file_id, msg_id in updates:
+                for entry in updates:
+                    if len(entry) >= 3:
+                        file_id, msg_id, map_sender_id = entry[0], entry[1], entry[2]
+                    else:
+                        file_id, msg_id = entry[0], entry[1]
+                        map_sender_id = None
                     self._execute_write(
                         cursor,
-                        "UPDATE files SET map_msg_id = ? WHERE id = ?",
-                        (msg_id, file_id),
+                        "UPDATE files SET map_msg_id = ?, map_sender_id = ? WHERE id = ?",
+                        (msg_id, map_sender_id, file_id),
                         score=1,
                     )
 

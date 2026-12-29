@@ -147,6 +147,7 @@ class TestGoldenDatabaseRegressions:
             "main_add_thumb_packs",
             "main_add_files_format_ver",
             "main_add_files_source_hash",
+            "main_add_files_map_sender_id",
         ]
         assert applied_second == [
             "main_add_files_forward_key",
@@ -154,6 +155,7 @@ class TestGoldenDatabaseRegressions:
             "main_add_thumb_packs",
             "main_add_files_format_ver",
             "main_add_files_source_hash",
+            "main_add_files_map_sender_id",
         ]
 
     @pytest.mark.asyncio

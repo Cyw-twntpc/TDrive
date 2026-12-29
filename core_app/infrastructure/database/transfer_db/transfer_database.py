@@ -148,9 +148,10 @@ class TransferDatabaseConnection:
             logger.error(f'Failed to initialize transfer DB: {e}')
             raise
 
-    def set_corruption_handler(self, callback) -> None:
+    def set_corruption_handler(self, callback, *, loop=None) -> None:
         """Register an optional reactive corruption repair callback (sync or async)."""
         self._corruption_handler = callback
+        self._corruption_loop = loop
 
     def handle_corruption(self, exc: BaseException) -> bool:
         """Coordinate single-flight corruption repair via callback or local salvage."""
@@ -164,7 +165,7 @@ class TransferDatabaseConnection:
 
                 maybe = handler(exc)
                 if inspect.isawaitable(maybe):
-                    loop = getattr(handler, "_tdrive_loop", None)
+                    loop = getattr(self, "_corruption_loop", None) or getattr(handler, "_tdrive_loop", None)
                     try:
                         running_loop = asyncio.get_running_loop()
                     except RuntimeError:
