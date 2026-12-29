@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-29
+
+### New Features
+- **Pre-Faststart `source_hash` (Schema v7) & Legacy Faststart Compatibility**: Added idempotent `main_add_files_source_hash` migration (`version=7`) with partial index `idx_files_source_hash` and `core_app/migrations/video_faststart_compat.py`. Upload pre-checks match `hash` and `source_hash` in O(1), Option B deduplication skips FFmpeg remux and chunk uploads when `source_hash` matches existing content, cloud-to-cloud moves cross-match `(hash, source_hash)`, and legacy `source_hash IS NULL` MP4 upload collisions lazily backfill `source_hash` while keeping download pre-checks exact on `hash`.
+- **Hourly Background Update Checks with `ETag` & Rate-Limit Backoff**: Added a 1-hour background update check interval (`UPDATE_CHECK_INTERVAL_MS`) with in-flight guarding and repeat-toast deduplication (keeping badges visible). Automatic checks send `If-None-Match` so HTTP `304 Not Modified` responses do not consume GitHub API primary quota, and honor `Retry-After` / `X-RateLimit-Reset` backoff without affecting manual checks.
+
+### Bug Fixes & Stability
+- **Conflict Pre-Checks & Folder Merge Safeguards**: Hardened upload, move, and download conflict pre-checks to fail closed on pre-check errors, catch intra-batch folder and case-insensitive path collisions, prevent duplicate conflict entries when moving folders that collide with both the destination and the same batch, preserve unexpected post-check download collisions via non-destructive rename, and skip source-folder deletion only when explicit `skip` policies explain remaining items.
+- **Faststart Hash Alignment & `autoFaststartOnUpload` Consistency**: Resolved canonical `files.hash` / `files.size` via `FileRepository.get_file_content_meta()` on Option B `source_hash` deduplication, re-hashed remuxed output when a caller supplies a pre-remux `pre_calculated_hash`, and stopped auto-skipping via `remote_source_hash` when `autoFaststartOnUpload` is disabled.
+- **SQL Dump Restore & Cross-Group Snapshot Purge**: Qualified `DROP TABLE` / `DROP TRIGGER` / `DROP VIEW` statements with `main.` in `_drop_objects_before_sql_restore()` and invoked `strip_legacy_main_fts5_objects()` after SQL restores so `temp.search_index` and temp triggers are never dropped. Updated `purge_old_bases` cleanup to scan all known storage groups using per-group high-water marks so concurrent writes are preserved.
+
+### Testing
+- **Snapshot Compat & Cross-Platform Regression Coverage**: Added `tests/unit/migrations/test_snapshot_compat.py` with isolated WAL paths, expanded conflict/faststart/update-manager Python and Node.js unit tests, and normalized Windows path comparisons in download path reservation tests.
+
 ## [2.10.0] - 2026-12-29
 
 ### New Features
