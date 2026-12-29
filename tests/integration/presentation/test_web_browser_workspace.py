@@ -1285,6 +1285,10 @@ def test_layer1_response_dom_sniffing_and_layer2_mse_capture_workspace(qapp, tmp
                 ),
             )
             sess = rec["mse_session"]
+            write_deadline = time.monotonic() + 2.0
+            while time.monotonic() < write_deadline and sess.total_bytes < 16:
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
             assert sess.total_bytes == 16
             assert not ws.download_panel._mse_cancel_btn.isHidden()
 

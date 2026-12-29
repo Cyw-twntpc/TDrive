@@ -1798,7 +1798,7 @@ def test_share_super_batch_delete_retry_rollback_and_integrity_safety(in_memory_
             conn.execute("DELETE FROM files WHERE hash = 'batch_hash_0'")
             conn.commit()
         with (
-            patch.object(r_mm, "save_map_file", AsyncMock(side_effect=RuntimeError("map upload error"))),
+            patch.object(r_mm, "save_map_file_with_sender", AsyncMock(side_effect=RuntimeError("map upload error"))),
             patch("core_app.infrastructure.telegram.telegram_comms.asyncio.sleep", AsyncMock()),
         ):
             fail_imp = await r_svc.import_share(link2)
