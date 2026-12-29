@@ -1295,9 +1295,9 @@ class TestSeamlessFolderMergeAndHashConflicts:
             MagicMock(),
         )
         # Unlisted existing file is renamed instead of silently overwritten;
-        # case-variant dup.txt / DUP.txt do not collide on the same reserved path.
+        # case-variant dup.txt / DUP.txt do not collide on the OS-normalized reserved path.
         assert dl_paths[0] == "unlisted (1).txt"
-        assert len({p.lower() for p in dl_paths}) == 3
+        assert len({os.path.normcase(p) for p in dl_paths}) == 3
         assert (merged_dir / "unlisted.txt").read_bytes() == b"KEEP_LOCAL"
 
     @pytest.mark.asyncio
