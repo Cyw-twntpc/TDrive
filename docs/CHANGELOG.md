@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-29
+
+### New Features
+- **Unified `TelegramClientHub` (`core_app/infrastructure/telegram/client_hub/`)**: Introduced a centralized Telegram client hub with structured `ClientRequest` forms (`dataclass` + `from_dict()`/`to_dict()`/`validate()`), sender-aware `OWNER_BOT_OR_MAIN` routing backed by `SenderMetadataCache`, per-client slot pooling, shared bot cooldown tracking, and zero-I/O `get_diagnostics_snapshot()` observability.
+- **6-Tier Priority Scheduling & Thread-Safe Cancellation**: Added `PriorityClientScheduler` (`P0`–`P5` FIFO `deque` queues with live dispatch-time aging capped at `P3`, `P0` reserved main control slot, and no cross-client head-of-line blocking) along with `ClientCancelToken` and group-scoped cancellation marshaled safely onto the owning event loop via `call_soon_threadsafe`.
+- **Directionally Isolated Automatic Throttling**: Added `DirectionalThrottleController` separating `ThrottleLane.DOWNLOAD` and `ThrottleLane.UPLOAD` so download/preview/stream demand caps only the download limiter and never throttles uploads. Added reusable session `reset()` (on logout) distinct from permanent `shutdown()` (on app exit).
+
+### Bug Fixes & Stability
+- **Megagroup Bot-to-Bot `MessageEmpty` Fix in Health & Repair**: Routed `MetadataManager` map saves/fetches, `HealthMaintenanceService`, `media_repair_executor`, `pack_gc_executor`, `TransferDispatcher`, `StreamBuffer`, `ProgressiveChunkFetcher`, `ForwardedStreamReader`, `PreviewService`, `share/relay_helpers`, `share/share_service`, and legacy migrations through `TelegramClientHub` with write-through sender caching and `main_client` fallback.
+- **Granular Stream Prewarm Cancellation & Manual Repair Abort**: Split `StreamBuffer` cancellation groups into `stream:prewarm:{file_id}` vs `stream:active:{file_id}` so seeks never cancel active playback, cleaned up prewarm child tasks on hover switch, mapped background reads (`realtime_demand=False`) to `P5` without triggering throttling, and wired `health:manual:{run_id}` cancellation on manual repair abort.
+- **Legacy `client_lease.py` & Dead-Code Removal**: Removed the retired `HealthClientLeaseManager` (`core_app/application/health/client_lease.py`) and all residual lease/reservation paths, removed unused code across ingest/transfer/UI modules, replaced `# noqa: F401` re-export suppressions with explicit `__all__` declarations, and removed obsolete plan documents.
+
 ## [2.11.0] - 2026-12-29
 
 ### New Features
