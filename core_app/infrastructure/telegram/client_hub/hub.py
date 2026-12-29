@@ -312,6 +312,35 @@ class TelegramClientHub:
             idle_seconds=req.traffic.throttle_idle_sec,
         )
 
+    def _maybe_append_main_fallback(
+        self,
+        req: ClientRequest,
+        candidates: list[Any],
+        tried_ids: set[int],
+        *,
+        is_not_visible: bool = False,
+    ) -> None:
+        """Append Main_Account on demand when OWNER_BOT_OR_MAIN allows fallback for this error/priority."""
+        if (
+            req.routing.policy != RoutingPolicy.OWNER_BOT_OR_MAIN
+            or not req.routing.allow_main_fallback
+        ):
+            return
+        if (
+            not is_not_visible
+            and req.priority not in hub_routing.PRIORITY_ALLOW_COOLED_MAIN_FALLBACK
+        ):
+            return
+        with self._lock:
+            main_client = self._main_client
+        if main_client is None or not is_client_connected(main_client):
+            return
+        excluded = set(req.routing.exclude_client_ids or ())
+        mid = id(main_client)
+        if mid in excluded or mid in tried_ids or any(c is main_client for c in candidates):
+            return
+        candidates.append(main_client)
+
     def _normalize_request(self, request: Union[ClientRequest, Mapping[str, Any]]) -> ClientRequest:
         if isinstance(request, ClientRequest):
             request.validate()
@@ -437,6 +466,9 @@ class TelegramClientHub:
                 except MessageNotVisibleError:
                     # Release bot slot in finally BEFORE acquiring main_client on the next loop iteration.
                     saw_not_visible = True
+                    self._maybe_append_main_fallback(
+                        req, candidates, tried_ids, is_not_visible=True
+                    )
                     continue
                 except FloodWaitError as exc:
                     self.mark_cooldown(client, exc.seconds + 1.0)
@@ -448,6 +480,9 @@ class TelegramClientHub:
                         req.source,
                         req.op.value,
                     )
+                    self._maybe_append_main_fallback(
+                        req, candidates, tried_ids, is_not_visible=False
+                    )
                     if len([c for c in candidates if id(c) not in tried_ids]) == 0 and req.reliability.retry_on_floodwait:
                         await asyncio.sleep(min(float(exc.seconds) + 1.0, req.reliability.max_floodwait_sleep_sec))
                         tried_ids.discard(id(client))
@@ -457,6 +492,9 @@ class TelegramClientHub:
                     raise
                 except Exception as exc:
                     last_exc = exc
+                    self._maybe_append_main_fallback(
+                        req, candidates, tried_ids, is_not_visible=False
+                    )
                     if not [c for c in candidates if id(c) not in tried_ids]:
                         raise
                     continue
@@ -482,103 +520,156 @@ class TelegramClientHub:
             raise ClientCancelledError(token.reason or "cancelled")
         group_id, raw_msg_id = self._resolve_target_coords(req)
         release_throttle = self._arm_throttle(req)
-        candidates = self.resolve_candidates(req, raw_msg_id=raw_msg_id, group_id=group_id)
-        if not candidates:
-            release_throttle()
-            raise ConnectionError(f"No connected Telegram client available for stream {req.source}.")
-
-        entry = self.scheduler.register(
-            req,
-            candidate_getter=lambda: candidates,
-            is_main_fn=self.is_main_client,
-        )
-        entry.runner_task = asyncio.current_task()
-        tried_ids: set[int] = set()
-        last_exc: Optional[BaseException] = None
-
-        while True:
-            remaining = [c for c in candidates if id(c) not in tried_ids and is_client_connected(c)]
-            if not remaining:
-                self.scheduler.mark_finished(entry.request.request_id)
-                release_throttle()
-                if last_exc is not None:
-                    raise last_exc
-                return StreamHandle(None, on_close=lambda: None)
-
-            client, slot_kind = await self.scheduler.wait_for_entry_slot(
-                entry,
-                preferred_clients=remaining,
-                timeout=req.reliability.queue_wait_timeout_sec,
-            )
-            tried_ids.add(id(client))
-            is_main = self.is_main_client(client)
-            try:
-                stream = await open_client_stream(
-                    client,
-                    req,
-                    is_main=is_main,
-                    group_id=group_id,
-                    raw_msg_id=raw_msg_id,
-                    sender_cache=self.sender_cache,
+        entry = None
+        held_slot: Optional[tuple[int, str]] = None
+        handed_off = False
+        try:
+            candidates = self.resolve_candidates(req, raw_msg_id=raw_msg_id, group_id=group_id)
+            if not candidates:
+                raise ConnectionError(
+                    f"No connected Telegram client available for stream {req.source}."
                 )
-            except MessageNotVisibleError:
-                self.slot_pool.release(id(client), slot_kind)
-                self.scheduler.notify()
-                continue
-            except (asyncio.CancelledError, ClientCancelledError):
-                self.slot_pool.release(id(client), slot_kind)
-                self.scheduler.mark_finished(entry.request.request_id)
+
+            entry = self.scheduler.register(
+                req,
+                candidate_getter=lambda: candidates,
+                is_main_fn=self.is_main_client,
+            )
+            entry.runner_task = asyncio.current_task()
+            tried_ids: set[int] = set()
+            last_exc: Optional[BaseException] = None
+
+            while True:
+                remaining = [
+                    c for c in candidates if id(c) not in tried_ids and is_client_connected(c)
+                ]
+                if not remaining:
+                    if last_exc is not None:
+                        raise last_exc
+                    return StreamHandle(None, on_close=lambda: None)
+
+                client, slot_kind = await self.scheduler.wait_for_entry_slot(
+                    entry,
+                    preferred_clients=remaining,
+                    timeout=req.reliability.queue_wait_timeout_sec,
+                )
+                held_slot = (id(client), slot_kind)
+                tried_ids.add(id(client))
+                is_main = self.is_main_client(client)
+                try:
+                    stream = await open_client_stream(
+                        client,
+                        req,
+                        is_main=is_main,
+                        group_id=group_id,
+                        raw_msg_id=raw_msg_id,
+                        sender_cache=self.sender_cache,
+                    )
+                except MessageNotVisibleError:
+                    self.slot_pool.release(*held_slot)
+                    held_slot = None
+                    self._maybe_append_main_fallback(
+                        req, candidates, tried_ids, is_not_visible=True
+                    )
+                    self.scheduler.notify()
+                    continue
+                except FloodWaitError as exc:
+                    self.slot_pool.release(*held_slot)
+                    held_slot = None
+                    self.mark_cooldown(client, exc.seconds + 1.0)
+                    last_exc = exc
+                    logger.warning(
+                        "ClientHub FloodWait (%ss) client=%s source=%s op=%s",
+                        exc.seconds,
+                        get_client_label(client),
+                        req.source,
+                        req.op.value,
+                    )
+                    self._maybe_append_main_fallback(
+                        req, candidates, tried_ids, is_not_visible=False
+                    )
+                    self.scheduler.notify()
+                    if (
+                        len([c for c in candidates if id(c) not in tried_ids]) == 0
+                        and req.reliability.retry_on_floodwait
+                    ):
+                        await asyncio.sleep(
+                            min(float(exc.seconds) + 1.0, req.reliability.max_floodwait_sleep_sec)
+                        )
+                        tried_ids.discard(id(client))
+                    continue
+                except (asyncio.CancelledError, ClientCancelledError):
+                    raise
+                except Exception as exc:
+                    self.slot_pool.release(*held_slot)
+                    held_slot = None
+                    self._maybe_append_main_fallback(
+                        req, candidates, tried_ids, is_not_visible=False
+                    )
+                    self.scheduler.notify()
+                    last_exc = exc
+                    continue
+
+                if stream is None:
+                    return StreamHandle(None, on_close=lambda: None)
+
+                cleaned = False
+                cid, sk, rid = id(client), slot_kind, entry.request.request_id
+
+                def _cleanup(
+                    cid: int = cid,
+                    sk: str = sk,
+                    rid: str = rid,
+                ) -> None:
+                    nonlocal cleaned
+                    if cleaned:
+                        return
+                    cleaned = True
+                    self.slot_pool.release(cid, sk)
+                    self.scheduler.mark_finished(rid)
+                    self.scheduler.notify()
+                    release_throttle()
+
+                handle = StreamHandle(stream, on_close=_cleanup)
+
+                def _on_cancel(
+                    _h: StreamHandle = handle,
+                    _entry: Any = entry,
+                    _clean: Callable[[], None] = _cleanup,
+                ) -> None:
+                    if _h._closed:
+                        return
+                    _h._closed = True
+                    raw_stream = _h._stream
+                    _h._stream = None
+                    if raw_stream is not None:
+                        close_fn = getattr(raw_stream, "aclose", None) or getattr(
+                            raw_stream, "close", None
+                        )
+                        if callable(close_fn):
+                            try:
+                                res = close_fn()
+                                if asyncio.iscoroutine(res):
+                                    _entry.loop.create_task(res)
+                            except Exception:
+                                pass
+                    _clean()
+
+                entry._on_cancel_cleanup = _on_cancel
+                # open_stream has returned; cancelling the group must close the handle, not cancel the caller task.
+                entry.runner_task = None
+                handed_off = True
+                held_slot = None
+                return handle
+        finally:
+            if not handed_off:
+                if held_slot is not None:
+                    self.slot_pool.release(*held_slot)
+                if entry is not None:
+                    entry.runner_task = None
+                    self.scheduler.mark_finished(entry.request.request_id)
                 self.scheduler.notify()
                 release_throttle()
-                raise
-            except Exception as exc:
-                self.slot_pool.release(id(client), slot_kind)
-                self.scheduler.notify()
-                last_exc = exc
-                continue
-
-            if stream is None:
-                self.slot_pool.release(id(client), slot_kind)
-                self.scheduler.mark_finished(entry.request.request_id)
-                self.scheduler.notify()
-                release_throttle()
-                return StreamHandle(None, on_close=lambda: None)
-
-            cleaned = False
-
-            def _cleanup(cid: int = id(client), sk: str = slot_kind, rid: str = entry.request.request_id) -> None:
-                nonlocal cleaned
-                if cleaned:
-                    return
-                cleaned = True
-                self.slot_pool.release(cid, sk)
-                self.scheduler.mark_finished(rid)
-                self.scheduler.notify()
-                release_throttle()
-
-            handle = StreamHandle(stream, on_close=_cleanup)
-
-            def _on_cancel(_h: StreamHandle = handle, _entry: Any = entry, _clean: Callable[[], None] = _cleanup) -> None:
-                if _h._closed:
-                    return
-                _h._closed = True
-                raw_stream = _h._stream
-                _h._stream = None
-                if raw_stream is not None:
-                    close_fn = getattr(raw_stream, "aclose", None) or getattr(raw_stream, "close", None)
-                    if callable(close_fn):
-                        try:
-                            res = close_fn()
-                            if asyncio.iscoroutine(res):
-                                _entry.loop.create_task(res)
-                        except Exception:
-                            pass
-                _clean()
-
-            entry._on_cancel_cleanup = _on_cancel
-            # open_stream has returned; cancelling the group must close the handle, not cancel the caller task.
-            entry.runner_task = None
-            return handle
 
     async def prefetch_senders(
         self,

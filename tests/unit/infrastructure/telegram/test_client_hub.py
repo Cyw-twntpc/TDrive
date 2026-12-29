@@ -107,7 +107,7 @@ def test_case2_owner_bot_or_main_routing():
     main = _make_main(9001)
     hub = _make_hub(main, [bot_a, bot_b])
 
-    # Connected owning bot -> [owner_bot, main]
+    # Connected owning bot at default P3 -> [owner_bot] (waits without grabbing main)
     req_owned = ClientRequest.from_dict(
         {
             "source": "t",
@@ -116,7 +116,19 @@ def test_case2_owner_bot_or_main_routing():
             "routing": {"policy": "owner_bot_or_main", "known_sender_id": 102},
         }
     )
-    assert hub.resolve_candidates(req_owned, raw_msg_id=10, group_id=-1003929145314) == [bot_b, main]
+    assert hub.resolve_candidates(req_owned, raw_msg_id=10, group_id=-1003929145314) == [bot_b]
+
+    # Connected owning bot at P1 interactive -> [owner_bot, main]
+    req_owned_p1 = ClientRequest.from_dict(
+        {
+            "source": "t",
+            "op": "get_messages",
+            "priority": "P1_INTERACTIVE_UI",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 10},
+            "routing": {"policy": "owner_bot_or_main", "known_sender_id": 102},
+        }
+    )
+    assert hub.resolve_candidates(req_owned_p1, raw_msg_id=10, group_id=-1003929145314) == [bot_b, main]
 
     # Offline/deleted bot -> [main] only
     req_offline = ClientRequest.from_dict(
@@ -133,7 +145,7 @@ def test_case2_owner_bot_or_main_routing():
     )
     assert hub.resolve_candidates(req_offline, raw_msg_id=11, group_id=-1003929145314) == [main]
 
-    # Human upload -> rotated bots + main fallback
+    # Human upload -> [main] directly (no read round-robin)
     req_human = ClientRequest.from_dict(
         {
             "source": "t",
@@ -142,9 +154,7 @@ def test_case2_owner_bot_or_main_routing():
             "routing": {"policy": "owner_bot_or_main", "known_sender_id": 9001},
         }
     )
-    cands = hub.resolve_candidates(req_human, raw_msg_id=12, group_id=-1003929145314)
-    assert len(cands) == 3 and main == cands[-1]
-    assert bot_a in cands and bot_b in cands
+    assert hub.resolve_candidates(req_human, raw_msg_id=12, group_id=-1003929145314) == [main]
 
 
 @pytest.mark.asyncio
@@ -153,6 +163,8 @@ async def test_case3_bot_to_bot_message_empty_fallback_to_main(caplog):
     bot_blind = _make_bot("blind_bot", 101, messages={})
     main = _make_main(9001, messages={64799: msg_64799})
     hub = _make_hub(main, [bot_blind])
+    # Seed cached owner so blind_bot is tried first and triggers MessageNotVisibleError -> main fallback.
+    hub.sender_cache.put(-1003929145314, 64799, 101, is_bot_sender=True)
 
     caplog.set_level(logging.WARNING)
     result = await hub.execute(
@@ -366,7 +378,7 @@ async def test_case8_upload_write_through_sender_cache_and_metadata_manager():
     g_idx, raw_id = utils.decode_global_msg_id(global_id)
     assert g_idx == 1 and raw_id == 555
 
-    # Cache hit confirms bot_a owns raw_id=555 with zero probe RPC
+    # Cache hit confirms bot_a owns raw_id=555 with zero probe RPC (P3 waits on bot_a; P1 spills to main)
     assert hub.sender_cache.get(-1003929145314, 555) == (101, True)
     req = ClientRequest.from_dict(
         {
@@ -376,8 +388,17 @@ async def test_case8_upload_write_through_sender_cache_and_metadata_manager():
             "routing": {"policy": "owner_bot_or_main"},
         }
     )
-    cands = hub.resolve_candidates(req, raw_msg_id=555, group_id=-1003929145314)
-    assert cands == [bot_a, main]
+    assert hub.resolve_candidates(req, raw_msg_id=555, group_id=-1003929145314) == [bot_a]
+    req_p1 = ClientRequest.from_dict(
+        {
+            "source": "metadata.fetch_map_file",
+            "op": "get_messages",
+            "priority": "P1_INTERACTIVE_UI",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 555},
+            "routing": {"policy": "owner_bot_or_main"},
+        }
+    )
+    assert hub.resolve_candidates(req_p1, raw_msg_id=555, group_id=-1003929145314) == [bot_a, main]
 
 
 @pytest.mark.asyncio
@@ -557,7 +578,8 @@ async def test_case12_health_maintenance_and_pack_gc_via_client_hub():
         )
     assert complete is True
     assert 10 in blobs
-    assert bot_blind.get_messages.await_count == 1
+    # Unknown sender routes directly to Main_Account without probing unrelated bots.
+    assert bot_blind.get_messages.await_count == 0
     assert main.get_messages.await_count == 1
 
 
@@ -609,7 +631,8 @@ async def test_case13_preview_service_hub_routing_and_single_download_throttle()
     try:
         data = await svc._download_preview_payload(bot_blind, 10, info)
         assert data == b"preview-jpeg-bytes"
-        assert bot_blind.get_messages.await_count == 1
+        # Unknown sender routes directly to Main_Account without probing unrelated bots.
+        assert bot_blind.get_messages.await_count == 0
         assert main.get_messages.await_count == 1
         # DOWNLOAD throttle engaged once; UPLOAD untouched
         assert ctrl.is_lane_throttled(ThrottleLane.DOWNLOAD) is True
@@ -722,7 +745,8 @@ async def test_case15_share_relay_resolve_thumbnails_uses_client_hub():
         {"h1": {"file_id": 10, "has_thumb": 1, "thumb_pack_msg_id": global_pack_id, "folder_id": 1}},
     )
     assert res == {"h1": "b64thumb"}
-    assert bot_blind.get_messages.await_count == 1
+    # Unknown sender routes directly to Main_Account without probing unrelated bots.
+    assert bot_blind.get_messages.await_count == 0
     assert main.get_messages.await_count == 1
     assert len(saved) == 1 and 10 in saved[0]
 
@@ -1224,11 +1248,300 @@ def test_case22_routing_places_healthy_main_ahead_of_cooled_bots():
             "routing": {"policy": "owner_bot_or_main", "allow_main_fallback": True, "max_attempts": 3},
         }
     )
+    # Unknown sender routes straight to Main_Account (no blind bot round-robin).
     owner_candidates = hub.resolve_candidates(owner_req)
-    assert owner_candidates[:2] == [healthy_bot, main]
-    assert len(owner_candidates) == 3
+    assert owner_candidates == [main]
 
     # When all worker bots are cooling down, healthy main_client must be first.
     hub.mark_cooldown(healthy_bot, 60.0)
     all_cooled = hub.resolve_candidates(rr_req)
     assert all_cooled[0] is main
+
+
+@pytest.mark.asyncio
+async def test_case23_unknown_sender_with_five_bots_routes_directly_to_main():
+    """With 5 healthy worker bots and max_attempts=3, unknown sender reads go straight to Main_Account."""
+    bots = [_make_bot(f"bot_{i}", 200 + i, messages={}) for i in range(5)]
+    msg = SimpleNamespace(id=65093, sender_id=204, sender=SimpleNamespace(bot=True))
+    main = _make_main(9001, messages={65093: msg})
+    hub = _make_hub(main, bots)
+
+    result = await hub.execute(
+        {
+            "source": "metadata.fetch_map_file",
+            "op": "get_messages",
+            "priority": "P1_INTERACTIVE_UI",
+            "target": {"scope": "storage_group", "group_id": -1003929145314, "raw_msg_id": 65093},
+            "routing": {
+                "policy": "owner_bot_or_main",
+                "allow_main_fallback": True,
+                "max_attempts": 3,
+            },
+        }
+    )
+    assert result is msg
+    assert main.get_messages.await_count == 1
+    for b in bots:
+        assert b.get_messages.await_count == 0
+    # Sender metadata must be backfilled into sender_cache for subsequent reads.
+    assert hub.sender_cache.get(-1003929145314, 65093) == (204, True)
+
+
+@pytest.mark.asyncio
+async def test_case24_priority_gated_main_fallback_matrix():
+    """Verify full P0-P5 routing and dynamic failover rules for known owner_bot."""
+    from telethon.errors import FloodWaitError
+
+    from core_app.infrastructure.telegram.client_hub import (
+        ClientOp,
+        ClientPriority,
+        ClientReliability,
+        ClientRouting,
+        ClientTarget,
+        RoutingPolicy,
+    )
+
+    owner = _make_bot("owner_bot", 101, messages={})
+    other = _make_bot("other_bot", 102, messages={})
+    main = _make_main(9001, messages={})
+    hub = _make_hub(main, [owner, other])
+
+    def _req(prio: ClientPriority) -> ClientRequest:
+        return ClientRequest(
+            source="test.matrix",
+            op=ClientOp.GET_MESSAGES,
+            priority=prio,
+            target=ClientTarget(group_id=-1003929145314, raw_msg_id=50),
+            routing=ClientRouting(
+                policy=RoutingPolicy.OWNER_BOT_OR_MAIN,
+                allow_main_fallback=True,
+                known_sender_id=101,
+            ),
+            reliability=ClientReliability(retry_on_floodwait=False),
+        )
+
+    # Healthy owner_bot matrix
+    for p in (
+        ClientPriority.P0_CRITICAL_CONTROL,
+        ClientPriority.P1_INTERACTIVE_UI,
+        ClientPriority.P2_REALTIME_PREFETCH,
+    ):
+        assert hub.resolve_candidates(_req(p)) == [owner, main]
+    for p in (
+        ClientPriority.P3_USER_TRANSFER,
+        ClientPriority.P4_REACTIVE_MAINTENANCE,
+        ClientPriority.P5_BACKGROUND_MAINTENANCE,
+    ):
+        assert hub.resolve_candidates(_req(p)) == [owner]
+
+    # Cooled-down owner_bot matrix
+    hub.mark_cooldown(owner, 60.0)
+    for p in (
+        ClientPriority.P0_CRITICAL_CONTROL,
+        ClientPriority.P1_INTERACTIVE_UI,
+        ClientPriority.P2_REALTIME_PREFETCH,
+        ClientPriority.P3_USER_TRANSFER,
+    ):
+        assert hub.resolve_candidates(_req(p)) == [main, owner]
+    for p in (
+        ClientPriority.P4_REACTIVE_MAINTENANCE,
+        ClientPriority.P5_BACKGROUND_MAINTENANCE,
+    ):
+        assert hub.resolve_candidates(_req(p)) == [owner]
+
+    # Clear cooldown and test dynamic FloodWait failover on P3 vs P5.
+    hub._cooldown_until.clear()
+    sentinel = SimpleNamespace(id=50, sender_id=101)
+    owner.get_messages = AsyncMock(side_effect=FloodWaitError(request=None, capture=10))
+    main.get_messages = AsyncMock(return_value=[sentinel])
+
+    # P3 fails over to main on FloodWait.
+    res_p3 = await hub.execute(_req(ClientPriority.P3_USER_TRANSFER))
+    assert res_p3 is sentinel
+    assert main.get_messages.await_count == 1
+    assert other.get_messages.await_count == 0
+
+    # P5 must NOT steal main on FloodWait.
+    hub._cooldown_until.clear()
+    main.get_messages.reset_mock()
+    with pytest.raises(FloodWaitError):
+        await hub.execute(_req(ClientPriority.P5_BACKGROUND_MAINTENANCE))
+    assert main.get_messages.await_count == 0
+
+    # P5 DOES fail over to main on MessageNotVisibleError (empty response).
+    hub._cooldown_until.clear()
+    owner.get_messages = AsyncMock(return_value=[None])
+    res_p5_missing = await hub.execute(_req(ClientPriority.P5_BACKGROUND_MAINTENANCE))
+    assert res_p5_missing is sentinel
+    assert main.get_messages.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_case25_map_s_field_and_map_sender_id_zero_probe_after_cache_clear():
+    """Upload writes Map 's' + files.map_sender_id; clearing caches still hits owner_bot directly."""
+    from core_app.infrastructure.database.main_db.database import DatabaseConnection
+    from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
+    from core_app.infrastructure.telegram.metadata_manager import MetadataManager
+    import itertools
+
+    DatabaseConnection._instance = None
+    db = DatabaseConnection(":memory:")
+    try:
+        file_repo = FileRepository(db)
+        with db.locked_connection() as conn:
+            root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()[0]
+        fid, _ = file_repo.add_file(root_id, "persist.bin", file_hash="hp", size=100, modif_date_ts=1.0)
+
+        sent_texts = {}
+
+        async def _fake_send_message(_gid, text):
+            sent_texts[555] = text
+            return SimpleNamespace(id=555)
+
+        bot_owner = _make_bot("bot_owner", 101)
+        bot_owner.send_message = AsyncMock(side_effect=_fake_send_message)
+        bot_other = _make_bot("bot_other", 102)
+        main = _make_main(9001)
+        hub = _make_hub(main, [bot_owner, bot_other])
+        shared_state = SimpleNamespace(
+            client=main,
+            clients_pool=[bot_owner, bot_other],
+            client_hub=hub,
+            active_group_index=1,
+            active_telegram_group_id=-1003929145314,
+            current_group_msg_count=0,
+            group_id_map={1: -1003929145314},
+            get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+            api_id=12345,
+            preview_cache=None,
+            loop=asyncio.get_running_loop(),
+        )
+        mm = MetadataManager(db, shared_state)
+        MetadataManager._map_rr_counter = itertools.count()
+        chunk_gmid = utils.encode_global_msg_id(1, 777)
+
+        await mm.process_file_transfer(
+            main,
+            12345,
+            root_id,
+            fid,
+            [[1, chunk_gmid, "ch_hash"]],
+            metadata={"k": "v"},
+            chunk_senders={chunk_gmid: 102},
+        )
+        saved_map_gmid, saved_map_sender_id = file_repo.get_file_map_info(fid)
+        assert saved_map_gmid is not None
+        assert saved_map_sender_id == 101
+
+        # Simulate app restart: clear both in-memory map cache and hub sender_cache.
+        mm._map_cache.clear()
+        hub.sender_cache.clear()
+        map_msg = SimpleNamespace(id=555, text=sent_texts[555], sender_id=101)
+        bot_owner.get_messages = AsyncMock(return_value=[map_msg])
+        main.get_messages = AsyncMock(return_value=[None])
+
+        chunks = await mm.get_file_chunks(main, 12345, fid)
+        assert chunks == [[1, chunk_gmid, "ch_hash"]]
+        # Map fetch went directly to bot_owner using files.map_sender_id (zero main probes).
+        assert bot_owner.get_messages.await_count == 1
+        assert main.get_messages.await_count == 0
+        # Chunk sender 's' was hydrated into client_hub.sender_cache.
+        assert hub.sender_cache.get(-1003929145314, 777) == (102, True)
+    finally:
+        DatabaseConnection._instance = None
+
+
+@pytest.mark.asyncio
+async def test_case26_open_stream_cleanup_on_cancel_timeout_and_floodwait_cooldown():
+    """open_stream releases scheduler/slot/throttle on cancel or timeout and marks FloodWait cooldown."""
+    from telethon.errors import FloodWaitError
+
+    owner = _make_bot("owner_stream_bot", 101)
+    main = _make_main(9001)
+    hub = _make_hub(main, [owner])
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    ctrl = hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+
+    try:
+        # 1. Timeout during wait_for_entry_slot cleans up scheduler and throttle refcount.
+        orig_wait = hub.scheduler.wait_for_entry_slot
+        hub.scheduler.wait_for_entry_slot = AsyncMock(side_effect=TimeoutError("queue full"))
+        with pytest.raises(TimeoutError):
+            await hub.open_stream(
+                {
+                    "source": "stream.timeout",
+                    "op": "open_stream",
+                    "priority": "P1_INTERACTIVE_UI",
+                    "target": {"group_id": -1003929145314, "raw_msg_id": 10},
+                    "routing": {"policy": "owner_bot_or_main", "known_sender_id": 101},
+                }
+            )
+        assert ctrl.active_count(ThrottleLane.DOWNLOAD) == 0
+        assert hub.slot_pool.snapshot() == {}
+        assert sum(hub.scheduler.get_diagnostics_snapshot()["queues"].values()) == 0
+        hub.scheduler.wait_for_entry_slot = orig_wait
+
+        # 2. FloodWaitError during open_client_stream marks cooldown and fails over to main.
+        sentinel_msg = SimpleNamespace(id=10, sender_id=101, media=object())
+        owner.get_messages = AsyncMock(side_effect=FloodWaitError(request=None, capture=30))
+        main.get_messages = AsyncMock(return_value=[sentinel_msg])
+
+        async def _fake_iter(_media, **_kwargs):
+            yield b"stream-data"
+
+        main.iter_download = _fake_iter
+
+        handle = await hub.open_stream(
+            {
+                "source": "stream.flood",
+                "op": "open_stream",
+                "priority": "P1_INTERACTIVE_UI",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 10},
+                "routing": {"policy": "owner_bot_or_main", "known_sender_id": 101},
+            }
+        )
+        assert hub.is_in_cooldown(owner) is True
+        chunks = [chunk async for chunk in handle]
+        assert chunks == [b"stream-data"]
+        assert ctrl.active_count(ThrottleLane.DOWNLOAD) == 0
+        assert hub.slot_pool.snapshot() == {}
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case27_save_map_file_with_sender_uses_hub_and_fails_over_on_floodwait():
+    """save_map_file_with_sender skips cooled bots, handles FloodWait via hub, and caches sender."""
+    from telethon.errors import FloodWaitError
+
+    from core_app.infrastructure.telegram.metadata_manager import MetadataManager
+
+    bot_cooled = _make_bot("bot_cooled", 101)
+    bot_cooled.send_message = AsyncMock(side_effect=FloodWaitError(request=None, capture=20))
+    bot_ok = _make_bot("bot_ok", 102)
+    bot_ok.send_message = AsyncMock(return_value=SimpleNamespace(id=888))
+    main = _make_main(9001)
+    hub = _make_hub(main, [bot_cooled, bot_ok])
+    hub.mark_cooldown(bot_cooled, 60.0)
+
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[bot_cooled, bot_ok],
+        client_hub=hub,
+        active_group_index=1,
+        group_id_map={1: -1003929145314},
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        api_id=12345,
+        preview_cache=None,
+        loop=asyncio.get_running_loop(),
+    )
+    mm = MetadataManager(MagicMock(), shared_state)
+    gmid, sender_id = await mm.save_map_file_with_sender(main, -1003929145314, 12345, {"1": {"c": []}})
+    assert utils.decode_global_msg_id(gmid) == (1, 888)
+    assert sender_id == 102
+    assert bot_cooled.send_message.await_count == 0
+    assert bot_ok.send_message.await_count == 1
+    assert hub.sender_cache.get(-1003929145314, 888) == (102, True)

@@ -8,6 +8,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from core_app.core import utils
 from core_app.infrastructure.telegram.client_hub.request import (
+    ClientPriority,
     ClientRequest,
     RoutingPolicy,
     is_client_connected,
@@ -17,6 +18,19 @@ from core_app.infrastructure.telegram.client_hub.sender_cache import (
     extract_msg_sender,
 )
 
+# High-priority interactive reads may spill onto Main_Account even while owner_bot is healthy.
+HIGH_PRIORITY_MAIN_SPILL = frozenset(
+    {
+        ClientPriority.P0_CRITICAL_CONTROL,
+        ClientPriority.P1_INTERACTIVE_UI,
+        ClientPriority.P2_REALTIME_PREFETCH,
+    }
+)
+# P0-P3 may fail over to Main_Account when owner_bot is cooled down or errors out.
+PRIORITY_ALLOW_COOLED_MAIN_FALLBACK = HIGH_PRIORITY_MAIN_SPILL | frozenset(
+    {ClientPriority.P3_USER_TRANSFER}
+)
+
 
 def extract_self_id(client: Any) -> Optional[int]:
     """Return a positive integer Telegram user ID from ``client._self_id`` when available."""
@@ -24,6 +38,20 @@ def extract_self_id(client: Any) -> Optional[int]:
     if isinstance(val, int) and not isinstance(val, bool) and val > 0:
         return val
     return None
+
+
+def resolve_client_sender_id(
+    client: Any, main_user_id: Optional[int] = None
+) -> tuple[Optional[int], bool]:
+    """Return ``(sender_id, is_bot)`` for a Telegram client (worker bot or main user)."""
+    if client is None:
+        return None, False
+    worker_id = getattr(client, "tdrive_worker_id", None)
+    if isinstance(worker_id, int) and not isinstance(worker_id, bool) and worker_id > 0:
+        return worker_id, True
+    if isinstance(main_user_id, int) and not isinstance(main_user_id, bool) and main_user_id > 0:
+        return main_user_id, False
+    return extract_self_id(client), False
 
 
 def resolve_target_coords(
@@ -117,17 +145,28 @@ def resolve_candidates(
             is_healthy=_healthy,
             rr_counter=rr_counter,
         )
-        return ordered[:max_attempts]
+        sliced = ordered[:max_attempts]
+        if (
+            main_usable
+            and max_attempts >= 2
+            and _healthy(main_client)
+            and main_client not in sliced
+        ):
+            sliced[-1] = main_client
+        return sliced
 
-    # OWNER_BOT_OR_MAIN: route bot-uploaded messages to owning bot -> main account.
+    # OWNER_BOT_OR_MAIN: sender-aware read routing without blind worker-bot round-robin.
     sender_id: Optional[int] = req.routing.known_sender_id
-    is_bot_sender: bool = bool(req.routing.known_sender_is_bot)
     if sender_id is None and msg_obj is not None:
-        sender_id, is_bot_sender = extract_msg_sender(msg_obj)
+        sender_id, _ = extract_msg_sender(msg_obj)
     if sender_id is None and group_id is not None and raw_msg_id is not None:
         cached = sender_cache.get(group_id, raw_msg_id)
         if cached is not None:
-            sender_id, is_bot_sender = cached
+            sender_id, _ = cached
+
+    # Unknown sender routes directly to Main_Account to avoid bot-to-bot MessageEmpty probes.
+    if sender_id is None:
+        return [main_client] if main_usable else []
 
     bot_by_id: dict[int, Any] = {}
     for b in active_bots:
@@ -135,25 +174,36 @@ def resolve_candidates(
         if isinstance(wid, int) and not isinstance(wid, bool) and wid > 0:
             bot_by_id[wid] = b
 
-    if sender_id is not None and sender_id in bot_by_id:
+    if sender_id in bot_by_id:
         owner_bot = bot_by_id[sender_id]
-        if _healthy(owner_bot) or not main_usable:
-            result = [owner_bot]
-            if main_usable and req.routing.allow_main_fallback and main_client is not owner_bot:
-                result.append(main_client)
-            return result[:max_attempts]
-        return [main_client, owner_bot][:max_attempts]
+        owner_healthy = _healthy(owner_bot)
+        can_use_main = (
+            main_usable
+            and req.routing.allow_main_fallback
+            and main_client is not owner_bot
+        )
+        if req.priority in HIGH_PRIORITY_MAIN_SPILL:
+            # P0/P1/P2: healthy owner_bot may spill to main; cooled owner_bot prefers main first.
+            if owner_healthy:
+                result = [owner_bot]
+                if can_use_main:
+                    result.append(main_client)
+                return result[:max_attempts]
+            if can_use_main:
+                return [main_client, owner_bot][:max_attempts]
+            return [owner_bot][:max_attempts]
 
-    if sender_id is not None and (
-        is_bot_sender or (resolved_main_uid is not None and sender_id != resolved_main_uid)
-    ):
-        return [main_client] if main_usable else []
+        if req.priority == ClientPriority.P3_USER_TRANSFER:
+            # P3: wait on healthy owner_bot; fail over to main only when cooled down.
+            if owner_healthy:
+                return [owner_bot][:max_attempts]
+            if can_use_main:
+                return [main_client, owner_bot][:max_attempts]
+            return [owner_bot][:max_attempts]
 
-    ordered = _order_bots_and_main(
-        active_bots,
-        main_client,
-        include_main=bool(main_usable and req.routing.allow_main_fallback),
-        is_healthy=_healthy,
-        rr_counter=rr_counter,
-    )
-    return ordered[:max_attempts]
+        # P4/P5: never pre-empt Main_Account on cooldown (MessageNotVisibleError handled in hub).
+        return [owner_bot][:max_attempts]
+
+    # Main user, offline/deleted bot, or other sender routes directly to Main_Account.
+    _ = resolved_main_uid
+    return [main_client] if main_usable else []

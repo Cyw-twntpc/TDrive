@@ -210,18 +210,65 @@ class MetadataManager(BaseCloudSnapshotManager):
         enc_data = await msg.download_media(file=bytes)
         return await asyncio.to_thread(self._decode_map_bytes_sync, enc_data, False, key, map_msg_id, api_id)
 
+    def _hydrate_map_chunk_senders(self, map_data: Any) -> None:
+        """Populate client_hub.sender_cache from optional per-file 's' chunk-sender maps."""
+        if not isinstance(map_data, dict):
+            return
+        shared_state = getattr(self, "shared_state", None)
+        hub = getattr(shared_state, "client_hub", None) if shared_state is not None else None
+        sender_cache = getattr(hub, "sender_cache", None) if hub is not None else None
+        if sender_cache is None or not callable(getattr(sender_cache, "put", None)):
+            return
+        get_gid = getattr(shared_state, "get_telegram_group_id", None)
+        if not callable(get_gid):
+            return
+        worker_ids: set[int] = set()
+        for bot in getattr(shared_state, "clients_pool", None) or ():
+            wid = getattr(bot, "tdrive_worker_id", None)
+            if isinstance(wid, int) and not isinstance(wid, bool) and wid > 0:
+                worker_ids.add(wid)
+        for file_entry in map_data.values():
+            if not isinstance(file_entry, dict):
+                continue
+            raw_senders = file_entry.get("s")
+            if not isinstance(raw_senders, dict):
+                continue
+            for gmid_key, raw_sid in raw_senders.items():
+                try:
+                    gmid = int(gmid_key)
+                    sid = int(raw_sid)
+                except (TypeError, ValueError):
+                    continue
+                if gmid <= 0 or sid <= 0:
+                    continue
+                try:
+                    g_idx, raw_id = utils.decode_global_msg_id(gmid)
+                    target_gid = get_gid(g_idx)
+                except Exception:
+                    continue
+                if target_gid is None:
+                    continue
+                sender_cache.put(
+                    int(target_gid),
+                    int(raw_id),
+                    sid,
+                    is_bot_sender=(sid in worker_ids),
+                )
+
     async def fetch_map_file(
         self,
         client,
         api_id: int,
         map_msg_id: int,
         *,
+        known_sender_id: Optional[int] = None,
         priority: Any = None,
         cancel_group: Optional[str] = None,
     ) -> Dict:
         if map_msg_id in self._map_cache:
             self._map_cache.move_to_end(map_msg_id)
             cached = self._map_cache[map_msg_id]
+            self._hydrate_map_chunk_senders(cached)
             return cached
 
         preview_cache = self._get_preview_cache()
@@ -233,6 +280,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                     if len(self._map_cache) >= self._cache_size:
                         self._map_cache.popitem(last=False)
                     self._map_cache[map_msg_id] = local_map_data
+                    self._hydrate_map_chunk_senders(local_map_data)
                     return local_map_data
             except Exception as cache_exc:
                 logger.debug("Local chunk map cache lookup skipped for %s: %s", map_msg_id, cache_exc)
@@ -243,10 +291,21 @@ class MetadataManager(BaseCloudSnapshotManager):
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
 
             hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
+            used_hub = hub is not None
             if hub is not None:
                 obs: Dict[str, Any] = {"tag": f"map_msg_id={map_msg_id}"}
                 if cancel_group is not None:
                     obs["cancel_group"] = cancel_group
+                routing_cfg: Dict[str, Any] = {
+                    "policy": "owner_bot_or_main",
+                    "allow_main_fallback": True,
+                }
+                if (
+                    isinstance(known_sender_id, int)
+                    and not isinstance(known_sender_id, bool)
+                    and known_sender_id > 0
+                ):
+                    routing_cfg["known_sender_id"] = known_sender_id
                 msg = await hub.execute(
                     {
                         "source": "metadata.fetch_map_file",
@@ -257,10 +316,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                             "group_id": target_gid,
                             "raw_msg_id": raw_map_msg_id,
                         },
-                        "routing": {
-                            "policy": "owner_bot_or_main",
-                            "allow_main_fallback": True,
-                        },
+                        "routing": routing_cfg,
                         "traffic": {"trigger_bg_throttle": False},
                         "observability": obs,
                     }
@@ -269,20 +325,29 @@ class MetadataManager(BaseCloudSnapshotManager):
             else:
                 msgs = await client.get_messages(target_gid, ids=[raw_map_msg_id])
             if not msgs or not msgs[0]:
-                client_name = getattr(client, "tdrive_worker_name", "Main_Account") if client is not None else "unknown"
+                via = (
+                    "client_hub"
+                    if used_hub
+                    else (
+                        getattr(client, "tdrive_worker_name", "Main_Account")
+                        if client is not None
+                        else "unknown"
+                    )
+                )
                 logger.warning(
                     f"fetch_map_file: no messages returned for map_msg_id={map_msg_id} "
-                    f"(raw={raw_map_msg_id}, group={target_gid}, client={client_name})"
+                    f"(raw={raw_map_msg_id}, group={target_gid}, via={via})"
                 )
                 return {}
 
             key = cr.generate_key_from_api_id(str(api_id))
             json_data = await self._decode_map_message(msgs[0], key, map_msg_id, api_id=api_id)
 
-            # Cache it
+            # Cache it and hydrate chunk sender hints immediately.
             if len(self._map_cache) >= self._cache_size:
                 self._map_cache.popitem(last=False)
             self._map_cache[map_msg_id] = json_data
+            self._hydrate_map_chunk_senders(json_data)
 
             if preview_cache is not None:
                 try:
@@ -302,6 +367,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         map_msg_ids: List[int],
         results: Dict[int, Dict],
         *,
+        known_senders: Optional[Dict[int, Optional[int]]] = None,
         priority: Any = None,
         cancel_group: Optional[str] = None,
     ) -> None:
@@ -313,7 +379,10 @@ class MetadataManager(BaseCloudSnapshotManager):
             extra_kwargs["cancel_group"] = cancel_group
         for mid in map_msg_ids:
             try:
-                results[mid] = await self.fetch_map_file(client, api_id, mid, **extra_kwargs)
+                per_call = dict(extra_kwargs)
+                if known_senders and known_senders.get(mid) is not None:
+                    per_call["known_sender_id"] = known_senders[mid]
+                results[mid] = await self.fetch_map_file(client, api_id, mid, **per_call)
             except Exception as e:
                 logger.error(f"Failed to fetch map {mid} during deletion: {e}")
             finally:
@@ -329,6 +398,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         results: Dict[int, Dict],
         legacy_downloads: List[tuple[int, Any]],
         *,
+        known_sender_id: Optional[int] = None,
         priority: Any = None,
         cancel_group: Optional[str] = None,
     ) -> None:
@@ -341,6 +411,22 @@ class MetadataManager(BaseCloudSnapshotManager):
                 obs: Dict[str, Any] = {}
                 if cancel_group is not None:
                     obs["cancel_group"] = cancel_group
+                if (
+                    isinstance(known_sender_id, int)
+                    and not isinstance(known_sender_id, bool)
+                    and known_sender_id > 0
+                ):
+                    routing_cfg: Dict[str, Any] = {
+                        "policy": "owner_bot_or_main",
+                        "allow_main_fallback": True,
+                        "known_sender_id": known_sender_id,
+                    }
+                else:
+                    # Mixed or unknown map senders go straight to Main_Account in one batch RPC.
+                    routing_cfg = {
+                        "policy": "main_only",
+                        "allow_worker_bots": False,
+                    }
                 found_map = await hub.execute_batch(
                     {
                         "source": "metadata.fetch_map_batch",
@@ -351,10 +437,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                             "group_id": target_gid,
                             "batch_targets": raw_ids,
                         },
-                        "routing": {
-                            "policy": "owner_bot_or_main",
-                            "allow_main_fallback": True,
-                        },
+                        "routing": routing_cfg,
                         "traffic": {"trigger_bg_throttle": False},
                         "observability": obs,
                     }
@@ -390,7 +473,9 @@ class MetadataManager(BaseCloudSnapshotManager):
 
             if getattr(msg, "text", None) and str(msg.text).startswith("TDM:"):
                 try:
-                    results[global_msg_id] = await self._decode_map_message(msg, key, global_msg_id, api_id=api_id)
+                    decoded = await self._decode_map_message(msg, key, global_msg_id, api_id=api_id)
+                    results[global_msg_id] = decoded
+                    self._hydrate_map_chunk_senders(decoded)
                 except Exception as e:
                     logger.error(f"Failed to decode map {global_msg_id} during deletion: {e}")
             else:
@@ -404,6 +489,7 @@ class MetadataManager(BaseCloudSnapshotManager):
         default_group_id: Optional[int] = None,
         evict_cache: bool = True,
         *,
+        known_senders: Optional[Dict[int, Optional[int]]] = None,
         priority: Any = None,
         cancel_group: Optional[str] = None,
     ) -> Dict[int, Dict]:
@@ -416,6 +502,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                 api_id,
                 unique_ids,
                 results,
+                known_senders=known_senders,
                 priority=priority,
                 cancel_group=cancel_group,
             )
@@ -429,6 +516,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                 else:
                     self._map_cache.move_to_end(mid)
                     results[mid] = self._map_cache[mid]
+                self._hydrate_map_chunk_senders(results[mid])
 
         if not uncached_ids:
             return results
@@ -438,6 +526,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                 api_id,
                 uncached_ids,
                 results,
+                known_senders=known_senders,
                 priority=priority,
                 cancel_group=cancel_group,
             )
@@ -458,15 +547,23 @@ class MetadataManager(BaseCloudSnapshotManager):
 
         legacy_downloads: List[tuple[int, Any]] = []
         for target_gid, pairs in by_group.items():
+            # Group by uniform known_sender_id when available so bot-owned maps avoid Main_Account.
             for i in range(0, len(pairs), 100):
+                slice_pairs = pairs[i : i + 100]
+                slice_senders = {
+                    (known_senders.get(gid) if known_senders else None)
+                    for _, gid in slice_pairs
+                }
+                uniform_sender = next(iter(slice_senders)) if len(slice_senders) == 1 else None
                 await self._fetch_group_map_batch(
                     client,
                     api_id,
                     target_gid,
-                    pairs[i : i + 100],
+                    slice_pairs,
                     key,
                     results,
                     legacy_downloads,
+                    known_sender_id=uniform_sender,
                     priority=priority,
                     cancel_group=cancel_group,
                 )
@@ -477,7 +574,9 @@ class MetadataManager(BaseCloudSnapshotManager):
             async def _download_legacy(gid: int, message):
                 async with sem:
                     try:
-                        results[gid] = await self._decode_map_message(message, key, gid, api_id=api_id)
+                        decoded = await self._decode_map_message(message, key, gid, api_id=api_id)
+                        results[gid] = decoded
+                        self._hydrate_map_chunk_senders(decoded)
                     except Exception as e:
                         logger.error(f"Failed to download legacy map {gid} during deletion: {e}")
 
@@ -508,53 +607,191 @@ class MetadataManager(BaseCloudSnapshotManager):
         legacy_encrypted = cr.encrypt(legacy_compressed, key)
         return text_payload, legacy_encrypted
 
-    async def save_map_file(self, client, group_id: int, api_id: int, map_data: Dict) -> int:
-        """
-        Compresses, Encrypts (API_ID Key), Uploads Map. Returns bit-packed global_msg_id.
-        """
+    async def save_map_file_with_sender(
+        self,
+        client,
+        group_id: int,
+        api_id: int,
+        map_data: Dict,
+        *,
+        priority: Any = None,
+    ) -> tuple[int, Optional[int]]:
+        """Compress, encrypt, and upload a Map file, returning ``(global_msg_id, sender_id)``."""
         try:
-            text_payload, legacy_encrypted = await asyncio.to_thread(self._encode_map_payload_sync, map_data, api_id)
+            from telethon.errors import FloodWaitError
 
-            available_bots = (
-                [b for b in (getattr(self.shared_state, "clients_pool", None) or []) if b and b.is_connected()]
-                if hasattr(self, "shared_state") and self.shared_state
-                else []
+            from core_app.infrastructure.telegram.client_hub import (
+                ClientOp,
+                ClientPriority,
+                ClientRequest,
+                ClientRouting,
+                ClientTarget,
+                RoutingPolicy,
+                TelegramClientHub,
+                ThrottleLane,
             )
-            send_client = (
-                available_bots[next(MetadataManager._map_rr_counter) % len(available_bots)]
-                if available_bots
-                else client
+            from core_app.infrastructure.telegram.client_hub.routing import resolve_client_sender_id
+
+            text_payload, legacy_encrypted = await asyncio.to_thread(
+                self._encode_map_payload_sync, map_data, api_id
             )
+            shared_state = getattr(self, "shared_state", None)
+            raw_hub = getattr(shared_state, "client_hub", None) if shared_state is not None else None
+            hub = raw_hub if isinstance(raw_hub, TelegramClientHub) else None
+            effective_prio = priority if priority is not None else ClientPriority.P3_USER_TRANSFER
+
+            if hub is not None:
+                req = ClientRequest(
+                    source="metadata.save_map_file",
+                    op=ClientOp.SEND_TEXT if legacy_encrypted is None else ClientOp.UPLOAD_BYTES,
+                    priority=effective_prio,
+                    target=ClientTarget(group_id=int(group_id)),
+                    routing=ClientRouting(
+                        policy=RoutingPolicy.WORKER_ROUND_ROBIN_THEN_MAIN,
+                        allow_main_fallback=True,
+                        max_attempts=3,
+                    ),
+                )
+                candidates = hub.resolve_candidates(req)
+                if not candidates and client is not None:
+                    candidates = [client]
+            else:
+                available_bots = (
+                    [
+                        b
+                        for b in (getattr(shared_state, "clients_pool", None) or [])
+                        if b and b.is_connected()
+                    ]
+                    if shared_state is not None
+                    else []
+                )
+                cooldowns = (
+                    getattr(shared_state, "bot_cooldown_until", None)
+                    if shared_state is not None
+                    else None
+                )
+                if isinstance(cooldowns, dict) and available_bots:
+                    now = __import__("time").monotonic()
+                    healthy_bots = [b for b in available_bots if cooldowns.get(id(b), 0.0) <= now]
+                    if healthy_bots:
+                        available_bots = healthy_bots
+                if available_bots:
+                    start = next(MetadataManager._map_rr_counter) % len(available_bots)
+                    candidates = available_bots[start:] + available_bots[:start]
+                    if client is not None and client not in candidates:
+                        candidates.append(client)
+                else:
+                    candidates = [client] if client is not None else []
+
+            if not candidates:
+                raise ConnectionError("No connected Telegram client available to save map file.")
 
             # Snapshot group index BEFORE sending to prevent rotation races mid-upload
             active_g_idx = 1
-            if hasattr(self, "shared_state") and self.shared_state:
-                group_map = getattr(self.shared_state, "group_id_map", None) or {}
+            if shared_state is not None:
+                group_map = getattr(shared_state, "group_id_map", None) or {}
                 matched_idx = next((idx for idx, gid in group_map.items() if gid == group_id), None)
                 active_g_idx = (
-                    matched_idx if matched_idx is not None else getattr(self.shared_state, "active_group_index", 1)
+                    matched_idx
+                    if matched_idx is not None
+                    else getattr(shared_state, "active_group_index", 1)
                 )
 
-            if legacy_encrypted is None:
-                msg = await send_client.send_message(group_id, text_payload)
-            else:
-                f = io.BytesIO(legacy_encrypted)
-                f.name = "map.bin"
-                msg = await send_client.send_file(group_id, file=f, force_document=True)
+            msg = None
+            send_client = None
+            last_exc: Optional[BaseException] = None
+            for attempt_idx, candidate in enumerate(candidates):
+                try:
+                    if hub is not None:
+                        async with hub.acquire_slot(
+                            candidate,
+                            priority=effective_prio,
+                            source="metadata.save_map_file",
+                            throttle_lane=ThrottleLane.UPLOAD,
+                            trigger_bg_throttle=False,
+                        ):
+                            if legacy_encrypted is None:
+                                msg = await candidate.send_message(group_id, text_payload)
+                            else:
+                                f = io.BytesIO(legacy_encrypted)
+                                f.name = "map.bin"
+                                msg = await candidate.send_file(
+                                    group_id, file=f, force_document=True
+                                )
+                    else:
+                        if legacy_encrypted is None:
+                            msg = await candidate.send_message(group_id, text_payload)
+                        else:
+                            f = io.BytesIO(legacy_encrypted)
+                            f.name = "map.bin"
+                            msg = await candidate.send_file(group_id, file=f, force_document=True)
+                    send_client = candidate
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except FloodWaitError as exc:
+                    last_exc = exc
+                    if hub is not None:
+                        hub.mark_cooldown(candidate, exc.seconds + 1.0)
+                    elif (
+                        shared_state is not None
+                        and isinstance(getattr(shared_state, "bot_cooldown_until", None), dict)
+                    ):
+                        shared_state.bot_cooldown_until[id(candidate)] = (
+                            __import__("time").monotonic() + float(exc.seconds) + 1.0
+                        )
+                    logger.warning(
+                        "save_map_file FloodWait (%ss) on %s (attempt %d/%d)",
+                        exc.seconds,
+                        getattr(candidate, "tdrive_worker_name", "Main_Account"),
+                        attempt_idx + 1,
+                        len(candidates),
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt_idx + 1 >= len(candidates):
+                        raise
+                    logger.warning(
+                        "save_map_file failed on %s (attempt %d/%d): %s",
+                        getattr(candidate, "tdrive_worker_name", "Main_Account"),
+                        attempt_idx + 1,
+                        len(candidates),
+                        exc,
+                    )
 
-            hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
+            if msg is None or send_client is None:
+                if last_exc is not None:
+                    raise last_exc
+                raise RuntimeError("Failed to upload map file across all candidate clients.")
+
+            main_client = getattr(shared_state, "client", None) if shared_state is not None else None
+            main_uid_raw = (
+                getattr(main_client, "_self_id", None) if main_client is not None else None
+            )
+            if not (isinstance(main_uid_raw, int) and not isinstance(main_uid_raw, bool) and main_uid_raw > 0):
+                main_uid_raw = getattr(hub, "_main_user_id", None) if hub is not None else None
+            main_uid = (
+                main_uid_raw
+                if isinstance(main_uid_raw, int) and not isinstance(main_uid_raw, bool) and main_uid_raw > 0
+                else None
+            )
+            map_sender_id, _ = resolve_client_sender_id(
+                send_client, main_user_id=main_uid if send_client is main_client else None
+            )
+
             if hub is not None and getattr(msg, "id", None) is not None:
                 hub.record_uploaded_message(group_id, msg.id, send_client)
 
             global_msg_id = utils.encode_global_msg_id(active_g_idx, msg.id)
             logger.debug(
-                f"save_map_file: encoded group_index={active_g_idx}, raw_msg_id={msg.id} -> global={global_msg_id}"
+                f"save_map_file: encoded group_index={active_g_idx}, raw_msg_id={msg.id} -> global={global_msg_id}, sender={map_sender_id}"
             )
 
-            # Cache the result immediately
+            # Cache the result immediately and hydrate chunk sender hints.
             if len(self._map_cache) >= self._cache_size:
                 self._map_cache.popitem(last=False)
             self._map_cache[global_msg_id] = map_data
+            self._hydrate_map_chunk_senders(map_data)
 
             preview_cache = self._get_preview_cache()
             if preview_cache is not None:
@@ -563,10 +800,17 @@ class MetadataManager(BaseCloudSnapshotManager):
                 except Exception as cache_exc:
                     logger.debug("Local chunk map cache write skipped for %s: %s", global_msg_id, cache_exc)
 
-            return global_msg_id
+            return global_msg_id, map_sender_id
         except Exception as e:
             logger.error(f"Failed to save map file: {e}")
             raise
+
+    async def save_map_file(self, client, group_id: int, api_id: int, map_data: Dict) -> int:
+        """Compresses, Encrypts (API_ID Key), Uploads Map. Returns bit-packed global_msg_id."""
+        global_msg_id, _sender_id = await self.save_map_file_with_sender(
+            client, group_id, api_id, map_data
+        )
+        return global_msg_id
 
     def get_file_map_msg_id(self, file_id: int) -> Optional[int]:
         """Return the cloud map message ID stored for a file ID, or None when unavailable."""
@@ -593,7 +837,7 @@ class MetadataManager(BaseCloudSnapshotManager):
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT map_msg_id
+                SELECT map_msg_id, map_sender_id
                 FROM files
                 WHERE id = ?
                 """,
@@ -607,10 +851,12 @@ class MetadataManager(BaseCloudSnapshotManager):
             )
             return [], {}
 
+        map_sender_id = row["map_sender_id"]
         map_data = await self.fetch_map_file(
             client,
             api_id,
             row["map_msg_id"],
+            known_sender_id=map_sender_id,
             priority=priority,
             cancel_group=cancel_group,
         )
@@ -644,8 +890,8 @@ class MetadataManager(BaseCloudSnapshotManager):
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT map_msg_id 
-                FROM files 
+                SELECT map_msg_id, map_sender_id
+                FROM files
                 WHERE id = ?
             """,
                 (file_id,),
@@ -659,11 +905,13 @@ class MetadataManager(BaseCloudSnapshotManager):
             return []
 
         map_msg_id = row["map_msg_id"]
+        map_sender_id = row["map_sender_id"]
 
         map_data = await self.fetch_map_file(
             client,
             api_id,
             map_msg_id,
+            known_sender_id=map_sender_id,
             priority=priority,
             cancel_group=cancel_group,
         )
@@ -693,15 +941,21 @@ class MetadataManager(BaseCloudSnapshotManager):
             return {}
         unique_fids = list(dict.fromkeys(file_ids))
         fid_to_map_id: Dict[int, int] = {}
+        map_senders: Dict[int, Optional[int]] = {}
         with self.db.locked_connection() as conn:
             cursor = conn.cursor()
             for i in range(0, len(unique_fids), 900):
                 batch = unique_fids[i : i + 900]
                 placeholders = ",".join("?" for _ in batch)
-                cursor.execute(f"SELECT id, map_msg_id FROM files WHERE id IN ({placeholders})", batch)
+                cursor.execute(
+                    f"SELECT id, map_msg_id, map_sender_id FROM files WHERE id IN ({placeholders})",
+                    batch,
+                )
                 for row in cursor.fetchall():
                     if row["map_msg_id"]:
-                        fid_to_map_id[row["id"]] = row["map_msg_id"]
+                        mid = row["map_msg_id"]
+                        fid_to_map_id[row["id"]] = mid
+                        map_senders[mid] = row["map_sender_id"]
 
         if not fid_to_map_id:
             return {}
@@ -711,6 +965,7 @@ class MetadataManager(BaseCloudSnapshotManager):
             api_id,
             list(fid_to_map_id.values()),
             evict_cache=False,
+            known_senders=map_senders,
             priority=priority,
             cancel_group=cancel_group,
         )
@@ -727,22 +982,109 @@ class MetadataManager(BaseCloudSnapshotManager):
 
     # --- Transfer Integration Logic ---
 
+    async def _build_chunk_senders_map(
+        self,
+        chunks: List[List],
+        provided_senders: Optional[Dict[int, int]] = None,
+    ) -> Dict[str, int]:
+        """Build string-keyed {'<global_msg_id>': <sender_id>} map from upload hints, cache, or probe."""
+        senders_map: Dict[str, int] = {}
+        missing_by_gid: Dict[int, List[tuple[int, int]]] = defaultdict(list)
+        shared_state = getattr(self, "shared_state", None)
+        hub = getattr(shared_state, "client_hub", None) if shared_state is not None else None
+        sender_cache = getattr(hub, "sender_cache", None) if hub is not None else None
+        get_gid = getattr(shared_state, "get_telegram_group_id", None) if shared_state is not None else None
+
+        for entry in chunks or ():
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            try:
+                gmid = int(entry[1])
+            except (TypeError, ValueError):
+                continue
+            if gmid <= 0:
+                continue
+            sid: Optional[int] = None
+            if provided_senders:
+                raw_sid = provided_senders.get(gmid)
+                if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) and raw_sid > 0:
+                    sid = raw_sid
+            if sid is None and sender_cache is not None and callable(get_gid):
+                try:
+                    g_idx, raw_id = utils.decode_global_msg_id(gmid)
+                    tg_gid = get_gid(g_idx)
+                    if tg_gid is not None:
+                        cached = sender_cache.get(int(tg_gid), int(raw_id))
+                        if cached is not None and isinstance(cached[0], int) and cached[0] > 0:
+                            sid = cached[0]
+                except Exception:
+                    pass
+            if sid is not None:
+                senders_map[str(gmid)] = sid
+            elif hub is not None and callable(getattr(hub, "prefetch_senders", None)) and callable(get_gid):
+                try:
+                    g_idx, raw_id = utils.decode_global_msg_id(gmid)
+                    tg_gid = get_gid(g_idx)
+                    if tg_gid is not None:
+                        missing_by_gid[int(tg_gid)].append((int(raw_id), gmid))
+                except Exception:
+                    pass
+
+        for tg_gid, pairs in missing_by_gid.items():
+            try:
+                raw_ids = [raw_id for raw_id, _ in pairs]
+                raw_to_gmid = {raw_id: gmid for raw_id, gmid in pairs}
+                found = await hub.prefetch_senders(tg_gid, raw_ids)  # type: ignore[union-attr]
+                if isinstance(found, dict):
+                    for rid, msg in found.items():
+                        if msg is None:
+                            continue
+                        val = getattr(msg, "sender_id", None)
+                        if not (isinstance(val, int) and not isinstance(val, bool) and val > 0):
+                            val = getattr(getattr(msg, "from_id", None), "user_id", None)
+                        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                            mapped_gmid = raw_to_gmid.get(int(rid))
+                            if mapped_gmid is not None:
+                                senders_map[str(mapped_gmid)] = val
+            except Exception as exc:
+                logger.debug("Chunk sender backfill probe skipped for group=%s: %s", tg_gid, exc)
+        return senders_map
+
     async def process_file_transfer(
-        self, client, api_id: int, folder_id: int, file_id: int, chunks: List[List], metadata: Optional[Dict] = None
+        self,
+        client,
+        api_id: int,
+        folder_id: int,
+        file_id: int,
+        chunks: List[List],
+        metadata: Optional[Dict] = None,
+        *,
+        chunk_senders: Optional[Dict[int, int]] = None,
     ):
         """
-        Saves file chunk mapping and metadata to an independent Map File.
+        Saves file chunk mapping, optional chunk sender map 's', and metadata to an independent Map File.
         """
         logger.info(
             f"process_file_transfer: file_id={file_id}, target_group_index={self.shared_state.active_group_index}"
         )
         target_gid = self.shared_state.active_telegram_group_id
         assert target_gid is not None
-        map_data = {str(file_id): {"c": chunks, "m": metadata or {}}}
-        map_global_msg_id = await self.save_map_file(client, target_gid, api_id, map_data)
+        senders_map = await self._build_chunk_senders_map(chunks, chunk_senders)
+        file_entry: Dict[str, Any] = {"c": chunks, "m": metadata or {}}
+        if senders_map:
+            file_entry["s"] = senders_map
+        map_data = {str(file_id): file_entry}
+        map_global_msg_id, map_sender_id = await self.save_map_file_with_sender(
+            client, target_gid, api_id, map_data
+        )
         self.shared_state.current_group_msg_count += 1
         await telegram_comms.check_and_rotate_group_if_needed(self.shared_state)
-        await asyncio.to_thread(self.file_repo.update_file_map_msg_id, file_id, map_global_msg_id)
+        await asyncio.to_thread(
+            self.file_repo.update_file_map_msg_id,
+            file_id,
+            map_global_msg_id,
+            map_sender_id,
+        )
 
     async def handle_deletion(self, client, group_id: int, api_id: int, deletion_results: List[Dict]):
         """
