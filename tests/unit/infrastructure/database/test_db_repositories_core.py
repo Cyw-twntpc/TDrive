@@ -703,3 +703,39 @@ class TestFormatVerSchemaAndRepository:
         updated = repo.get_file_details(ui1)
         assert updated["map_msg_id"] == 7777
         assert updated["format_ver"] == "3.0.0"
+
+
+class TestSourceHashSchemaAndRepository:
+    def test_main_add_files_source_hash_migration_idempotent(self, in_memory_db):
+        from core_app.migrations.schema_migrations import _migrate_main_add_files_source_hash
+
+        conn = in_memory_db.main_db._get_conn()
+        _migrate_main_add_files_source_hash(conn.cursor())
+        _migrate_main_add_files_source_hash(conn.cursor())
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
+        assert "source_hash" in cols
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(files)").fetchall()}
+        assert "idx_files_source_hash" in indexes
+
+    def test_file_repository_source_hash_crud_and_non_clobber_backfill(self, in_memory_db):
+        main_db = in_memory_db.main_db
+        repo = FileRepository(main_db)
+
+        fid_s = repo.insert_file_content("h_remux_s", 128.0, source_hash="h_orig_s")
+        row_s = main_db._get_conn().execute("SELECT source_hash FROM files WHERE id = ?", (fid_s,)).fetchone()
+        assert row_s["source_hash"] == "h_orig_s"
+        assert repo.find_file_by_source_hash("h_orig_s") == fid_s
+        assert repo.find_file_by_source_hash("missing") is None
+        assert repo.find_file_by_hash("h_orig_s") is None
+
+        fid1, ui1 = repo.add_file(1, "vid1.mp4", time.time(), file_hash="h_remux_1", size=100.0, source_hash="h_orig_1")
+        fid2, ui2 = repo.add_file(1, "vid2.mp4", time.time(), file_hash="h_remux_2", size=200.0)
+        assert repo.get_file_details(ui1)["source_hash"] == "h_orig_1"
+        assert repo.get_file_details(ui2)["source_hash"] is None
+
+        # Backfill updates NULL row only; never overwrites an existing source_hash.
+        repo.update_file_source_hash(fid2, "h_orig_2")
+        repo.update_file_source_hash(fid1, "h_should_not_replace")
+        assert repo.get_file_details(ui2)["source_hash"] == "h_orig_2"
+        assert repo.get_file_details(ui1)["source_hash"] == "h_orig_1"
+        assert repo.find_file_by_source_hash("h_orig_2") == fid2

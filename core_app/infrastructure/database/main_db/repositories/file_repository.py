@@ -29,6 +29,7 @@ class FileRepository(BaseRepository):
         forward_key: str | None = None,
         preview_ver: int | None = None,
         format_ver: str | None = None,
+        source_hash: str | None = None,
     ) -> int:
         """Create a standalone content record in files table and return its file_id."""
         with self.db.batch_write():
@@ -36,9 +37,9 @@ class FileRepository(BaseRepository):
                 cursor = conn.cursor()
                 self._execute_write(
                     cursor,
-                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver, format_ver) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver, format_ver),
+                    "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver, format_ver, source_hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver, format_ver, source_hash),
                     score=1,
                 )
                 return cursor.lastrowid
@@ -50,6 +51,29 @@ class FileRepository(BaseRepository):
             cursor.execute("SELECT id FROM files WHERE hash = ?", (file_hash,))
             row = cursor.fetchone()
             return row['id'] if row else None
+
+    def find_file_by_source_hash(self, source_hash: str) -> int | None:
+        """Return file_id whose recorded pre-faststart source_hash matches, or None."""
+        if not source_hash:
+            return None
+        with self._db_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM files WHERE source_hash = ? LIMIT 1", (source_hash,))
+            row = cursor.fetchone()
+            return int(row['id']) if row else None
+
+    def update_file_source_hash(self, file_id: int, source_hash: str | None) -> None:
+        """Backfill files.source_hash only when currently NULL."""
+        if not source_hash:
+            return
+        with self.db.transaction() as conn:
+            self._execute_write(
+                conn,
+                "UPDATE files SET source_hash = ? WHERE id = ? AND source_hash IS NULL",
+                (source_hash, file_id),
+                score=1,
+            )
 
     def find_files_by_hashes(self, file_hashes: list[str]) -> dict[str, int]:
         """Return {file_hash: file_id} for all matching hashes currently in the files table."""
@@ -147,7 +171,8 @@ class FileRepository(BaseRepository):
                  thumb_pack_msg_id: int | None = None,
                  thumb_offset: int | None = None,
                  thumb_length: int | None = None,
-                 format_ver: str | None = None):
+                 format_ver: str | None = None,
+                 source_hash: str | None = None):
         if not self._is_valid_item_name(name):
             raise errors.InvalidNameError(
                 get_localized_text("errors.INVALID_FILE_NAME", "File name '{name}' contains invalid characters.").format(name=name)
@@ -187,10 +212,10 @@ class FileRepository(BaseRepository):
                     
                     self._execute_write(cursor,
                         "INSERT INTO files (hash, size, preview_msg_id, preview_hash, map_msg_id, has_thumb, forward_key, preview_ver, "
-                        "thumb_pack_msg_id, thumb_offset, thumb_length, format_ver) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "thumb_pack_msg_id, thumb_offset, thumb_length, format_ver, source_hash) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (file_hash, size, preview_msg_id, preview_hash, map_msg_id, 1 if has_thumb else 0, forward_key, preview_ver,
-                         thumb_pack_msg_id, thumb_offset, thumb_length, format_ver), score=1
+                         thumb_pack_msg_id, thumb_offset, thumb_length, format_ver, source_hash), score=1
                     )
                     target_file_id = cursor.lastrowid
                 else:
@@ -263,8 +288,9 @@ class FileRepository(BaseRepository):
             conn = self._get_conn()
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT m.id as map_id, m.name, f.id as file_id, f.size, f.hash, f.preview_msg_id, f.preview_hash,
-                       f.map_msg_id as map_msg_id, f.forward_key as forward_key, f.format_ver as format_ver
+                SELECT m.id as map_id, m.name, f.id as file_id, f.size, f.hash, f.source_hash as source_hash,
+                       f.preview_msg_id, f.preview_hash, f.map_msg_id as map_msg_id,
+                       f.forward_key as forward_key, f.format_ver as format_ver
                 FROM file_folder_map m
                 JOIN files f ON m.file_id = f.id
                 WHERE m.id = ?
@@ -279,6 +305,7 @@ class FileRepository(BaseRepository):
                 "name": row['name'],
                 "size": row['size'],
                 "hash": row['hash'],
+                "source_hash": row['source_hash'],
                 "preview_msg_id": row['preview_msg_id'],
                 "preview_hash": row['preview_hash'],
                 "map_msg_id": row['map_msg_id'],

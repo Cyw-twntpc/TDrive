@@ -92,6 +92,7 @@ class DatabaseConnection(InMemorySqliteMixin):
             preview_hash TEXT,
             preview_ver INTEGER DEFAULT NULL,
             format_ver TEXT DEFAULT NULL,
+            source_hash TEXT DEFAULT NULL,
             map_msg_id INTEGER,
             thumb_src_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
             has_thumb BOOLEAN DEFAULT 0,
@@ -170,6 +171,9 @@ class DatabaseConnection(InMemorySqliteMixin):
             "CREATE INDEX IF NOT EXISTS idx_files_thumb_pack ON files(thumb_pack_msg_id) WHERE thumb_pack_msg_id IS NOT NULL;"
         )
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_format_ver ON files(format_ver);")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_source_hash ON files(source_hash) WHERE source_hash IS NOT NULL;"
+        )
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_trash_date ON trash_metadata(trashed_date);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_trash_type_item ON trash_metadata(item_type, item_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_folders_type ON folders(folder_type);")

@@ -33,6 +33,17 @@ def _migrate_main_add_files_format_ver(cursor: sqlite3.Cursor) -> None:
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_format_ver ON files(format_ver)")
 
 
+def _migrate_main_add_files_source_hash(cursor: sqlite3.Cursor) -> None:
+    """Idempotently add nullable files.source_hash for pre-faststart video hashes and partial index."""
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
+    if "source_hash" not in existing_cols:
+        cursor.execute("ALTER TABLE files ADD COLUMN source_hash TEXT DEFAULT NULL")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_files_source_hash "
+        "ON files(source_hash) WHERE source_hash IS NOT NULL"
+    )
+
+
 def _migrate_main_add_thumb_packs(cursor: sqlite3.Cursor) -> None:
     """Idempotently add thumb_packs table, files pack pointers, and partial pack index."""
     cursor.execute(
@@ -81,6 +92,11 @@ MAIN_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = (
         version=6,
         name="main_add_files_format_ver",
         apply=_migrate_main_add_files_format_ver,
+    ),
+    SchemaMigration(
+        version=7,
+        name="main_add_files_source_hash",
+        apply=_migrate_main_add_files_source_hash,
     ),
 )
 SHARE_DB_MIGRATIONS: Tuple[SchemaMigration, ...] = ()

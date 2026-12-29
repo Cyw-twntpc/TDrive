@@ -132,24 +132,28 @@ class TestGoldenDatabaseRegressions:
         assert "forward_key" in cols
         assert "preview_ver" in cols
         assert "format_ver" in cols
+        assert "source_hash" in cols
         assert "thumb_pack_msg_id" in cols
         assert "thumb_offset" in cols
         assert "thumb_length" in cols
         assert "idx_files_forward_key" in indexes
         assert "idx_files_thumb_pack" in indexes
         assert "idx_files_format_ver" in indexes
+        assert "idx_files_source_hash" in indexes
         assert file_row == (10, 4096, "abc123")
         assert applied_first == [
             "main_add_files_forward_key",
             "main_add_files_preview_ver",
             "main_add_thumb_packs",
             "main_add_files_format_ver",
+            "main_add_files_source_hash",
         ]
         assert applied_second == [
             "main_add_files_forward_key",
             "main_add_files_preview_ver",
             "main_add_thumb_packs",
             "main_add_files_format_ver",
+            "main_add_files_source_hash",
         ]
 
     @pytest.mark.asyncio

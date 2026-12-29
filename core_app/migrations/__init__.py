@@ -64,6 +64,12 @@ from core_app.migrations.transfer_compat import (
     migrate_transfer_db_compat,
     repair_v230_stalled_transfer_queue,
 )
+from core_app.migrations.video_faststart_compat import (
+    FASTSTART_SIZE_TOLERANCE_BYTES,
+    FASTSTART_SIZE_TOLERANCE_RATIO,
+    is_faststart_size_close,
+    matches_legacy_faststart_file,
+)
 from core_app.migrations.video_subblock_compat import (
     FILE_FORMAT_MIGRATION_RULES,
     FileFormatRule,
@@ -79,6 +85,8 @@ ensure_v200_legacy_key_providers_registered()
 
 __all__ = [
     "CURRENT_DATA_VERSION",
+    "FASTSTART_SIZE_TOLERANCE_BYTES",
+    "FASTSTART_SIZE_TOLERANCE_RATIO",
     "FILE_FORMAT_MIGRATION_RULES",
     "FORWARD_DB_MIGRATIONS",
     "FileFormatRule",
@@ -110,8 +118,10 @@ __all__ = [
     "derive_v200_local_key",
     "ensure_v200_legacy_key_providers_registered",
     "find_unrecovered_corrupt_legacy_thumbs_backup",
+    "is_faststart_size_close",
     "is_sqlite_corruption_error",
     "load_legacy_folder_versions_best_effort",
+    "matches_legacy_faststart_file",
     "migrate_forward_db",
     "migrate_info_json_if_legacy",
     "migrate_local_thumbs_db_to_preview_cache",
