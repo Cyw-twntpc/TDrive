@@ -163,6 +163,32 @@ async def delete_global_messages_best_effort(
     return deleted_count
 
 
+async def retire_messages_after_sync(
+    primary_client: Any,
+    shared_state: Any,
+    state_store: Any,
+    health_logger: Optional[logging.Logger],
+    event_prefix: str,
+    msg_ids: Sequence[int],
+    **context: Any,
+) -> bool:
+    """Delete Telegram messages only after confirmed cloud DB sync; persist IDs otherwise."""
+    unique_ids = list(dict.fromkeys(int(mid) for mid in msg_ids if int(mid) > 0))
+    if not unique_ids:
+        return True
+    cloud_synced = await sync_cloud_db_confirmed(
+        primary_client, shared_state, health_logger, event_prefix, obsolete_msg_ids=unique_ids, **context
+    )
+    if not cloud_synced:
+        if state_store is not None and callable(getattr(state_store, "enqueue_deferred_msg_deletes", None)):
+            state_store.enqueue_deferred_msg_deletes(unique_ids)
+        return False
+    await delete_global_messages_best_effort(
+        primary_client, shared_state, unique_ids, health_logger, f"{event_prefix}_delete"
+    )
+    return True
+
+
 async def download_global_payload(
     client: Any,
     shared_state: Any,

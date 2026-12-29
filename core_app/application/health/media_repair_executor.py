@@ -12,7 +12,6 @@ from urllib.parse import parse_qs, urlsplit
 from core_app.application.file_system.thumbnail import pack_codec
 from core_app.application.health._common import (
     THUMB_MAX_DIM,
-    delete_global_messages_best_effort,
     download_global_payload,
     encode_image_bytes_to_webp,
     encode_pdf_bytes_to_webp,
@@ -20,8 +19,8 @@ from core_app.application.health._common import (
     is_client_connected,
     log_health_event,
     pick_primary_client,
+    retire_messages_after_sync,
     select_download_clients,
-    sync_cloud_db_confirmed,
 )
 from core_app.core import crypto_handler, utils
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
@@ -358,32 +357,6 @@ def _load_legacy_folder_packages(main_db: Any, folder_ids: Sequence[int]) -> dic
     return result
 
 
-async def _retire_messages_after_sync(
-    primary_client: Any,
-    shared_state: Any,
-    state_store: Any,
-    health_logger: Optional[logging.Logger],
-    event_prefix: str,
-    msg_ids: Sequence[int],
-    **context: Any,
-) -> bool:
-    """Delete Telegram messages only after confirmed cloud DB sync; persist IDs otherwise."""
-    unique_ids = list(dict.fromkeys(int(mid) for mid in msg_ids if int(mid) > 0))
-    if not unique_ids:
-        return True
-    cloud_synced = await sync_cloud_db_confirmed(
-        primary_client, shared_state, health_logger, event_prefix, obsolete_msg_ids=unique_ids, **context
-    )
-    if not cloud_synced:
-        if state_store is not None and callable(getattr(state_store, "enqueue_deferred_msg_deletes", None)):
-            state_store.enqueue_deferred_msg_deletes(unique_ids)
-        return False
-    await delete_global_messages_best_effort(
-        primary_client, shared_state, unique_ids, health_logger, f"{event_prefix}_delete"
-    )
-    return True
-
-
 async def migrate_legacy_folder_thumbs_batch(
     main_db: Any,
     preview_cache: Any,
@@ -504,7 +477,7 @@ async def migrate_legacy_folder_thumbs_batch(
             file_repo.clear_legacy_folder_thumbs_if_migrated, touched_folders
         )
         if obsolete_msg_ids:
-            deleted = await _retire_messages_after_sync(
+            deleted = await retire_messages_after_sync(
                 primary_client,
                 shared_state,
                 state_store,
@@ -937,7 +910,7 @@ async def repair_video_previews_batch(
                 state_store.clear_item_issue("thumbnail", cover_hashes.get(fid, ""))
 
     if pending_old_preview_deletes:
-        await _retire_messages_after_sync(
+        await retire_messages_after_sync(
             primary_client,
             shared_state,
             state_store,

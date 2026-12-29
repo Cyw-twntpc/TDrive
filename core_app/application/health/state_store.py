@@ -39,11 +39,13 @@ class HealthStateStore:
             "verified_watermarks": {
                 "thumbnail_file_id": 0,
                 "video_preview_file_id": 0,
+                "map_sender_file_id": 0,
             },
             "cursors": {
                 "legacy_thumb_file_id": 0,
                 "missing_thumb_file_id": 0,
                 "video_preview_file_id": 0,
+                "map_sender_file_id": 0,
                 "pack_gc_msg_id": 0,
             },
             "last_run_at": {

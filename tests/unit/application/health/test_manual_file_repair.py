@@ -145,10 +145,23 @@ async def test_inspect_and_repair_targets_ignores_folders_and_repairs_missing_th
         with db.locked_connection() as conn:
             root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()[0]
         fid_ok, mid_ok = file_repo.add_file(
-            root_id, "ok.txt", file_hash="h_ok", size=50, modif_date_ts=1.0, map_msg_id=101
+            root_id,
+            "ok.txt",
+            file_hash="h_ok",
+            size=50,
+            modif_date_ts=1.0,
+            map_msg_id=101,
+            map_sender_id=9001,
         )
         fid_img, mid_img = file_repo.add_file(
-            root_id, "pic.jpg", file_hash="h_pic", size=100, modif_date_ts=2.0, map_msg_id=102, has_thumb=False
+            root_id,
+            "pic.jpg",
+            file_hash="h_pic",
+            size=100,
+            modif_date_ts=2.0,
+            map_msg_id=102,
+            map_sender_id=9001,
+            has_thumb=False,
         )
 
         fake_client = SimpleNamespace(is_connected=lambda: True)
@@ -218,3 +231,280 @@ def test_bridge_repair_files_async_rejects_folder_only_payload():
     assert emitted[0]["request_id"] == "req-1"
     assert emitted[0]["data"]["success"] is False
     b._run_background_task.assert_not_called()
+
+
+def test_schema_v8_migration_idempotent_and_file_repo_map_sender_id():
+    import sqlite3
+
+    from core_app.migrations.schema_migrations import migrate_main_db
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            """
+            CREATE TABLE files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash TEXT UNIQUE NOT NULL,
+                size REAL NOT NULL,
+                map_msg_id INTEGER,
+                forward_key TEXT DEFAULT NULL
+            )
+            """
+        )
+        applied_first = migrate_main_db(conn.cursor())
+        assert "main_add_files_map_sender_id" in applied_first
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
+        assert "map_sender_id" in cols
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(files)").fetchall()}
+        assert "idx_files_missing_map_sender" in indexes
+
+        # Second invocation must be completely idempotent (no duplicate column or index error).
+        applied_second = migrate_main_db(conn.cursor())
+        assert "main_add_files_map_sender_id" in applied_second
+        cols_after = {row["name"] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
+        assert cols_after == cols
+    finally:
+        conn.close()
+
+    DatabaseConnection._instance = None
+    db = DatabaseConnection(":memory:")
+    try:
+        file_repo = FileRepository(db)
+        with db.locked_connection() as db_conn:
+            root_id = db_conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()[
+                0
+            ]
+        fid, _ = file_repo.add_file(
+            root_id,
+            "sender.bin",
+            file_hash="h_sender",
+            size=42,
+            modif_date_ts=1.0,
+            map_msg_id=500,
+        )
+        assert file_repo.get_file_map_info(fid) == (500, None)
+        file_repo.update_file_map_sender_id(fid, 7001)
+        assert file_repo.get_file_map_info(fid) == (500, 7001)
+        # Replacing map_msg_id without specifying map_sender_id clears stale sender ID.
+        file_repo.update_file_map_msg_id(fid, 501)
+        assert file_repo.get_file_map_info(fid) == (501, None)
+        file_repo.update_file_map_msg_id(fid, 502, map_sender_id=7002)
+        assert file_repo.get_file_map_info(fid) == (502, 7002)
+
+        # Verify map_sender_id is trailing so legacy positional SQL dump restores never shift columns.
+        from core_app.infrastructure.telegram.metadata_manager import MetadataManager
+
+        with db.locked_connection() as db_conn:
+            cols_ordered = [row["name"] for row in db_conn.execute("PRAGMA table_info(files)").fetchall()]
+            assert cols_ordered.index("map_sender_id") > cols_ordered.index("thumb_length")
+            MetadataManager._execute_snapshot_insert(
+                db_conn,
+                "files",
+                "INSERT INTO files VALUES(99, 'legacy_pos_hash', 256.0, NULL, NULL, NULL, NULL, NULL, 777, 1, 1, NULL, NULL, NULL)",
+            )
+            restored = db_conn.execute(
+                "SELECT map_msg_id, thumb_src_folder_id, has_thumb, map_sender_id FROM files WHERE id = 99"
+            ).fetchone()
+            assert tuple(restored) == (777, 1, 1, None)
+    finally:
+        DatabaseConnection._instance = None
+
+
+@pytest.mark.asyncio
+async def test_map_sender_repair_case_a_db_only_backfill():
+    from core_app.application.health import map_sender_repair_executor
+    from core_app.core import utils
+
+    DatabaseConnection._instance = None
+    db = DatabaseConnection(":memory:")
+    try:
+        file_repo = FileRepository(db)
+        with db.locked_connection() as conn:
+            root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()[0]
+        chunk_gmid = utils.encode_global_msg_id(1, 300)
+        old_map_gmid = utils.encode_global_msg_id(1, 400)
+        fid, _ = file_repo.add_file(
+            root_id,
+            "complete.bin",
+            file_hash="h_comp",
+            size=100,
+            modif_date_ts=1.0,
+            map_msg_id=old_map_gmid,
+        )
+        map_msg = SimpleNamespace(id=400, sender_id=7001)
+        main = SimpleNamespace(
+            _self_id=9001,
+            is_connected=lambda: True,
+            get_messages=AsyncMock(return_value=[map_msg]),
+        )
+        shared_state = SimpleNamespace(
+            client=main,
+            clients_pool=[],
+            api_id=12345,
+            group_id=-1001,
+            get_telegram_group_id=lambda _idx: -1001,
+        )
+        mm = SimpleNamespace(
+            _decode_map_message=AsyncMock(
+                return_value={
+                    str(fid): {
+                        "c": [[1, chunk_gmid, "ch1"]],
+                        "m": {},
+                        "s": {str(chunk_gmid): 7002},
+                    }
+                }
+            ),
+            _hydrate_map_chunk_senders=MagicMock(),
+            save_map_file_with_sender=AsyncMock(),
+        )
+        stats = await map_sender_repair_executor.repair_map_sender_metadata_batch(
+            db,
+            mm,
+            shared_state,
+            [main],
+            [{"file_id": fid, "map_msg_id": old_map_gmid, "map_sender_id": None}],
+            MagicMock(),
+            None,
+        )
+        assert stats["backfilled_db_only"] == 1
+        assert stats["reuploaded"] == 0
+        mm.save_map_file_with_sender.assert_not_awaited()
+        mm._hydrate_map_chunk_senders.assert_called_once()
+        assert file_repo.get_file_map_info(fid) == (old_map_gmid, 7001)
+    finally:
+        DatabaseConnection._instance = None
+
+
+@pytest.mark.asyncio
+async def test_map_sender_repair_case_b_reupload_sync_defer_and_optimistic_rollback(monkeypatch):
+    from core_app.application.health import map_sender_repair_executor
+    from core_app.application.health.state_store import HealthStateStore
+    from core_app.core import utils
+    from core_app.infrastructure.telegram.client_hub import ClientCancelledError
+
+    DatabaseConnection._instance = None
+    db = DatabaseConnection(":memory:")
+    try:
+        file_repo = FileRepository(db)
+        with db.locked_connection() as conn:
+            root_id = conn.execute("SELECT id FROM folders WHERE parent_id IS NULL AND name = 'TDrive'").fetchone()[0]
+        chunk_gmid = utils.encode_global_msg_id(1, 301)
+        old_map_gmid = utils.encode_global_msg_id(1, 401)
+        new_map_gmid = utils.encode_global_msg_id(1, 501)
+        fid, _ = file_repo.add_file(
+            root_id,
+            "legacy.bin",
+            file_hash="h_leg",
+            size=100,
+            modif_date_ts=1.0,
+            map_msg_id=old_map_gmid,
+        )
+
+        map_msg = SimpleNamespace(id=401, sender_id=9001)
+        chunk_msg = SimpleNamespace(id=301, sender_id=7002)
+
+        async def _fake_get_messages(_gid, ids=None):
+            res = []
+            for mid in ids or ():
+                if mid == 401:
+                    res.append(map_msg)
+                elif mid == 301:
+                    res.append(chunk_msg)
+            return res
+
+        main = SimpleNamespace(
+            _self_id=9001,
+            is_connected=lambda: True,
+            get_messages=AsyncMock(side_effect=_fake_get_messages),
+        )
+        shared_state = SimpleNamespace(
+            client=main,
+            clients_pool=[],
+            api_id=12345,
+            group_id=-1001,
+            current_group_msg_count=0,
+            get_telegram_group_id=lambda _idx: -1001,
+        )
+        saved_payloads = []
+
+        async def _fake_save(_client, _gid, _api, data):
+            saved_payloads.append(data)
+            return new_map_gmid, 7001
+
+        mm = SimpleNamespace(
+            _decode_map_message=AsyncMock(return_value={str(fid): {"c": [[1, chunk_gmid, "ch1"]], "m": {}}}),
+            save_map_file_with_sender=AsyncMock(side_effect=_fake_save),
+            _map_cache={old_map_gmid: {}},
+        )
+        deferred_store = MagicMock()
+        delete_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(
+            "core_app.application.health._common.sync_cloud_db_confirmed",
+            AsyncMock(return_value=False),
+        )
+        monkeypatch.setattr(
+            "core_app.application.health._common.delete_global_messages_best_effort",
+            delete_mock,
+        )
+        monkeypatch.setattr(
+            "core_app.application.health.map_sender_repair_executor.delete_global_messages_best_effort",
+            delete_mock,
+        )
+        monkeypatch.setattr(
+            "core_app.application.health.map_sender_repair_executor.telegram_comms.check_and_rotate_group_if_needed",
+            AsyncMock(),
+        )
+
+        # 1. When cloud sync fails, old Map is deferred instead of deleted immediately.
+        stats = await map_sender_repair_executor.repair_map_sender_metadata_batch(
+            db,
+            mm,
+            shared_state,
+            [main],
+            [{"file_id": fid, "map_msg_id": old_map_gmid, "map_sender_id": None}],
+            deferred_store,
+            None,
+        )
+        assert stats["reuploaded"] == 1
+        assert saved_payloads[0][str(fid)]["s"] == {str(chunk_gmid): 7002}
+        assert file_repo.get_file_map_info(fid) == (new_map_gmid, 7001)
+        deferred_store.enqueue_deferred_msg_deletes.assert_called_once_with([old_map_gmid])
+        delete_mock.assert_not_awaited()
+
+        # 2. Optimistic concurrency conflict rolls back newly uploaded Map.
+        concurrent_map_gmid = utils.encode_global_msg_id(1, 999)
+        file_repo.update_file_map_msg_id(fid, old_map_gmid, map_sender_id=None)
+
+        async def _save_with_conflict(_client, _gid, _api, _data):
+            file_repo.update_file_map_msg_id(fid, concurrent_map_gmid, map_sender_id=7003)
+            return utils.encode_global_msg_id(1, 502), 7001
+
+        mm.save_map_file_with_sender = AsyncMock(side_effect=_save_with_conflict)
+        stats_conflict = await map_sender_repair_executor.repair_map_sender_metadata_batch(
+            db,
+            mm,
+            shared_state,
+            [main],
+            [{"file_id": fid, "map_msg_id": old_map_gmid, "map_sender_id": None}],
+            HealthStateStore(state_path=":memory:"),
+            None,
+        )
+        assert stats_conflict["skipped"] == 1
+        assert file_repo.get_file_map_info(fid) == (concurrent_map_gmid, 7003)
+        delete_mock.assert_awaited_once()
+
+        # 3. ClientCancelledError propagates without being swallowed.
+        mm._decode_map_message = AsyncMock(side_effect=ClientCancelledError("abort"))
+        with pytest.raises(ClientCancelledError):
+            await map_sender_repair_executor.repair_map_sender_metadata_batch(
+                db,
+                mm,
+                shared_state,
+                [main],
+                [{"file_id": fid, "map_msg_id": old_map_gmid, "map_sender_id": None}],
+                deferred_store,
+                None,
+            )
+    finally:
+        DatabaseConnection._instance = None

@@ -15,6 +15,7 @@ from typing import Any, Mapping, Optional, Sequence
 from core_app.application.file_system.thumbnail import pack_codec
 from core_app.application.health import (
     local_db_repair,
+    map_sender_repair_executor,
     media_repair_executor,
     pack_gc_executor,
 )
@@ -57,6 +58,7 @@ class HealthMaintenanceService:
     L2_SCAN_LIMIT = 500
     L2_REPAIR_IMAGE_LIMIT = 50
     L2_REPAIR_VIDEO_LIMIT = 10
+    L2_REPAIR_MAP_SENDER_LIMIT = 20
     L2_PACK_COMPACT_LIMIT = 2
     REACTIVE_REPAIR_TIMEOUT_SEC = 60.0
 
@@ -708,6 +710,48 @@ class HealthMaintenanceService:
                     max(video_watermark, video_cursor),
                 )
 
+            # 4. Legacy chunk map sender metadata backfill (files.map_sender_id + Map 's')
+            map_sender_watermark = (
+                0 if folder_id is not None else self.state_store.get_watermark("map_sender_file_id")
+            )
+            map_sender_cursor = (
+                0 if folder_id is not None else self.state_store.get_cursor("map_sender_file_id")
+            )
+            map_sender_start = map_sender_cursor if map_sender_cursor > 0 else map_sender_watermark
+            map_sender_scan = await asyncio.to_thread(
+                self._query_l2_candidates,
+                "missing_map_sender",
+                map_sender_start,
+                self.L2_SCAN_LIMIT,
+                folder_id=folder_id,
+            )
+            map_sender_rows = map_sender_scan[: self.L2_REPAIR_MAP_SENDER_LIMIT]
+            if map_sender_rows:
+                await map_sender_repair_executor.repair_map_sender_metadata_batch(
+                    self.main_db,
+                    self.metadata_manager,
+                    self.shared_state,
+                    clients,
+                    map_sender_rows,
+                    self.state_store,
+                    self._health_logger,
+                    priority=ClientPriority.P5_BACKGROUND_MAINTENANCE,
+                )
+                if folder_id is None:
+                    self.state_store.set_cursor(
+                        "map_sender_file_id", int(map_sender_rows[-1]["file_id"])
+                    )
+            elif folder_id is None and map_sender_scan:
+                self.state_store.set_cursor(
+                    "map_sender_file_id", int(map_sender_scan[-1]["file_id"])
+                )
+            elif folder_id is None and map_sender_cursor > 0:
+                self.state_store.set_cursor("map_sender_file_id", 0)
+                self.state_store.set_watermark(
+                    "map_sender_file_id",
+                    max(map_sender_watermark, map_sender_cursor),
+                )
+
     async def _execute_reactive_repair(self, kind: str, target_id: Any, reason: str) -> dict[str, Any]:
         """Run one immediate reactive repair (local DBs run offline; media acquires lease)."""
         self._log_event(logging.INFO, "reactive_repair_start", kind=kind, target=str(target_id), reason=reason)
@@ -878,6 +922,20 @@ class HealthMaintenanceService:
                     )
                     if not chunks:
                         issues.append("missing_chunk_map")
+                    elif row.get("map_sender_id") is None:
+                        issues.append("missing_map_sender")
+                    elif self.metadata_manager is not None and callable(
+                        getattr(self.metadata_manager, "fetch_map_file", None)
+                    ):
+                        map_cache = getattr(self.metadata_manager, "_map_cache", None)
+                        cached_map = (
+                            map_cache.get(row.get("map_msg_id"))
+                            if isinstance(map_cache, dict)
+                            else None
+                        )
+                        entry = cached_map.get(str(file_id)) if isinstance(cached_map, dict) else None
+                        if isinstance(entry, dict) and not map_sender_repair_executor._has_complete_chunk_senders(entry):
+                            issues.append("missing_map_sender")
                 except (asyncio.CancelledError, ClientCancelledError):
                     raise
                 except Exception as exc:
@@ -1143,6 +1201,7 @@ class HealthMaintenanceService:
                         "item": dict(item_rep),
                     })
 
+                    needs_map_sender_repair = "missing_map_sender" in issues
                     needs_legacy_mig = "legacy_thumb" in issues
                     needs_thumb_repair = "missing_thumb" in issues or "corrupt_thumb" in issues
                     needs_video_preview = any(
@@ -1158,6 +1217,27 @@ class HealthMaintenanceService:
                     repaired_this_item = False
                     failed_this_item = bool(unrecoverable_issues)
                     non_media_this_item = False
+
+                    if needs_map_sender_repair and not unrecoverable_issues:
+                        ms_stats = await map_sender_repair_executor.repair_map_sender_metadata_batch(
+                            self.main_db,
+                            self.metadata_manager,
+                            self.shared_state,
+                            clients,
+                            [row],
+                            self.state_store,
+                            self._health_logger,
+                            priority=ClientPriority.P1_INTERACTIVE_UI,
+                            cancel_group=cancel_group,
+                        )
+                        if (
+                            ms_stats.get("backfilled_db_only", 0) > 0
+                            or ms_stats.get("reuploaded", 0) > 0
+                        ):
+                            repaired_this_item = True
+                            repaired_any_db = True
+                        elif ms_stats.get("failed", 0) > 0:
+                            failed_this_item = True
 
                     if needs_legacy_mig:
                         fallback_rows: list[Mapping[str, Any]] = []
