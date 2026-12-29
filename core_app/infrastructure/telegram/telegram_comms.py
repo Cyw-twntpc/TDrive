@@ -421,12 +421,16 @@ async def download_data_as_bytes(client, group_id: int, msg_ids: List[int], orig
         messages = await _retry_with_backoff(lambda: client.get_messages(group_id, ids=msg_ids))
         messages = [m for m in (messages or []) if m]
 
+        client_name = getattr(client, "tdrive_worker_name", "Main_Account") if client is not None else "unknown"
         if not messages:
-            logger.warning(f"download_data_as_bytes: no messages returned for {msg_ids}")
+            logger.warning(f"download_data_as_bytes: no messages returned for {msg_ids} (client={client_name}, group={group_id})")
             return None
 
         if len(messages) != len(msg_ids):
-            logger.error(f"download_data_as_bytes: chunk count mismatch: requested {len(msg_ids)}, got {len(messages)}.")
+            logger.error(
+                f"download_data_as_bytes: chunk count mismatch: requested {len(msg_ids)}, got {len(messages)} "
+                f"(client={client_name}, group={group_id})."
+            )
             return None
 
         key = cr.generate_key(original_hash[:32], original_hash[-32:])

@@ -1,0 +1,746 @@
+"""Unit tests for core_app.infrastructure.telegram.client_hub (Stage 1 Cases 1-11)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from telethon.errors import FloodWaitError
+
+from core_app.application.transfer.rate_limiter import AsyncRateLimiter
+from core_app.core import utils
+from core_app.infrastructure.telegram.client_hub import (
+    ClientCancelledError,
+    ClientCancelToken,
+    ClientPriority,
+    ClientRequest,
+    TelegramClientHub,
+    ThrottleLane,
+    is_client_connected,
+)
+
+
+def _make_bot(name: str, worker_id: int, *, messages: dict[int, object] | None = None):
+    msg_store = messages if messages is not None else {}
+    bot = SimpleNamespace()
+    bot.tdrive_worker_name = name
+    bot.tdrive_worker_id = worker_id
+    bot.is_connected = lambda: True
+
+    async def _get_messages(_peer, ids=None):
+        if isinstance(ids, list):
+            return [msg_store.get(i) for i in ids]
+        return msg_store.get(ids)
+
+    bot.get_messages = AsyncMock(side_effect=_get_messages)
+    bot.download_media = AsyncMock(return_value=b"payload-bytes")
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(id=555, sender_id=worker_id))
+    return bot
+
+
+def _make_main(user_id: int = 9001, *, messages: dict[int, object] | None = None):
+    msg_store = messages if messages is not None else {}
+    main = SimpleNamespace()
+    main._self_id = user_id
+    main.is_connected = lambda: True
+
+    async def _get_messages(_peer, ids=None):
+        if isinstance(ids, list):
+            return [msg_store.get(i) for i in ids]
+        return msg_store.get(ids)
+
+    main.get_messages = AsyncMock(side_effect=_get_messages)
+    main.download_media = AsyncMock(return_value=b"main-payload")
+    return main
+
+
+def _make_hub(main=None, bots=()):
+    hub = TelegramClientHub(
+        main_data_slots=2,
+        main_control_reserve_slots=1,
+        worker_slots_per_bot=4,
+        group_id_resolver=lambda g_idx: -1003929145314 if g_idx == 1 else None,
+    )
+    if main is not None:
+        hub.attach_main_client(main)
+    if bots:
+        hub.set_worker_bots(list(bots))
+    return hub
+
+
+def test_case1_request_from_dict_to_dict_and_validation():
+    sparse = {
+        "source": "health.manual_repair",
+        "op": "download_bytes",
+        "priority": "P1_INTERACTIVE_UI",
+        "target": {"scope": "storage_group", "global_msg_id": 4295032095},
+        "routing": {"policy": "owner_bot_or_main"},
+    }
+    req = ClientRequest.from_dict(sparse)
+    assert req.priority == ClientPriority.P1_INTERACTIVE_UI
+    assert req.target.global_msg_id == 4295032095
+    assert req.payload.data is None
+    dumped = req.to_dict()
+    assert dumped["source"] == "health.manual_repair"
+    assert dumped["op"] == "download_bytes"
+    assert dumped["target"]["raw_msg_id"] is None
+
+    with pytest.raises(ValueError, match="Unknown keys"):
+        ClientRequest.from_dict({**sparse, "bogus_field": 1})
+
+    with pytest.raises(ValueError, match="integer or None"):
+        ClientRequest.from_dict({"source": "t", "op": "get_messages", "target": {"global_msg_id": True}})
+
+    # AsyncMock is_connected returning coroutine must close coroutine safely and return False
+    async_client = SimpleNamespace(is_connected=AsyncMock(return_value=True))
+    assert is_client_connected(async_client) is False
+
+
+def test_case2_owner_bot_or_main_routing():
+    bot_a = _make_bot("bot_a", 101)
+    bot_b = _make_bot("bot_b", 102)
+    main = _make_main(9001)
+    hub = _make_hub(main, [bot_a, bot_b])
+
+    # Connected owning bot -> [owner_bot, main]
+    req_owned = ClientRequest.from_dict(
+        {
+            "source": "t",
+            "op": "get_messages",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 10},
+            "routing": {"policy": "owner_bot_or_main", "known_sender_id": 102},
+        }
+    )
+    assert hub.resolve_candidates(req_owned, raw_msg_id=10, group_id=-1003929145314) == [bot_b, main]
+
+    # Offline/deleted bot -> [main] only
+    req_offline = ClientRequest.from_dict(
+        {
+            "source": "t",
+            "op": "get_messages",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 11},
+            "routing": {
+                "policy": "owner_bot_or_main",
+                "known_sender_id": 999,
+                "known_sender_is_bot": True,
+            },
+        }
+    )
+    assert hub.resolve_candidates(req_offline, raw_msg_id=11, group_id=-1003929145314) == [main]
+
+    # Human upload -> rotated bots + main fallback
+    req_human = ClientRequest.from_dict(
+        {
+            "source": "t",
+            "op": "get_messages",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 12},
+            "routing": {"policy": "owner_bot_or_main", "known_sender_id": 9001},
+        }
+    )
+    cands = hub.resolve_candidates(req_human, raw_msg_id=12, group_id=-1003929145314)
+    assert len(cands) == 3 and main == cands[-1]
+    assert bot_a in cands and bot_b in cands
+
+
+@pytest.mark.asyncio
+async def test_case3_bot_to_bot_message_empty_fallback_to_main(caplog):
+    msg_64799 = SimpleNamespace(id=64799, sender_id=9001, media=object())
+    bot_blind = _make_bot("blind_bot", 101, messages={})
+    main = _make_main(9001, messages={64799: msg_64799})
+    hub = _make_hub(main, [bot_blind])
+
+    caplog.set_level(logging.WARNING)
+    result = await hub.execute(
+        {
+            "source": "health.manual_repair",
+            "op": "get_messages",
+            "priority": "P1_INTERACTIVE_UI",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 64799},
+            "routing": {"policy": "owner_bot_or_main", "allow_main_fallback": True},
+            "observability": {"tag": "file_id=373"},
+        }
+    )
+    assert result is msg_64799
+    assert bot_blind.get_messages.await_count == 1
+    assert main.get_messages.await_count == 1
+    assert any("blind_bot" in r.message and "health.manual_repair" in r.message for r in caplog.records)
+    # Verify bot slot was released after fallback
+    assert hub.slot_pool.snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_case4_directional_bandwidth_isolation():
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    main = _make_main(9001, messages={1: SimpleNamespace(id=1, sender_id=9001)})
+    hub = _make_hub(main)
+    ctrl = hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+    try:
+        # P1 download demand caps ONLY download_limiter
+        rel_dl = ctrl.begin_demand(ThrottleLane.DOWNLOAD, "preview")
+        assert down.temporary_cap_mbps == 1.0
+        assert up.temporary_cap_mbps is None
+        rel_dl()
+        ctrl.reset()
+
+        # P2 upload demand caps ONLY upload_limiter
+        rel_ul = ctrl.begin_demand(ThrottleLane.UPLOAD, "priority_upload")
+        assert up.temporary_cap_mbps == 1.0
+        assert down.temporary_cap_mbps is None
+        rel_ul()
+        ctrl.reset()
+
+        # P3-P5 hub requests do not trigger throttling
+        await hub.execute(
+            {
+                "source": "health.l2_scan",
+                "op": "get_messages",
+                "priority": "P5_BACKGROUND_MAINTENANCE",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 1},
+            }
+        )
+        assert down.temporary_cap_mbps is None
+        assert up.temporary_cap_mbps is None
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case5_priority_p0_reserve_slot_and_live_aging():
+    main = _make_main(9001)
+    hub = _make_hub(main)
+
+    # Saturate both main_data_slots
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=False) == "normal"
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=False) == "normal"
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=False) is None
+
+    # P0 still acquires the reserved main control slot
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=True) == "control"
+    hub.slot_pool.release(id(main), "control")
+    hub.slot_pool.release(id(main), "normal")
+    hub.slot_pool.release(id(main), "normal")
+
+    # Live aging promotes P5 up to P3 (never above P3)
+    req_p5 = ClientRequest.from_dict(
+        {
+            "source": "health.bg",
+            "op": "get_messages",
+            "priority": "P5_BACKGROUND_MAINTENANCE",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 1},
+            "reliability": {"aging_boost_sec": 10.0},
+        }
+    )
+    entry = hub.scheduler.register(req_p5, candidate_getter=lambda: [main], is_main_fn=hub.is_main_client)
+    now = time.monotonic()
+    assert entry.effective_priority(now) == int(ClientPriority.P5_BACKGROUND_MAINTENANCE)
+    assert entry.effective_priority(now + 25.0) == int(ClientPriority.P3_USER_TRANSFER)
+    assert entry.effective_priority(now + 500.0) == int(ClientPriority.P3_USER_TRANSFER)
+    hub.scheduler.mark_finished(req_p5.request_id)
+
+
+@pytest.mark.asyncio
+async def test_case6_cancellation_prewarm_group_and_stream_handle():
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    started_42 = asyncio.Event()
+    closed_42 = False
+
+    class _FakeStream:
+        async def __aiter__(self):
+            started_42.set()
+            yield b"chunk1"
+            await asyncio.sleep(5.0)
+
+        async def aclose(self):
+            nonlocal closed_42
+            closed_42 = True
+
+    msg_42 = SimpleNamespace(id=42, sender_id=9001, media=object())
+    msg_99 = SimpleNamespace(id=99, sender_id=9001, media=object())
+    main = _make_main(9001, messages={42: msg_42, 99: msg_99})
+    main.iter_download = lambda _media, **_kw: _FakeStream()
+    hub = _make_hub(main)
+    hub.attach_rate_limiters(up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0)
+    try:
+        # Pre-cancelled token rejects immediately with no RPC or throttle
+        token = ClientCancelToken()
+        token.cancel("already_done")
+        with pytest.raises(ClientCancelledError):
+            await hub.execute(
+                {
+                    "source": "preview.image",
+                    "op": "get_messages",
+                    "priority": "P1_INTERACTIVE_UI",
+                    "target": {"group_id": -1003929145314, "raw_msg_id": 42},
+                    "observability": {"cancel_token": token},
+                }
+            )
+        assert main.get_messages.await_count == 0
+        assert down.temporary_cap_mbps is None
+
+        # Open prewarm stream for 42 + active request for 99
+        handle_42 = await hub.open_stream(
+            {
+                "source": "stream.prewarm",
+                "op": "open_stream",
+                "priority": "P2_REALTIME_PREFETCH",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 42},
+                "observability": {"cancel_group": "stream:prewarm:42"},
+            }
+        )
+        cancelled_count = hub.cancel_group("stream:prewarm:42", reason="switched_video")
+        await asyncio.sleep(0)
+        assert cancelled_count == 1
+        assert handle_42._closed is True
+
+        # Active video 99 unaffected
+        got_99 = await hub.execute(
+            {
+                "source": "stream.active",
+                "op": "get_messages",
+                "priority": "P1_INTERACTIVE_UI",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 99},
+                "observability": {"cancel_group": "stream:active:99"},
+            }
+        )
+        assert got_99 is msg_99
+        assert closed_42 is True
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case7_floodwait_marks_cooldown_and_switches_immediately():
+    msg_10 = SimpleNamespace(id=10, sender_id=101)
+    bot = _make_bot("bot_flood", 101)
+    bot.get_messages = AsyncMock(side_effect=FloodWaitError(request=None, capture=30))
+    main = _make_main(9001, messages={10: msg_10})
+    hub = _make_hub(main, [bot])
+
+    t0 = time.monotonic()
+    res = await hub.execute(
+        {
+            "source": "transfer.download",
+            "op": "get_messages",
+            "priority": "P3_USER_TRANSFER",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 10},
+            "routing": {"policy": "owner_bot_or_main", "known_sender_id": 101},
+        }
+    )
+    elapsed = time.monotonic() - t0
+    assert res is msg_10
+    assert elapsed < 1.0  # Switched immediately without sleeping 30s
+    assert hub.is_in_cooldown(bot) is True
+    assert hub.slot_pool.snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_case8_upload_write_through_sender_cache_and_metadata_manager():
+    from core_app.infrastructure.telegram.metadata_manager import MetadataManager
+
+    bot_a = _make_bot("bot_a", 101)
+    bot_b = _make_bot("bot_b", 102)
+    main = _make_main(9001)
+    hub = _make_hub(main, [bot_a, bot_b])
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[bot_a],
+        client_hub=hub,
+        active_group_index=1,
+        group_id_map={1: -1003929145314},
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        api_id=12345,
+        preview_cache=None,
+        loop=asyncio.get_running_loop(),
+    )
+    mm = MetadataManager(MagicMock(), shared_state)
+    global_id = await mm.save_map_file(main, -1003929145314, 12345, {"1": {"c": []}})
+    g_idx, raw_id = utils.decode_global_msg_id(global_id)
+    assert g_idx == 1 and raw_id == 555
+
+    # Cache hit confirms bot_a owns raw_id=555 with zero probe RPC
+    assert hub.sender_cache.get(-1003929145314, 555) == (101, True)
+    req = ClientRequest.from_dict(
+        {
+            "source": "metadata.fetch_map_file",
+            "op": "get_messages",
+            "target": {"group_id": -1003929145314, "raw_msg_id": 555},
+            "routing": {"policy": "owner_bot_or_main"},
+        }
+    )
+    cands = hub.resolve_candidates(req, raw_msg_id=555, group_id=-1003929145314)
+    assert cands == [bot_a, main]
+
+
+@pytest.mark.asyncio
+async def test_case9_cross_thread_cancel_token_safety():
+    main = _make_main(9001)
+    started = asyncio.Event()
+
+    async def _slow_get(_peer, ids=None):
+        started.set()
+        await asyncio.sleep(5.0)
+        return [None]
+
+    main.get_messages = AsyncMock(side_effect=_slow_get)
+    hub = _make_hub(main)
+    token = ClientCancelToken()
+
+    task = asyncio.create_task(
+        hub.execute(
+            {
+                "source": "stream.prewarm",
+                "op": "get_messages",
+                "priority": "P2_REALTIME_PREFETCH",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 77},
+                "observability": {"cancel_token": token},
+            }
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    def _cancel_from_worker():
+        token.cancel("ui_thread_cancel")
+
+    t = threading.Thread(target=_cancel_from_worker)
+    t.start()
+    t.join(timeout=2.0)
+
+    with pytest.raises((asyncio.CancelledError, ClientCancelledError)):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert hub.slot_pool.snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_case10_reset_session_keeps_throttle_reusable():
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    main = _make_main(9001, messages={1: SimpleNamespace(id=1, sender_id=9001)})
+    hub = _make_hub(main)
+    ctrl = hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+    try:
+        rel = ctrl.begin_demand(ThrottleLane.DOWNLOAD, "first_session")
+        assert ctrl.is_lane_throttled(ThrottleLane.DOWNLOAD) is True
+        rel()
+
+        # Logout reset clears state but MUST keep controller reusable
+        hub.reset_session()
+        assert ctrl.is_lane_throttled(ThrottleLane.DOWNLOAD) is False
+        assert down.temporary_cap_mbps is None
+
+        hub.attach_main_client(main)
+        rel2 = ctrl.begin_demand(ThrottleLane.DOWNLOAD, "second_session")
+        assert ctrl.is_lane_throttled(ThrottleLane.DOWNLOAD) is True
+        assert down.temporary_cap_mbps == 1.0
+        rel2()
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case11_no_head_of_line_blocking_across_clients():
+    msg_bot = SimpleNamespace(id=200, sender_id=101)
+    bot = _make_bot("idle_bot", 101, messages={200: msg_bot})
+    main = _make_main(9001)
+    hub = _make_hub(main, [bot])
+
+    # Saturate main_client completely (data + control slots)
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=False) == "normal"
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=False) == "normal"
+    assert hub.slot_pool.try_acquire(id(main), is_main=True, is_p0=True) == "control"
+
+    # Enqueue a request waiting on saturated main_client
+    blocked_task = asyncio.create_task(
+        hub.execute(
+            {
+                "source": "sync.snapshot",
+                "op": "get_messages",
+                "priority": "P0_CRITICAL_CONTROL",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 1},
+                "routing": {"policy": "main_only"},
+            }
+        )
+    )
+    await asyncio.sleep(0.02)
+
+    # Request for idle owner_bot must complete immediately without waiting for main_client
+    res = await asyncio.wait_for(
+        hub.execute(
+            {
+                "source": "preview.image",
+                "op": "get_messages",
+                "priority": "P1_INTERACTIVE_UI",
+                "target": {"group_id": -1003929145314, "raw_msg_id": 200},
+                "routing": {"policy": "owner_bot_or_main", "known_sender_id": 101},
+            }
+        ),
+        timeout=1.0,
+    )
+    assert res is msg_bot
+
+    # Clean up blocked task and slots
+    blocked_task.cancel()
+    with pytest.raises((asyncio.CancelledError, ClientCancelledError)):
+        await blocked_task
+    hub.slot_pool.release(id(main), "control")
+    hub.slot_pool.release(id(main), "normal")
+    hub.slot_pool.release(id(main), "normal")
+
+
+@pytest.mark.asyncio
+async def test_case12_health_maintenance_and_pack_gc_via_client_hub():
+    """Stage 3: health inspection, pack GC, and stop() succeed via TelegramClientHub."""
+    from core_app.application.health import pack_gc_executor
+    from core_app.application.health.maintenance_service import HealthMaintenanceService
+    from core_app.application.file_system.thumbnail import pack_codec
+    from core_app.core import crypto_handler as cr
+
+    raw_pack = pack_codec.encode_pack({10: b"RIFF\x00\x00\x00\x00WEBPfake"})
+    pack_hash = "a" * 64
+    key = cr.generate_key(pack_hash[:32], pack_hash[-32:])
+    enc_pack = cr.encrypt(raw_pack.data if hasattr(raw_pack, "data") else raw_pack.payload, key)
+
+    bot_blind = _make_bot("blind_worker", 101, messages={})
+    pack_msg = SimpleNamespace(
+        id=500,
+        sender_id=102,
+        download_media=AsyncMock(return_value=enc_pack),
+    )
+    main = _make_main(9001, messages={500: pack_msg})
+    hub = _make_hub(main, [bot_blind])
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[bot_blind],
+        client_hub=hub,
+        api_id=12345,
+        group_id=-1003929145314,
+        group_id_map={1: -1003929145314},
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        metadata_manager=None,
+    )
+
+    svc = HealthMaintenanceService(
+        shared_state=shared_state,
+        main_db=MagicMock(),
+        preview_cache=None,
+        transfer_db=None,
+        tg_history_cache=None,
+        pack_publisher=None,
+        metadata_manager=None,
+        stream_buffer=None,
+        video_player=None,
+        client_hub=hub,
+    )
+    await svc.stop()
+
+    # 2. _load_surviving_blobs_for_pack succeeds when blind_worker cannot see msg 500
+    global_pack_id = utils.encode_global_msg_id(1, 500)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pack_gc_executor, "_load_surviving_pack_file_ids", lambda _db, _pid: [10])
+        mp.setattr(pack_gc_executor, "ensure_webp_thumbnail", lambda b: b)
+        blobs, complete = await pack_gc_executor._load_surviving_blobs_for_pack(
+            bot_blind,
+            shared_state,
+            MagicMock(),
+            None,
+            {"msg_id": global_pack_id, "pack_hash": pack_hash},
+        )
+    assert complete is True
+    assert 10 in blobs
+    assert bot_blind.get_messages.await_count == 1
+    assert main.get_messages.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_case13_preview_service_hub_routing_and_single_download_throttle():
+    """Phase 3: PreviewService routes through client_hub with main fallback and DOWNLOAD-only throttle."""
+    from core_app.application.file_system.preview_service import PreviewService
+    from core_app.core import crypto_handler as cr
+
+    file_hash = "b" * 64
+    key = cr.generate_key(file_hash[:32], file_hash[-32:])
+    enc_preview = cr.encrypt(b"preview-jpeg-bytes", key)
+
+    bot_blind = _make_bot("blind_preview_bot", 101, messages={})
+    preview_msg = SimpleNamespace(
+        id=700,
+        sender_id=102,
+        download_media=AsyncMock(return_value=enc_preview),
+    )
+    main = _make_main(9001, messages={700: preview_msg})
+    hub = _make_hub(main, [bot_blind])
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    ctrl = hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+
+    shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[bot_blind],
+        client_hub=hub,
+        realtime_demand_controller=ctrl,
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+        api_id=12345,
+    )
+    svc = PreviewService.__new__(PreviewService)
+    svc.shared_state = shared_state
+    svc._metadata_port = MagicMock()
+
+    global_prev_id = utils.encode_global_msg_id(1, 700)
+    info = {
+        "content_id": 10,
+        "preview_msg_id": global_prev_id,
+        "preview_hash": file_hash,
+        "forward_key": None,
+        "size": 18,
+        "file_hash": file_hash,
+    }
+    try:
+        data = await svc._download_preview_payload(bot_blind, 10, info)
+        assert data == b"preview-jpeg-bytes"
+        assert bot_blind.get_messages.await_count == 1
+        assert main.get_messages.await_count == 1
+        # DOWNLOAD throttle engaged once; UPLOAD untouched
+        assert ctrl.is_lane_throttled(ThrottleLane.DOWNLOAD) is True
+        assert up.temporary_cap_mbps is None
+        assert down.temporary_cap_mbps == 1.0
+        assert ctrl.active_count(ThrottleLane.DOWNLOAD) == 0
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case14_forwarded_stream_reader_main_only_and_p5_no_throttle():
+    """Phase 3: ForwardedStreamReader uses MAIN_ONLY and does not throttle when realtime_demand=False."""
+    from core_app.application.preview.forwarded_stream_reader import ForwardedStreamReader
+
+    bot = _make_bot("should_not_be_used", 101)
+
+    class _Stream:
+        async def __aiter__(self):
+            yield b"0123456789"
+
+        async def aclose(self):
+            pass
+
+    fwd_msg = SimpleNamespace(id=888, sender_id=9001, media=object())
+    main = _make_main(9001, messages={888: fwd_msg})
+    main.iter_download = lambda _media, **_kw: _Stream()
+    hub = _make_hub(main, [bot])
+    up = AsyncRateLimiter(10.0)
+    down = AsyncRateLimiter(10.0)
+    ctrl = hub.attach_rate_limiters(
+        up, down, loop=asyncio.get_running_loop(), enabled=True, throttle_mbps=1.0, idle_seconds=0.5
+    )
+    shared_state = SimpleNamespace(client=main, clients_pool=[bot], client_hub=hub)
+    port = MagicMock()
+    port.get_forwarded_media_by_key.return_value = {"telegram_channel_id": -100111, "forward_msg_id": 888}
+    buffer = SimpleNamespace(shared_state=shared_state, _get_metadata_port=lambda: port)
+    reader = ForwardedStreamReader(buffer)
+
+    try:
+        out = await reader.read_forwarded("fk_1", 0, 5, 10, realtime_demand=False)
+        assert out == b"01234"
+        assert bot.get_messages.await_count == 0
+        assert main.get_messages.await_count == 1
+        assert ctrl.is_lane_throttled(ThrottleLane.DOWNLOAD) is False
+        assert ctrl.is_lane_throttled(ThrottleLane.UPLOAD) is False
+    finally:
+        hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_case15_share_relay_resolve_thumbnails_uses_client_hub():
+    """Phase 3: ShareRelayMixin._resolve_file_thumbnails fetches TDTP pack via client_hub with fallback."""
+    from core_app.application.share.relay_helpers import ShareRelayMixin
+    from core_app.application.file_system.thumbnail import pack_codec
+    from core_app.core import crypto_handler as cr
+
+    pack_hash = "c" * 64
+    key = cr.generate_key(pack_hash[:32], pack_hash[-32:])
+    built = pack_codec.encode_pack({10: b"RIFF\x00\x00\x00\x00WEBPfake"})
+    enc_pack = cr.encrypt(built.payload, key)
+
+    bot_blind = _make_bot("blind_share_bot", 101, messages={})
+    pack_msg = SimpleNamespace(id=900, sender_id=102, download_media=AsyncMock(return_value=enc_pack))
+    main = _make_main(9001, messages={900: pack_msg})
+    hub = _make_hub(main, [bot_blind])
+    global_pack_id = utils.encode_global_msg_id(1, 900)
+
+    class _FakeCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql, *_args):
+            if "FROM files" in sql:
+                self._rows = [{"id": 10, "thumb_pack_msg_id": global_pack_id}]
+            else:
+                self._rows = [{"msg_id": global_pack_id, "pack_hash": pack_hash}]
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def cursor(self):
+            return _FakeCursor()
+
+    saved: list[dict] = []
+    thumb_mgr = SimpleNamespace(
+        get_thumbnails=lambda _ids: {} if not saved else {"10": "b64thumb"},
+        save_thumbnails=lambda entries: saved.append(entries),
+        import_package_bytes=lambda _b: None,
+    )
+    mixin = ShareRelayMixin()
+    mixin.shared_state = SimpleNamespace(
+        client=main,
+        clients_pool=[bot_blind],
+        client_hub=hub,
+        get_telegram_group_id=lambda idx: -1003929145314 if idx == 1 else None,
+    )
+    mixin.main_db = SimpleNamespace(locked_connection=lambda: _FakeConn())
+    mixin.thumb_manager = thumb_mgr
+
+    res = await mixin._resolve_file_thumbnails(
+        bot_blind,
+        {"h1": {"file_id": 10, "has_thumb": 1, "thumb_pack_msg_id": global_pack_id, "folder_id": 1}},
+    )
+    assert res == {"h1": "b64thumb"}
+    assert bot_blind.get_messages.await_count == 1
+    assert main.get_messages.await_count == 1
+    assert len(saved) == 1 and 10 in saved[0]
+
+
+def test_case16_get_diagnostics_snapshot_structure():
+    """Phase 4: get_diagnostics_snapshot returns zero-I/O state across clients, scheduler, cache, throttle."""
+    bot = _make_bot("diag_bot", 101)
+    main = _make_main(9001)
+    hub = _make_hub(main, [bot])
+    hub.record_uploaded_message(-1003929145314, 123, bot)
+    _ = hub.sender_cache.get(-1003929145314, 123)
+    _ = hub.sender_cache.get(-1003929145314, 999)
+
+    snap = hub.get_diagnostics_snapshot()
+    assert len(snap["clients"]) == 2
+    assert any(c["is_main"] is True for c in snap["clients"])
+    assert any(c["name"] == "diag_bot" and c["is_main"] is False for c in snap["clients"])
+    assert "queues" in snap["scheduler"] and "slots" in snap["scheduler"]
+    assert snap["sender_cache"]["hits"] == 1
+    assert snap["sender_cache"]["misses"] == 1
+    assert snap["throttle"] is None

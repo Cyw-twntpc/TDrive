@@ -234,10 +234,34 @@ class MetadataManager(BaseCloudSnapshotManager):
             logger.debug(f"fetch_map_file: decoded global_id={map_msg_id} -> group={g_idx}, raw={raw_map_msg_id}")
             target_gid = self.shared_state.get_telegram_group_id(g_idx)
 
-            msgs = await client.get_messages(target_gid, ids=[raw_map_msg_id])
+            hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
+            if hub is not None:
+                msg = await hub.execute(
+                    {
+                        "source": "metadata.fetch_map_file",
+                        "op": "get_messages",
+                        "priority": 3,
+                        "target": {
+                            "scope": "storage_group",
+                            "group_id": target_gid,
+                            "raw_msg_id": raw_map_msg_id,
+                        },
+                        "routing": {
+                            "policy": "owner_bot_or_main",
+                            "allow_main_fallback": True,
+                        },
+                        "traffic": {"trigger_bg_throttle": False},
+                        "observability": {"tag": f"map_msg_id={map_msg_id}"},
+                    }
+                )
+                msgs = [msg] if msg is not None else []
+            else:
+                msgs = await client.get_messages(target_gid, ids=[raw_map_msg_id])
             if not msgs or not msgs[0]:
+                client_name = getattr(client, "tdrive_worker_name", "Main_Account") if client is not None else "unknown"
                 logger.warning(
-                    f"fetch_map_file: no messages returned for map_msg_id={map_msg_id} (raw={raw_map_msg_id}, group={target_gid})"
+                    f"fetch_map_file: no messages returned for map_msg_id={map_msg_id} "
+                    f"(raw={raw_map_msg_id}, group={target_gid}, client={client_name})"
                 )
                 return {}
 
@@ -286,7 +310,28 @@ class MetadataManager(BaseCloudSnapshotManager):
         raw_to_global = {raw_id: gid for raw_id, gid in pairs}
         raw_ids = [raw_id for raw_id, _ in pairs]
         try:
-            msgs = await client.get_messages(target_gid, ids=raw_ids)
+            hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
+            if hub is not None:
+                found_map = await hub.execute_batch(
+                    {
+                        "source": "metadata.fetch_map_batch",
+                        "op": "get_messages_batch",
+                        "priority": 3,
+                        "target": {
+                            "scope": "storage_group",
+                            "group_id": target_gid,
+                            "batch_targets": raw_ids,
+                        },
+                        "routing": {
+                            "policy": "owner_bot_or_main",
+                            "allow_main_fallback": True,
+                        },
+                        "traffic": {"trigger_bg_throttle": False},
+                    }
+                )
+                msgs = [found_map.get(rid) for rid in raw_ids]
+            else:
+                msgs = await client.get_messages(target_gid, ids=raw_ids)
         except Exception as e:
             logger.error(f"Batch get_messages failed for group {target_gid}: {e}")
             return
@@ -434,6 +479,10 @@ class MetadataManager(BaseCloudSnapshotManager):
                 f = io.BytesIO(legacy_encrypted)
                 f.name = "map.bin"
                 msg = await send_client.send_file(group_id, file=f, force_document=True)
+
+            hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
+            if hub is not None and getattr(msg, "id", None) is not None:
+                hub.record_uploaded_message(group_id, msg.id, send_client)
 
             global_msg_id = utils.encode_global_msg_id(active_g_idx, msg.id)
             logger.debug(
