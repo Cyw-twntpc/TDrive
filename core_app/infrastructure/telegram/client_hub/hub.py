@@ -12,7 +12,6 @@ from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, Un
 
 from telethon.errors import FloodWaitError
 
-from core_app.core import utils
 from core_app.infrastructure.telegram.client_hub.operations import (
     MessageNotVisibleError,
     execute_client_op,
@@ -22,13 +21,17 @@ from core_app.infrastructure.telegram.client_hub.operations import (
 from core_app.infrastructure.telegram.client_hub.request import (
     ClientCancelToken,
     ClientCancelledError,
+    ClientObservability,
     ClientOp,
     ClientPriority,
     ClientRequest,
+    ClientTarget,
+    ClientTraffic,
     RoutingPolicy,
     ThrottleLane,
     is_client_connected,
 )
+from core_app.infrastructure.telegram.client_hub import routing as hub_routing
 from core_app.infrastructure.telegram.client_hub.scheduler import (
     ClientSlotPool,
     PriorityClientScheduler,
@@ -145,7 +148,7 @@ class TelegramClientHub:
             if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0:
                 self._main_user_id = user_id
             else:
-                self._main_user_id = self._extract_self_id(client)
+                self._main_user_id = hub_routing.extract_self_id(client)
         self.scheduler.notify()
 
     def set_worker_bots(self, bots: Sequence[Any]) -> None:
@@ -259,27 +262,10 @@ class TelegramClientHub:
         if self.throttle is not None:
             self.throttle.shutdown()
 
-    @staticmethod
-    def _extract_self_id(client: Any) -> Optional[int]:
-        val = getattr(client, "_self_id", None)
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-            return val
-        return None
+    # --- Routing ---
 
     def _resolve_target_coords(self, req: ClientRequest) -> tuple[Optional[int], Optional[int]]:
-        target = req.target
-        group_id = target.group_id
-        raw_msg_id = target.raw_msg_id
-        if target.global_msg_id is not None:
-            g_idx, decoded_raw = utils.decode_global_msg_id(int(target.global_msg_id))
-            raw_msg_id = raw_msg_id if raw_msg_id is not None else decoded_raw
-            if group_id is None and self._group_id_resolver is not None:
-                group_id = self._group_id_resolver(g_idx)
-        elif group_id is None and target.group_index is not None and self._group_id_resolver is not None:
-            group_id = self._group_id_resolver(int(target.group_index))
-        return group_id, raw_msg_id
-
-    # --- Routing ---
+        return hub_routing.resolve_target_coords(req, self._group_id_resolver)
 
     def resolve_candidates(
         self,
@@ -292,75 +278,21 @@ class TelegramClientHub:
         """Compute ordered candidate clients honoring policy, sender ownership, and cooldowns."""
         with self._lock:
             main_client = self._main_client
-            main_user_id = self._main_user_id or self._extract_self_id(main_client)
+            main_user_id = self._main_user_id
             bots = list(self._worker_bots)
             cooldowns = dict(self._cooldown_until)
-
-        excluded = set(req.routing.exclude_client_ids or ())
-        main_usable = is_client_connected(main_client) and id(main_client) not in excluded
-        active_bots = [
-            bot for bot in bots if is_client_connected(bot) and id(bot) not in excluded
-        ]
-        max_attempts = max(1, int(req.routing.max_attempts))
-        now = time.monotonic()
-
-        def _healthy(client: Any) -> bool:
-            return float(cooldowns.get(id(client), 0.0)) <= now
-
-        if req.routing.policy == RoutingPolicy.MAIN_ONLY or not req.routing.allow_worker_bots:
-            return [main_client] if main_usable else []
-
-        if req.routing.policy == RoutingPolicy.WORKER_ROUND_ROBIN_THEN_MAIN:
-            ordered = self._rotate_bots(active_bots, _healthy)
-            if main_usable and main_client not in ordered:
-                ordered.append(main_client)
-            return ordered[:max_attempts]
-
-        # OWNER_BOT_OR_MAIN: route bot-uploaded messages to owning bot -> main account.
-        sender_id: Optional[int] = req.routing.known_sender_id
-        is_bot_sender: bool = bool(req.routing.known_sender_is_bot)
-        if sender_id is None and msg_obj is not None:
-            from core_app.infrastructure.telegram.client_hub.sender_cache import extract_msg_sender
-
-            sender_id, is_bot_sender = extract_msg_sender(msg_obj)
-        if sender_id is None and group_id is not None and raw_msg_id is not None:
-            cached = self.sender_cache.get(group_id, raw_msg_id)
-            if cached is not None:
-                sender_id, is_bot_sender = cached
-
-        bot_by_id: dict[int, Any] = {}
-        for b in active_bots:
-            wid = getattr(b, "tdrive_worker_id", None)
-            if isinstance(wid, int) and not isinstance(wid, bool) and wid > 0:
-                bot_by_id[wid] = b
-
-        if sender_id is not None and sender_id in bot_by_id:
-            owner_bot = bot_by_id[sender_id]
-            if _healthy(owner_bot) or not main_usable:
-                result = [owner_bot]
-                if main_usable and req.routing.allow_main_fallback and main_client is not owner_bot:
-                    result.append(main_client)
-                return result[:max_attempts]
-            return [main_client, owner_bot][:max_attempts]
-
-        if sender_id is not None and (
-            is_bot_sender or (main_user_id is not None and sender_id != main_user_id)
-        ):
-            return [main_client] if main_usable else []
-
-        ordered = self._rotate_bots(active_bots, _healthy)
-        if main_usable and req.routing.allow_main_fallback and main_client not in ordered:
-            ordered.append(main_client)
-        return ordered[:max_attempts]
-
-    def _rotate_bots(self, bots: list[Any], is_healthy: Callable[[Any], bool]) -> list[Any]:
-        if not bots:
-            return []
-        offset = next(self._rr_counter) % len(bots)
-        rotated = bots[offset:] + bots[:offset]
-        healthy = [b for b in rotated if is_healthy(b)]
-        cooled = [b for b in rotated if not is_healthy(b)]
-        return healthy + cooled
+        return hub_routing.resolve_candidates(
+            req,
+            main_client=main_client,
+            main_user_id=main_user_id,
+            worker_bots=bots,
+            cooldown_until=cooldowns,
+            sender_cache=self.sender_cache,
+            rr_counter=self._rr_counter,
+            msg_obj=msg_obj,
+            raw_msg_id=raw_msg_id,
+            group_id=group_id,
+        )
 
     def _arm_throttle(self, req: ClientRequest) -> Callable[[], None]:
         if self.throttle is None:
@@ -394,31 +326,50 @@ class TelegramClientHub:
         client: Any,
         *,
         priority: ClientPriority = ClientPriority.P3_USER_TRANSFER,
+        source: str = "hub.acquire_slot",
+        cancel_group: Optional[str] = None,
         cancel_token: Optional[ClientCancelToken] = None,
+        throttle_lane: Optional[ThrottleLane] = None,
+        trigger_bg_throttle: Optional[bool] = None,
     ) -> AsyncIterator[str]:
-        """Acquire a single per-client slot respecting P0 main-account reservation."""
+        """Acquire a single per-client slot with optional cancellation group and directional throttling."""
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise ClientCancelledError(cancel_token.reason or "cancelled")
         req = ClientRequest(
-            source="hub.acquire_slot",
+            source=source,
             op=ClientOp.GET_MESSAGES,
             priority=priority,
-            target=ClientRequest.__dataclass_fields__["target"].default_factory(),  # type: ignore[misc]
-            observability=ClientRequest.__dataclass_fields__["observability"].default_factory(),  # type: ignore[misc]
+            target=ClientTarget(),
+            traffic=ClientTraffic(
+                rate_limit_lane=throttle_lane,
+                trigger_bg_throttle=trigger_bg_throttle,
+            ),
+            observability=ClientObservability(
+                cancel_group=cancel_group,
+                cancel_token=cancel_token,
+            ),
         )
-        req.observability.cancel_token = cancel_token
-        entry = self.scheduler.register(
-            req,
-            candidate_getter=lambda: [client],
-            is_main_fn=self.is_main_client,
-        )
+        release_throttle = self._arm_throttle(req)
+        entry = None
         slot_kind: Optional[str] = None
         try:
+            entry = self.scheduler.register(
+                req,
+                candidate_getter=lambda: [client],
+                is_main_fn=self.is_main_client,
+            )
+            entry.runner_task = asyncio.current_task()
             _, slot_kind = await self.scheduler.wait_for_entry_slot(entry, preferred_clients=[client])
             yield slot_kind
         finally:
+            if entry is not None:
+                entry.runner_task = None
             if slot_kind is not None:
                 self.slot_pool.release(id(client), slot_kind)
-            self.scheduler.mark_finished(entry.request.request_id)
+            if entry is not None:
+                self.scheduler.mark_finished(entry.request.request_id)
             self.scheduler.notify()
+            release_throttle()
 
     # --- Data Plane ---
 
@@ -429,7 +380,7 @@ class TelegramClientHub:
         sender_id = getattr(client, "tdrive_worker_id", None)
         is_bot = sender_id is not None
         if not is_bot:
-            sender_id = self._main_user_id or self._extract_self_id(client)
+            sender_id = self._main_user_id or hub_routing.extract_self_id(client)
         self.sender_cache.put(group_id, raw_msg_id, sender_id, is_bot_sender=is_bot)
 
     async def execute(self, request: Union[ClientRequest, Mapping[str, Any]]) -> Any:

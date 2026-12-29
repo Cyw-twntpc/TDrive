@@ -107,12 +107,20 @@ class ScheduledEntry:
     loop: asyncio.AbstractEventLoop
     candidate_getter: Callable[[], list[Any]]
     is_main_fn: Callable[[Any], bool]
+    wake_event: asyncio.Event
     cancelled: bool = False
     cancel_reason: str = ""
     dispatched: bool = False
     finished: bool = False
     runner_task: Optional[asyncio.Task] = None
+    _cached_candidates: Optional[list[Any]] = field(default=None, repr=False)
     _on_cancel_cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
+
+    def get_candidates(self) -> list[Any]:
+        """Return cached candidate clients until invalidated by ``notify()``."""
+        if self._cached_candidates is None:
+            self._cached_candidates = list(self.candidate_getter())
+        return self._cached_candidates
 
     def effective_priority(self, now: float) -> int:
         """Compute live aging-adjusted priority (never promotes P4/P5 above P3)."""
@@ -137,33 +145,35 @@ class PriorityClientScheduler:
         self._entries_by_group: dict[str, set[str]] = {}
         self._lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._wake_event: Optional[asyncio.Event] = None
-        self._wake_loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _ensure_wake_event(self, loop: asyncio.AbstractEventLoop) -> asyncio.Event:
-        if self._wake_event is None or self._wake_loop is not loop:
-            self._wake_event = asyncio.Event()
-            self._wake_loop = loop
-        return self._wake_event
-
-    def notify(self) -> None:
-        """Wake waiters after slot release or cancellation (thread-safe)."""
-        with self._lock:
-            loop = self._wake_loop
-            event = self._wake_event
-        if loop is None or event is None or loop.is_closed():
+    @staticmethod
+    def _signal_entry_event(entry: ScheduledEntry) -> None:
+        """Set one entry's wake event safely across threads, skipping closed loops."""
+        loop = entry.loop
+        if loop.is_closed():
             return
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
         if running is loop:
-            event.set()
+            entry.wake_event.set()
         else:
             try:
-                loop.call_soon_threadsafe(event.set)
+                loop.call_soon_threadsafe(entry.wake_event.set)
             except RuntimeError:
                 pass
+
+    def notify(self) -> None:
+        """Invalidate cached candidates and wake all waiting entries (thread-safe)."""
+        with self._lock:
+            waiters: list[ScheduledEntry] = []
+            for entry in self._entries_by_id.values():
+                if not entry.finished and not entry.cancelled and not entry.dispatched:
+                    entry._cached_candidates = None
+                    waiters.append(entry)
+        for entry in waiters:
+            self._signal_entry_event(entry)
 
     def register(
         self,
@@ -188,6 +198,7 @@ class PriorityClientScheduler:
             loop=target_loop,
             candidate_getter=candidate_getter,
             is_main_fn=is_main_fn,
+            wake_event=asyncio.Event(),
         )
         with self._lock:
             self._loop = target_loop
@@ -238,6 +249,7 @@ class PriorityClientScheduler:
                 cleanup()
             except Exception:
                 pass
+        entry.wake_event.set()
         if task is not None and not task.done():
             task.cancel()
         if not fut.done():
@@ -302,41 +314,6 @@ class PriorityClientScheduler:
                 count += 1
         return count
 
-    def _try_pick_runnable_entry(self) -> Optional[tuple[ScheduledEntry, Any, str]]:
-        """Scan all 6 FIFO queues with live aging and skip entries whose candidates are saturated."""
-        now = time.monotonic()
-        with self._lock:
-            # Prune cancelled/finished tombstones from queue heads.
-            for queue in self._queues.values():
-                while queue and (queue[0].cancelled or queue[0].finished or queue[0].dispatched):
-                    queue.popleft()
-
-            # Build ranked list of (effective_priority, enqueued_at, base_queue, index, entry).
-            candidates: list[tuple[int, float, ClientPriority, ScheduledEntry]] = []
-            for prio, queue in self._queues.items():
-                for entry in queue:
-                    if entry.cancelled or entry.finished or entry.dispatched:
-                        continue
-                    candidates.append((entry.effective_priority(now), entry.enqueued_at, prio, entry))
-
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            for _eff, _ts, prio, entry in candidates:
-                is_p0 = entry.request.priority == ClientPriority.P0_CRITICAL_CONTROL
-                clients = entry.candidate_getter()
-                for client in clients:
-                    if client is None:
-                        continue
-                    is_main = entry.is_main_fn(client)
-                    slot_kind = self._slot_pool.try_acquire(id(client), is_main=is_main, is_p0=is_p0)
-                    if slot_kind is not None:
-                        entry.dispatched = True
-                        try:
-                            self._queues[prio].remove(entry)
-                        except ValueError:
-                            pass
-                        return entry, client, slot_kind
-        return None
-
     async def wait_for_entry_slot(
         self,
         entry: ScheduledEntry,
@@ -345,8 +322,7 @@ class PriorityClientScheduler:
         timeout: Optional[float] = None,
     ) -> tuple[Any, str]:
         """Wait until ``entry`` wins a client slot respecting priority, aging, and no HoL blocking."""
-        loop = asyncio.get_running_loop()
-        event = self._ensure_wake_event(loop)
+        event = entry.wake_event
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         is_p0 = entry.request.priority == ClientPriority.P0_CRITICAL_CONTROL
 
@@ -395,7 +371,7 @@ class PriorityClientScheduler:
                 while queue and (queue[0].cancelled or queue[0].finished or queue[0].dispatched):
                     queue.popleft()
 
-            clients = preferred_clients if preferred_clients is not None else target_entry.candidate_getter()
+            clients = preferred_clients if preferred_clients is not None else target_entry.get_candidates()
             for client in clients:
                 if client is None:
                     continue
@@ -413,7 +389,7 @@ class PriorityClientScheduler:
                         if peer_eff < target_eff or (
                             peer_eff == target_eff and peer.enqueued_at < target_entry.enqueued_at
                         ):
-                            peer_clients = peer.candidate_getter()
+                            peer_clients = peer.get_candidates()
                             if any(pc is client for pc in peer_clients):
                                 blocked_by_higher = True
                                 break

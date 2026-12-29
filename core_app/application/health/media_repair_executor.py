@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+import inspect
 import logging
 import os
 import time
@@ -25,6 +26,7 @@ from core_app.application.health._common import (
 from core_app.core import crypto_handler, utils
 from core_app.infrastructure.database.main_db.repositories.file_repository import FileRepository
 from core_app.infrastructure.telegram import telegram_comms
+from core_app.infrastructure.telegram.client_hub import ClientCancelledError, ClientOp, ClientPriority, RequestScope, RoutingPolicy
 from core_app.migrations import (
     IMAGE_THUMBNAIL_EXTENSIONS,
     VIDEO_THUMBNAIL_EXTENSIONS,
@@ -72,10 +74,28 @@ def _cleanup_stream_resources(video_player: Any, stream_buffer: Any, content_id:
                 logger.debug("Health readahead cleanup failed for file_id=%s: %s", content_id, exc)
 
 
+def _supports_hub_kwargs(fn: Any) -> bool:
+    """Return True when ``fn`` accepts ``priority`` and ``cancel_group`` keyword arguments."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "priority" in params and "cancel_group" in params
+
+
+def _positive_int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 async def _prefetch_chunks_by_file_id(
     client: Any,
     shared_state: Any,
     file_rows: Sequence[Mapping[str, Any]],
+    *,
+    priority: Any = None,
+    cancel_group: Optional[str] = None,
 ) -> dict[int, list[list[Any]]]:
     """Batch-fetch chunk lists for encrypted non-forwarded repair candidates."""
     metadata_manager = getattr(shared_state, "metadata_manager", None)
@@ -99,9 +119,15 @@ async def _prefetch_chunks_by_file_id(
     if not callable(batch_fn):
         return {}
     try:
-        res = await batch_fn(client, getattr(shared_state, "api_id", None), fids)
+        extra_kwargs: dict[str, Any] = {}
+        if _supports_hub_kwargs(batch_fn):
+            if priority is not None:
+                extra_kwargs["priority"] = priority
+            if cancel_group is not None:
+                extra_kwargs["cancel_group"] = cancel_group
+        res = await batch_fn(client, getattr(shared_state, "api_id", None), fids, **extra_kwargs)
         return res if isinstance(res, dict) else {}
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, ClientCancelledError):
         raise
     except Exception as exc:
         logger.debug("Batch chunk prefetch failed in media repair (%d files): %s", len(fids), exc)
@@ -117,13 +143,19 @@ async def _download_file_bytes_for_repair(
     max_bytes: int,
     prefix_only: bool = False,
     prefetched_chunks_by_fid: Optional[Mapping[int, list[list[Any]]]] = None,
+    priority: Any = None,
+    cancel_group: Optional[str] = None,
+    source: str = "health.media_repair",
 ) -> Optional[bytes]:
     """Download full small-file bytes or a leading prefix for media repair/classification."""
     del main_db
     content_id = int(file_row["file_id"])
+    map_id = _positive_int_or_none(file_row.get("map_id"))
     file_hash = str(file_row.get("hash") or "")
     file_size = int(file_row.get("size") or 0)
     forward_key = file_row.get("forward_key")
+    resolved_prio = priority if priority is not None else ClientPriority.P5_BACKGROUND_MAINTENANCE
+    hub = getattr(shared_state, "client_hub", None)
 
     if forward_key:
         from core_app.infrastructure.database.forward_db import (
@@ -137,8 +169,79 @@ async def _download_file_bytes_for_repair(
         rec = await asyncio.to_thread(_load_fwd)
         if not rec:
             return None
+        channel_id = int(rec["telegram_channel_id"])
+        fwd_msg_id = int(rec["forward_msg_id"])
+        if (
+            hub is not None
+            and callable(getattr(hub, "open_stream", None))
+            and callable(getattr(hub, "execute", None))
+        ):
+            if prefix_only:
+                handle = await hub.open_stream(
+                    {
+                        "source": source,
+                        "priority": resolved_prio,
+                        "op": ClientOp.OPEN_STREAM,
+                        "target": {
+                            "scope": RequestScope.FORWARDED_CHANNEL,
+                            "channel_id": channel_id,
+                            "raw_msg_id": fwd_msg_id,
+                        },
+                        "routing": {
+                            "policy": RoutingPolicy.MAIN_ONLY,
+                            "allow_worker_bots": False,
+                        },
+                        "payload": {
+                            "request_size": _PREFIX_PROBE_BYTES,
+                        },
+                        "traffic": {"trigger_bg_throttle": False},
+                        "observability": {
+                            "file_id": content_id,
+                            "map_id": map_id,
+                            "cancel_group": cancel_group,
+                        },
+                    }
+                )
+                buf = bytearray()
+                async with handle:
+                    async for chunk in handle:
+                        if chunk:
+                            buf.extend(bytes(chunk))
+                            if len(buf) >= _PREFIX_PROBE_BYTES:
+                                break
+                return bytes(buf[:_PREFIX_PROBE_BYTES]) if buf else None
+
+            if file_size > max_bytes:
+                return None
+            raw = await hub.execute(
+                {
+                    "source": source,
+                    "priority": resolved_prio,
+                    "op": ClientOp.DOWNLOAD_BYTES,
+                    "target": {
+                        "scope": RequestScope.FORWARDED_CHANNEL,
+                        "channel_id": channel_id,
+                        "raw_msg_id": fwd_msg_id,
+                    },
+                    "routing": {
+                        "policy": RoutingPolicy.MAIN_ONLY,
+                        "allow_worker_bots": False,
+                    },
+                    "payload": {
+                        "max_bytes": max_bytes,
+                    },
+                    "traffic": {"trigger_bg_throttle": False},
+                    "observability": {
+                        "file_id": content_id,
+                        "map_id": map_id,
+                        "cancel_group": cancel_group,
+                    },
+                }
+            )
+            return bytes(raw) if isinstance(raw, (bytes, bytearray)) and raw else None
+
         fwd_client = pick_primary_client([client] if client is not None else (), shared_state) or client
-        msgs = await fwd_client.get_messages(int(rec["telegram_channel_id"]), ids=int(rec["forward_msg_id"]))
+        msgs = await fwd_client.get_messages(channel_id, ids=fwd_msg_id)
         msg = msgs[0] if isinstance(msgs, (list, tuple)) and msgs else msgs
         if not msg or not getattr(msg, "media", None):
             return None
@@ -170,21 +273,59 @@ async def _download_file_bytes_for_repair(
     if prefetched_chunks_by_fid is not None and content_id in prefetched_chunks_by_fid:
         chunks = prefetched_chunks_by_fid[content_id]
     else:
-        chunks = await metadata_manager.get_file_chunks(client, getattr(shared_state, "api_id", None), content_id)
+        get_chunks_fn = metadata_manager.get_file_chunks
+        chunk_kwargs: dict[str, Any] = {}
+        if _supports_hub_kwargs(get_chunks_fn):
+            chunk_kwargs["priority"] = resolved_prio
+            if cancel_group is not None:
+                chunk_kwargs["cancel_group"] = cancel_group
+        chunks = await get_chunks_fn(
+            client, getattr(shared_state, "api_id", None), content_id, **chunk_kwargs
+        )
     if not chunks:
         return None
     if prefix_only:
         first = chunks[0]
-        raw_chunk = await download_global_payload(client, shared_state, int(first[1]), str(first[2] or file_hash))
+        raw_chunk = await download_global_payload(
+            client,
+            shared_state,
+            int(first[1]),
+            str(first[2] or file_hash),
+            priority=resolved_prio,
+            cancel_group=cancel_group,
+            source=source,
+            file_id=content_id,
+            map_id=map_id,
+        )
         return bytes(raw_chunk[:_PREFIX_PROBE_BYTES]) if raw_chunk else None
 
     if len(chunks) == 1:
-        raw_data = await download_global_payload(client, shared_state, int(chunks[0][1]), file_hash)
+        raw_data = await download_global_payload(
+            client,
+            shared_state,
+            int(chunks[0][1]),
+            file_hash,
+            priority=resolved_prio,
+            cancel_group=cancel_group,
+            source=source,
+            file_id=content_id,
+            map_id=map_id,
+        )
         return bytes(raw_data) if raw_data else None
 
     combined = bytearray()
     for chunk in chunks:
-        part = await download_global_payload(client, shared_state, int(chunk[1]), str(chunk[2] or file_hash))
+        part = await download_global_payload(
+            client,
+            shared_state,
+            int(chunk[1]),
+            str(chunk[2] or file_hash),
+            priority=resolved_prio,
+            cancel_group=cancel_group,
+            source=source,
+            file_id=content_id,
+            map_id=map_id,
+        )
         if not part:
             return None
         combined.extend(part)
@@ -254,6 +395,9 @@ async def migrate_legacy_folder_thumbs_batch(
     health_logger: Optional[logging.Logger],
     *,
     fallback_rows: Optional[list[Mapping[str, Any]]] = None,
+    priority: Any = None,
+    cancel_group: Optional[str] = None,
+    source: str = "health.legacy_thumb",
 ) -> dict[str, int]:
     """Upgrade legacy folder thumbs.db entries to immutable WebP packs and clean obsolete packages."""
     stats = {"migrated": 0, "failed": 0, "cleaned_folders": 0}
@@ -320,7 +464,9 @@ async def migrate_legacy_folder_thumbs_batch(
                 shared_state,
                 pkg["thumbs_db_msg_id"],
                 str(pkg.get("thumbs_db_hash") or ""),
-                source="health.legacy_thumb",
+                priority=priority,
+                cancel_group=cancel_group,
+                source=source,
             )
             legacy_map = (
                 await asyncio.to_thread(read_legacy_folder_thumbs_package, db_bytes)
@@ -446,6 +592,9 @@ async def repair_missing_thumbnails_batch(
     health_logger: Optional[logging.Logger],
     *,
     immediate_local_only: bool = False,
+    priority: Any = None,
+    cancel_group: Optional[str] = None,
+    source: str = "health.media_repair",
 ) -> dict[str, int]:
     """Generate missing/corrupt 400px WebP thumbnails and publish them into TDTP packs."""
     del preview_cache
@@ -474,7 +623,11 @@ async def repair_missing_thumbnails_batch(
         )
     ]
     prefetched_chunks_by_fid = await _prefetch_chunks_by_file_id(
-        primary_client, shared_state, eligible_static_rows
+        primary_client,
+        shared_state,
+        eligible_static_rows,
+        priority=priority,
+        cancel_group=cancel_group,
     )
 
     for idx, row in enumerate(file_rows):
@@ -510,7 +663,7 @@ async def repair_missing_thumbnails_batch(
                     continue
                 try:
                     thumb_bytes = await asyncio.to_thread(VideoThumbnailGenerator.generate, stream_url)
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, ClientCancelledError):
                     raise
                 except Exception as exc:
                     decode_exc = exc
@@ -518,7 +671,15 @@ async def repair_missing_thumbnails_batch(
                     _cleanup_stream_resources(video_player, stream_buffer, fid)
                 if not thumb_bytes:
                     probed = await _download_file_bytes_for_repair(
-                        dl_client, shared_state, main_db, row, max_bytes=_PREFIX_PROBE_BYTES, prefix_only=True
+                        dl_client,
+                        shared_state,
+                        main_db,
+                        row,
+                        max_bytes=_PREFIX_PROBE_BYTES,
+                        prefix_only=True,
+                        priority=priority,
+                        cancel_group=cancel_group,
+                        source=source,
                     )
                     raw_prefix = probed or b""
             else:
@@ -531,6 +692,9 @@ async def repair_missing_thumbnails_batch(
                     max_bytes=max_bytes,
                     prefix_only=False,
                     prefetched_chunks_by_fid=prefetched_chunks_by_fid,
+                    priority=priority,
+                    cancel_group=cancel_group,
+                    source=source,
                 )
                 if not raw_data:
                     if state_store is not None:
@@ -557,7 +721,7 @@ async def repair_missing_thumbnails_batch(
                     state_store.clear_item_issue("thumbnail", file_hash)
             else:
                 generated[fid] = thumb_bytes
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ClientCancelledError):
             raise
         except Exception as exc:
             if state_store is not None:
@@ -619,6 +783,10 @@ async def repair_video_previews_batch(
     file_rows: Sequence[Mapping[str, Any]],
     state_store: Any,
     health_logger: Optional[logging.Logger],
+    *,
+    priority: Any = None,
+    cancel_group: Optional[str] = None,
+    source: str = "health.media_repair",
 ) -> dict[str, int]:
     """Repair missing or legacy (< v2) Animated WebP video previews and missing static covers."""
     stats = {"repaired": 0, "non_media": 0, "failed": 0, "skipped": 0}
@@ -669,7 +837,7 @@ async def repair_video_previews_batch(
             thumb_bytes, preview_webp = await asyncio.to_thread(
                 VideoThumbnailGenerator.generate_with_preview, stream_url
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ClientCancelledError):
             raise
         except Exception as exc:
             decode_exc = exc
@@ -677,9 +845,21 @@ async def repair_video_previews_batch(
             _cleanup_stream_resources(video_player, stream_buffer, fid)
 
         if not preview_webp and not thumb_bytes:
-            dl_client = download_clients[idx % len(download_clients)] if download_clients else primary_client
+            dl_client = (
+                primary_client
+                if getattr(shared_state, "client_hub", None) is not None
+                else (download_clients[idx % len(download_clients)] if download_clients else primary_client)
+            )
             probed = await _download_file_bytes_for_repair(
-                dl_client, shared_state, main_db, row, max_bytes=_PREFIX_PROBE_BYTES, prefix_only=True
+                dl_client,
+                shared_state,
+                main_db,
+                row,
+                max_bytes=_PREFIX_PROBE_BYTES,
+                prefix_only=True,
+                priority=priority,
+                cancel_group=cancel_group,
+                source=source,
             )
             outcome = await _handle_decode_failure(
                 state_store, health_logger, "video_preview", fid, file_hash, ext, probed or b"", decode_exc, now
@@ -743,7 +923,7 @@ async def repair_video_previews_batch(
             if state_store is not None:
                 state_store.clear_item_issue("video_preview", file_hash)
             stats["repaired"] += 1
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ClientCancelledError):
             raise
         except Exception as exc:
             stats["failed"] += 1

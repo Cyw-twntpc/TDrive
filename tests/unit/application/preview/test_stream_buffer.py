@@ -26,6 +26,8 @@ def _g(raw_id: int, group_index: int = 1) -> int:
 def mock_shared_state():
     state = MagicMock()
     state.client = AsyncMock()
+    state.client.is_connected = MagicMock(return_value=True)
+    state.client_hub = None
     state.group_id = 10001
     state.api_id = 12345
     state.metadata_manager = AsyncMock()
@@ -531,7 +533,7 @@ class TestStreamBufferSeekAndDeduplication:
         )
         fetched_chunks = []
 
-        async def fake_get_chunk(file_id, chunk_idx, file_hash, chunk_map, category="video_chunk"):
+        async def fake_get_chunk(file_id, chunk_idx, file_hash, chunk_map, category="video_chunk", **_kwargs):
             fetched_chunks.append((file_id, chunk_idx, category))
             return b"x" * 100
 

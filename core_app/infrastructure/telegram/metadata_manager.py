@@ -210,7 +210,15 @@ class MetadataManager(BaseCloudSnapshotManager):
         enc_data = await msg.download_media(file=bytes)
         return await asyncio.to_thread(self._decode_map_bytes_sync, enc_data, False, key, map_msg_id, api_id)
 
-    async def fetch_map_file(self, client, api_id: int, map_msg_id: int) -> Dict:
+    async def fetch_map_file(
+        self,
+        client,
+        api_id: int,
+        map_msg_id: int,
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> Dict:
         if map_msg_id in self._map_cache:
             self._map_cache.move_to_end(map_msg_id)
             cached = self._map_cache[map_msg_id]
@@ -236,11 +244,14 @@ class MetadataManager(BaseCloudSnapshotManager):
 
             hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
             if hub is not None:
+                obs: Dict[str, Any] = {"tag": f"map_msg_id={map_msg_id}"}
+                if cancel_group is not None:
+                    obs["cancel_group"] = cancel_group
                 msg = await hub.execute(
                     {
                         "source": "metadata.fetch_map_file",
                         "op": "get_messages",
-                        "priority": 3,
+                        "priority": 3 if priority is None else priority,
                         "target": {
                             "scope": "storage_group",
                             "group_id": target_gid,
@@ -251,7 +262,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                             "allow_main_fallback": True,
                         },
                         "traffic": {"trigger_bg_throttle": False},
-                        "observability": {"tag": f"map_msg_id={map_msg_id}"},
+                        "observability": obs,
                     }
                 )
                 msgs = [msg] if msg is not None else []
@@ -285,12 +296,24 @@ class MetadataManager(BaseCloudSnapshotManager):
             return {}
 
     async def _fetch_maps_individually(
-        self, client, api_id: int, map_msg_ids: List[int], results: Dict[int, Dict]
+        self,
+        client,
+        api_id: int,
+        map_msg_ids: List[int],
+        results: Dict[int, Dict],
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
     ) -> None:
         """Fetch map payloads one by one via fetch_map_file and evict them from cache."""
+        extra_kwargs: Dict[str, Any] = {}
+        if priority is not None:
+            extra_kwargs["priority"] = priority
+        if cancel_group is not None:
+            extra_kwargs["cancel_group"] = cancel_group
         for mid in map_msg_ids:
             try:
-                results[mid] = await self.fetch_map_file(client, api_id, mid)
+                results[mid] = await self.fetch_map_file(client, api_id, mid, **extra_kwargs)
             except Exception as e:
                 logger.error(f"Failed to fetch map {mid} during deletion: {e}")
             finally:
@@ -305,6 +328,9 @@ class MetadataManager(BaseCloudSnapshotManager):
         key: bytes,
         results: Dict[int, Dict],
         legacy_downloads: List[tuple[int, Any]],
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
     ) -> None:
         """Fetch up to 100 map messages from one Telegram group and queue media map downloads."""
         raw_to_global = {raw_id: gid for raw_id, gid in pairs}
@@ -312,11 +338,14 @@ class MetadataManager(BaseCloudSnapshotManager):
         try:
             hub = getattr(self.shared_state, "client_hub", None) if hasattr(self, "shared_state") and self.shared_state else None
             if hub is not None:
+                obs: Dict[str, Any] = {}
+                if cancel_group is not None:
+                    obs["cancel_group"] = cancel_group
                 found_map = await hub.execute_batch(
                     {
                         "source": "metadata.fetch_map_batch",
                         "op": "get_messages_batch",
-                        "priority": 3,
+                        "priority": 3 if priority is None else priority,
                         "target": {
                             "scope": "storage_group",
                             "group_id": target_gid,
@@ -327,6 +356,7 @@ class MetadataManager(BaseCloudSnapshotManager):
                             "allow_main_fallback": True,
                         },
                         "traffic": {"trigger_bg_throttle": False},
+                        "observability": obs,
                     }
                 )
                 msgs = [found_map.get(rid) for rid in raw_ids]
@@ -337,7 +367,14 @@ class MetadataManager(BaseCloudSnapshotManager):
             return
 
         if not isinstance(msgs, (list, tuple)):
-            await self._fetch_maps_individually(client, api_id, [gid for _, gid in pairs], results)
+            await self._fetch_maps_individually(
+                client,
+                api_id,
+                [gid for _, gid in pairs],
+                results,
+                priority=priority,
+                cancel_group=cancel_group,
+            )
             return
 
         for idx, msg in enumerate(msgs):
@@ -366,12 +403,22 @@ class MetadataManager(BaseCloudSnapshotManager):
         map_msg_ids: List[int],
         default_group_id: Optional[int] = None,
         evict_cache: bool = True,
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
     ) -> Dict[int, Dict]:
         """Fetch map payloads in batched 100-ID Telegram RPCs, optionally keeping them cached."""
         results: Dict[int, Dict] = {}
         unique_ids = list(dict.fromkeys(map_msg_ids))
         if getattr(self.fetch_map_file, "__func__", None) is not MetadataManager.fetch_map_file:
-            await self._fetch_maps_individually(client, api_id, unique_ids, results)
+            await self._fetch_maps_individually(
+                client,
+                api_id,
+                unique_ids,
+                results,
+                priority=priority,
+                cancel_group=cancel_group,
+            )
             return results
 
         uncached_ids = [mid for mid in unique_ids if mid not in self._map_cache]
@@ -386,7 +433,14 @@ class MetadataManager(BaseCloudSnapshotManager):
         if not uncached_ids:
             return results
         if len(uncached_ids) == 1:
-            await self._fetch_maps_individually(client, api_id, uncached_ids, results)
+            await self._fetch_maps_individually(
+                client,
+                api_id,
+                uncached_ids,
+                results,
+                priority=priority,
+                cancel_group=cancel_group,
+            )
             if evict_cache:
                 self._map_cache.pop(uncached_ids[0], None)
             return results
@@ -406,7 +460,15 @@ class MetadataManager(BaseCloudSnapshotManager):
         for target_gid, pairs in by_group.items():
             for i in range(0, len(pairs), 100):
                 await self._fetch_group_map_batch(
-                    client, api_id, target_gid, pairs[i : i + 100], key, results, legacy_downloads
+                    client,
+                    api_id,
+                    target_gid,
+                    pairs[i : i + 100],
+                    key,
+                    results,
+                    legacy_downloads,
+                    priority=priority,
+                    cancel_group=cancel_group,
                 )
 
         if legacy_downloads:
@@ -517,7 +579,15 @@ class MetadataManager(BaseCloudSnapshotManager):
             logger.debug("get_file_map_msg_id lookup failed for file_id=%s: %s", file_id, exc)
         return None
 
-    async def get_file_map_entry(self, client, api_id: int, file_id: int) -> tuple[List[List[Any]], Dict[str, Any]]:
+    async def get_file_map_entry(
+        self,
+        client,
+        api_id: int,
+        file_id: int,
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> tuple[List[List[Any]], Dict[str, Any]]:
         """Retrieve both chunk list and metadata dict for a file from its cloud map entry."""
         with self.db.locked_connection() as conn:
             cursor = conn.cursor()
@@ -537,7 +607,13 @@ class MetadataManager(BaseCloudSnapshotManager):
             )
             return [], {}
 
-        map_data = await self.fetch_map_file(client, api_id, row["map_msg_id"])
+        map_data = await self.fetch_map_file(
+            client,
+            api_id,
+            row["map_msg_id"],
+            priority=priority,
+            cancel_group=cancel_group,
+        )
         if not isinstance(map_data, dict):
             return [], {}
 
@@ -552,7 +628,15 @@ class MetadataManager(BaseCloudSnapshotManager):
             return file_data, {}
         return [], {}
 
-    async def get_file_chunks(self, client, api_id: int, file_id: int) -> List[List[Any]]:
+    async def get_file_chunks(
+        self,
+        client,
+        api_id: int,
+        file_id: int,
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> List[List[Any]]:
         """
         Retrieves chunk list for a specific file from its Map.
         """
@@ -576,7 +660,13 @@ class MetadataManager(BaseCloudSnapshotManager):
 
         map_msg_id = row["map_msg_id"]
 
-        map_data = await self.fetch_map_file(client, api_id, map_msg_id)
+        map_data = await self.fetch_map_file(
+            client,
+            api_id,
+            map_msg_id,
+            priority=priority,
+            cancel_group=cancel_group,
+        )
 
         file_data = map_data.get(str(file_id))
         if isinstance(file_data, dict) and "c" in file_data:
@@ -589,7 +679,15 @@ class MetadataManager(BaseCloudSnapshotManager):
         )
         return file_data if isinstance(file_data, list) else []
 
-    async def get_files_chunks_batch(self, client, api_id: int, file_ids: List[int]) -> Dict[int, List[List[Any]]]:
+    async def get_files_chunks_batch(
+        self,
+        client,
+        api_id: int,
+        file_ids: List[int],
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> Dict[int, List[List[Any]]]:
         """Batch-fetch chunk lists for multiple file_ids using 100-ID Telegram RPC slices."""
         if not file_ids:
             return {}
@@ -609,7 +707,12 @@ class MetadataManager(BaseCloudSnapshotManager):
             return {}
 
         fetched_maps = await self._fetch_map_files_batch(
-            client, api_id, list(fid_to_map_id.values()), evict_cache=False
+            client,
+            api_id,
+            list(fid_to_map_id.values()),
+            evict_cache=False,
+            priority=priority,
+            cancel_group=cancel_group,
         )
         chunks_by_fid: Dict[int, List[List[Any]]] = {}
         for fid, map_msg_id in fid_to_map_id.items():

@@ -427,7 +427,19 @@ class StreamBuffer:
         async def _ensure_chunk_map() -> Dict[int, int]:
             nonlocal chunk_map, warned_empty_map
             if chunk_map is None:
-                chunk_map = await self._get_chunk_map(file_id)
+                from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+                map_prio = (
+                    ClientPriority.P1_INTERACTIVE_UI
+                    if realtime_demand
+                    else ClientPriority.P5_BACKGROUND_MAINTENANCE
+                )
+                map_group = (
+                    f"stream:active:{file_id}" if realtime_demand else f"stream:bg:{file_id}"
+                )
+                chunk_map = await self._get_chunk_map(
+                    file_id, priority=map_prio, cancel_group=map_group
+                )
                 if not chunk_map and not warned_empty_map:
                     logger.warning(f"StreamBuffer.read: chunk_map is empty for file_id={file_id}")
                     warned_empty_map = True
@@ -511,8 +523,22 @@ class StreamBuffer:
             is_progressive_target = self._is_progressive_chunk_target(
                 file_id, chunk_idx, cmap, category, file_hash, chunk_meta=chunk_meta
             )
+            from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+            read_priority = (
+                ClientPriority.P1_INTERACTIVE_UI
+                if realtime_demand
+                else ClientPriority.P5_BACKGROUND_MAINTENANCE
+            )
+            read_cancel_group = (
+                f"stream:active:{file_id}" if realtime_demand else f"stream:bg:{file_id}"
+            )
             if is_progressive_target:
-                get_chunk_kwargs: dict[str, Any] = {"category": category}
+                get_chunk_kwargs: dict[str, Any] = {
+                    "category": category,
+                    "priority": read_priority,
+                    "cancel_group": read_cancel_group,
+                }
                 if not realtime_demand:
                     get_chunk_kwargs["realtime_demand"] = False
                 download_task = asyncio.create_task(
@@ -539,7 +565,11 @@ class StreamBuffer:
                         return progressive_slice
                 chunk_data = await download_task
             else:
-                get_chunk_kwargs = {"category": category}
+                get_chunk_kwargs = {
+                    "category": category,
+                    "priority": read_priority,
+                    "cancel_group": read_cancel_group,
+                }
                 if not realtime_demand:
                     get_chunk_kwargs["realtime_demand"] = False
                 chunk_data = await self._get_chunk(
@@ -601,6 +631,10 @@ class StreamBuffer:
         if tail_eligible:
             initial_prefetch_chunks.append(last_chunk_idx)
 
+        from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+        prewarm_group = f"stream:prewarm:{file_id}"
+        prewarm_prio = ClientPriority.P2_REALTIME_PREFETCH
         if self._get_worker_bot_by_id():
             # When pooled worker bots carry tdrive_worker_id, probe sender metadata via the main
             # account so chunk reads can be routed directly to each chunk's owning uploader bot.
@@ -615,7 +649,12 @@ class StreamBuffer:
                     continue
                 grouped_raw_ids_for_probe.setdefault(int(target_gid), []).append(int(raw_id))
             for target_gid, raw_ids in grouped_raw_ids_for_probe.items():
-                await self._prefetch_sender_metadata(target_gid, raw_ids)
+                await self._prefetch_sender_metadata(
+                    target_gid,
+                    raw_ids,
+                    priority=prewarm_prio,
+                    cancel_group=prewarm_group,
+                )
         elif len(initial_prefetch_chunks) > 1:
             try:
                 candidates = self._select_stream_clients()
@@ -653,7 +692,15 @@ class StreamBuffer:
 
         try:
             head_task = asyncio.create_task(
-                self._get_chunk(file_id, 0, file_hash, chunk_map, category=category)
+                self._get_chunk(
+                    file_id,
+                    0,
+                    file_hash,
+                    chunk_map,
+                    category=category,
+                    priority=prewarm_prio,
+                    cancel_group=prewarm_group,
+                )
             )
             self._persist_sender_hints_background(file_id, chunk_map)
 
@@ -662,7 +709,15 @@ class StreamBuffer:
                 pass
             elif known_moov == "moov_after_mdat" and tail_eligible:
                 tail_task = asyncio.create_task(
-                    self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
+                    self._get_chunk(
+                        file_id,
+                        last_chunk_idx,
+                        file_hash,
+                        chunk_map,
+                        category=category,
+                        priority=prewarm_prio,
+                        cancel_group=prewarm_group,
+                    )
                 )
             else:
                 head_probe_bytes = await self._wait_for_head_probe_bytes(file_id, head_task)
@@ -677,7 +732,15 @@ class StreamBuffer:
                 )
                 if should_fetch_tail:
                     tail_task = asyncio.create_task(
-                        self._get_chunk(file_id, last_chunk_idx, file_hash, chunk_map, category=category)
+                        self._get_chunk(
+                            file_id,
+                            last_chunk_idx,
+                            file_hash,
+                            chunk_map,
+                            category=category,
+                            priority=prewarm_prio,
+                            cancel_group=prewarm_group,
+                        )
                     )
 
             tasks = [head_task] + ([tail_task] if tail_task is not None else [])
@@ -688,7 +751,7 @@ class StreamBuffer:
                     t.cancel()
             hub = getattr(self.shared_state, "client_hub", None)
             if hub is not None and callable(getattr(hub, "cancel_group", None)):
-                hub.cancel_group(f"stream:prewarm:{file_id}", reason="prewarm_cancelled")
+                hub.cancel_group(prewarm_group, reason="prewarm_cancelled")
             raise
 
     async def _wait_for_head_probe_bytes(self, file_id: int, head_task: asyncio.Task) -> bytes:
@@ -745,6 +808,8 @@ class StreamBuffer:
         category: str,
         *,
         realtime_demand: bool = True,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
     ) -> bytes:
         return await self._get_chunk_fetcher().download_chunk_from_candidates(
             file_id,
@@ -753,6 +818,8 @@ class StreamBuffer:
             chunk_map,
             category,
             realtime_demand=realtime_demand,
+            priority=priority,
+            cancel_group=cancel_group,
         )
 
     def _track_progressive_task(self, task: asyncio.Task) -> None:
@@ -782,6 +849,8 @@ class StreamBuffer:
         category: str = "video_chunk",
         *,
         realtime_demand: bool = True,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
     ) -> bytes:
         cache_key = (file_id, chunk_idx)
 
@@ -843,6 +912,10 @@ class StreamBuffer:
             dl_kwargs: dict[str, Any] = {}
             if not realtime_demand:
                 dl_kwargs["realtime_demand"] = False
+            if priority is not None:
+                dl_kwargs["priority"] = priority
+            if cancel_group is not None:
+                dl_kwargs["cancel_group"] = cancel_group
             decrypted_data = await self._download_chunk_from_candidates(
                 file_id, chunk_idx, file_hash, chunk_map, category, **dl_kwargs
             )
@@ -913,6 +986,11 @@ class StreamBuffer:
             task = self._active_readaheads.pop(key, None)
             if task and not task.done():
                 task.cancel()
+        hub = getattr(self.shared_state, "client_hub", None)
+        if hub is not None and callable(getattr(hub, "cancel_group", None)):
+            hub.cancel_group(f"stream:prewarm:{file_id}", reason="file_invalidated")
+            hub.cancel_group(f"stream:active:{file_id}", reason="file_invalidated")
+            hub.cancel_group(f"stream:bg:{file_id}", reason="file_invalidated")
         states = getattr(self, "_progressive_chunks", None)
         if isinstance(states, dict):
             for key in [k for k in states.keys() if k[0] == file_id]:
@@ -953,8 +1031,17 @@ class StreamBuffer:
     def _extract_positive_int(value: Any) -> Optional[int]:
         return ProgressiveChunkFetcher.extract_positive_int(value)
 
-    async def _prefetch_sender_metadata(self, target_gid: int, raw_ids: list[int]) -> None:
-        await self._get_chunk_fetcher().prefetch_sender_metadata(target_gid, raw_ids)
+    async def _prefetch_sender_metadata(
+        self,
+        target_gid: int,
+        raw_ids: list[int],
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> None:
+        await self._get_chunk_fetcher().prefetch_sender_metadata(
+            target_gid, raw_ids, priority=priority, cancel_group=cancel_group
+        )
 
     def _select_stream_clients_for_chunk(self, target_gid: int, raw_id: int) -> list:
         return self._get_chunk_fetcher().select_stream_clients_for_chunk(target_gid, raw_id)
@@ -1048,7 +1135,17 @@ class StreamBuffer:
                         self._active_readaheads.pop(cache_key, None)
                 return
 
-            await self._get_chunk(file_id, chunk_idx, file_hash, chunk_map, category=category)
+            from core_app.infrastructure.telegram.client_hub import ClientPriority
+
+            await self._get_chunk(
+                file_id,
+                chunk_idx,
+                file_hash,
+                chunk_map,
+                category=category,
+                priority=ClientPriority.P2_REALTIME_PREFETCH,
+                cancel_group=f"stream:prewarm:{file_id}",
+            )
         except asyncio.CancelledError:
             logger.debug(f"Readahead task cancelled for chunk {chunk_idx} of file {file_id}")
         except Exception as e:
@@ -1112,7 +1209,13 @@ class StreamBuffer:
                     return (chunk_idx + 1) in valid_parts
         return chunk_idx == 0 or chunk_idx == max(chunk_map) - 1
 
-    async def _get_chunk_map_and_meta(self, file_id: int) -> tuple[Dict[int, int], Dict[str, Any]]:
+    async def _get_chunk_map_and_meta(
+        self,
+        file_id: int,
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> tuple[Dict[int, int], Dict[str, Any]]:
         """Return ({part_num: message_id}, meta_dict) for file_id via MetadataManager (cached)."""
         meta_cache = getattr(self, "_chunk_meta_cache", None)
         if file_id in self._chunk_map_cache:
@@ -1161,17 +1264,33 @@ class StreamBuffer:
                 or any("get_file_map_entry" in getattr(cls, "__dict__", {}) for cls in type(mm).__mro__)
             )
             get_entry_fn = getattr(mm, "get_file_map_entry", None) if has_entry_method else None
+            map_hub_kwargs: dict[str, Any] = {}
+            if priority is not None:
+                map_hub_kwargs["priority"] = priority
+            if cancel_group is not None:
+                map_hub_kwargs["cancel_group"] = cancel_group
+
+            def _supports_hub_kwargs(fn: Any) -> bool:
+                try:
+                    params = inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    return False
+                return "priority" in params and "cancel_group" in params
+
             if callable(get_entry_fn):
-                entry = await get_entry_fn(client, self.shared_state.api_id, file_id)
+                entry_kwargs = map_hub_kwargs if _supports_hub_kwargs(get_entry_fn) else {}
+                entry = await get_entry_fn(client, self.shared_state.api_id, file_id, **entry_kwargs)
                 if isinstance(entry, tuple) and len(entry) == 2:
                     chunks, raw_meta = entry
                     meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
                 else:
-                    chunks = await mm.get_file_chunks(client, self.shared_state.api_id, file_id)
+                    fb_kwargs = map_hub_kwargs if _supports_hub_kwargs(mm.get_file_chunks) else {}
+                    chunks = await mm.get_file_chunks(client, self.shared_state.api_id, file_id, **fb_kwargs)
                     meta = {}
             else:
+                ch_kwargs = map_hub_kwargs if _supports_hub_kwargs(mm.get_file_chunks) else {}
                 chunks = await mm.get_file_chunks(
-                    client, self.shared_state.api_id, file_id
+                    client, self.shared_state.api_id, file_id, **ch_kwargs
                 )
                 meta = {}
             if not chunks:
@@ -1205,7 +1324,15 @@ class StreamBuffer:
             if self._active_map_fetches.get(file_id) is fetch_future:
                 self._active_map_fetches.pop(file_id, None)
 
-    async def _get_chunk_map(self, file_id: int) -> Dict[int, int]:
+    async def _get_chunk_map(
+        self,
+        file_id: int,
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
+    ) -> Dict[int, int]:
         """Returns { part_num: message_id } for the given file_id via MetadataManager (cached per file_id)."""
-        chunk_map, _meta = await self._get_chunk_map_and_meta(file_id)
+        chunk_map, _meta = await self._get_chunk_map_and_meta(
+            file_id, priority=priority, cancel_group=cancel_group
+        )
         return chunk_map

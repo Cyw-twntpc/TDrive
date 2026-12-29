@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import heapq
+import inspect
 import itertools
 import json
 import logging
@@ -19,7 +20,7 @@ from core_app.application.health import (
 )
 from core_app.application.health._common import download_global_payload, pick_primary_client, sync_cloud_db_confirmed
 from core_app.application.health.state_store import HealthStateStore
-from core_app.infrastructure.telegram.client_hub import ClientCancelledError
+from core_app.infrastructure.telegram.client_hub import ClientCancelledError, ClientPriority
 from core_app.core import utils
 from core_app.core.logger_config import get_health_logger
 from core_app.infrastructure.database.main_db.repositories.health_query_repository import HealthQueryRepository
@@ -568,6 +569,7 @@ class HealthMaintenanceService:
                     self.state_store,
                     self._health_logger,
                     fallback_rows=fallback_regen_rows,
+                    priority=ClientPriority.P5_BACKGROUND_MAINTENANCE,
                 )
                 if fallback_regen_rows:
                     await media_repair_executor.repair_missing_thumbnails_batch(
@@ -581,6 +583,7 @@ class HealthMaintenanceService:
                         fallback_regen_rows,
                         self.state_store,
                         self._health_logger,
+                        priority=ClientPriority.P5_BACKGROUND_MAINTENANCE,
                     )
                 if folder_id is None:
                     self.state_store.set_cursor("legacy_thumb_file_id", int(legacy_rows[-1]["file_id"]))
@@ -639,6 +642,7 @@ class HealthMaintenanceService:
                     missing_rows,
                     self.state_store,
                     self._health_logger,
+                    priority=ClientPriority.P5_BACKGROUND_MAINTENANCE,
                 )
                 if folder_id is None and missing_scan:
                     self.state_store.set_cursor("missing_thumb_file_id", int(missing_scan[-1]["file_id"]))
@@ -691,6 +695,7 @@ class HealthMaintenanceService:
                     video_rows,
                     self.state_store,
                     self._health_logger,
+                    priority=ClientPriority.P5_BACKGROUND_MAINTENANCE,
                 )
                 if folder_id is None and video_scan:
                     self.state_store.set_cursor("video_preview_file_id", int(video_scan[-1]["file_id"]))
@@ -739,6 +744,7 @@ class HealthMaintenanceService:
                     affected_rows,
                     self.state_store,
                     self._health_logger,
+                    priority=ClientPriority.P4_REACTIVE_MAINTENANCE,
                 )
                 if stats["repaired"] > 0:
                     self.notify_packs_mutated([pack_id])
@@ -759,6 +765,7 @@ class HealthMaintenanceService:
                         [row],
                         self.state_store,
                         self._health_logger,
+                        priority=ClientPriority.P4_REACTIVE_MAINTENANCE,
                     )
                     if mig_stats["migrated"] > 0:
                         return {"success": True, "stats": mig_stats}
@@ -774,6 +781,7 @@ class HealthMaintenanceService:
                     self.state_store,
                     self._health_logger,
                     immediate_local_only=True,
+                    priority=ClientPriority.P4_REACTIVE_MAINTENANCE,
                 )
                 return {"success": stats["repaired"] > 0, "stats": stats}
 
@@ -789,6 +797,7 @@ class HealthMaintenanceService:
                     [row],
                     self.state_store,
                     self._health_logger,
+                    priority=ClientPriority.P4_REACTIVE_MAINTENANCE,
                 )
                 return {"success": stats["repaired"] > 0, "stats": stats}
 
@@ -812,13 +821,19 @@ class HealthMaintenanceService:
         row: Mapping[str, Any],
         primary_client: Any,
         pack_cache: dict[int, Optional[dict[int, bytes]]],
+        *,
+        priority: Any = None,
+        cancel_group: Optional[str] = None,
     ) -> list[str]:
         """Inspect one file's storage pointers, static thumbnail, and video preview health."""
         issues: list[str] = []
         file_id = int(row["file_id"])
+        raw_map_id = row.get("map_id")
+        map_id = raw_map_id if isinstance(raw_map_id, int) and not isinstance(raw_map_id, bool) and raw_map_id > 0 else None
         file_size = int(row.get("size") or 0)
         ext = os.path.splitext(str(row.get("name") or ""))[1].lower()
         forward_key = row.get("forward_key")
+        resolved_prio = priority if priority is not None else ClientPriority.P1_INTERACTIVE_UI
 
         if file_size <= 0:
             issues.append("empty_file")
@@ -844,12 +859,26 @@ class HealthMaintenanceService:
                 issues.append("missing_chunk_map")
             elif self.metadata_manager is not None and callable(getattr(self.metadata_manager, "get_file_chunks", None)):
                 try:
-                    chunks = await self.metadata_manager.get_file_chunks(
-                        primary_client, getattr(self.shared_state, "api_id", None), file_id
+                    get_chunks_fn = self.metadata_manager.get_file_chunks
+                    chunk_kwargs: dict[str, Any] = {}
+                    params: Mapping[str, Any]
+                    try:
+                        params = inspect.signature(get_chunks_fn).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    if "priority" in params and "cancel_group" in params:
+                        chunk_kwargs["priority"] = resolved_prio
+                        if cancel_group is not None:
+                            chunk_kwargs["cancel_group"] = cancel_group
+                    chunks = await get_chunks_fn(
+                        primary_client,
+                        getattr(self.shared_state, "api_id", None),
+                        file_id,
+                        **chunk_kwargs,
                     )
                     if not chunks:
                         issues.append("missing_chunk_map")
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, ClientCancelledError):
                     raise
                 except Exception as exc:
                     logger.debug("Chunk map inspection failed for file_id=%s: %s", file_id, exc)
@@ -879,7 +908,15 @@ class HealthMaintenanceService:
                         else:
                             pack_hash = str(pack_info[0].get("pack_hash") or "")
                             raw_pack = await download_global_payload(
-                                primary_client, self.shared_state, pid, pack_hash
+                                primary_client,
+                                self.shared_state,
+                                pid,
+                                pack_hash,
+                                priority=resolved_prio,
+                                cancel_group=cancel_group,
+                                source="health.manual_inspect",
+                                file_id=file_id,
+                                map_id=map_id,
                             )
                             if not raw_pack:
                                 pack_cache[pid] = None
@@ -928,7 +965,15 @@ class HealthMaintenanceService:
                         ).fetchone()
                     preview_hash = str(prow["preview_hash"] or "") if prow else ""
                     remote_prev = await download_global_payload(
-                        primary_client, self.shared_state, int(preview_msg_id), preview_hash
+                        primary_client,
+                        self.shared_state,
+                        int(preview_msg_id),
+                        preview_hash,
+                        priority=resolved_prio,
+                        cancel_group=cancel_group,
+                        source="health.manual_inspect",
+                        file_id=file_id,
+                        map_id=map_id,
                     )
                     is_valid_remote = (
                         remote_prev is not None
@@ -1061,7 +1106,13 @@ class HealthMaintenanceService:
                         "item": dict(item_rep),
                     })
 
-                    issues = await self._inspect_single_target_file(row, primary_client, pack_cache)
+                    issues = await self._inspect_single_target_file(
+                        row,
+                        primary_client,
+                        pack_cache,
+                        priority=ClientPriority.P1_INTERACTIVE_UI,
+                        cancel_group=cancel_group,
+                    )
                     item_rep["issues"] = list(issues)
 
                     if not issues:
@@ -1120,6 +1171,8 @@ class HealthMaintenanceService:
                             self.state_store,
                             self._health_logger,
                             fallback_rows=fallback_rows,
+                            priority=ClientPriority.P1_INTERACTIVE_UI,
+                            cancel_group=cancel_group,
                         )
                         if mig_stats.get("migrated", 0) > 0:
                             item_rep["thumb_repaired"] = True
@@ -1142,6 +1195,8 @@ class HealthMaintenanceService:
                             [row],
                             self.state_store,
                             self._health_logger,
+                            priority=ClientPriority.P1_INTERACTIVE_UI,
+                            cancel_group=cancel_group,
                         )
                         if v_stats.get("repaired", 0) > 0:
                             item_rep["preview_repaired"] = True
@@ -1172,6 +1227,8 @@ class HealthMaintenanceService:
                             self.state_store,
                             self._health_logger,
                             immediate_local_only=False,
+                            priority=ClientPriority.P1_INTERACTIVE_UI,
+                            cancel_group=cancel_group,
                         )
                         if t_stats.get("repaired", 0) > 0:
                             item_rep["thumb_repaired"] = True
