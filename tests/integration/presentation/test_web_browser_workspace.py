@@ -1314,9 +1314,17 @@ def test_layer1_response_dom_sniffing_and_layer2_mse_capture_workspace(qapp, tmp
                 ),
             )
             drm_dir = rec["mse_session"].session_dir
+            dir_deadline = time.monotonic() + 2.0
+            while time.monotonic() < dir_deadline and not drm_dir.is_dir():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
             assert drm_dir.is_dir()
             ws._on_tab_drm_detected(rec, "com.widevine.alpha")
             assert rec.get("mse_session") is None
+            clean_deadline = time.monotonic() + 2.0
+            while time.monotonic() < clean_deadline and drm_dir.exists():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
             assert not drm_dir.exists()
             assert ws.download_panel._mse_active is False
         finally:
