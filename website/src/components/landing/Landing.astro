@@ -1,0 +1,1922 @@
+---
+// Light-themed TDrive landing page inspired by MotionSites "Quantum" (quantum-lucid).
+// Features a pure white canvas, floating black pill nav, Figtree typography,
+// full-bleed cyan motion band with local self-hosted video, and light-mode sections.
+import { copy, links, type Locale } from '../../i18n/landing';
+import Logo from './Logo.astro';
+import Icon from './Icon.astro';
+
+interface Props {
+	locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = copy[locale];
+const isZh = locale === 'zh-TW';
+const site = Astro.site?.toString().replace(/\/$/, '') ?? '';
+
+// Faithful mock file rows matching TDrive's desktop file explorer.
+const files = [
+	{ name: 'Q4_Product_Roadmap.pdf', kind: 'pdf', date: '2026/12/01', size: '4.6 MB' },
+	{ name: 'Tokyo_Night_Drive_4K.mp4', kind: 'mp4', date: '2026/11/30', size: '1.38 GB' },
+	{ name: 'Midnight_Echoes_Master.flac', kind: 'flac', date: '2026/11/28', size: '42.5 MB' },
+	{ name: 'Architecture_Spec_v2.docx', kind: 'doc', date: '2026/11/29', size: '2.3 MB' },
+	{ name: 'Backup_2026.zip', kind: 'zip', date: '2026/11/27', size: '8.1 GB' },
+];
+
+// Deterministic waveform heights for the streaming feature card.
+const wave = [
+	28, 52, 40, 68, 86, 62, 48, 74, 92, 66, 44, 58, 80, 96, 72, 50, 38, 64, 82, 56, 36, 48, 70, 88, 60, 42, 34, 54,
+	76, 48,
+];
+const chunks = Array.from({ length: 32 }, (_, i) => i);
+const f = t.features.items;
+---
+
+<!doctype html>
+<html lang={t.lang} class="qt">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<title>{t.title}</title>
+		<meta name="description" content={t.description} />
+		<meta name="theme-color" content="#ffffff" />
+		<link rel="icon" href="/favicon.png" type="image/png" />
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		<link
+			href="https://fonts.googleapis.com/css2?family=Figtree:wght@300..900&family=Noto+Sans+TC:wght@400;500;600;700&display=swap"
+			rel="stylesheet"
+		/>
+		<link rel="canonical" href={`${site}${t.base}`} />
+		<link rel="alternate" hreflang="en" href={`${site}/`} />
+		<link rel="alternate" hreflang="zh-TW" href={`${site}/zh-tw/`} />
+		<meta property="og:type" content="website" />
+		<meta property="og:title" content={t.title} />
+		<meta property="og:description" content={t.description} />
+	</head>
+	<body>
+		<!-- Floating Quantum black pill navigation -->
+		<header class="qt-nav-wrap">
+			<nav class="qt-nav" id="qt-nav" aria-label="Primary">
+				<a class="qt-brand" href={t.base} aria-label="TDrive">
+					<Logo size={24} />
+					<span>TDrive</span>
+				</a>
+
+				<div class="qt-nav-links">
+					<a href="#features">{t.nav.features}</a>
+					<a href="#how">{t.nav.how}</a>
+					<a href="#security">{t.nav.security}</a>
+					<a href="#faq">{t.nav.faq}</a>
+					<a href={t.docs}>{t.nav.docs}</a>
+				</div>
+
+				<div class="qt-nav-right">
+					<a class="qt-nav-icon" href={links.repo} target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+						<Icon name="github" size={16} />
+					</a>
+					<a class="qt-nav-lang" href={t.altLocale.href} hreflang={locale === 'en' ? 'zh-TW' : 'en'}>
+						{t.altLocale.label}
+					</a>
+					<a class="qt-pill-white" href={links.download}>
+						{t.nav.download}
+					</a>
+					<button
+						type="button"
+						class="qt-burger"
+						id="qt-burger"
+						aria-label="Toggle menu"
+						aria-expanded="false"
+						aria-controls="qt-navmenu"
+					>
+						<span></span>
+						<span></span>
+					</button>
+				</div>
+
+				<div class="qt-navmenu" id="qt-navmenu" hidden>
+					<a href="#features">{t.nav.features}</a>
+					<a href="#how">{t.nav.how}</a>
+					<a href="#security">{t.nav.security}</a>
+					<a href="#faq">{t.nav.faq}</a>
+					<a href={t.docs}>{t.nav.docs}</a>
+					<a class="qt-navmenu-cta" href={links.download}>
+						{t.hero.primary}
+					</a>
+				</div>
+			</nav>
+		</header>
+
+		<main>
+			<!-- Hero text on pure white -->
+			<section class="qt-hero">
+				<div class="qt-container qt-hero-copy">
+					<a class="qt-eyebrow" href={links.changelog} target="_blank" rel="noopener noreferrer">
+						<span class="qt-dot"></span>{t.hero.eyebrow}<Icon name="arrow" size={13} />
+					</a>
+					<h1>
+						{t.hero.titleA}<br />
+						{t.hero.titleB}
+					</h1>
+					<p class="qt-sub">{t.hero.sub}</p>
+					<div class="qt-actions">
+						<a class="qt-btn qt-btn-dark" href={links.download}>
+							<Icon name="windows" size={16} />{t.hero.primary}
+						</a>
+						<a class="qt-btn qt-btn-outline" href={t.docs}>
+							{t.hero.secondary}<Icon name="arrow" size={15} />
+						</a>
+					</div>
+					<p class="qt-meta">{t.hero.meta}</p>
+				</div>
+
+				<!-- Full-bleed cyan motion band + floating Quantum product card -->
+				<div class="qt-band">
+					<video
+						class="qt-band-video"
+						autoplay
+						muted
+						loop
+						playsinline
+						poster="/assets/band-poster.webp"
+						aria-hidden="true"
+					>
+						<source src="/assets/band-bg.mp4" type="video/mp4" />
+					</video>
+
+					<div class="qt-container qt-band-inner">
+						<div class="qt-win" role="img" aria-label={isZh ? 'TDrive 桌面主介面預覽' : 'TDrive desktop file explorer preview'}>
+							<div class="qt-win-bar">
+								<span class="qt-win-title"><Logo size={15} /> TDrive</span>
+								<span class="qt-win-ctrl" aria-hidden="true"><i></i><i></i><i></i></span>
+							</div>
+							<div class="qt-win-body">
+								<aside class="qt-rail" aria-hidden="true">
+									<span class="active"><Icon name="folder" size={15} /></span>
+									<span><Icon name="transfer" size={15} /></span>
+									<span><Icon name="link" size={15} /></span>
+									<span><Icon name="trash" size={15} /></span>
+								</aside>
+								<aside class="qt-tree">
+									<div class="qt-tree-head">{t.mock.myFiles}</div>
+									<div class="qt-tree-new">+ {isZh ? '新增' : 'New'}</div>
+									<ul>
+										<li class="root"><Icon name="drive" size={13} /> TDrive</li>
+										{t.mock.folders.map((name, i) => (
+											<li class={i === 0 ? 'shared' : ''}><Icon name="folder" size={13} /> {name}</li>
+										))}
+									</ul>
+									<div class="qt-miniplayer">
+										<div class="qt-miniplayer-row">
+											<span class="qt-miniplayer-art"><Icon name="music" size={13} /></span>
+											<span class="qt-miniplayer-meta">
+												<b>Midnight_Echoes</b>
+												<small>01:42 / 04:18</small>
+											</span>
+										</div>
+										<div class="qt-miniplayer-bar"><span></span></div>
+									</div>
+								</aside>
+								<section class="qt-explorer">
+									<div class="qt-explorer-bar">
+										<span class="qt-crumb">TDrive</span>
+										<span class="qt-search"><Icon name="search" size={12} /> {t.mock.search}</span>
+									</div>
+									<div class="qt-table">
+										<div class="qt-trow qt-thead">
+											<span>{t.mock.cols[0]}</span>
+											<span>{t.mock.cols[1]}</span>
+											<span>{t.mock.cols[2]}</span>
+										</div>
+										{files.map((file) => (
+											<div class="qt-trow">
+												<span class="qt-tfile">
+													<i class={`qt-ft qt-ft-${file.kind}`}>{file.kind.toUpperCase()}</i>
+													{file.name}
+												</span>
+												<span>{file.date}</span>
+												<span>{file.size}</span>
+											</div>
+										))}
+									</div>
+								</section>
+							</div>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<!-- Stats strip -->
+			<section class="qt-container qt-stats" aria-label="Highlights">
+				{t.stats.map((s) => (
+					<div class="qt-stat">
+						<strong>{s.value}</strong>
+						<span>{s.label}</span>
+					</div>
+				))}
+			</section>
+
+			<!-- Features Bento Grid (Light) -->
+			<section id="features" class="qt-section">
+				<div class="qt-container">
+					<div class="qt-section-head">
+						<span class="qt-kicker">{t.features.eyebrow}</span>
+						<h2>{t.features.title}</h2>
+						<p>{t.features.sub}</p>
+					</div>
+
+					<div class="qt-bento">
+						<article class="qt-card qt-span-2">
+							<div class="qt-card-text">
+								<span class="qt-card-icon c-cyan"><Icon name="cloud" size={18} /></span>
+								<h3>{f.storage.title}</h3>
+								<p>{f.storage.body}</p>
+							</div>
+							<div class="qt-chunks" aria-hidden="true">
+								{chunks.map((i) => (
+									<i class={i % 5 === 0 || i % 7 === 0 ? 'lit' : ''} style={`--d:${(i * 97) % 2400}ms`}></i>
+								))}
+							</div>
+						</article>
+
+						<article class="qt-card">
+							<span class="qt-card-icon c-blue"><Icon name="play" size={18} /></span>
+							<h3>{f.stream.title}</h3>
+							<p>{f.stream.body}</p>
+							<div class="qt-wave" aria-hidden="true">
+								{wave.map((h, i) => <i style={`height:${h}%;--d:${i * 60}ms`}></i>)}
+							</div>
+						</article>
+
+						<article class="qt-card">
+							<span class="qt-card-icon c-sky"><Icon name="link" size={18} /></span>
+							<h3>{f.share.title}</h3>
+							<p>{f.share.body}</p>
+							<code class="qt-sharelink" aria-hidden="true">tdrive://s/q9Fv2LkT0x…</code>
+						</article>
+
+						<article class="qt-card">
+							<span class="qt-card-icon c-amber"><Icon name="eye" size={18} /></span>
+							<h3>{f.preview.title}</h3>
+							<p>{f.preview.body}</p>
+							<div class="qt-tags" aria-hidden="true">
+								<i class="qt-ft qt-ft-pdf">PDF</i>
+								<i class="qt-ft qt-ft-doc">DOCX</i>
+								<i class="qt-ft qt-ft-xls">XLSX</i>
+								<i class="qt-ft qt-ft-ppt">PPTX</i>
+								<i class="qt-ft qt-ft-code">.PY</i>
+							</div>
+						</article>
+
+						<article class="qt-card">
+							<span class="qt-card-icon c-green"><Icon name="transfer" size={18} /></span>
+							<h3>{f.transfer.title}</h3>
+							<p>{f.transfer.body}</p>
+							<div class="qt-queue" aria-hidden="true">
+								<div><span style="--w:84%"></span></div>
+								<div><span style="--w:56%"></span></div>
+								<div><span style="--w:28%"></span></div>
+							</div>
+						</article>
+
+						<article class="qt-card qt-span-3 qt-card-row">
+							<div class="qt-card-text">
+								<span class="qt-card-icon c-slate"><Icon name="window" size={18} /></span>
+								<h3>{f.desktop.title}</h3>
+								<p>{f.desktop.body}</p>
+							</div>
+							<div class="qt-keys" aria-hidden="true">
+								<span><kbd>Ctrl</kbd><kbd>F</kbd></span>
+								<span><kbd>F2</kbd></span>
+								<span><kbd>Alt</kbd><kbd>←</kbd></span>
+								<span><kbd>Del</kbd></span>
+								<span><kbd>F1</kbd></span>
+								<span><kbd>Space</kbd></span>
+							</div>
+						</article>
+					</div>
+				</div>
+			</section>
+
+			<!-- How it works -->
+			<section id="how" class="qt-section">
+				<div class="qt-container">
+					<div class="qt-section-head">
+						<span class="qt-kicker">{t.how.eyebrow}</span>
+						<h2>{t.how.title}</h2>
+					</div>
+					<ol class="qt-steps">
+						{t.how.steps.map((step, i) => (
+							<li class="qt-step">
+								<span class="qt-step-num">{String(i + 1).padStart(2, '0')}</span>
+								<h3>{step.title}</h3>
+								<p>{step.body}</p>
+							</li>
+						))}
+					</ol>
+				</div>
+			</section>
+
+			<!-- Security -->
+			<section id="security" class="qt-section">
+				<div class="qt-container qt-security">
+					<div class="qt-security-copy">
+						<span class="qt-kicker">{t.security.eyebrow}</span>
+						<h2>{t.security.title}</h2>
+						<p>{t.security.sub}</p>
+						<ul class="qt-checks">
+							{t.security.points.map((p) => (
+								<li><span><Icon name="check" size={13} /></span>{p}</li>
+							))}
+						</ul>
+						<a class="qt-textlink" href={t.securityDoc}>{t.security.link}<Icon name="arrow" size={15} /></a>
+					</div>
+
+					<div class="qt-pipeline" aria-hidden="true">
+						<div class="qt-node">
+							<span class="qt-node-icon"><Icon name="file" size={20} /></span>
+							<b>{t.security.pipeline.file}</b>
+							<small>Backup_2026.zip</small>
+						</div>
+						<div class="qt-flow"><i></i></div>
+						<div class="qt-node qt-node-key">
+							<span class="qt-node-icon"><Icon name="lock" size={20} /></span>
+							<b>{t.security.pipeline.encrypt}</b>
+							<small>AES-256-GCM · 8 MB</small>
+							<div class="qt-mini-chunks">{Array.from({ length: 8 }).map(() => <i></i>)}</div>
+						</div>
+						<div class="qt-flow"><i></i></div>
+						<div class="qt-node">
+							<span class="qt-node-icon"><Icon name="send" size={20} /></span>
+							<b>{t.security.pipeline.cloud}</b>
+							<small>MTProto</small>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<!-- FAQ -->
+			<section id="faq" class="qt-section">
+				<div class="qt-container qt-faq-wrap">
+					<div class="qt-section-head qt-left">
+						<span class="qt-kicker">{t.faq.eyebrow}</span>
+						<h2>{t.faq.title}</h2>
+					</div>
+					<div class="qt-faq">
+						{t.faq.items.map((item, i) => (
+							<details open={i === 0}>
+								<summary>{item.q}<span class="qt-plus" aria-hidden="true"></span></summary>
+								<p>{item.a}</p>
+							</details>
+						))}
+					</div>
+				</div>
+			</section>
+
+			<!-- Bottom CTA -->
+			<section class="qt-container qt-cta-wrap">
+				<div class="qt-cta">
+					<Logo size={44} />
+					<h2>{t.cta.title}</h2>
+					<p>{t.cta.sub}</p>
+					<div class="qt-actions">
+						<a class="qt-btn qt-btn-dark" href={links.download}>
+							<Icon name="download" size={16} />{t.cta.primary}
+						</a>
+						<a class="qt-btn qt-btn-white" href={links.repo} target="_blank" rel="noopener noreferrer">
+							<Icon name="github" size={16} />{t.cta.secondary}
+						</a>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<footer class="qt-footer">
+			<div class="qt-container qt-footer-inner">
+				<div class="qt-footer-brand">
+					<a class="qt-footer-logo" href={t.base}><Logo size={22} /><span>TDrive</span></a>
+					<p>{t.footer.tagline}</p>
+					<small>© 2026 TDrive · {t.footer.license}</small>
+				</div>
+				<div class="qt-footer-cols">
+					<div>
+						<h4>{t.footer.product}</h4>
+						<a href={links.download}>{t.footer.links.download}</a>
+						<a href={links.changelog} target="_blank" rel="noopener noreferrer">{t.footer.links.changelog}</a>
+						<a href={links.repo} target="_blank" rel="noopener noreferrer">{t.footer.links.github}</a>
+					</div>
+					<div>
+						<h4>{t.footer.resources}</h4>
+						<a href={t.footer.hrefs.quickStart}>{t.footer.links.quickStart}</a>
+						<a href={t.footer.hrefs.architecture}>{t.footer.links.architecture}</a>
+						<a href={t.footer.hrefs.security}>{t.footer.links.security}</a>
+					</div>
+				</div>
+			</div>
+		</footer>
+
+		<script is:inline>
+			const nav = document.getElementById('qt-nav');
+			const burger = document.getElementById('qt-burger');
+			const menu = document.getElementById('qt-navmenu');
+			if (nav && burger && menu) {
+				const setOpen = (open) => {
+					nav.classList.toggle('is-open', open);
+					burger.setAttribute('aria-expanded', String(open));
+					menu.hidden = !open;
+				};
+				burger.addEventListener('click', () => setOpen(!nav.classList.contains('is-open')));
+				menu.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setOpen(false)));
+				document.addEventListener('click', (e) => {
+					if (nav.classList.contains('is-open') && !nav.contains(e.target)) setOpen(false);
+				});
+			}
+		</script>
+	</body>
+</html>
+
+<style is:global>
+	/* ---------- Quantum Light Tokens ---------- */
+	.qt {
+		--bg: #ffffff;
+		--surface: #f5f7fa;
+		--surface-2: #edf1f7;
+		--border: #e6ebf2;
+		--border-2: #d6deea;
+		--ink: #0a0d14;
+		--ink-soft: #2e3440;
+		--muted: #5c667a;
+		--dim: #7b869b;
+		--accent: #0db5ed;
+		--accent-bright: #38c6ec;
+		--accent-deep: #0284c7;
+		--blue: #2563eb;
+		--radius: 16px;
+		color-scheme: light;
+		scroll-behavior: smooth;
+		scroll-padding-top: 96px;
+		overflow-x: clip;
+	}
+
+	.qt *,
+	.qt *::before,
+	.qt *::after {
+		box-sizing: border-box;
+	}
+
+	.qt body {
+		margin: 0;
+		background: var(--bg);
+		color: var(--ink);
+		font-family:
+			'Figtree', 'Noto Sans TC', 'Microsoft JhengHei UI', -apple-system, BlinkMacSystemFont, 'Segoe UI',
+			sans-serif;
+		font-size: 14.5px;
+		line-height: 1.6;
+		-webkit-font-smoothing: antialiased;
+		-moz-osx-font-smoothing: grayscale;
+		text-rendering: geometricPrecision;
+		overflow-x: hidden;
+	}
+
+	:where(.qt) a {
+		color: inherit;
+		text-decoration: none;
+	}
+
+	.qt h1,
+	.qt h2,
+	.qt h3,
+	.qt h4,
+	.qt p {
+		margin: 0;
+	}
+
+	.qt-container {
+		width: 100%;
+		max-width: 1120px;
+		margin: 0 auto;
+		padding: 0 24px;
+	}
+
+	/* ---------- Floating Frosted Light Pill Nav ---------- */
+	.qt-nav-wrap {
+		position: sticky;
+		top: 0;
+		z-index: 50;
+		padding: 16px 20px 8px;
+		pointer-events: none;
+	}
+
+	.qt-nav {
+		position: relative;
+		pointer-events: auto;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 20px;
+		max-width: 880px;
+		height: 52px;
+		margin: 0 auto;
+		padding: 0 9px 0 12px;
+		background: rgba(255, 255, 255, 0.88);
+		backdrop-filter: saturate(180%) blur(14px);
+		border: 1px solid #e2e8f0;
+		color: #0a0d14;
+		border-radius: 999px;
+		box-shadow: 0 8px 28px -12px rgba(15, 23, 42, 0.14);
+	}
+
+	.qt-brand {
+		display: inline-flex;
+		align-items: center;
+		gap: 9px;
+		font-weight: 700;
+		font-size: 15.5px;
+		letter-spacing: -0.015em;
+		color: #0a0d14;
+		white-space: nowrap;
+	}
+
+	.qt-nav-links {
+		display: flex;
+		align-items: center;
+		gap: 24px;
+		font-size: 13.5px;
+		font-weight: 500;
+		color: #475569;
+	}
+
+	.qt-nav-links a:hover,
+	.qt-nav-icon:hover,
+	.qt-nav-lang:hover {
+		color: #0a0d14;
+	}
+
+	.qt-nav-right {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		color: #475569;
+	}
+
+	.qt-nav-icon {
+		display: inline-flex;
+		padding: 4px;
+	}
+
+	.qt-nav-lang {
+		font-size: 12px;
+		font-weight: 600;
+		padding: 4px 9px;
+		border-radius: 999px;
+		border: 1px solid #d6deea;
+		color: #1e293b;
+		background: #f8fafc;
+	}
+
+	.qt-pill-white {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 34px;
+		padding: 0 16px;
+		border-radius: 999px;
+		background: #0a0d14;
+		color: #ffffff;
+		font-size: 13.5px;
+		font-weight: 650;
+		letter-spacing: -0.015em;
+		white-space: nowrap;
+		transition: transform 0.15s ease, background 0.15s ease;
+	}
+
+	.qt-pill-white:hover {
+		transform: translateY(-1px);
+		background: #1e293b;
+	}
+
+	.qt-burger {
+		display: none;
+		flex-direction: column;
+		justify-content: center;
+		gap: 5px;
+		width: 34px;
+		height: 34px;
+		padding: 0 8px;
+		background: none;
+		border: 0;
+		border-radius: 999px;
+		cursor: pointer;
+	}
+
+	.qt-burger span {
+		display: block;
+		height: 2px;
+		width: 100%;
+		background: #0a0d14;
+		border-radius: 1px;
+		transition: transform 0.2s ease;
+	}
+
+	.qt-nav.is-open .qt-burger span:first-child {
+		transform: translateY(3.5px) rotate(45deg);
+	}
+
+	.qt-nav.is-open .qt-burger span:last-child {
+		transform: translateY(-3.5px) rotate(-45deg);
+	}
+
+	.qt-navmenu {
+		position: absolute;
+		top: calc(100% + 8px);
+		right: 0;
+		min-width: 210px;
+		padding: 10px;
+		background: #ffffff;
+		border: 1px solid #e2e8f0;
+		border-radius: 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		box-shadow: 0 18px 40px -12px rgba(15, 23, 42, 0.18);
+	}
+
+	.qt-navmenu[hidden] {
+		display: none;
+	}
+
+	.qt-navmenu a {
+		padding: 10px 14px;
+		border-radius: 12px;
+		font-size: 14px;
+		font-weight: 500;
+		color: #0a0d14;
+	}
+
+	.qt-navmenu a:hover {
+		background: #f1f5f9;
+	}
+
+	.qt-navmenu .qt-navmenu-cta {
+		margin-top: 6px;
+		background: #0a0d14;
+		color: #ffffff;
+		font-weight: 650;
+		text-align: center;
+		border-radius: 999px;
+	}
+
+	@media (max-width: 820px) {
+		.qt-nav-links,
+		.qt-pill-white {
+			display: none;
+		}
+		.qt-burger {
+			display: flex;
+		}
+	}
+
+	/* ---------- Buttons ---------- */
+	.qt-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		height: 40px;
+		padding: 0 20px;
+		border-radius: 999px;
+		font-size: 14px;
+		font-weight: 600;
+		letter-spacing: -0.015em;
+		border: 1px solid transparent;
+		white-space: nowrap;
+		transition: transform 0.15s ease, background 0.2s ease, border-color 0.2s ease;
+	}
+
+	.qt-btn:hover {
+		transform: translateY(-1px);
+	}
+
+	.qt-btn-dark {
+		background: #090b10;
+		color: #ffffff;
+	}
+
+	.qt-btn-dark:hover {
+		background: #1d2330;
+	}
+
+	.qt-btn-outline {
+		background: #ffffff;
+		color: var(--ink);
+		border-color: var(--border-2);
+	}
+
+	.qt-btn-outline:hover {
+		background: var(--surface);
+		border-color: #bcc8da;
+	}
+
+	.qt-btn-white {
+		background: rgba(255, 255, 255, 0.92);
+		color: #090b10;
+	}
+
+	.qt-btn-white:hover {
+		background: #ffffff;
+	}
+
+	/* ---------- Hero + Full-Bleed Cyan Motion Band ---------- */
+	.qt-hero {
+		padding-top: 38px;
+	}
+
+	.qt-hero-copy {
+		text-align: center;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		padding-bottom: 44px;
+	}
+
+	.qt-eyebrow {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		padding: 5px 13px 5px 10px;
+		border-radius: 999px;
+		font-size: 12.5px;
+		font-weight: 600;
+		color: #0369a1;
+		background: #eef9fe;
+		border: 1px solid #bae6fd;
+		margin-bottom: 22px;
+	}
+
+	.qt-eyebrow:hover {
+		border-color: #38c6ec;
+	}
+
+	.qt-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: #0db5ed;
+	}
+
+	.qt-hero h1 {
+		font-size: clamp(32px, 4.4vw, 50px);
+		line-height: 1.1;
+		letter-spacing: -0.045em;
+		font-weight: 600;
+		color: #000000;
+		max-width: 780px;
+		text-wrap: balance;
+	}
+
+	.qt-sub {
+		margin-top: 18px;
+		max-width: 560px;
+		font-size: 15px;
+		line-height: 1.6;
+		letter-spacing: -0.015em;
+		color: var(--muted);
+	}
+
+	.qt-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 10px;
+		margin-top: 26px;
+	}
+
+	.qt-meta {
+		margin-top: 12px;
+		font-size: 12.5px;
+		color: var(--dim);
+	}
+
+	/* Cyan video band */
+	.qt-band {
+		position: relative;
+		width: 100%;
+		background: #0db5ed;
+		overflow: hidden;
+		padding: 48px 0 56px;
+	}
+
+	.qt-band-video {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		object-position: center top;
+		z-index: 0;
+	}
+
+	.qt-band-inner {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		justify-content: center;
+	}
+
+	/* Faithful TDrive Desktop App Window floating on the cyan band */
+	.qt-win {
+		width: 100%;
+		max-width: 920px;
+		border-radius: 14px;
+		background: #ffffff;
+		color: #1e293b;
+		overflow: hidden;
+		font-size: 12.5px;
+		box-shadow:
+			0 0 0 1px rgba(255, 255, 255, 0.78),
+			0 0 14px 3px rgba(255, 255, 255, 0.4),
+			0 26px 70px rgba(2, 72, 105, 0.24);
+	}
+
+	.qt-win-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		height: 34px;
+		padding-left: 12px;
+		background: #eef2f7;
+		border-bottom: 1px solid #e2e8f0;
+		font-size: 12px;
+		color: #475569;
+	}
+
+	.qt-win-title {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		font-weight: 600;
+	}
+
+	.qt-win-ctrl {
+		display: flex;
+		height: 100%;
+	}
+
+	.qt-win-ctrl i {
+		width: 42px;
+		position: relative;
+	}
+
+	.qt-win-ctrl i::before {
+		content: '';
+		position: absolute;
+		left: 50%;
+		top: 50%;
+		width: 10px;
+		height: 1.2px;
+		background: #64748b;
+		transform: translate(-50%, -50%);
+	}
+
+	.qt-win-ctrl i:nth-child(2)::before {
+		width: 9px;
+		height: 9px;
+		background: none;
+		border: 1.2px solid #64748b;
+	}
+
+	.qt-win-ctrl i:nth-child(3)::before,
+	.qt-win-ctrl i:nth-child(3)::after {
+		content: '';
+		position: absolute;
+		left: 50%;
+		top: 50%;
+		width: 11px;
+		height: 1.2px;
+		background: #64748b;
+		transform: translate(-50%, -50%) rotate(45deg);
+	}
+
+	.qt-win-ctrl i:nth-child(3)::after {
+		transform: translate(-50%, -50%) rotate(-45deg);
+	}
+
+	.qt-win-body {
+		display: grid;
+		grid-template-columns: 48px 205px minmax(0, 1fr);
+		min-height: 390px;
+	}
+
+	.qt-rail {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		padding: 12px 0;
+		background: #f1f5f9;
+		border-right: 1px solid #e2e8f0;
+		color: #64748b;
+	}
+
+	.qt-rail span {
+		display: grid;
+		place-items: center;
+		width: 32px;
+		height: 32px;
+		border-radius: 8px;
+	}
+
+	.qt-rail span.active {
+		background: #dbeafe;
+		color: #2563eb;
+	}
+
+	.qt-tree {
+		display: flex;
+		flex-direction: column;
+		padding: 14px 10px;
+		background: #ffffff;
+		border-right: 1px solid #e2e8f0;
+	}
+
+	.qt-tree-head {
+		font-weight: 700;
+		font-size: 13.5px;
+		padding: 0 6px 10px;
+		color: #0f172a;
+	}
+
+	.qt-tree-new {
+		background: linear-gradient(180deg, #3b82f6, #2563eb);
+		color: #ffffff;
+		font-weight: 600;
+		text-align: center;
+		border-radius: 8px;
+		padding: 7px;
+		margin-bottom: 12px;
+		font-size: 12.5px;
+		box-shadow: 0 5px 12px -6px rgba(37, 99, 235, 0.7);
+	}
+
+	.qt-tree ul {
+		list-style: none;
+		padding: 0;
+		margin: 0;
+		display: grid;
+		gap: 2px;
+	}
+
+	.qt-tree li {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		padding: 5px 8px 5px 22px;
+		border-radius: 7px;
+		color: #334155;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.qt-tree li svg {
+		color: #3b82f6;
+		flex: none;
+	}
+
+	.qt-tree li.root {
+		padding-left: 8px;
+		background: #eff6ff;
+		font-weight: 600;
+		color: #1e3a8a;
+	}
+
+	.qt-tree li.shared svg {
+		color: #7c3aed;
+	}
+
+	.qt-miniplayer {
+		margin-top: auto;
+		border: 1px solid #e2e8f0;
+		border-radius: 10px;
+		padding: 9px;
+		background: #f8fafc;
+	}
+
+	.qt-miniplayer-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.qt-miniplayer-art {
+		display: grid;
+		place-items: center;
+		width: 28px;
+		height: 28px;
+		border-radius: 7px;
+		background: #dbeafe;
+		color: #2563eb;
+		flex: none;
+	}
+
+	.qt-miniplayer-meta {
+		display: flex;
+		flex-direction: column;
+		line-height: 1.2;
+		font-size: 11.5px;
+		min-width: 0;
+	}
+
+	.qt-miniplayer-meta b {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.qt-miniplayer-meta small {
+		color: #2563eb;
+		font-size: 10.5px;
+	}
+
+	.qt-miniplayer-bar {
+		height: 3px;
+		border-radius: 3px;
+		background: #e2e8f0;
+		margin-top: 8px;
+		overflow: hidden;
+	}
+
+	.qt-miniplayer-bar span {
+		display: block;
+		height: 100%;
+		width: 42%;
+		background: #2563eb;
+	}
+
+	.qt-explorer {
+		display: flex;
+		flex-direction: column;
+		background: #ffffff;
+		min-width: 0;
+	}
+
+	.qt-explorer-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 11px 18px;
+		border-bottom: 1px solid #eef2f6;
+	}
+
+	.qt-crumb {
+		font-weight: 650;
+		color: #0f172a;
+	}
+
+	.qt-search {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		width: min(250px, 54%);
+		padding: 6px 12px;
+		border-radius: 999px;
+		background: #f5f7fa;
+		border: 1px solid #e2e8f0;
+		color: #94a3b8;
+		font-size: 11.5px;
+	}
+
+	.qt-table {
+		padding: 4px 18px 10px;
+	}
+
+	.qt-trow {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) 105px 80px;
+		align-items: center;
+		gap: 10px;
+		height: 48px;
+		border-bottom: 1px solid #f1f5f9;
+		color: #64748b;
+	}
+
+	.qt-trow span:last-child {
+		text-align: right;
+	}
+
+	.qt-trow.qt-thead {
+		height: 36px;
+		font-size: 11.5px;
+		font-weight: 600;
+		color: #94a3b8;
+	}
+
+	.qt-tfile {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		color: #0f172a;
+		font-weight: 500;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	@media (max-width: 780px) {
+		.qt-win-body {
+			grid-template-columns: 1fr;
+			min-height: auto;
+		}
+		.qt-rail,
+		.qt-tree {
+			display: none;
+		}
+		.qt-trow {
+			grid-template-columns: minmax(0, 1fr) 74px;
+		}
+		.qt-trow span:nth-child(2) {
+			display: none;
+		}
+	}
+
+	/* File-type chips */
+	.qt-ft {
+		flex: none;
+		display: inline-grid;
+		place-items: center;
+		min-width: 34px;
+		height: 26px;
+		padding: 0 7px;
+		border-radius: 7px;
+		font-style: normal;
+		font-size: 10px;
+		font-weight: 800;
+		letter-spacing: 0.02em;
+	}
+
+	.qt-ft-pdf {
+		background: #fee2e2;
+		color: #dc2626;
+	}
+	.qt-ft-mp4 {
+		background: #fce7f3;
+		color: #db2777;
+	}
+	.qt-ft-flac {
+		background: #d1fae5;
+		color: #059669;
+	}
+	.qt-ft-doc {
+		background: #dbeafe;
+		color: #2563eb;
+	}
+	.qt-ft-zip {
+		background: #fef3c7;
+		color: #d97706;
+	}
+	.qt-ft-xls {
+		background: #dcfce7;
+		color: #16a34a;
+	}
+	.qt-ft-ppt {
+		background: #ffedd5;
+		color: #ea580c;
+	}
+	.qt-ft-code {
+		background: #ede9fe;
+		color: #7c3aed;
+	}
+
+	/* ---------- Stats ---------- */
+	.qt-stats {
+		display: grid;
+		grid-template-columns: repeat(4, 1fr);
+		border-bottom: 1px solid var(--border);
+	}
+
+	.qt-stat {
+		padding: 26px 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+	}
+
+	.qt-stat + .qt-stat {
+		border-left: 1px solid var(--border);
+	}
+
+	.qt-stat strong {
+		font-size: 24px;
+		font-weight: 700;
+		letter-spacing: -0.03em;
+		color: var(--ink);
+	}
+
+	.qt-stat span {
+		color: var(--muted);
+		font-size: 13px;
+	}
+
+	@media (max-width: 760px) {
+		.qt-stats {
+			grid-template-columns: repeat(2, 1fr);
+		}
+		.qt-stat:nth-child(3) {
+			border-left: 0;
+		}
+		.qt-stat:nth-child(n + 3) {
+			border-top: 1px solid var(--border);
+		}
+	}
+
+	/* ---------- Sections ---------- */
+	.qt-section {
+		padding: 88px 0 0;
+	}
+
+	.qt-section-head {
+		text-align: center;
+		max-width: 640px;
+		margin: 0 auto 42px;
+	}
+
+	.qt-section-head.qt-left {
+		text-align: left;
+		margin: 0;
+	}
+
+	.qt-kicker {
+		display: inline-block;
+		font-size: 12px;
+		font-weight: 700;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--accent-deep);
+		margin-bottom: 10px;
+	}
+
+	.qt-section h2,
+	.qt-cta h2 {
+		font-size: clamp(24px, 3vw, 34px);
+		line-height: 1.16;
+		letter-spacing: -0.03em;
+		font-weight: 650;
+		color: var(--ink);
+		text-wrap: balance;
+	}
+
+	.qt-section-head p {
+		margin-top: 12px;
+		color: var(--muted);
+		font-size: 15px;
+	}
+
+	/* ---------- Bento Grid (Light) ---------- */
+	.qt-bento {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 16px;
+	}
+
+	.qt-card {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 24px;
+		border-radius: var(--radius);
+		background: var(--surface);
+		border: 1px solid var(--border);
+		transition: border-color 0.2s ease, box-shadow 0.2s ease;
+	}
+
+	.qt-card:hover {
+		border-color: var(--border-2);
+		box-shadow: 0 10px 28px -16px rgba(15, 23, 42, 0.14);
+	}
+
+	.qt-card h3 {
+		font-size: 16px;
+		font-weight: 650;
+		letter-spacing: -0.015em;
+		margin-top: 4px;
+		color: var(--ink);
+	}
+
+	.qt-card p {
+		color: var(--muted);
+		font-size: 14px;
+	}
+
+	.qt-span-2 {
+		grid-column: span 2;
+		flex-direction: row;
+		align-items: center;
+		gap: 28px;
+	}
+
+	.qt-span-3 {
+		grid-column: span 3;
+	}
+
+	.qt-card-row {
+		flex-direction: row;
+		align-items: center;
+		justify-content: space-between;
+		gap: 28px;
+	}
+
+	.qt-card-text {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		flex: 1 1 300px;
+		min-width: 0;
+	}
+
+	.qt-card-icon {
+		display: grid;
+		place-items: center;
+		width: 38px;
+		height: 38px;
+		border-radius: 11px;
+		background: #ffffff;
+		border: 1px solid var(--border);
+		box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+	}
+
+	.c-cyan {
+		color: #0284c7;
+	}
+	.c-blue {
+		color: #2563eb;
+	}
+	.c-sky {
+		color: #0891b2;
+	}
+	.c-amber {
+		color: #d97706;
+	}
+	.c-green {
+		color: #059669;
+	}
+	.c-slate {
+		color: #334155;
+	}
+
+	/* Chunk grid visual */
+	.qt-chunks {
+		flex: 0 0 auto;
+		display: grid;
+		grid-template-columns: repeat(8, 24px);
+		gap: 6px;
+	}
+
+	.qt-chunks i {
+		height: 24px;
+		border-radius: 6px;
+		background: #ffffff;
+		border: 1px solid var(--border);
+		animation: qt-chunk 2.8s ease-in-out var(--d) infinite;
+	}
+
+	.qt-chunks i.lit {
+		background: #d9f4fd;
+		border-color: #7dd3fc;
+	}
+
+	/* Waveform visual */
+	.qt-wave {
+		display: flex;
+		align-items: center;
+		gap: 3px;
+		height: 48px;
+		margin-top: auto;
+		padding-top: 10px;
+	}
+
+	.qt-wave i {
+		flex: 1;
+		border-radius: 3px;
+		background: linear-gradient(180deg, #38c6ec, #2563eb);
+		opacity: 0.85;
+		transform-origin: center;
+		animation: qt-wave 1.8s ease-in-out var(--d) infinite;
+	}
+
+	.qt-sharelink {
+		margin-top: auto;
+		display: block;
+		padding: 10px 12px;
+		border-radius: 10px;
+		background: #ffffff;
+		border: 1px dashed #7dd3fc;
+		color: #0369a1;
+		font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+		font-size: 12.5px;
+	}
+
+	.qt-tags {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 7px;
+		margin-top: auto;
+		padding-top: 6px;
+	}
+
+	.qt-queue {
+		display: grid;
+		gap: 9px;
+		margin-top: auto;
+		padding-top: 8px;
+	}
+
+	.qt-queue div {
+		height: 7px;
+		border-radius: 7px;
+		background: #e2e8f0;
+		overflow: hidden;
+	}
+
+	.qt-queue span {
+		display: block;
+		height: 100%;
+		width: var(--w);
+		border-radius: inherit;
+		background: linear-gradient(90deg, #0db5ed, #10b981);
+	}
+
+	.qt-keys {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		justify-content: flex-end;
+		max-width: 440px;
+	}
+
+	.qt-keys span {
+		display: inline-flex;
+		gap: 4px;
+	}
+
+	.qt-keys kbd {
+		display: inline-grid;
+		place-items: center;
+		min-width: 34px;
+		height: 34px;
+		padding: 0 9px;
+		border-radius: 8px;
+		background: #ffffff;
+		border: 1px solid var(--border-2);
+		border-bottom-width: 3px;
+		font-family: inherit;
+		font-size: 12.5px;
+		font-weight: 600;
+		color: #334155;
+	}
+
+	@media (max-width: 960px) {
+		.qt-bento {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+		.qt-span-2,
+		.qt-span-3 {
+			grid-column: span 2;
+		}
+	}
+
+	@media (max-width: 640px) {
+		.qt-bento {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		.qt-span-2,
+		.qt-span-3 {
+			grid-column: span 1;
+			flex-direction: column;
+			align-items: flex-start;
+		}
+		.qt-card-text {
+			flex: none;
+			width: 100%;
+		}
+		.qt-chunks {
+			grid-template-columns: repeat(8, minmax(0, 1fr));
+			width: 100%;
+		}
+		.qt-keys {
+			justify-content: flex-start;
+		}
+	}
+
+	/* ---------- Steps ---------- */
+	.qt-steps {
+		list-style: none;
+		padding: 0;
+		margin: 0;
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 16px;
+	}
+
+	.qt-step {
+		padding: 26px 24px;
+		border-radius: var(--radius);
+		border: 1px solid var(--border);
+		background: #ffffff;
+	}
+
+	.qt-step-num {
+		display: inline-block;
+		font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+		font-size: 12px;
+		font-weight: 700;
+		color: #0369a1;
+		padding: 4px 10px;
+		border-radius: 999px;
+		background: #e6f7fd;
+		margin-bottom: 14px;
+	}
+
+	.qt-step h3 {
+		font-size: 16.5px;
+		font-weight: 650;
+		margin-bottom: 6px;
+	}
+
+	.qt-step p {
+		color: var(--muted);
+		font-size: 14px;
+	}
+
+	@media (max-width: 820px) {
+		.qt-steps {
+			grid-template-columns: 1fr;
+		}
+	}
+
+	/* ---------- Security ---------- */
+	.qt-security {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 56px;
+		align-items: center;
+	}
+
+	.qt-security-copy > p {
+		margin-top: 14px;
+		color: var(--muted);
+		font-size: 15px;
+	}
+
+	.qt-checks {
+		list-style: none;
+		padding: 0;
+		margin: 22px 0;
+		display: grid;
+		gap: 12px;
+	}
+
+	.qt-checks li {
+		display: flex;
+		gap: 10px;
+		align-items: flex-start;
+		font-size: 14px;
+		color: var(--ink-soft);
+	}
+
+	.qt-checks li span {
+		flex: none;
+		display: grid;
+		place-items: center;
+		width: 20px;
+		height: 20px;
+		margin-top: 1px;
+		border-radius: 50%;
+		background: #dcfce7;
+		color: #15803d;
+	}
+
+	.qt-textlink {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-weight: 650;
+		font-size: 14px;
+		color: var(--accent-deep);
+	}
+
+	.qt-textlink:hover {
+		color: var(--blue);
+	}
+
+	.qt-pipeline {
+		display: flex;
+		flex-direction: column;
+		padding: 28px;
+		border-radius: 20px;
+		border: 1px solid #d5ecf7;
+		background: linear-gradient(180deg, #f3fbff 0%, #f6f8fb 100%);
+	}
+
+	.qt-node {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		grid-template-rows: auto auto;
+		column-gap: 14px;
+		align-items: center;
+		padding: 14px 16px;
+		border-radius: 14px;
+		background: #ffffff;
+		border: 1px solid var(--border);
+		box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+	}
+
+	.qt-node b {
+		font-weight: 650;
+		font-size: 14.5px;
+		color: var(--ink);
+	}
+
+	.qt-node small {
+		grid-column: 2;
+		color: var(--muted);
+		font-size: 12px;
+		font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+	}
+
+	.qt-node-icon {
+		grid-row: span 2;
+		display: grid;
+		place-items: center;
+		width: 40px;
+		height: 40px;
+		border-radius: 11px;
+		background: var(--surface);
+		color: #334155;
+	}
+
+	.qt-node-key {
+		border-color: #7dd3fc;
+		box-shadow: 0 0 0 4px rgba(13, 181, 237, 0.1);
+	}
+
+	.qt-node-key .qt-node-icon {
+		background: #e6f7fd;
+		color: #0284c7;
+	}
+
+	.qt-mini-chunks {
+		grid-column: 1 / -1;
+		display: grid;
+		grid-template-columns: repeat(8, 1fr);
+		gap: 5px;
+		margin-top: 12px;
+	}
+
+	.qt-mini-chunks i {
+		height: 7px;
+		border-radius: 3px;
+		background: linear-gradient(90deg, #38c6ec, #2563eb);
+	}
+
+	.qt-flow {
+		position: relative;
+		height: 32px;
+		margin-left: 35px;
+		width: 2px;
+		background: repeating-linear-gradient(180deg, #7dd3fc 0 4px, transparent 4px 9px);
+	}
+
+	.qt-flow i {
+		position: absolute;
+		left: -3px;
+		top: 0;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: #0db5ed;
+		animation: qt-flow 1.8s ease-in infinite;
+	}
+
+	@media (max-width: 900px) {
+		.qt-security {
+			grid-template-columns: 1fr;
+			gap: 36px;
+		}
+	}
+
+	/* ---------- FAQ ---------- */
+	.qt-faq-wrap {
+		display: grid;
+		grid-template-columns: 0.78fr 1.22fr;
+		gap: 56px;
+	}
+
+	.qt-faq {
+		border-top: 1px solid var(--border);
+	}
+
+	.qt-faq details {
+		border-bottom: 1px solid var(--border);
+	}
+
+	.qt-faq summary {
+		list-style: none;
+		cursor: pointer;
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 16px;
+		padding: 18px 0;
+		font-size: 15px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+
+	.qt-faq summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.qt-plus {
+		position: relative;
+		flex: none;
+		width: 14px;
+		height: 14px;
+	}
+
+	.qt-plus::before,
+	.qt-plus::after {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 6px;
+		width: 14px;
+		height: 2px;
+		border-radius: 2px;
+		background: #64748b;
+		transition: transform 0.2s ease;
+	}
+
+	.qt-plus::after {
+		transform: rotate(90deg);
+	}
+
+	.qt-faq details[open] .qt-plus::after {
+		transform: rotate(0deg);
+	}
+
+	.qt-faq details p {
+		padding: 0 28px 18px 0;
+		color: var(--muted);
+		font-size: 14px;
+	}
+
+	@media (max-width: 820px) {
+		.qt-faq-wrap {
+			grid-template-columns: 1fr;
+			gap: 24px;
+		}
+	}
+
+	/* ---------- CTA ---------- */
+	.qt-cta-wrap {
+		padding-top: 88px;
+	}
+
+	.qt-cta {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		text-align: center;
+		gap: 10px;
+		padding: 56px 24px;
+		border-radius: 24px;
+		border: 1px solid #bae6fd;
+		background:
+			radial-gradient(600px 260px at 50% 0%, rgba(56, 198, 236, 0.35), transparent 72%),
+			linear-gradient(180deg, #effaff 0%, #e4f4fd 100%);
+	}
+
+	.qt-cta h2 {
+		margin-top: 6px;
+	}
+
+	.qt-cta p {
+		color: #334155;
+		font-size: 15px;
+	}
+
+	.qt-cta .qt-actions {
+		margin-top: 16px;
+	}
+
+	/* ---------- Footer ---------- */
+	.qt-footer {
+		margin-top: 88px;
+		background: var(--surface);
+		border-top: 1px solid var(--border);
+		padding: 44px 0 52px;
+	}
+
+	.qt-footer-inner {
+		display: flex;
+		justify-content: space-between;
+		gap: 40px;
+		flex-wrap: wrap;
+	}
+
+	.qt-footer-logo {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		font-weight: 700;
+		font-size: 15.5px;
+		color: var(--ink);
+	}
+
+	.qt-footer-brand p {
+		margin: 10px 0 4px;
+		color: var(--muted);
+		font-size: 13.5px;
+	}
+
+	.qt-footer-brand small {
+		color: var(--dim);
+		font-size: 12.5px;
+	}
+
+	.qt-footer-cols {
+		display: flex;
+		gap: 64px;
+	}
+
+	.qt-footer-cols div {
+		display: flex;
+		flex-direction: column;
+		gap: 9px;
+		font-size: 13.5px;
+		color: var(--muted);
+	}
+
+	.qt-footer-cols h4 {
+		color: var(--ink);
+		font-size: 13px;
+		font-weight: 700;
+		margin-bottom: 4px;
+	}
+
+	.qt-footer-cols a:hover {
+		color: var(--ink);
+	}
+
+	/* ---------- Animations ---------- */
+	@keyframes qt-chunk {
+		0%,
+		100% {
+			background: #ffffff;
+			border-color: #e6ebf2;
+		}
+		50% {
+			background: #cff1fc;
+			border-color: #38c6ec;
+		}
+	}
+
+	@keyframes qt-wave {
+		0%,
+		100% {
+			transform: scaleY(1);
+		}
+		50% {
+			transform: scaleY(0.45);
+		}
+	}
+
+	@keyframes qt-flow {
+		from {
+			top: -4px;
+			opacity: 0;
+		}
+		20% {
+			opacity: 1;
+		}
+		to {
+			top: 28px;
+			opacity: 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.qt *,
+		.qt *::before,
+		.qt *::after {
+			animation: none !important;
+			transition: none !important;
+		}
+		.qt {
+			scroll-behavior: auto;
+		}
+	}
+</style>

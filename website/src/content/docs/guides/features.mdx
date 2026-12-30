@@ -1,0 +1,37 @@
+---
+title: Features & Media
+description: File management, instant deduplication, transfer queues, media streaming, Audio Studio, and desktop conveniences.
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## Unlimited Storage & File Management
+
+- **Store Any File Size:** Large files are automatically split into encrypted **8 MB** chunks during upload and reassembled seamlessly on download. Empty (0-byte) files and deep folder structures are preserved accurately.
+- **Instant Deduplication:** Uploading a file whose SHA-256 hash already exists in your drive links immediately without wasting time or bandwidth re-uploading it.
+- **Resilient Transfer Queue:** Pause, resume, cancel, or drag-and-drop to reorder uploads and downloads. Tune **Max Concurrent Transfers** (`1–10`) and add optional **Worker Bots** to accelerate large batches.
+- **Drag-and-Drop & Fast Search:** Drop files or entire folders directly from Windows Explorer, navigate with browser-style Back/Forward history (`Alt+←` / `Alt+→`), and search within the current folder or across your entire drive (`Ctrl+F`).
+
+## Instant Media Streaming & Built-in Previews
+
+<CardGrid>
+  <Card title="On-Demand Video Streaming" icon="seti:video">
+    Double-click `.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, and more to stream directly inside the built-in player with instant timeline seeking — no waiting for the whole file to download.
+  </Card>
+  <Card title="Audio Studio & Mini Player" icon="star">
+    Play `.flac`, `.opus`, `.mp3`, `.wav`, `.m4a`, `.ogg`, `.aac`, and `.wma` tracks from the sidebar mini card, floating playback bar, or full **Audio Studio** with local playlists and shuffle/loop modes.
+  </Card>
+  <Card title="Documents & Office Files" icon="document">
+    View PDFs and convert `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.odt`, `.ods`, and `.odp` files inside TDrive via the optional LibreOffice engine.
+  </Card>
+  <Card title="Images & Source Code" icon="open-book">
+    Browse WebP gallery thumbnails with progressive 1080p lightbox preloading, and read logs, Markdown, JSON, and 35+ programming languages with syntax highlighting and auto-encoding detection.
+  </Card>
+</CardGrid>
+
+## Thoughtful Desktop Experience
+
+- **30-Day Trash & Undo Toast:** Accidentally deleted something? Click **Undo** within 5.5 seconds, or restore it later from Trash.
+- **Multi-Language & Theme-Aware:** Switch between Light and Dark modes in one click, and choose from 11 bundled UI languages (including English and Traditional Chinese).
+- **Interactive Help & Diagnostics (`F1` / `?`):** Built-in Help Center with searchable guides, keyboard shortcuts, FAQ, one-click cloud sync, preview cache cleanup, and sanitized health diagnostics.
+- **Safe, User-Controlled Updates:** TDrive checks GitHub Releases for new versions in the background and lets you inspect release notes before deciding whether to download and install. Delta update packages minimize download size for adjacent versions.

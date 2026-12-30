@@ -1,0 +1,56 @@
+---
+title: Security & Cryptography
+description: Zero-server threat model, PBKDF2 + AES-256-GCM key hierarchy, custom cloud database password, tdrive://s/ link cryptography, and supply-chain checks.
+---
+
+TDrive is designed around a **zero-server, client-side encryption** architecture: all cryptographic operations execute locally on your PC, and Telegram serves purely as an untrusted encrypted blob transport and storage medium.
+
+## Threat Model & Boundaries
+
+- **No TDrive Backend Servers:** TDrive operates no central servers, analytics endpoints, or key-escrow services. Traffic flows directly between your device and official Telegram MTProto servers (plus user-triggered GitHub Releases checks for updates and optional engines).
+- **Untrusted Cloud Storage:** Telegram sees only encrypted file chunks, encrypted folder maps, and encrypted SQLite snapshots.
+- **Local Machine Boundary:** Local Telegram sessions and credentials are bound to the OS credential vault (`keyring`) and hardware identity so copied config folders cannot be decrypted on another machine.
+
+## Key Derivation & Encryption Primitives
+
+All core cryptographic routines reside in `core_app/core/crypto_handler.py` using **`cryptography`** (`AES-256-GCM`, `PBKDF2HMAC` with `SHA-256`):
+
+| Scope | Key Derivation | Cipher & Framing | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Local Session & Credentials** (`_get_encryption_key`) | `PBKDF2-HMAC-SHA256`, **600,000 iterations** (OWASP 2023+), salt `SHA-256("tdrive-salt-{api_id}")`, input = OS `keyring` 256-bit `crypto_pepper` + `machineid.id()` | `AES-256-GCM` (`12B` IV + ciphertext + `16B` tag), Base64 | Protects local Telegram `StringSession` and API credentials against offline theft or cross-machine copying. |
+| **Cloud Metadata — Default Mode** (`generate_key_from_api_id`) | `PBKDF2-HMAC-SHA256`, **600,000 iterations**, domain-separated salt `SHA-256("tdrive-cloud-db-v2:{api_id}")` | `AES-256-GCM` (`12B` IV + ciphertext + `16B` tag) | Convenience mode enabling multi-device startup without extra input. Anyone obtaining `api_id` (or Telegram itself) could decrypt cloud DB snapshots. |
+| **Cloud Databases — Custom Password** (`generate_cloud_db_key`) | Opt-in: `PBKDF2-HMAC-SHA256`, **600,000 iterations**, salt `SHA-256("tdrive-cloud-db-custom-v1:{api_id}")`, input `"{api_id}:{custom_password}"` | `AES-256-GCM` (`12B` IV + ciphertext + `16B` tag) | **Zero-knowledge** protection for `main_db`, `share_db`, and `forward_db` snapshots. A forgotten password is unrecoverable by design. |
+| **Local Snapshot Cache** (`snapshot_cache.py`) | `HMAC-SHA256(get_local_encryption_key(api_id), "tdrive-db-cache-v1:{db_scope}")` | `AES-256-GCM` wrapping `TDDB` v1 envelope | Accelerates cold starts locally without cross-DB or cross-machine reuse; wiped on logout. |
+| **File Chunks & Disk Cache** (`generate_key`) | `HMAC-SHA256(key=salt, msg=b"tdrive-file-key-v2:" + password)` over the 64-hex SHA-256 file hash | `AES-256-GCM` (`12B` IV + ciphertext + `16B` tag) | Encrypts each 8 MB file chunk uploaded to Telegram and cached entries inside `local_previews.db`. |
+
+> **Cache Metadata Privacy:** `PreviewCacheManager` hashes lookup keys with `SHA-256("tdrive-cache-v2:" + source_hash)` so raw content hashes are never persisted in plaintext in `local_previews.db`.
+
+> **Legacy Compatibility:** `v2.0.0` key-derivation fallbacks are isolated strictly inside `core_app/migrations/` and never bypass the custom cloud database password path.
+
+## Encrypted TDrive-to-TDrive Sharing
+
+Implemented in `share_service.py`, `share_packager.py`, and `core_app/core/share_crypto.py`:
+
+1. **Package Encryption:** Generates a random **16-byte (128-bit)** `pkg_key`, expanded via `SHA-256(b"TDrive-Share-PkgKey-v1:" + pkg_key)` to 256 bits. Metadata JSON is `zlib`-compressed (`level=6`) and encrypted with `AES-256-GCM`.
+2. **Compact Binary `tdrive://s/` Link Format:**
+   ```text
+   Envelope: [ 4B Nonce ] + [ AES-256-CTR Ciphertext ] + [ 4B HMAC-SHA256 Tag ]
+                                  └─ Plaintext:
+                                     [ 1B Header (flags | invite_len) ]
+                                     [ 1..63B Packed Telegram Invite Hash ]
+                                     [ LEB128 Varint pkg_msg_id ]
+                                     [ 16B Raw pkg_key ]
+   ```
+   Verified with `hmac.compare_digest()` and encoded as unpadded URL-safe Base64 prefixed with `tdrive://s/`.
+3. **Read-Only Isolation:** Imported bundles mount under `__TDRIVE_SHARED_ROOT__` (`folder_type = "shared_root"`), blocking in-place edits or re-sharing until explicitly moved to a normal folder.
+
+### System Link Capture (`link_handler.py`)
+- **HKCU Protocol Registration:** Registers `HKCU\Software\Classes\tdrive` so clicking links launches TDrive or forwards them to the active window.
+- **`SingleInstanceBridge`:** Forwards URLs via `QLocalServer` / `QLocalSocket` instead of spawning duplicate processes.
+- **`ClipboardLinkMonitor`:** Optional user-configurable watcher ignoring links copied by TDrive itself.
+
+## Runtime & Supply-Chain Hardening
+
+- **Optional Vendor Engines (`VendorComponentManager`):** `vlc.zip`, `ffmpeg.zip`, and `LibreOffice.zip` are excluded from `dist/TDrive/` and downloaded with resumable HTTP Range staging, SHA-256 verification (pinned digests in `app_info.py` with GitHub `asset.digest` fallback), Zip-Slip rejection (`extract_zip_safely`), marker-file checks, and atomic staging swap with rollback.
+- **User-Controlled Updates (`UpdateManager`):** Checks GitHub Releases strictly for notifications, rejects drafts/prereleases, verifies downloaded `.exe` installers against GitHub `asset.digest` (`sha256:...`), and enforces `Path.resolve()` containment inside `updates_dir`.
+- **Loopback Proxy & Web UI Protections:** `VideoStreamer` binds strictly to `127.0.0.1` with a per-process `secrets.token_urlsafe(16)` query token; dynamic strings in the Web UI are escaped via `UIManager.escapeHtml`.

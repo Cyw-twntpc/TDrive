@@ -1,0 +1,76 @@
+---
+title: 系統架構
+description: PySide6 + Qt WebEngine 混合桌面殼層、QWebChannel 橋接模式、TelegramClientHub、本機串流代理與多格式預覽管線。
+---
+
+import ArchitectureDiagram from '../../../../components/ArchitectureDiagram.astro';
+
+TDrive 結合原生 **PySide6** 桌面視窗（`QtWebEngineWidgets`）、建構於 **`asyncio` + `qasync`** 的非同步 Python 後端，以及透過 **`QWebChannel`** 連接的模組化 HTML/CSS/JS 前端。
+
+## 高階元件架構
+
+1. **啟動流程（`main.py`）：** 初始化 `QApplication`、註冊 Windows `tdrive://` 協定與 `SingleInstanceBridge`（`link_handler.py`），並協調 `qasync.QEventLoop` 與 `LoginWindow` / `MainWindow`。
+2. **表現層（`core_app/presentation/`）：**
+   - `MainWindow` 渲染無邊框 Win32 DWM 視窗，內嵌 `QWebEngineView` 與原生 `VideoPlayerWidget` 播放器覆蓋層。
+   - `Bridge`（`api_bridge.py`）透過 `window.tdrive_bridge` 對 JS 暴露 Qt `@Slot` 與 `Signal`。
+   - `TDriveService`（`app_service.py`）為中央後端協調器，串接資料庫、驗證、檔案、傳輸、分享、元件管理、更新管理與影音預覽服務。
+3. **應用與基礎設施層：** 將 Telegram MTProto RPC、加密、SQLite 持久化、快取與傳輸邏輯與 UI 關注點徹底分離。
+
+### 系統流程圖
+
+<ArchitectureDiagram locale="zh-TW" />
+
+## `QWebChannel` 橋接與併發模型
+
+JavaScript（`web/js/core/api_service.js`）透過三種分派模式與 Python（`api_bridge.py`）通訊：
+
+| JS 方法 | Python 機制 | 行為與用途 |
+| :--- | :--- | :--- |
+| `_callBridge(name, ...args)` | 快速本機 `@Slot` | 直接呼叫同步本機輔助功能（原生對話框、視窗控制、剪貼簿、圖形設定檔），避免巢狀 `QtEventLoop` 重入。遇 `ErrorCode.BUSY` 最多重試 **2 次**（間隔 **80 ms**）。 |
+| `_callBridgeSignal(name, signal, ...args)` | `_run_background_task` + `Signal` | 透過 `SharedState.create_background_task()` 啟動背景任務，並以 `{data, request_id}` 經由 `queryResultReady`（或專屬訊號）回傳。JS 預設超時 **30,000 ms**（`ErrorCode.TIMEOUT`）。 |
+| `_fireAndForget(name, ...args)` | `_fire_and_forget` | 排程不需等待回應的背景預載與遙測工作（`preload_image`、`preload_audio`）。 |
+
+### 傳輸執行緒安全分離
+
+- **事件迴圈執行（不使用 `asyncio.to_thread`）：** 協程排程、`PrioritySemaphore.reorder_waiters`、取消集合狀態與 `FileStatusWatcher` 變更。
+- **工作執行緒卸載（`asyncio.to_thread`）：** `transfer_db` / `main_db` 的阻塞式 SQLite 讀寫（如取消、暫停、未完成任務查詢、衝突檢查等）。
+
+### `SharedState` 與單飛重連
+
+`SharedState` 保存作用中的 Telethon `client`、`clients_pool`、`api_id`、`api_hash`、輪替群組狀態與背景任務強參照。`ensure_client_connected()` 透過每個事件迴圈獨立的 `asyncio.Lock` 序列化重連流程，以指數退避（`5s` 至 `30s`）通知 UI 連線中斷或恢復。
+
+### 統一 `TelegramClientHub`
+
+位於 `core_app/infrastructure/telegram/client_hub/`，集中管理用戶端註冊、共享 FloodWait 冷卻、併發槽位、傳送者感知路由、優先級排程與方向隔離限流：
+
+- **傳送者感知路由：** 透過有界 LRU `SenderMetadataCache` 記錄 `(group_id, raw_msg_id)`。在 `OWNER_BOT_OR_MAIN` 策略下，由 Bot 上傳的訊息優先導向 `[owner_bot, main_client]`；若非主 Bot 回傳空結果，會先釋放該 Bot 槽位再重試 `main_client`。
+- **優先級排程與取消：** 6 條 FIFO 佇列（`P0_CRITICAL_CONTROL` 至 `P5_BACKGROUND_MAINTENANCE`），並保留 1 個主帳號控制槽位給 `P0`。影片串流分離 `stream:prewarm:{file_id}` 與 `stream:active:{file_id}`，避免快轉取消預載時中斷現行播放。
+- **方向隔離自動限流：** 嚴格分離 `DOWNLOAD` 與 `UPLOAD` 通道，僅由 `P1`+`P2` 前景請求觸發限流。
+
+## 串流代理與多格式預覽管線
+
+### 1. 本機迴圈 HTTP 代理（`VideoStreamer`）
+
+`VideoStreamer` 在 `127.0.0.1` 隨機埠號上執行 `aiohttp` 伺服器，所有請求皆須攜帶每工作階段產生的 `secrets.token_urlsafe(16)` `token`：
+
+| 路由 | 回應 | 用途 |
+| :--- | :--- | :--- |
+| `GET /stream/{file_id}` | `200 OK` / `206 Partial Content` | 支援 HTTP `Range` 請求與明確音訊 MIME 對應，提供 VLC 串流播放。 |
+| `GET /thumb/{file_id}` | 圖片位元組 | 直接以 HTTP 提供解密縮圖，取代 `QWebChannel` Base64 傳輸。 |
+| `GET /preview/img/{map_id}` | 圖片位元組 | 提供 1080p 漸進式圖片預覽或原圖給燈箱檢視。 |
+| `GET /preview/video/{map_id}` | 影片位元組 | 提供快取／解密的影片預覽片段或縮圖。 |
+| `GET /preview/doc/{map_id}?full=0\|1` | PDF 位元組 | 提供轉檔／解密後的 PDF 給內嵌 PDF.js。 |
+| `GET /tg_thumb/{chat_id}/{msg_id}` | 圖片位元組 | 提供 Telegram 瀏覽器訊息縮圖。 |
+| `GET /tg_preview/{chat_id}/{msg_id}` | 媒體位元組 | 提供 Telegram 瀏覽器完整媒體預覽。 |
+| `GET /tg_avatar/{entity_id}` | 圖片位元組 | 提供快取的 Telegram 使用者／頻道頭像。 |
+
+### 2. 分塊緩衝與雙層快取
+
+- **`StreamBuffer`：** 將虛擬位元組偏移對應至 **8 MB** 加密 Telegram 分塊，搭配 **128 MB** Tier-1 記憶體 LRU、並發請求去重與循序播放預讀。
+- **`PreviewCacheManager`：** Tier-2 SQLite 加密磁碟快取（`local_previews.db`），全域上限 **3 GB**、最低可用磁碟空間 **512 MB**，各類配額：`video_chunk`（1.5 GB）、`audio_chunk`（800 MB）、`document`（500 MB）、`image`（300 MB）、`text`（200 MB）。
+
+### 3. 媒體、文件預覽與健康維護
+
+- **影音播放：** `VideoPlayerWidget` 內嵌 `python-vlc`；`AudioPlayerManager` 驅動無頭音訊播放並搭配 `PlaylistManager`（依 `api_id` 區隔 `playlists.json`）。
+- **文件與程式碼：** PDF 由 `PyMuPDF` 算繪，Office 文件經無頭 LibreOffice 轉檔；`TextPreviewer` 支援 35+ 語言與 256 KB 分頁視窗讀取。
+- **WebP 縮圖包與健康維護：** 靜態縮圖編碼為 WebP 並打包成 ≤ 1 MB 的不可變 `TDTP` 包；`HealthMaintenanceService` 負責空包刪除、超過 50% 死空間壓縮與舊版 `thumbs.db` 延遲遷移。

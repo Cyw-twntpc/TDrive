@@ -1,0 +1,45 @@
+---
+title: Quick Start
+description: Install TDrive on Windows, obtain your free Telegram API credentials, and start uploading files.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+Get TDrive running on Windows 10 / 11 (x64) in just a few minutes.
+
+<Steps>
+
+1. **Install TDrive on Windows**
+
+   Download the latest **`TDrive-Setup-*.exe`** installer from the [GitHub Latest Release](https://github.com/Cyw-twntpc/TDrive/releases/latest) page and run it.
+
+   Choose the installation mode that fits your needs:
+   - **Full Installation (Recommended):** Installs TDrive together with the optional **VLC Media Engine** (~51 MB) for video/audio playback, **FFmpeg Media Engine** (~69 MB) for lossless audio/video packaging, and **LibreOffice Document Engine** (~178 MB) for Word, Excel, and PowerPoint previews.
+   - **Compact Installation:** Installs only the lightweight core app. Whenever you preview an Office document or play media later, TDrive offers to download the required engine on demand with pause/resume and SHA-256 verification.
+   - **Custom Installation:** Pick only the engines you plan to use.
+
+2. **Get Your Free Telegram API Credentials**
+
+   TDrive connects directly to Telegram on your behalf using your own official API keys:
+   1. Open [my.telegram.org](https://my.telegram.org) and sign in with your Telegram phone number.
+   2. Click **API development tools**.
+   3. Enter an **App title** and **Short name** (for example, `MyTDrive`) — URL and Platform can remain at their defaults — and submit.
+   4. Copy your **`App api_id`** (numeric) and **`App api_hash`** (32-character string).
+
+   <Aside type="tip">
+     Keep your `api_id` and `api_hash` private. TDrive stores them locally inside your machine-bound encrypted vault (`keyring` + hardware ID).
+   </Aside>
+
+3. **Sign In & Start Uploading**
+
+   1. Launch **TDrive**, paste your **API ID** and **API Hash**, and click **Connect to Telegram**.
+   2. Authenticate by scanning the **QR Code** with your Telegram mobile app, or enter your **Phone Number** (with built-in country code search) and 2FA password if enabled.
+   3. Drag and drop any file or folder straight from Windows Explorer into the TDrive window to start uploading!
+
+</Steps>
+
+## Next Steps
+
+- Explore [Features & Media](/guides/features/) to configure worker bots, Audio Studio playlists, and concurrent transfers.
+- Learn how to send encrypted folders with [Encrypted Sharing](/guides/sharing/).
+- Enable an optional zero-knowledge cloud database password under **Settings → System → Cloud Database Encryption** (see [Security & Cryptography](/reference/security/)).

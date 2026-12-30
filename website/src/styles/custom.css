@@ -1,0 +1,224 @@
+/* TDrive docs theme overrides for Starlight. */
+/* Compact, breathable typography + clean tables + aligned architecture diagram. */
+
+:root {
+	--sl-font:
+		'Figtree', 'Noto Sans TC', 'Microsoft JhengHei UI', -apple-system, BlinkMacSystemFont, 'Segoe UI',
+		sans-serif;
+	--sl-font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+
+	/* Refined, compact documentation typography scale */
+	--sl-text-2xs: 0.7rem;
+	--sl-text-xs: 0.75rem;
+	--sl-text-sm: 0.8125rem;
+	--sl-text-base: 0.875rem; /* 14px */
+	--sl-text-lg: 0.95rem;
+	--sl-text-xl: 1.05rem;
+	--sl-text-2xl: 1.15rem;
+	--sl-text-3xl: 1.35rem;
+	--sl-text-4xl: 1.55rem;
+	--sl-text-5xl: 1.7rem;
+
+	--sl-text-body: var(--sl-text-base);
+	--sl-text-body-sm: var(--sl-text-xs);
+	--sl-text-code: 0.8rem;
+	--sl-text-code-sm: 0.74rem;
+	--sl-text-h1: 1.55rem;
+	--sl-text-h2: 1.18rem;
+	--sl-text-h3: 1rem;
+	--sl-text-h4: 0.92rem;
+	--sl-text-h5: 0.875rem;
+
+	--sl-line-height: 1.75;
+	--sl-line-height-headings: 1.3;
+
+	--sl-color-accent-low: #10203f;
+	--sl-color-accent: #4f8ff8;
+	--sl-color-accent-high: #c7dbff;
+
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #eef1f8;
+	--sl-color-gray-2: #c3cad9;
+	--sl-color-gray-3: #8d96ab;
+	--sl-color-gray-4: #5d667a;
+	--sl-color-gray-5: #2a3142;
+	--sl-color-gray-6: #141926;
+	--sl-color-black: #05070d;
+
+	--tdrive-surface: rgba(255, 255, 255, 0.03);
+	--tdrive-border: rgba(255, 255, 255, 0.09);
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #e0f5fe;
+	--sl-color-accent: #0284c7;
+	--sl-color-accent-high: #075985;
+
+	--sl-color-white: #0a0d14;
+	--sl-color-gray-1: #1f2430;
+	--sl-color-gray-2: #3b4458;
+	--sl-color-gray-3: #5c667a;
+	--sl-color-gray-4: #8d96ab;
+	--sl-color-gray-5: #dfe5ef;
+	--sl-color-gray-6: #f2f5f9;
+	--sl-color-gray-7: #f8fafc;
+	--sl-color-black: #ffffff;
+
+	--tdrive-surface: #f7f9fc;
+	--tdrive-border: #e2e8f0;
+}
+
+/* Override Starlight's desktop heading scale bump at 50em */
+@media (min-width: 50em) {
+	:root {
+		--sl-text-h1: 1.65rem; /* ~26.4px */
+		--sl-text-h2: 1.2rem; /* ~19.2px */
+		--sl-text-h3: 1.02rem; /* ~16.3px */
+		--sl-text-h4: 0.92rem; /* ~14.7px */
+	}
+}
+
+/* Header brand: official TDrive icon + wordmark */
+.site-title {
+	gap: 0.55rem;
+	font-size: 0.98rem;
+	font-weight: 700;
+	letter-spacing: -0.01em;
+}
+
+.site-title img {
+	height: 1.55rem;
+	width: 1.55rem;
+	border-radius: 6px;
+}
+
+/* Generous vertical rhythm & clear section breaks in docs */
+.sl-markdown-content {
+	font-size: var(--sl-text-base);
+	line-height: 1.75;
+}
+
+.sl-markdown-content h2 {
+	margin-top: 2.6rem !important;
+	padding-top: 1.35rem;
+	border-top: 1px solid var(--sl-color-hairline-light);
+	margin-bottom: 0.85rem;
+}
+
+.sl-markdown-content h3 {
+	margin-top: 1.85rem !important;
+	margin-bottom: 0.65rem;
+}
+
+.sl-markdown-content p,
+.sl-markdown-content ul,
+.sl-markdown-content ol {
+	margin-top: 0.9rem;
+}
+
+.sl-markdown-content li + li {
+	margin-top: 0.45rem;
+}
+
+/* Clean, readable GFM tables (keep display:block + overflow-x:auto so wide tables never overlap TOC) */
+.sl-markdown-content table {
+	display: block;
+	width: 100%;
+	max-width: 100%;
+	overflow-x: auto;
+	border-collapse: collapse;
+	font-size: 0.8125rem;
+	line-height: 1.55;
+	margin-block: 1.35rem;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+	padding: 0.55rem 0.75rem;
+	border-bottom: 1px solid var(--tdrive-border);
+	text-align: left;
+	vertical-align: top;
+}
+
+.sl-markdown-content td code,
+.sl-markdown-content th code {
+	overflow-wrap: anywhere;
+	word-break: break-word;
+}
+
+.sl-markdown-content th {
+	background: var(--sl-color-gray-6);
+	font-weight: 600;
+	color: var(--sl-color-white);
+}
+
+.sl-markdown-content tr:last-child td {
+	border-bottom: 0;
+}
+
+/* Architecture diagram component (uses .not-content to opt out of Starlight sibling margins) */
+.tdrive-arch {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	margin-block: 1.5rem 2rem;
+}
+
+.tdrive-arch-layer {
+	border: 1px solid var(--tdrive-border);
+	background: var(--tdrive-surface);
+	border-radius: 12px;
+	padding: 1rem;
+}
+
+.tdrive-arch-title {
+	font-size: 0.72rem;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.06em;
+	color: var(--sl-color-accent);
+	margin-bottom: 0.7rem;
+}
+
+.tdrive-arch-nodes {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+	gap: 0.6rem;
+	align-items: stretch;
+}
+
+.tdrive-arch-node {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	gap: 0.2rem;
+	padding: 0.65rem 0.85rem;
+	border-radius: 8px;
+	background: var(--sl-color-black);
+	border: 1px solid var(--tdrive-border);
+	line-height: 1.35;
+}
+
+.tdrive-arch-node strong {
+	display: block;
+	color: var(--sl-color-white);
+	font-size: 0.82rem;
+	font-weight: 650;
+}
+
+.tdrive-arch-node span {
+	color: var(--sl-color-gray-3);
+	font-size: 0.75rem;
+}
+
+.tdrive-arch-arrow {
+	align-self: center;
+	padding: 0.2rem 0.75rem;
+	border-radius: 999px;
+	background: var(--sl-color-gray-6);
+	border: 1px solid var(--tdrive-border);
+	font-size: 0.72rem;
+	font-weight: 500;
+	color: var(--sl-color-gray-2);
+	line-height: 1.3;
+}

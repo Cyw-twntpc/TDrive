@@ -1,0 +1,23 @@
+{
+  "name": "tdrive-website",
+  "type": "module",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Public website and bilingual documentation for TDrive built with Astro and Starlight.",
+  "scripts": {
+    "dev": "astro dev",
+    "start": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro",
+    "check": "astro check"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.38.5",
+    "astro": "^6.4.8",
+    "sharp": "^0.34.5"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

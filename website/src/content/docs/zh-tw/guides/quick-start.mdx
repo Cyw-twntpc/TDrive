@@ -1,0 +1,45 @@
+---
+title: 快速開始
+description: 在 Windows 上安裝 TDrive、取得免費的 Telegram API 金鑰，並開始上傳您的第一個檔案。
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+只需幾分鐘，即可在 Windows 10 / 11 (x64) 上開始使用 TDrive。
+
+<Steps>
+
+1. **在 Windows 上安裝 TDrive**
+
+   前往 [GitHub 最新版本頁面](https://github.com/Cyw-twntpc/TDrive/releases/latest) 下載最新的 **`TDrive-Setup-*.exe`** 安裝程式並執行。
+
+   依據需求選擇安裝模式：
+   - **完整安裝（推薦）：** 同時安裝選用的 **VLC 影音引擎**（約 51 MB，支援影片與音訊播放）、**FFmpeg 影音引擎**（約 69 MB，支援無損音訊／影片容器封裝）與 **LibreOffice 文件引擎**（約 178 MB，支援 Word、Excel 與 PowerPoint 預覽）。
+   - **精簡安裝：** 僅安裝輕量核心程式。日後若需要預覽 Office 文件或播放影音，TDrive 會自動詢問是否按需下載（支援斷點續傳與 SHA-256 完整性驗證）。
+   - **自訂安裝：** 自由勾選所需的外部引擎。
+
+2. **取得免費的 Telegram API 憑證**
+
+   TDrive 直接使用您個人的官方 API 金鑰連線至 Telegram：
+   1. 前往 [my.telegram.org](https://my.telegram.org) 並使用 Telegram 手機號碼登入。
+   2. 點擊 **API development tools**。
+   3. 填寫 **App title** 與 **Short name**（例如 `MyTDrive`），URL 與 Platform 維持預設即可，點擊送出。
+   4. 複製 **`App api_id`**（數字）與 **`App api_hash`**（32 字元代碼）。
+
+   <Aside type="tip">
+     請妥善保管您的 `api_id` 與 `api_hash`。TDrive 會透過 Windows 憑證管理員（`keyring`）與硬體識別碼將其加密保存於本機。
+   </Aside>
+
+3. **登入並開始上傳**
+
+   1. 啟動 **TDrive**，貼上 **API ID** 與 **API Hash**，點擊 **連線至 Telegram**。
+   2. 使用 Telegram 手機版掃描 **QR Code**，或輸入**手機號碼**（支援國碼搜尋）與兩步驟驗證密碼登入。
+   3. 直接從 Windows 檔案總管將任意檔案或資料夾拖放進 TDrive 視窗即可開始上傳！
+
+</Steps>
+
+## 下一步
+
+- 前往 [功能與影音預覽](/zh-tw/guides/features/) 了解 Worker Bots、Audio Studio 播放清單與並行傳輸設定。
+- 查看 [加密分享連結](/zh-tw/guides/sharing/) 學習如何安全分享資料夾。
+- 若需零知識中繼資料保護，請前往 **設定 → 系統 → 雲端資料庫加密** 啟用自訂密碼（詳見 [安全性與加密機制](/zh-tw/reference/security/)）。

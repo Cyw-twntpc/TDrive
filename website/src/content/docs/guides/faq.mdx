@@ -1,0 +1,30 @@
+---
+title: FAQ
+description: Frequently asked questions about pricing, privacy, optional engines, transfer speeds, and sharing links.
+---
+
+## Is TDrive really free and unlimited?
+
+Yes. TDrive is open-source software (MIT License) with no subscription fees or storage tiers. It uses your own private Telegram groups via the official Telegram API, so TDrive imposes no artificial cap. Keep in mind that Telegram's standard fair-use rate limits (such as temporary `FloodWait` pauses during heavy bulk transfers) still apply.
+
+## Can anyone else (including Telegram or TDrive's author) see my files?
+
+All file chunks are encrypted locally with **AES-256-GCM** before leaving your computer, and TDrive has no backend servers of its own.
+
+For cloud database snapshots (`main_db`, `share_db`, `forward_db`), TDrive defaults to an `api_id`-derived convenience key for seamless multi-device startup. For full zero-knowledge metadata protection, enable an optional **Custom Cloud Database Password** under **Settings → System → Cloud Database Encryption**.
+
+## What happens if I skip VLC, FFmpeg, or LibreOffice during installation?
+
+TDrive still works normally for uploading, downloading, organizing files, viewing images, reading PDFs, and viewing text/code. Whenever you want video/audio streaming, audio/video container packaging, or Word/Excel/PowerPoint previews, you can download those verified engines in one click from **Settings** or directly from the preview prompt.
+
+## How do I speed up large uploads and downloads?
+
+Open **Settings** to increase **Max Concurrent Transfers** (`3–6` is recommended for most connections) and configure **Worker Bots** so TDrive can distribute file chunks across multiple helper bots in parallel.
+
+## How do I open a `tdrive://s/` link sent over Discord or LINE?
+
+If the chat app makes the link clickable, clicking it launches TDrive directly. If it appears as plain text, simply copy the link — TDrive's optional clipboard monitor detects valid `tdrive://s/` links automatically and opens the import preview dialog.
+
+## What if a large transfer or component download gets interrupted?
+
+TDrive saves partial progress cleanly on disk (`.tdrive.part` NTFS sparse staging for file downloads, and resumable HTTP Range staging for runtime engines and app updates) so you can resume right where you left off.

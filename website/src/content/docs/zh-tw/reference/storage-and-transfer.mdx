@@ -1,0 +1,78 @@
+---
+title: 儲存與傳輸引擎
+description: 四資料庫 Cloud-as-Database 模型、WAL 崩潰復原、TDDB v1 增量快照、64-bit 群組輪替與 Worker Bot 平行傳輸。
+---
+
+TDrive 採用 **「Cloud-as-Database」** 架構，讓日常檔案樹查詢在記憶體中即時完成，同時將狀態可靠地持久化至加密的 Telegram 儲存群組。
+
+## 四資料庫持久化模型
+
+| 資料庫 | 引擎／位置 | 執行緒安全 | 用途與雲端同步 |
+| :--- | :--- | :--- | :--- |
+| **`main_db`** | `:memory:` SQLite 單例 | `threading.RLock` | 儲存 `folders`、`files`、`file_folder_map`、`trash_metadata`、`thumb_packs` 與 temp FTS5 索引。透過 `MetadataManager` 同步 TDDB v1 快照。 |
+| **`share_db`** | `:memory:` SQLite 單例 | `threading.RLock` | 獨立追蹤建立／匯入的分享紀錄與中繼去重。經由 `ShareMetadataManager` 同步。 |
+| **`forward_db`** | `:memory:` SQLite 單例 | `threading.RLock` | 儲存零流量 Telegram 轉發媒體指標與輪替儲存頻道中繼資料。 |
+| **`transfer_db`** | `transfer_history.db`（磁碟） | SQLite 連線池 | 保存進行中／暫停／已完成的上傳下載任務、分塊檢查點與每日流量統計。 |
+
+### 批次寫入合併（`batch_write()`）
+
+遞迴上傳資料夾、批次刪除與分享匯入等大量操作皆於 `batch_write()` 內執行：合併 `TransactionLogger` 的磁碟 fsync，並在最外層結束時一次性提交交易與累計變更分數至 `SyncManager`。
+
+## 崩潰安全 WAL 與自適應同步
+
+### `TransactionLogger`（預寫式日誌）
+
+所有透過 `_execute_write()` 執行的異動 SQL 都會先寫入二進位 WAL（`pending_ops.bin`、`share_pending_ops.bin`）。啟動時先還原最新雲端加密快照，再重播尚未同步的 WAL 條目，確保意外當機或斷電後仍能完整復原。
+
+### `SyncManager`
+
+| 參數 | 數值 | 行為 |
+| :--- | :--- | :--- |
+| `SCORE_THRESHOLD_IMMEDIATE` | `20` | 一般變更採防抖累加，達 `20` 分即觸發即時雲端同步。 |
+| `FORCE_SYNC_SCORE` | `1000` | 安全上限，即使在大量匯入期間也會強制同步一次。 |
+| `DEBOUNCE_DELAY` | `2.0s` | 低分數變更前的防抖等待時間。 |
+| `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | `5.0s` / `60.0s` | 同步失敗時的指數退避重試，最多 `5` 次。 |
+
+### TDDB v1 頁面級增量雲端快照
+
+- **純 `main` Schema 與 Temp FTS5：** `search_index` 與其觸發器位於 SQLite `temp` schema，確保快照只包含純業務資料表與固定 `page_size = 4096`。
+- **96-Byte 封裝：** 每個 Base（`kind=1`, `seq=0`）與 Page Delta（`kind=2`, `seq=1..N`）皆以 `b"TDDB"` 檔頭封裝 gzip 壓縮內容，再以 `AES-256-GCM` 加密。啟用自訂密碼的快照會在標註中加上 `p=1`，啟動時無需下載內容即可偵測鎖定狀態。
+- **壓縮與安全垃圾回收：** 首次同步、群組輪替、`seq >= 25`、髒頁比例 `>= 0.40` 或累計增量達到門檻時發布新 Base；刪除舊世代 Delta 並保留前一個 Base 作為冷備援（最多 2 份 Base）。
+- **Pre-Push 防護與衝突隔離：** 推送前僅檢查 `msg.id > last_known_msg_id` 的遠端訊息；若發生真實衝突則中止推送並建立 `.conflict` 標記，避免重複覆寫。
+- **本機加密快照快取：** 命中相同 `(epoch_id, seq)` 時免下載即可秒開，登出時自動清除。
+
+### 不可變二進位縮圖包（`TDTP`）
+
+靜態縮圖編碼為 WebP（`quality=75`, `method=4`）並打包成上限 **1 MB** 的 `TDTP` 二進位包：
+
+```text
+[ 12B Header: "TDTP", version uint16, flags uint16, entry_count uint32 ]
+[ 16B × N Sorted Directory: file_id uint64, offset uint32, length uint32 ]
+[ Raw WebP Payloads ]
+```
+
+空包會立即從 Telegram 刪除；死空間超過 **50%** 時會重打包壓縮，並僅在雲端資料庫同步成功後才刪除舊包訊息。
+
+## 多群組輪替與 64-bit 全域訊息 ID
+
+TDrive 將分塊與中繼資料分散於輪替的私人 Telegram 儲存群組，並以單一 **64-bit 整數** 編碼全域訊息參照：
+
+```text
+ 63                  32 31                           0
+┌──────────────────────┬──────────────────────────────┐
+│  group_index (31-bit)│     raw_msg_id (32-bit)      │
+│     (must be >= 1)   │      (0 .. 0xFFFFFFFF)       │
+└──────────────────────┴──────────────────────────────┘
+```
+
+- `encode_global_msg_id(group_index, raw_msg_id)`：`(group_index << 32) | (raw_msg_id & 0xFFFFFFFF)`
+- `decode_global_msg_id(global_id)`：還原 `(group_index, raw_msg_id)`，並強制要求 `group_index >= 1`。
+
+## 平行傳輸引擎與 Worker Bot 池
+
+- **動態佇列優先級（`PrioritySemaphore`）：** 支援 `1–10` 並行傳輸（預設 `3`）；在 UI 中拖放重新排序佇列會即時提升對應任務的排隊優先順序。
+- **8 MB 加密分塊與 SHA-256 去重：** 空檔案會產生單一加密空分塊（`part 1`）；上傳前以 1 MB 串流緩衝計算雜湊比對現有索引。
+- **記憶體背壓：** 全域限制同時進行中的緩衝分塊數（上傳 `12`、下載 `12`）。
+- **傳送者感知路由：** 上傳以輪詢方式分配給健康的 Worker Bots，並記錄 `sender_id`；讀取時未知傳送者直連主帳號，Bot 上傳的訊息優先由原 Bot 讀取以避免大型群組權限誤判。
+- **NTFS 稀疏暫存：** 下載時先寫入 `.tdrive.part` 並啟用 `FSCTL_SET_SPARSE`，完成後原子重新命名。
+- **UI 進度節流：** 每任務進度更新節流為 `0.10s`，但狀態切換（完成、失敗、暫停、取消）會立即送出。

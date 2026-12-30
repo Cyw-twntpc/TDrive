@@ -1,0 +1,128 @@
+---
+interface Props {
+	locale?: 'en' | 'zh-TW';
+}
+
+const { locale = 'en' } = Astro.props;
+const isZh = locale === 'zh-TW';
+---
+
+<div class="tdrive-arch not-content" role="region" aria-label={isZh ? 'TDrive 系統架構圖' : 'TDrive System Architecture Diagram'}>
+	<div class="tdrive-arch-layer">
+		<div class="tdrive-arch-title">{isZh ? '1. Web 前端介面 (web/)' : '1. Web-Based Interface (web/)'}</div>
+		<div class="tdrive-arch-nodes">
+			<div class="tdrive-arch-node">
+				<strong>{isZh ? '主工作區 / Audio Studio / 說明中心' : 'Main UI, Audio Studio & Help Center'}</strong>
+				<span>AppState &amp; UIManager</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>SystemManager JS</strong>
+				<span>{isZh ? '元件下載與更新提示' : 'Runtime engines & updates'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>ApiService JS</strong>
+				<span>window.tdrive_bridge</span>
+			</div>
+		</div>
+	</div>
+
+	<div class="tdrive-arch-arrow">↕ QWebChannel IPC (Fast @Slot / Signal / Fire-and-Forget)</div>
+
+	<div class="tdrive-arch-layer">
+		<div class="tdrive-arch-title">{isZh ? '2. PySide6 橋接層 (core_app/presentation/)' : '2. PySide6 Bridge Layer (core_app/presentation/)'}</div>
+		<div class="tdrive-arch-nodes">
+			<div class="tdrive-arch-node">
+				<strong>Bridge (api_bridge.py)</strong>
+				<span>{isZh ? 'Qt @Slot 與 Signal 分派' : 'Qt @Slot & Signal dispatch'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>TDriveService (app_service.py)</strong>
+				<span>{isZh ? '中央協調器與 SharedState' : 'Central orchestrator & SharedState'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>MainWindow &amp; VideoPlayerWidget</strong>
+				<span>{isZh ? 'Win32 DWM 無邊框視窗與 VLC 播放器' : 'Frameless Win32 DWM shell & VLC'}</span>
+			</div>
+		</div>
+	</div>
+
+	<div class="tdrive-arch-arrow">↓</div>
+
+	<div class="tdrive-arch-layer">
+		<div class="tdrive-arch-title">{isZh ? '3. 應用服務層 (core_app/application/)' : '3. Application Services (core_app/application/)'}</div>
+		<div class="tdrive-arch-nodes">
+			<div class="tdrive-arch-node">
+				<strong>AuthService</strong>
+				<span>{isZh ? '登入與 Session 保護' : 'Login & keyring session'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>FileService &amp; TrashService</strong>
+				<span>{isZh ? '檔案樹、回收桶與 Health 維護' : 'File tree, trash & health'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>TransferService</strong>
+				<span>PrioritySemaphore &amp; Dispatcher</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>ShareService</strong>
+				<span>tdrive://s/ {isZh ? '加密分享' : 'encrypted shares'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>Preview &amp; Streaming</strong>
+				<span>StreamBuffer, VideoStreamer, Audio</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>Vendor &amp; Update Managers</strong>
+				<span>VLC, FFmpeg, LibreOffice</span>
+			</div>
+		</div>
+	</div>
+
+	<div class="tdrive-arch-arrow">↓</div>
+
+	<div class="tdrive-arch-layer">
+		<div class="tdrive-arch-title">{isZh ? '4. 資料持久層與 Worker Pool' : '4. Persistence & Worker Pool'}</div>
+		<div class="tdrive-arch-nodes">
+			<div class="tdrive-arch-node">
+				<strong>main_db (:memory: + WAL)</strong>
+				<span>{isZh ? '檔案索引、FTS5 與 TDTP 縮圖包' : 'Index, temp FTS5 & TDTP packs'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>share_db (:memory: + WAL)</strong>
+				<span>{isZh ? '分享紀錄與中繼去重' : 'Share records & relay dedup'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>forward_db (:memory:)</strong>
+				<span>{isZh ? '零流量轉發索引' : 'Zero-traffic forward pointers'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>transfer_db (on-disk SQLite)</strong>
+				<span>transfer_history.db</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>TelegramClientHub &amp; BotManager</strong>
+				<span>{isZh ? '優先級排程與 Worker Bots' : 'P0–P5 scheduling & Worker Bots'}</span>
+			</div>
+		</div>
+	</div>
+
+	<div class="tdrive-arch-arrow">↕ MTProto (AES-256-GCM Encrypted Chunks &amp; TDDB v1 Snapshots)</div>
+
+	<div class="tdrive-arch-layer">
+		<div class="tdrive-arch-title">{isZh ? '5. Telegram 雲端儲存 (無自建伺服器)' : '5. Telegram MTProto Storage (Zero TDrive Servers)'}</div>
+		<div class="tdrive-arch-nodes">
+			<div class="tdrive-arch-node">
+				<strong>{isZh ? '輪替儲存群組' : 'Rotated Storage Groups'}</strong>
+				<span>{isZh ? '64-bit 全域訊息 ID (group_index ≥ 1)' : '64-bit global message IDs'}</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>{isZh ? '加密資料庫快照' : 'Encrypted DB Snapshots'}</strong>
+				<span>Base + Page Delta (TDDB v1)</span>
+			</div>
+			<div class="tdrive-arch-node">
+				<strong>{isZh ? '加密檔案分塊' : 'Encrypted File Chunks'}</strong>
+				<span>8 MB AES-256-GCM blobs</span>
+			</div>
+		</div>
+	</div>
+</div>

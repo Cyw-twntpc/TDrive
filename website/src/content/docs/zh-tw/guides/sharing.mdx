@@ -1,0 +1,28 @@
+---
+title: 加密分享連結
+description: 透過精簡的 tdrive://s/ 加密連結分享檔案與資料夾，並在匯入前安全預覽內容。
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+TDrive 支援透過 Telegram 中繼頻道進行 **端對端加密的 TDrive 對 TDrive 分享**，產生精簡的 `tdrive://s/...` 分享連結。
+
+## 運作方式
+
+1. **一鍵建立分享連結：** 將任何檔案或整個資料夾打包成精簡的 `tdrive://s/...` 連結，中繼資料與內容全程維持端對端加密。
+2. **匯入前預覽：** 加入硬碟前可先檢視分享資料夾的樹狀結構與檔案大小。
+3. **智慧連結擷取：** 點擊 `tdrive://s/` 連結可透過 Windows 協定直接啟動 TDrive。若在 Discord 或 LINE 等聊天軟體中顯示為純文字，只需複製連結，TDrive 選用的剪貼簿監聽器即可自動偵測（可在**設定**中開關）。
+4. **受保護的匯入區：** 收到的分享包會掛載在唯讀隔離的 **已匯入分享（Imported Shares）** 區域中，避免誤改影響來源；若要編輯或再次分享，隨時移至一般資料夾即可。
+
+<Steps>
+
+1. 在 TDrive 中對檔案或資料夾按右鍵，選擇 **分享**。
+2. 複製產生的 `tdrive://s/...` 連結並傳送給另一位 TDrive 使用者。
+3. 對方點擊或複製連結後，TDrive 會自動開啟 **匯入預覽** 對話框。
+4. 確認後即可將分享內容掛載至 **Imported Shares**。
+
+</Steps>
+
+<Aside type="note">
+  想了解 `tdrive://s/` 二進位封裝格式（`AES-256-CTR` + `HMAC-SHA256` 驗證標籤）與中繼去重設計，請參閱 [安全性與加密機制](/zh-tw/reference/security/)。
+</Aside>

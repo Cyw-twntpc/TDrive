@@ -1,0 +1,88 @@
+---
+title: System Architecture
+description: Hybrid PySide6 + Qt WebEngine shell, QWebChannel bridge patterns, TelegramClientHub, loopback HTTP streaming proxy, and preview pipelines.
+---
+
+import ArchitectureDiagram from '../../../components/ArchitectureDiagram.astro';
+
+TDrive combines a native **PySide6** desktop window (`QtWebEngineWidgets`), an asynchronous Python backend running on **`asyncio` + `qasync`**, and a modular HTML/CSS/JS frontend connected over **`QWebChannel`**.
+
+## High-Level Component Architecture
+
+1. **Bootstrap (`main.py`):** Initializes `QApplication`, registers the `tdrive://` Windows protocol handler and `SingleInstanceBridge` (`core_app/presentation/native_ui/link_handler.py`), and coordinates `qasync.QEventLoop` alongside `LoginWindow` and `MainWindow`.
+2. **Presentation Layer (`core_app/presentation/`):**
+   - `MainWindow` (`native_ui/windows/main_window.py`) renders a frameless Win32 DWM window hosting `QWebEngineView` and native `VideoPlayerWidget` overlays.
+   - `Bridge` (`web_bridge/api_bridge.py`) exposes Qt `@Slot` endpoints and `Signal` emitters to JavaScript under `window.tdrive_bridge`.
+   - `TDriveService` (`web_bridge/app_service.py`) is the central backend orchestrator wiring databases, `AuthService`, `FileService`, `TransferService`, `ShareService`, `VendorComponentManager`, `UpdateManager`, `StreamBuffer`, `VideoStreamer`, `AudioPlayerManager`, and `PlaylistManager`.
+3. **Application & Infrastructure Layers (`core_app/application/`, `core_app/infrastructure/`):** Domain services isolate Telegram MTProto RPCs, encryption, SQLite persistence, caching, and transfers from UI concerns.
+
+### System Flow
+
+<ArchitectureDiagram locale="en" />
+
+## `QWebChannel` Bridge & Concurrency Model
+
+JavaScript (`web/js/core/api_service.js`) communicates with Python (`core_app/presentation/web_bridge/api_bridge.py`) through three distinct dispatch patterns:
+
+| JS Method | Python Mechanism | Behavior & Use Case |
+| :--- | :--- | :--- |
+| `_callBridge(name, ...args)` | Fast local `@Slot` | Invokes synchronous local helpers (native file dialogs, window controls, clipboard, graphics profile) directly without nested `QtEventLoop` re-entrancy. Retries `ErrorCode.BUSY` up to **2 times** (**80 ms** delay) if a slot explicitly reports it. |
+| `_callBridgeSignal(name, signal, ...args)` | `_run_background_task` + `Signal` | Launches work via `SharedState.create_background_task()` and delivers `{data, request_id}` on `queryResultReady` (or dedicated operation signals). Enforces a **30,000 ms** default JS-side timeout (`ErrorCode.TIMEOUT`). |
+| `_fireAndForget(name, ...args)` | `_fire_and_forget` | Schedules background preload/telemetry tasks (`preload_image`, `preload_audio`) without awaiting a response. |
+
+### Transfer Thread-Safety Split
+
+- **Event-loop execution (no `asyncio.to_thread`):** Coroutine scheduling (`upload_files_async`, `upload_folder_async`, `download_items_async`, `resume_transfer_async`), `PrioritySemaphore.reorder_waiters` (`reorder_transfers_async`), task cancellation sets (`_cancelled_task_ids`, `_network_paused_task_ids`, `_active_sub_tasks`), and `FileStatusWatcher` mutations.
+- **Worker-thread offloading (`asyncio.to_thread`):** Blocking `transfer_db` / `main_db` SQLite reads and writes inside `cancel_transfer_async`, `pause_transfer_async`, `get_incomplete_transfers_async`, `get_all_file_statuses_async`, `get_initial_stats_async`, and conflict checks.
+
+### SharedState & Single-Flight Reconnection
+
+`SharedState` (`core_app/core/shared_state.py`) holds the active Telethon `client`, `clients_pool`, `api_id`, `api_hash`, `group_id` / active rotation state, `loop`, and background task tracking:
+
+- **GC-Safe Background Tasks:** Fire-and-forget tasks are scheduled via `create_background_task()` so strong references are retained until completion.
+- **Single-Flight Reconnect:** `ensure_client_connected()` (`core_app/core/utils.py`) serializes Telegram reconnect attempts behind a per-event-loop `asyncio.Lock` and notifies UI listeners via `connection_emitter('lost' | 'restored')` with exponential backoff (`5s` up to `30s`).
+
+### Unified `TelegramClientHub`
+
+Located in `core_app/infrastructure/telegram/client_hub/`, `TelegramClientHub` centralizes client registration, shared FloodWait cooldowns, per-client concurrency slots, sender-aware routing, priority scheduling, cancellation, and directionally isolated background throttling:
+
+- **Typed Request Form (`request.py`):** Sparse dataclasses with strict `from_dict()` / `to_dict()` validation and thread-safe `ClientCancelToken`.
+- **Sender-Aware Routing (`sender_cache.py`, `hub.py`, `operations.py`):** Bounded LRU `SenderMetadataCache` keyed by `(group_id, raw_msg_id)`. Under `RoutingPolicy.OWNER_BOT_OR_MAIN`, bot-uploaded messages route to `[owner_bot, main_client]`; any empty response from a non-main bot releases that bot's slot first and retries `main_client`.
+- **Priority Scheduler & Cancellation (`scheduler.py`):** 6 FIFO `deque` queues (`P0_CRITICAL_CONTROL` through `P5_BACKGROUND_MAINTENANCE`) with dispatch-time aging capped at `P3_USER_TRANSFER`, reserving 1 main-account control slot for `P0` alongside `main_data_slots=2` / `worker_slots_per_bot=4`. Video streams split `stream:prewarm:{file_id}` from `stream:active:{file_id}` so seeking cancels never kill active playback.
+- **Directional Auto-Throttling (`throttle.py`):** Strictly isolated `DOWNLOAD` and `UPLOAD` lanes triggered by `P1`+`P2` requests, with reusable `reset()` for logout vs. permanent `shutdown()` on app exit.
+
+## Streaming Proxy & Multi-Format Preview Pipeline
+
+### 1. Local Loopback HTTP Proxy (`VideoStreamer`)
+
+`VideoStreamer` (`core_app/application/preview/video/player.py`) runs an `aiohttp` HTTP server bound strictly to `127.0.0.1` on an ephemeral port (`0`), protected by a per-session `secrets.token_urlsafe(16)` query `token`:
+
+| Route | Response | Purpose |
+| :--- | :--- | :--- |
+| `GET /stream/{file_id}` | `200 OK` / `206 Partial Content` | Handles HTTP `Range` requests with explicit audio MIME mappings and video streaming for VLC. |
+| `GET /thumb/{file_id}` | Image bytes | Serves decrypted gallery thumbnails over HTTP instead of base64 over `QWebChannel`. |
+| `GET /preview/img/{map_id}` | Image bytes | Serves 1080p progressive image previews or originals for the gallery lightbox. |
+| `GET /preview/video/{map_id}` | Video bytes | Serves encrypted/cached video preview clips or thumbnails. |
+| `GET /preview/doc/{map_id}?full=0\|1` | PDF bytes | Serves converted/decrypted PDF documents to embedded PDF.js. |
+| `GET /tg_thumb/{chat_id}/{msg_id}` | Image bytes | Streams cached Telegram message thumbnails for the Telegram Browser. |
+| `GET /tg_preview/{chat_id}/{msg_id}` | Media bytes | Streams full Telegram media previews for the Telegram Browser viewer. |
+| `GET /tg_avatar/{entity_id}` | Image bytes | Streams cached Telegram user/channel avatars. |
+
+### 2. Chunk Buffering & Two-Tier Preview Caching
+
+- **`StreamBuffer` (`core_app/application/preview/buffer.py`):** Maps virtual byte offsets onto **8 MB** encrypted Telegram chunks, backed by a **128 MB** Tier-1 in-memory LRU cache, deduplicated concurrent chunk fetches via `_active_downloads`, and dynamic readahead on sequential playback.
+- **`PreviewCacheManager` (`core_app/application/file_system/preview_cache_manager.py`):** Tier-2 SQLite-indexed encrypted disk cache (`local_previews.db`) with a **3 GB** global cap, **512 MB** minimum free-disk watermark, and per-category quotas: `video_chunk` (1.5 GB), `audio_chunk` (800 MB), `document` (500 MB), `image` (300 MB), and `text` (200 MB).
+
+### 3. Media & Document Preview Providers
+
+- **Video & Audio:** `VideoPlayerWidget` embeds `python-vlc` using externally managed `vlc/libvlc.dll`; `AudioPlayerManager` drives headless audio playback paired with `PlaylistManager` (`playlists.json` scoped per `api_id`).
+- **Documents (`DocumentPreviewer`):** Renders PDFs via `PyMuPDF` (`fitz`) and converts Office formats using isolated headless LibreOffice (`soffice.exe`).
+- **Text & Code (`TextPreviewer`):** Supports 35+ extensions for `highlight.js`, reading in **256 KB** windows with UTF-8 fast-path decoding before bounded `chardet` fallback.
+- **Images & Thumbnails:** 1080p JPEG previews (`100 MB` LRU) and static WebP thumbnails (`quality=75`, max 400px) stored in `thumbnail_cache` (`200 MB` disk quota + `50 MB` RAM LRU) and published in immutable `TDTP` packs (`<= 1 MB`).
+- **Health Maintenance (`core_app/application/health/`):** Tiered L1/L2 loops backed by `health_state.json` and `health.json.log`, performing empty-pack deletion, >50% dead-space compaction, lazy legacy `thumbs.db` migration, and reactive single-flight repairs.
+
+## Frontend Architecture & Performance
+
+- **Virtual Scrolling & Event Delegation:** `FileListView` activates virtualization above `100` items; `AudioStudioView` activates virtualization above `200` tracks.
+- **HTTP Media Rendering:** Thumbnails, lightbox previews, and PDFs load from `VideoStreamer` loopback URLs rather than base64 IPC payloads.
+- **Idle GPU Optimization:** Continuous idle CSS animations are avoided so Qt WebEngine stays light when static.

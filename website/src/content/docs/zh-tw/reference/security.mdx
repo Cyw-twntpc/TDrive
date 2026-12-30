@@ -1,0 +1,54 @@
+---
+title: 安全性與加密機制
+description: 零伺服器威脅模型、PBKDF2 + AES-256-GCM 金鑰階層、自訂雲端資料庫密碼、tdrive://s/ 分享加密與供應鏈安全驗證。
+---
+
+TDrive 基於 **零伺服器、用戶端加密（Client-Side Encryption）** 架構設計：所有加解密操作皆在您的本機電腦完成，Telegram 僅作為不可信的加密資料塊傳輸與儲存媒介。
+
+## 威脅模型與邊界
+
+- **無自建後端伺服器：** TDrive 不營運任何中央伺服器、追蹤分析端點或金鑰託管服務。所有流量皆直接往返於您的裝置與官方 Telegram MTProto 伺服器（以及使用者觸發的 GitHub Releases 檢查）。
+- **不可信雲端儲存：** Telegram 僅能看到加密後的檔案分塊、資料夾對照表與 SQLite 資料庫快照。
+- **本機邊界保護：** 本機 Telegram Session 與 API 憑證綁定 OS 憑證保險庫（`keyring`）與硬體識別碼，避免設定檔被複製到其他電腦後解密。
+
+## 金鑰衍生與加密原語
+
+所有核心密碼學函式位於 `core_app/core/crypto_handler.py`，採用 **`cryptography`**（`AES-256-GCM`、`PBKDF2-HMAC-SHA256`）：
+
+| 範圍 | 金鑰衍生方式 | 加密演算法與格式 | 用途 |
+| :--- | :--- | :--- | :--- |
+| **本機 Session 與憑證** | `PBKDF2-HMAC-SHA256`（**600,000 次**），Salt = `SHA-256("tdrive-salt-{api_id}")`，輸入為 `keyring` 256-bit `crypto_pepper` + `machineid.id()` | `AES-256-GCM`（`12B` IV + 密文 + `16B` Tag），Base64 | 保護本機 Telegram `StringSession` 與 API 憑證，防止離線竊取或跨機複製。 |
+| **雲端中繼資料 — 預設模式** | `PBKDF2-HMAC-SHA256`（**600,000 次**），Salt = `SHA-256("tdrive-cloud-db-v2:{api_id}")` | `AES-256-GCM` | 便利模式，免額外輸入即可跨裝置啟動。若 `api_id` 外洩或 Telegram 端可能解密資料庫快照。 |
+| **雲端資料庫 — 自訂密碼（選用）** | `PBKDF2-HMAC-SHA256`（**600,000 次**），Salt = `SHA-256("tdrive-cloud-db-custom-v1:{api_id}")`，輸入 `"{api_id}:{custom_password}"` | `AES-256-GCM` | 為 `main_db`、`share_db`、`forward_db` 提供**零知識**保護。忘記密碼將無法復原資料。 |
+| **本機快照快取** | `HMAC-SHA256(local_key, "tdrive-db-cache-v1:{db_scope}")` | `AES-256-GCM` 封裝 `TDDB` v1 | 加速本機冷啟動且禁止跨資料庫／跨裝置重用；登出時清除。 |
+| **檔案分塊與磁碟快取** | `HMAC-SHA256(key=salt, msg=b"tdrive-file-key-v2:" + password)`（依檔案 SHA-256 雜湊） | `AES-256-GCM`（`12B` IV + 密文 + `16B` Tag） | 加密每個 8 MB 檔案分塊與 `local_previews.db` 快取內容。 |
+
+> **快取中繼資料隱私：** `PreviewCacheManager` 以單向 `SHA-256("tdrive-cache-v2:" + source_hash)` 雜湊查詢鍵，避免在磁碟資料庫中留存明文檔案雜湊。
+
+> **舊版相容性隔離：** `v2.0.0` 金鑰回退邏輯僅限於 `core_app/migrations/`，絕不會繞過自訂雲端資料庫密碼檢查。
+
+## 加密 TDrive 對 TDrive 分享
+
+1. **封包加密：** 產生隨機 **16-byte（128-bit）** `pkg_key`，透過 `SHA-256` 擴充為 256-bit 內部金鑰。分享中繼資料先以 `zlib` 壓縮再用 `AES-256-GCM` 加密。
+2. **精簡二進位 `tdrive://s/` 連結格式：**
+   ```text
+   Envelope: [ 4B Nonce ] + [ AES-256-CTR Ciphertext ] + [ 4B HMAC-SHA256 Tag ]
+                                  └─ Plaintext:
+                                     [ 1B Header (flags | invite_len) ]
+                                     [ 1..63B Packed Telegram Invite Hash ]
+                                     [ LEB128 Varint pkg_msg_id ]
+                                     [ 16B Raw pkg_key ]
+   ```
+   以 `hmac.compare_digest()` 驗證完整性後，編碼為無填充 URL-safe Base64。
+3. **唯讀隔離：** 匯入的分享包掛載於 `__TDRIVE_SHARED_ROOT__`，在移入一般資料夾前禁止原地編輯或重新分享。
+
+### 系統連結擷取（`link_handler.py`）
+- 註冊 Windows `HKCU\Software\Classes\tdrive` 協定。
+- 透過 `SingleInstanceBridge`（`QLocalServer` / `QLocalSocket`）將連結轉交給現有視窗，避免重複開啟程式。
+- 選用的 `ClipboardLinkMonitor` 可偵測複製的連結並忽略 TDrive 自身複製的內容。
+
+## 執行期與供應鏈強化
+
+- **選用外部引擎（`VendorComponentManager`）：** `vlc.zip`、`ffmpeg.zip` 與 `LibreOffice.zip` 不內建於核心安裝包，採 HTTP Range 斷點續傳下載、SHA-256 驗證（優先採用 `app_info.py` 鎖定雜湊，未鎖定時回退 GitHub `asset.digest`）、Zip-Slip 路徑防護、標記檔檢查與原子替換回滾。
+- **使用者主導更新（`UpdateManager`）：** 僅在背景通知新版本，排除 draft / prerelease，驗證 `.exe` 的 GitHub `asset.digest`，並強制檢查路徑必須位於 `updates_dir` 內。
+- **本機代理與 XSS 防護：** `VideoStreamer` 僅綁定 `127.0.0.1` 並驗證每程序專屬 `token`；前端動態字串一律透過 `UIManager.escapeHtml` 跳脫。

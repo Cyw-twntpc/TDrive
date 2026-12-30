@@ -1,0 +1,100 @@
+---
+title: Development & Release
+description: Local development setup with uv, offline --test-mode sandbox, source vs frozen paths, PyInstaller + Inno Setup packaging, automated tests, and localization.
+---
+
+## Development Setup
+
+### Prerequisites
+- **OS:** Windows 10 / 11 (x64)
+- **Python:** **3.12.10** (locked in `pyproject.toml` + `uv.lock`)
+- **Optional Build Tool:** Inno Setup 6 (`ISCC.exe`) for compiling Windows installers
+
+```powershell
+# 1. Install exact locked runtime + dev dependencies with uv
+uv sync --frozen --group dev
+
+# 2. Run TDrive from source
+uv run --frozen python main.py
+```
+
+## Test Mode (Offline Mock Telegram Sandbox)
+
+Run TDrive without logging in to Telegram using an isolated, persistent local mock backend:
+
+```powershell
+# Launch directly into MainWindow with simulated Telegram storage & sample data
+uv run --frozen python main.py --test-mode
+
+# Reset simulated Telegram data & local sandbox DBs (preserves test_config.json)
+uv run --frozen python main.py --test-mode --test-reset
+
+# Custom sandbox directory or config file
+uv run --frozen python main.py --test-mode --test-data-dir .\file\my_sandbox --test-config .\my_test_config.json
+```
+
+Environment overrides: `TDRIVE_TEST_MODE=1`, `TDRIVE_TEST_DATA_DIR`, and `TDRIVE_TEST_CONFIG`.
+
+## Runtime Paths: Source vs. Frozen Builds
+
+| Artifact / Directory | Source Run (`python main.py`) | Frozen / Installed (`TDrive.exe`) |
+| :--- | :--- | :--- |
+| **App Data Root** | Repository root (`./`) | `%LOCALAPPDATA%\TDrive\` |
+| **User Data, DBs, WAL, Logs** | `./file/user_data/`, `./file/logs/` | `%LOCALAPPDATA%\TDrive\user_data\`, `logs\` |
+| **Downloaded Updates** | `./updates/` | `%LOCALAPPDATA%\TDrive\updates\` |
+| **Writable Vendor Engines** | `./core_app/vendor/` | `%LOCALAPPDATA%\TDrive\vendor\` |
+| **Vendor Search Order** | Writable dir → `_MEIPASS/core_app/vendor` | `%LOCALAPPDATA%\TDrive\vendor` → `<exe_dir>\vendor` → `_MEIPASS/core_app/vendor` |
+
+## Packaging & Release Pipeline
+
+The root **`VERSION`** file (`2.13.0`) is the single source of truth read by `core_app/core/app_info.py`, `TDrive.spec`, and `installer/TDrive.iss`.
+
+1. **PyInstaller Onedir Bundle (`TDrive.spec`):** Bundles `main.py`, `core_app`, and `web/` into `dist/TDrive/`, prunes unused Qt6 DLLs, QML trees, and non-target WebEngine/PDF.js locales, and excludes `core_app/vendor/`.
+2. **Inno Setup 6 Installer (`installer/TDrive.iss`):** Compiles `dist/installer/TDrive-Setup-<VERSION>.exe` (`lzma2/ultra64`) supporting `full`, `compact`, and `custom` installation modes.
+3. **Manifest & Adjacent-Version Delta Updates:** `scripts/build_installer.py` writes `TDrive-Manifest-<VERSION>.json` with SHA-256 checksums. Passing `--prev-manifest` compiles `dist/installer/TDrive-Update-<prev>-to-<next>.exe` using only changed files and `[InstallDelete]`.
+4. **GitHub Actions Release:** Pushing a `vX.Y.Z` tag runs reusable verification (`release-verify.yml`), builds installers and manifests, extracts notes from `docs/CHANGELOG.md`, and publishes the GitHub Release.
+
+```powershell
+# Full build: PyInstaller Onedir + manifest + Inno Setup installer
+uv run --frozen python scripts/build_installer.py
+
+# Build with adjacent-version delta update installer
+uv run --frozen python scripts/build_installer.py --prev-manifest prev/TDrive-Manifest-2.12.0.json
+
+# PyInstaller Onedir + manifest only
+uv run --frozen python scripts/build_installer.py --skip-inno
+
+# Verify frozen bundle contracts
+uv run --frozen python scripts/verify_frozen_build.py --dist-dir dist/TDrive
+```
+
+### Environment Overrides
+- `TDRIVE_UPDATE_API_URL`: Override the GitHub Releases API endpoint queried by `UpdateManager`.
+- `TDRIVE_VENDOR_BASE_URL`: Override the base URL used by `VendorComponentManager` to fetch `vlc.zip`, `ffmpeg.zip`, and `LibreOffice.zip`.
+
+## Automated Testing
+
+```powershell
+# Fast unit tests (non-integration/gui/frontend/e2e/os_real)
+uv run --frozen pytest -m "not integration and not slow and not frontend and not e2e and not gui and not os_real" -q
+
+# Full non-frontend Python suite
+uv run --frozen pytest tests/ --ignore=tests/frontend -v --tb=short
+
+# QtWebEngine frontend tests (run separately WITHOUT --cov on Windows to avoid IOCP crash)
+uv run --frozen pytest tests/frontend/ -p no:randomly -v --tb=short
+
+# Zero-dependency Node.js pure-JS unit tests
+node --test tests/frontend_js/*.test.mjs
+
+# Static type checking (enforced in CI)
+uv run --frozen mypy core_app main.py scripts
+```
+
+`tests/conftest.py` enforces autouse isolation guards (`isolated_user_data_paths`, `backup_and_restore_guard`, and `strict_network_guard`) so tests never touch real `file/user_data/` or make outbound network calls.
+
+## Localization (i18n)
+
+- **11 Bundled Locales** in `web/locales/`: `de-DE`, `en-US`, `es-ES`, `fr-FR`, `hi-IN`, `ja-JP`, `ko-KR`, `pt-PT`, `ru-RU`, `zh-CN`, and `zh-TW`.
+- **DOM Binding:** Static HTML uses `data-i18n`, `data-i18n-placeholder`, and `data-i18n-tooltip` attributes translated by `I18nManager` (`web/js/i18n.js`).
+- **Dynamic Updates:** Changing language persists via `SettingsManager` and dispatches the `i18nChanged` `CustomEvent` so UI controllers re-render in place without reloading.

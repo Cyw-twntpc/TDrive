@@ -1,0 +1,28 @@
+---
+title: Encrypted Sharing
+description: Share encrypted files and folder trees with compact tdrive://s/ links and preview incoming bundles safely.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+TDrive supports **end-to-end encrypted TDrive-to-TDrive sharing** using compact `tdrive://s/...` links backed by Telegram relay channels.
+
+## How It Works
+
+1. **One-Click Share Links:** Share any file or entire folder tree as a compact `tdrive://s/...` link. All metadata and contents remain encrypted end-to-end.
+2. **Preview Before Importing:** Inspect the shared folder tree and file sizes before choosing to import them into your drive.
+3. **Smart Link Capture:** Clicking a `tdrive://s/` link launches TDrive automatically via the registered Windows `tdrive://` protocol. If a chat app such as Discord or LINE displays it as plain text, copying the link lets TDrive's optional clipboard monitor detect it automatically (configurable in **Settings**).
+4. **Protected Imported Zone:** Incoming bundles are mounted under **Imported Shares** (read-only isolation) so accidental edits cannot corrupt shared sources. Move items into any regular folder whenever you want to edit or re-share them.
+
+<Steps>
+
+1. Right-click a file or folder in TDrive and select **Share**.
+2. Copy the generated `tdrive://s/...` link and send it to another TDrive user.
+3. When the recipient clicks or copies the link, TDrive opens the **Import Preview** dialog.
+4. Confirm to mount the bundle under **Imported Shares**.
+
+</Steps>
+
+<Aside type="note">
+  For details on the binary `tdrive://s/` envelope (`AES-256-CTR` + `HMAC-SHA256` tag) and relay deduplication, see [Security & Cryptography](/reference/security/#encrypted-tdrive-to-tdrive-sharing).
+</Aside>

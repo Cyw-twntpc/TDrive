@@ -1,0 +1,54 @@
+---
+title: Documentation Map
+description: Overview of TDrive technical architecture documents, pinned technology stack, and repository structure.
+---
+
+import { LinkCard, CardGrid, Aside } from '@astrojs/starlight/components';
+
+Welcome to the developer and architecture documentation for **TDrive** — a Windows desktop cloud drive client built on Telegram MTProto storage with local AES-256-GCM encryption, in-memory SQLite indexing, and native media streaming.
+
+<CardGrid>
+  <LinkCard title="System Architecture" description="PySide6 + Qt WebEngine shell, QWebChannel bridge patterns, SharedState, TelegramClientHub, VideoStreamer proxy, and preview pipelines." href="/reference/architecture/" />
+  <LinkCard title="Storage & Transfer Engine" description="Cloud-as-Database (main_db, share_db, forward_db, transfer_db), WAL recovery, TDDB v1 snapshots, 64-bit group rotation, and Worker Bots." href="/reference/storage-and-transfer/" />
+  <LinkCard title="Security & Cryptography" description="Zero-server threat model, PBKDF2 + AES-256-GCM key hierarchy, tdrive://s/ binary share links, and SHA-256 supply-chain verification." href="/reference/security/" />
+  <LinkCard title="Development & Release" description="Source setup with uv, offline --test-mode sandbox, PyInstaller + Inno Setup 6 packaging, delta updates, and pytest suite." href="/reference/development/" />
+</CardGrid>
+
+<Aside type="note">
+  Planned design specifications live in [`docs/design/`](https://github.com/Cyw-twntpc/TDrive/tree/main/docs/design) in the repository: `VCS_AND_SYNC_DESIGN.md` (unimplemented design spec) and `MEDIA_INGEST_AND_BROWSER_DESIGN.md` (corresponding to `core_app/application/ingest/`).
+</Aside>
+
+## Technology Stack
+
+| Layer | Technology / Pinned Dependency | Purpose |
+| :--- | :--- | :--- |
+| **Desktop Shell & UI** | `PySide6==6.10.1`, `qasync==0.28.0` | Frameless Win32 DWM shell, `QtWebEngineWidgets` view, integrated Qt/asyncio event loop |
+| **Web Frontend** | Vanilla ES6+, HTML5, CSS3, `FontAwesome`, `highlight.js`, `PDF.js` | File explorer, Audio Studio, Transfer Queue, Share tree modal, Help & Diagnostics Center |
+| **IPC Bridge** | `QWebChannel` (`window.tdrive_bridge`) | Bidirectional signal/slot bridge between JS `ApiService` and Python `Bridge` |
+| **Telegram Transport** | `Telethon==1.42.0`, `cryptg==0.5.2` | User client and worker bot pool communication over MTProto |
+| **Cryptography & Auth** | `cryptography==46.0.3`, `keyring==25.7.0`, `py-machineid==1.0.0` | PBKDF2-HMAC-SHA256, AES-256-GCM / AES-256-CTR, HMAC-SHA256, OS credential storage |
+| **Streaming Proxy** | `aiohttp==3.13.3`, `aiohttp-socks==0.12.0` | Loopback HTTP Range server for decrypted video/audio streaming and media serving |
+| **Media & Previews** | `python-vlc==3.0.21203`, `PyMuPDF==1.27.2.3`, `Pillow==12.0.0`, `opencv-python==4.13.0.92`, `pydub==0.25.1`, `chardet==7.4.3`, `pypdf==6.13.2`, `olefile==0.47` | Bundled VLC playback, PDF rendering, thumbnails, headless LibreOffice Office conversion, encoding detection |
+| **Packaging** | `pyinstaller==6.17.0`, Inno Setup 6 | Onedir standalone bundle (`TDrive.spec`), full & delta installers |
+
+## Repository Layout
+
+```text
+TDrive/
+├── main.py                  # Entry point -> AppController -> LoginWindow / MainWindow
+├── pyproject.toml           # Project metadata, pinned dependencies, and tool config
+├── uv.lock                  # Exact locked dependency tree
+├── VERSION                  # Single source of truth for app version (2.13.0)
+├── TDrive.spec              # PyInstaller Onedir build specification & Qt6 pruning rules
+├── core_app/
+│   ├── core/                # app_info, crypto_handler, share_crypto, errors, shared_state, utils
+│   ├── migrations/          # v2+ backward-compatibility & migration hooks
+│   ├── application/         # auth, file_system, health, ingest, preview, share, sync, system, transfer
+│   ├── infrastructure/      # database/, local_fs/, telegram/ (client_hub, bot_manager, snapshot managers)
+│   └── presentation/        # native_ui/ (windows, tray, link_handler) & web_bridge/
+├── web/                     # Vanilla ES6 frontend, CSS themes, 11 locales, vendor libs
+├── installer/               # Inno Setup 6 full (TDrive.iss) & delta (TDrive-Update.iss) scripts
+├── scripts/                 # build_installer.py, verify_frozen_build.py, extract_changelog.py
+├── docs/                    # Repository technical docs, design specs & visual assets
+└── website/                 # Astro + Starlight public website & bilingual docs
+```

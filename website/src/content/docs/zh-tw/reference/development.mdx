@@ -1,0 +1,96 @@
+---
+title: 開發、打包與測試
+description: 使用 uv 建立本機開發環境、離線 --test-mode 沙盒、原始碼與安裝版路徑差異、PyInstaller + Inno Setup 打包流程與自動化測試。
+---
+
+## 開發環境建置
+
+### 需求
+- **作業系統：** Windows 10 / 11 (x64)
+- **Python：** **3.12.10**（鎖定於 `pyproject.toml` 與 `uv.lock`）
+- **選用打包工具：** Inno Setup 6（`ISCC.exe`）
+
+```powershell
+# 1. 使用 uv 安裝完全鎖定的執行期與開發依賴
+uv sync --frozen --group dev
+
+# 2. 從原始碼啟動 TDrive
+uv run --frozen python main.py
+```
+
+## 測試模式（離線模擬 Telegram 沙盒）
+
+無需登入真實 Telegram 帳號即可使用隔離且可持久化的本機模擬後端：
+
+```powershell
+# 直接啟動 MainWindow 並載入模擬儲存空間與範例資料
+uv run --frozen python main.py --test-mode
+
+# 重設模擬資料與沙盒資料庫（保留 test_config.json）
+uv run --frozen python main.py --test-mode --test-reset
+
+# 指定自訂沙盒目錄或設定檔
+uv run --frozen python main.py --test-mode --test-data-dir .\file\my_sandbox --test-config .\my_test_config.json
+```
+
+亦支援環境變數：`TDRIVE_TEST_MODE=1`、`TDRIVE_TEST_DATA_DIR` 與 `TDRIVE_TEST_CONFIG`。
+
+## 執行期路徑：原始碼 vs. 安裝版
+
+| 項目／目錄 | 原始碼執行（`python main.py`） | 打包安裝版（`TDrive.exe`） |
+| :--- | :--- | :--- |
+| **應用程式資料根目錄** | 儲存庫根目錄（`./`） | `%LOCALAPPDATA%\TDrive\` |
+| **使用者資料、DB、WAL、日誌** | `./file/user_data/`、`./file/logs/` | `%LOCALAPPDATA%\TDrive\user_data\`、`logs\` |
+| **下載的更新檔** | `./updates/` | `%LOCALAPPDATA%\TDrive\updates\` |
+| **可寫入外部引擎** | `./core_app/vendor/` | `%LOCALAPPDATA%\TDrive\vendor\` |
+| **引擎搜尋順序** | 可寫目錄 → `_MEIPASS/core_app/vendor` | `%LOCALAPPDATA%\TDrive\vendor` → `<exe_dir>\vendor` → `_MEIPASS/core_app/vendor` |
+
+## 打包與發布管線
+
+根目錄的 **`VERSION`** 檔案（`2.13.0`）為 `app_info.py`、`TDrive.spec` 與 `installer/TDrive.iss` 的單一版本真相來源。
+
+1. **PyInstaller Onedir 打包（`TDrive.spec`）：** 輸出至 `dist/TDrive/`，裁剪未使用的 Qt6 DLL、QML 與多餘語系檔，並排除 `core_app/vendor/`。
+2. **Inno Setup 6 安裝程式（`installer/TDrive.iss`）：** 編譯為 `dist/installer/TDrive-Setup-<VERSION>.exe`（`lzma2/ultra64`），提供 `full`、`compact` 與 `custom` 三種安裝模式。
+3. **Manifest 與相鄰版本增量更新：** `scripts/build_installer.py` 會產生含 SHA-256 雜湊的 `TDrive-Manifest-<VERSION>.json`；傳入 `--prev-manifest` 可編譯僅含差異檔案的增量更新檔 `TDrive-Update-<prev>-to-<next>.exe`。
+4. **GitHub Actions 自動發布：** 推送 `vX.Y.Z` 標籤後會自動執行驗證（`release-verify.yml`）、建置安裝程式、擷取 `docs/CHANGELOG.md` 並發布 GitHub Release。
+
+```powershell
+# 完整建置：PyInstaller Onedir + Manifest + Inno Setup 安裝程式
+uv run --frozen python scripts/build_installer.py
+
+# 同步建置相鄰版本增量更新包
+uv run --frozen python scripts/build_installer.py --prev-manifest prev/TDrive-Manifest-2.12.0.json
+
+# 僅建置 PyInstaller Onedir + Manifest
+uv run --frozen python scripts/build_installer.py --skip-inno
+
+# 驗證打包契約
+uv run --frozen python scripts/verify_frozen_build.py --dist-dir dist/TDrive
+```
+
+## 自動化測試
+
+```powershell
+# 快速單元測試
+uv run --frozen pytest -m "not integration and not slow and not frontend and not e2e and not gui and not os_real" -q
+
+# 完整非前端 Python 測試
+uv run --frozen pytest tests/ --ignore=tests/frontend -v --tb=short
+
+# QtWebEngine 前端測試（Windows 上勿加 --cov 以避免 IOCP 崩潰）
+uv run --frozen pytest tests/frontend/ -p no:randomly -v --tb=short
+
+# 零依賴 Node.js 純 JS 單元測試
+node --test tests/frontend_js/*.test.mjs
+
+# 靜態型別檢查（CI 強制執行）
+uv run --frozen mypy core_app main.py scripts
+```
+
+`tests/conftest.py` 透過自動啟用隔離防護（`isolated_user_data_paths`、`backup_and_restore_guard`、`strict_network_guard`）確保測試絕不觸碰真實 `file/user_data/` 或發出外部網路請求。
+
+## 多國語系（i18n）
+
+- **內建 11 種語系**（`web/locales/`）：`de-DE`、`en-US`、`es-ES`、`fr-FR`、`hi-IN`、`ja-JP`、`ko-KR`、`pt-PT`、`ru-RU`、`zh-CN` 與 `zh-TW`。
+- **DOM 綁定：** 靜態 HTML 透過 `data-i18n`、`data-i18n-placeholder` 與 `data-i18n-tooltip` 由 `I18nManager`（`web/js/i18n.js`）翻譯。
+- **動態切換：** 變更語系時寫入 `SettingsManager` 並觸發 `i18nChanged` 事件，各控制器可免重載即時更新介面文字。

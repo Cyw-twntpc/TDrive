@@ -1,0 +1,19 @@
+---
+// Renders the official TDrive app icon exported from root icon.png.
+interface Props {
+	size?: number;
+}
+
+const { size = 28 } = Astro.props;
+const radius = Math.max(5, Math.round(size * 0.22));
+---
+
+<img
+	src="/assets/tdrive-icon.webp"
+	width={size}
+	height={size}
+	alt=""
+	aria-hidden="true"
+	decoding="async"
+	style={`border-radius:${radius}px;display:block;flex:none;object-fit:cover;`}
+/>

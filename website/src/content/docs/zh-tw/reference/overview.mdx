@@ -1,0 +1,54 @@
+---
+title: 文件導覽與技術棧
+description: TDrive 技術架構文件總覽、鎖定技術棧與儲存庫目錄結構。
+---
+
+import { LinkCard, CardGrid, Aside } from '@astrojs/starlight/components';
+
+歡迎閱讀 **TDrive** 的開發者與架構技術文件。TDrive 是一款以 Telegram MTProto 為儲存核心，結合本機 AES-256-GCM 加密、記憶體 SQLite 索引與原生影音串流的 Windows 桌面雲端硬碟。
+
+<CardGrid>
+  <LinkCard title="系統架構" description="PySide6 + Qt WebEngine 殼層、QWebChannel 橋接模式、SharedState、TelegramClientHub、VideoStreamer 代理與預覽管線。" href="/zh-tw/reference/architecture/" />
+  <LinkCard title="儲存與傳輸引擎" description="Cloud-as-Database 四資料庫模型、WAL 復原、TDDB v1 增量快照、64-bit 群組輪替與 Worker Bots 平行傳輸。" href="/zh-tw/reference/storage-and-transfer/" />
+  <LinkCard title="安全性與加密機制" description="零伺服器威脅模型、PBKDF2 + AES-256-GCM 金鑰階層、tdrive://s/ 二進位分享連結與供應鏈 SHA-256 驗證。" href="/zh-tw/reference/security/" />
+  <LinkCard title="開發、打包與測試" description="使用 uv 建置開發環境、離線 --test-mode 沙盒、PyInstaller + Inno Setup 打包流程與自動化測試。" href="/zh-tw/reference/development/" />
+</CardGrid>
+
+<Aside type="note">
+  規劃中的設計規格存放於儲存庫 [`docs/design/`](https://github.com/Cyw-twntpc/TDrive/tree/main/docs/design)：`VCS_AND_SYNC_DESIGN.md`（尚未實作之設計規格）與 `MEDIA_INGEST_AND_BROWSER_DESIGN.md`（對應已實作之 `core_app/application/ingest/`）。
+</Aside>
+
+## 技術棧總覽
+
+| 層級 | 技術／鎖定套件版本 | 用途 |
+| :--- | :--- | :--- |
+| **桌面殼層與 UI** | `PySide6==6.10.1`, `qasync==0.28.0` | 無邊框 Win32 DWM 視窗、`QtWebEngineWidgets` 檢視與 Qt/asyncio 整合事件迴圈 |
+| **Web 前端** | Vanilla ES6+, HTML5, CSS3, `FontAwesome`, `highlight.js`, `PDF.js` | 檔案總管、Audio Studio、傳輸佇列、分享樹狀預覽、說明與診斷中心 |
+| **IPC 橋接** | `QWebChannel`（`window.tdrive_bridge`） | JS `ApiService` 與 Python `Bridge` 之間的雙向訊號／槽位橋接 |
+| **Telegram 傳輸** | `Telethon==1.42.0`, `cryptg==0.5.2` | 主帳號與 Worker Bot 連線池的 MTProto 通訊 |
+| **密碼學與驗證** | `cryptography==46.0.3`, `keyring==25.7.0`, `py-machineid==1.0.0` | PBKDF2-HMAC-SHA256、AES-256-GCM / CTR、HMAC-SHA256 與 OS 憑證儲存 |
+| **串流代理** | `aiohttp==3.13.3`, `aiohttp-socks==0.12.0` | 本機迴圈 HTTP Range 伺服器，負責解密影音串流與媒體輸出 |
+| **媒體與預覽** | `python-vlc==3.0.21203`, `PyMuPDF==1.27.2.3`, `Pillow==12.0.0`, `opencv-python==4.13.0.92`, `pydub==0.25.1`, `chardet==7.4.3`, `pypdf==6.13.2`, `olefile==0.47` | 外掛 VLC 播放、PDF 算繪、縮圖、無頭 LibreOffice 文件轉檔與編碼偵測 |
+| **打包工具** | `pyinstaller==6.17.0`, Inno Setup 6 | Onedir 獨立包（`TDrive.spec`）、完整與增量安裝程式 |
+
+## 儲存庫目錄結構
+
+```text
+TDrive/
+├── main.py                  # 進入點 -> AppController -> LoginWindow / MainWindow
+├── pyproject.toml           # 專案中繼資料、鎖定依賴與工具設定
+├── uv.lock                  # 完整鎖定依賴樹
+├── VERSION                  # 版本單一真相來源 (2.13.0)
+├── TDrive.spec              # PyInstaller Onedir 打包與 Qt6 瘦身規則
+├── core_app/
+│   ├── core/                # app_info, crypto_handler, share_crypto, errors, shared_state, utils
+│   ├── migrations/          # v2+ 向下相容與遷移掛鉤
+│   ├── application/         # auth, file_system, health, ingest, preview, share, sync, system, transfer
+│   ├── infrastructure/      # database/, local_fs/, telegram/ (client_hub, bot_manager, snapshot managers)
+│   └── presentation/        # native_ui/ (windows, tray, link_handler) 與 web_bridge/
+├── web/                     # Vanilla ES6 前端、CSS 主題、11 種語系檔與第三方程式庫
+├── installer/               # Inno Setup 6 完整 (TDrive.iss) 與增量 (TDrive-Update.iss) 腳本
+├── scripts/                 # build_installer.py, verify_frozen_build.py, extract_changelog.py
+├── docs/                    # 儲存庫技術文件、設計規格與視覺素材
+└── website/                 # Astro + Starlight 公開官網與雙語文件
+```

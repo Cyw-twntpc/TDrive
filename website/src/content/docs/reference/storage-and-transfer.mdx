@@ -1,0 +1,89 @@
+---
+title: Storage & Transfer Engine
+description: Four-database Cloud-as-Database persistence, WAL crash recovery, TDDB v1 incremental snapshots, 64-bit multi-group rotation, and parallel Worker Bot transfers.
+---
+
+TDrive implements a **"Cloud-as-Database"** architecture that keeps interactive file-tree queries instantaneous in memory while durably persisting state across encrypted Telegram storage groups.
+
+## Four-Database Persistence Model
+
+| Database | Engine / Location | Thread Safety | Purpose & Cloud Sync |
+| :--- | :--- | :--- | :--- |
+| **`main_db`** (`DatabaseConnection`) | `:memory:` SQLite singleton | `threading.RLock` + `locked_connection()` | Stores `folders`, `files`, `file_folder_map`, `trash_metadata`, `thumb_packs`, and temp FTS5 search indexes. Synced as encrypted TDDB v1 snapshots via `MetadataManager`. |
+| **`share_db`** (`ShareDatabaseConnection`) | `:memory:` SQLite singleton | `threading.RLock` + `locked_connection()` | Tracks created/imported share records and relay deduplication independently from `main_db`. Synced via `ShareMetadataManager` (`#tdrive_share_db_snapshot`). |
+| **`forward_db`** (`ForwardDatabaseConnection`) | `:memory:` SQLite singleton | `threading.RLock` + `locked_connection()` | Stores zero-traffic Telegram forwarded-media pointers and rotating vault channel metadata. Synced via `ForwardMetadataManager` (`#tdrive_forward_db_snapshot`). |
+| **`transfer_db`** (`TransferDatabaseConnection`) | `file/user_data/transfer_history.db` (or `%LOCALAPPDATA%\TDrive\user_data\`) | SQLite connection pooling | Persists active/paused/completed upload & download tasks, chunk checkpoints, and daily traffic statistics. |
+
+### Batch Write Coalescing (`batch_write()`)
+
+Bulk operations (recursive folder uploads, batch deletes, share imports) execute inside `batch_write()`:
+1. Increments `_batch_depth` and sets `SyncManager.set_busy(True)` on the outermost context.
+2. Wraps `TransactionLogger` writes in `transaction_logger.batch()` to coalesce disk fsyncs into a single flush.
+3. Commits once and submits the accumulated `_pending_batch_score` to `SyncManager.add_change()` upon exit.
+
+## Crash-Safe WAL & Adaptive Cloud Sync
+
+### `TransactionLogger` (Write-Ahead Log)
+
+Every mutating SQL statement executed via `_execute_write()` is appended to a binary WAL before execution (`pending_ops.bin` for `main_db`, `share_pending_ops.bin` for `share_db`). On startup, TDrive restores the latest encrypted cloud snapshot and replays any un-synced WAL entries to recover cleanly from unexpected crashes or power loss.
+
+### `SyncManager`
+
+`SyncManager` (`core_app/application/sync/sync_manager.py`) coalesces rapid edits using an adaptive score-based debounce:
+
+| Parameter | Value | Behavior |
+| :--- | :--- | :--- |
+| `SCORE_THRESHOLD_IMMEDIATE` | `20` | Normal edits accumulate score and debounce; reaching `20` triggers immediate cloud sync. |
+| `FORCE_SYNC_SCORE` | `1000` | Safety ceiling that forces sync even while `_busy_count > 0`. |
+| `DEBOUNCE_DELAY` | `2.0s` | Timer delay before syncing low-score mutations. |
+| `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | `5.0s` / `60.0s` | Exponential backoff on failed sync uploads, up to `MAX_RETRY_ATTEMPTS = 5`. |
+
+### TDDB v1 Incremental Cloud Snapshots
+
+- **Pure `main` Schema & Temp FTS5:** `search_index` (FTS5) and its triggers live in SQLite's `temp` schema so `conn.serialize(name="main")` and `conn.backup()` contain pure business tables with pinned `PRAGMA page_size = 4096`.
+- **96-Byte Envelope:** Every cloud Base (`kind=1`, `seq=0`) and Page Delta (`kind=2`, `seq=1..N`) wraps a gzip-compressed payload with magic `b"TDDB"`, epoch ID, sequence number, `flags` (`FLAG_CUSTOM_PASSWORD = 0x0001`), `prev_sha256`, and `target_sha256` before `AES-256-GCM` encryption. Password-protected snapshots append `p=1` to routing captions so locked startup is detected without downloading payloads.
+- **Compaction & Two-Phase Safe GC:** A new Base epoch publishes on first sync, storage-group rotation, `page_size` change, `seq >= 25`, `dirty_pages / total_pages >= 0.40`, or cumulative delta size `>= max(64 KB, 0.25 * base_size)`. Old epoch deltas are deleted while preserving the previous Base as a cold backup (at most 2 Bases on Telegram).
+- **Pre-Push Guard & Conflict Quarantine:** Checks only messages with `msg.id > last_known_msg_id` before pushing. On real remote conflict, pushing aborts and writes a `<wal_path>.conflict` marker to quarantine colliding WAL files on next startup.
+- **Local Encrypted Snapshot Cache (`snapshot_cache.py`):** Exact `(epoch_id, seq)` hits boot with zero network downloads; lagging caches fetch only missing deltas. Cleared on logout.
+
+### Immutable Binary Thumbnail Packs (`TDTP`)
+
+Static thumbnails are encoded as WebP (`quality=75`, `method=4`) and bundled into immutable `TDTP` binary packs capped at **1 MB**:
+
+```text
+[ 12B Header: "TDTP", version uint16, flags uint16, entry_count uint32 ]
+[ 16B × N Sorted Directory: file_id uint64, offset uint32, length uint32 ]
+[ Raw WebP Payloads ]
+```
+
+Deleting or overwriting pack-backed thumbnails notifies `HealthMaintenanceService.notify_packs_mutated()`. Empty packs are deleted immediately from Telegram; packs exceeding **50%** dead bytes are compacted and old pack messages are removed only after `sync_db_to_cloud()` confirms success.
+
+## Multi-Group Rotation & 64-Bit Global Message IDs
+
+TDrive scales beyond a single Telegram group by distributing chunks and metadata across rotated private storage groups using a **64-bit bit-packed global message ID** (`core_app/core/utils.py`):
+
+```text
+ 63                  32 31                           0
+┌──────────────────────┬──────────────────────────────┐
+│  group_index (31-bit)│     raw_msg_id (32-bit)      │
+│     (must be >= 1)   │      (0 .. 0xFFFFFFFF)       │
+└──────────────────────┴──────────────────────────────┘
+```
+
+- `encode_global_msg_id(group_index, raw_msg_id)`: `(group_index << 32) | (raw_msg_id & 0xFFFFFFFF)`
+- `decode_global_msg_id(global_id)`: returns `(group_index, raw_msg_id)` and enforces `group_index >= 1` (`v2+` format).
+
+## Parallel Transfer Engine & Worker Bot Pool
+
+### Dynamic Queue Priority (`TransferService`)
+`TransferService` schedules uploads and downloads through **`PrioritySemaphore`**:
+- Configurable concurrency from **`MIN_CONCURRENCY = 1`** to **`MAX_CONCURRENCY = 10`** (default **`3`**).
+- `reorder_waiters(ordered_task_ids)` immediately promotes drag-and-drop reordered tasks ahead of waiting items while keeping FIFO ordering among sibling subfiles.
+
+### Chunk Pipeline, Failover & Staging (`TransferDispatcher`)
+- **8 MB Encrypted Chunks:** Empty (0-byte) files produce a single encrypted empty block (`part 1`).
+- **SHA-256 Deduplication:** Streams files in 1 MB buffers to check `main_db` before uploading chunks.
+- **Memory Backpressure:** Bounds in-flight buffers to `MAX_INFLIGHT_UPLOAD_CHUNKS = 12` and `MAX_INFLIGHT_DOWNLOAD_CHUNKS = 12`.
+- **Sender-Aware Routing & Worker Bots:** Uploads rotate healthy worker bots round-robin (falling back to the main client) and record `sender_id` values. Reads route unknown senders straight to the main account and bot-owned messages to the owning bot first, preventing megagroup bot-to-bot `MessageEmpty` false positives.
+- **NTFS Sparse Staging:** Downloads write to `<target>.tdrive.part` using `FSCTL_SET_SPARSE` (`0x000900C4`) for zero-overhead random-offset chunk writes, then atomically rename on completion.
+- **UI Progress Throttling:** Updates are throttled to `0.10s` (100 ms) per task, with immediate emits on critical status transitions.
