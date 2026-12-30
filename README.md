@@ -11,9 +11,11 @@
 [![Version](https://img.shields.io/github/v/release/Cyw-twntpc/TDrive?label=version&color=2563eb&style=for-the-badge)](https://github.com/Cyw-twntpc/TDrive/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Cyw-twntpc/TDrive/releases)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge)](LICENSE)
+[![Website](https://img.shields.io/badge/website-tdriveapp.workers.dev-0284c7?style=for-the-badge&logo=cloudflare)](https://www.tdriveapp.workers.dev)
 [![Docs](https://img.shields.io/badge/docs-Architecture%20%26%20Specs-6366f1?style=for-the-badge)](docs/README.md)
 
 <p>
+  <a href="https://www.tdriveapp.workers.dev">Website</a> ·
   <a href="#why-tdrive">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -106,7 +108,7 @@ Your files belong exclusively to you:
 ## Quick Start
 
 ### 1. Install TDrive on Windows
-1. Download the latest **`TDrive-Setup-*.exe`** installer from the [**Latest Release**](https://github.com/Cyw-twntpc/TDrive/releases/latest) page.
+1. Download [**`TDrive-Setup-2.13.0.exe`**](https://github.com/Cyw-twntpc/TDrive/releases/download/v2.13.0/TDrive-Setup-2.13.0.exe) (or browse all versions on the [**Latest Release**](https://github.com/Cyw-twntpc/TDrive/releases/latest) page).
 2. Run the installer and choose an installation mode:
    * **Full Installation (Recommended):** Installs TDrive along with the optional **VLC Media Engine** (~51 MB) for video/audio playback, **FFmpeg Media Engine** (~69 MB) for lossless audio/video container packaging, and **LibreOffice Document Engine** (~178 MB) for Word/Excel/PowerPoint previews.
    * **Compact Installation:** Installs only the lightweight core app. If you preview an Office document or play media later, TDrive will offer to download the needed engine automatically on demand (with pause/resume and SHA-256 integrity checks).

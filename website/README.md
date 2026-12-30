@@ -1,10 +1,11 @@
 # TDrive Public Website
 
-This directory hosts the public product website and bilingual technical documentation for **TDrive**, built with [Astro](https://astro.build/) and [Starlight](https://starlight.astro.build/).
+This directory hosts the public product website and bilingual documentation for **TDrive**, built with [Astro](https://astro.build/) and [Starlight](https://starlight.astro.build/).
 
+- **Live site:** https://www.tdriveapp.workers.dev
 - **Default locale:** English (`/`)
 - **Secondary locale:** Traditional Chinese (`/zh-tw/`)
-- **Deployment target:** Cloudflare Pages (static output in `dist/`)
+- **Deployment:** Cloudflare Workers Static Assets (`wrangler.jsonc` → `./dist`)
 
 ## Local Development
 
@@ -23,32 +24,22 @@ npm run build
 npm run preview
 ```
 
-## Deploy to Cloudflare Pages
+## Deployment
 
-1. Connect the `Cyw-twntpc/TDrive` GitHub repository in **Cloudflare Dashboard → Workers & Pages → Create → Pages**.
-2. Configure the build settings:
-   - **Root directory:** `website`
-   - **Framework preset:** `Astro`
-   - **Build command:** `npm run build`
-   - **Build output directory:** `dist`
-   - **Environment variable:** `NODE_VERSION=22`
-3. (Optional) Update `site` in `astro.config.mjs` once you attach a custom domain.
-4. Security headers and static asset cache rules are already configured in `public/_headers`.
+Connected to `Cyw-twntpc/TDrive` (`main`) on Cloudflare **Build → Compute → Workers & Pages** (`www`):
 
-## Deploy via Cloudflare Workers Static Assets (Alternative)
+- **Path:** `website`
+- **Build command:** `npm run build`
+- **Deploy command:** `npx wrangler deploy`
+- **Environment variable:** `NODE_VERSION=22`
 
-If you prefer Cloudflare Workers with Static Assets instead of Pages, `wrangler.jsonc` is preconfigured for `./dist`:
-
-```powershell
-npm run build
-npx wrangler deploy
-```
+Changes under `website/` are ignored by the main Python/QtWebEngine CI workflow (`.github/workflows/ci.yml`). Security headers and asset cache rules live in `public/_headers`.
 
 ## Content Layout
 
-- `src/content/docs/index.mdx` — English landing page (`template: splash`)
+- `src/pages/index.astro`, `src/pages/zh-tw/index.astro` — Bilingual custom landing pages (`Landing.astro` + `src/i18n/landing.ts`)
 - `src/content/docs/guides/` — English end-user guides (Quick Start, Features, Sharing, Shortcuts, FAQ)
 - `src/content/docs/reference/` — English technical docs (Overview, Architecture, Storage & Transfer, Security, Development)
-- `src/content/docs/zh-tw/` — Traditional Chinese (`繁體中文`) mirror of the site and documentation
-- `src/assets/` — Brand logos and screenshots optimized by Astro during build
-- `src/styles/custom.css` — TDrive Aurora Slate Starlight theme overrides
+- `src/content/docs/zh-tw/` — Traditional Chinese (`繁體中文`) mirror of the documentation
+- `public/assets/` — Self-hosted landing page media and official app icon
+- `src/styles/custom.css` — Light theme, compact typography, table overflow safety, and architecture diagram styles
