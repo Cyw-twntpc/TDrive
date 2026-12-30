@@ -12,6 +12,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Cyw-twntpc/TDrive/releases)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge)](LICENSE)
 [![Website](https://img.shields.io/badge/website-tdriveapp.workers.dev-0284c7?style=for-the-badge&logo=cloudflare)](https://www.tdriveapp.workers.dev)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-0%2F69%20Clean-10b981?style=for-the-badge&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/fe5580df75b639bd209793e0d6542feff374046b11194b2c23ab97c1fe6dae01)
 [![Docs](https://img.shields.io/badge/docs-Architecture%20%26%20Specs-6366f1?style=for-the-badge)](docs/README.md)
 
 <p>

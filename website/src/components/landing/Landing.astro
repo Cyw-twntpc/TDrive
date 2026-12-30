@@ -129,7 +129,14 @@ const fontHref = isZh
 							{t.hero.secondary}<Icon name="arrow" size={15} />
 						</a>
 					</div>
-					<p class="qt-meta">{t.hero.meta}</p>
+					<p class="qt-meta">
+						{t.hero.meta} · <a
+							class="qt-vt-link"
+							href="https://www.virustotal.com/gui/file/fe5580df75b639bd209793e0d6542feff374046b11194b2c23ab97c1fe6dae01"
+							target="_blank"
+							rel="noopener noreferrer"
+						>VirusTotal 0/69</a>
+					</p>
 				</div>
 
 				<!-- Full-bleed cyan motion band + floating Quantum product card -->
@@ -798,6 +805,18 @@ const fontHref = isZh
 		margin-top: 12px;
 		font-size: 12.5px;
 		color: var(--dim);
+	}
+
+	.qt-vt-link {
+		color: #047857;
+		font-weight: 600;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+		text-decoration-color: rgba(4, 120, 87, 0.35);
+	}
+
+	.qt-vt-link:hover {
+		color: #065f46;
 	}
 
 	/* Cyan video band */
