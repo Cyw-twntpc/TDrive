@@ -14,7 +14,7 @@ const appVersion = (() => {
 // Public website and bilingual documentation for TDrive.
 // Update `site` to your custom domain once connected on Cloudflare Pages.
 export default defineConfig({
-	site: 'https://tdrive.pages.dev',
+	site: 'https://www.tdriveapp.workers.dev',
 	markdown: {
 		gfm: true,
 	},
