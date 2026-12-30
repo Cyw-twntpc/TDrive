@@ -31,6 +31,9 @@ const wave = [
 ];
 const chunks = Array.from({ length: 32 }, (_, i) => i);
 const f = t.features.items;
+const fontHref = isZh
+	? 'https://fonts.googleapis.com/css2?family=Figtree:wght@400..800&family=Noto+Sans+TC:wght@400;500;600;700&display=swap'
+	: 'https://fonts.googleapis.com/css2?family=Figtree:wght@400..800&display=swap';
 ---
 
 <!doctype html>
@@ -44,10 +47,8 @@ const f = t.features.items;
 		<link rel="icon" href="/favicon.png" type="image/png" />
 		<link rel="preconnect" href="https://fonts.googleapis.com" />
 		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-		<link
-			href="https://fonts.googleapis.com/css2?family=Figtree:wght@300..900&family=Noto+Sans+TC:wght@400;500;600;700&display=swap"
-			rel="stylesheet"
-		/>
+		<link rel="preload" as="style" href={fontHref} onload="this.onload=null;this.rel='stylesheet'" />
+		<noscript><link rel="stylesheet" href={fontHref} /></noscript>
 		<link rel="canonical" href={`${site}${t.base}`} />
 		<link rel="alternate" hreflang="en" href={`${site}/`} />
 		<link rel="alternate" hreflang="zh-TW" href={`${site}/zh-tw/`} />
@@ -401,13 +402,13 @@ const f = t.features.items;
 				</div>
 				<div class="qt-footer-cols">
 					<div>
-						<h4>{t.footer.product}</h4>
+						<h3>{t.footer.product}</h3>
 						<a href={links.download}>{t.footer.links.download}</a>
 						<a href={links.changelog} target="_blank" rel="noopener noreferrer">{t.footer.links.changelog}</a>
 						<a href={links.repo} target="_blank" rel="noopener noreferrer">{t.footer.links.github}</a>
 					</div>
 					<div>
-						<h4>{t.footer.resources}</h4>
+						<h3>{t.footer.resources}</h3>
 						<a href={t.footer.hrefs.quickStart}>{t.footer.links.quickStart}</a>
 						<a href={t.footer.hrefs.architecture}>{t.footer.links.architecture}</a>
 						<a href={t.footer.hrefs.security}>{t.footer.links.security}</a>
@@ -446,11 +447,11 @@ const f = t.features.items;
 		--border-2: #d6deea;
 		--ink: #0a0d14;
 		--ink-soft: #2e3440;
-		--muted: #5c667a;
-		--dim: #7b869b;
+		--muted: #4b5563;
+		--dim: #525d70;
 		--accent: #0db5ed;
 		--accent-bright: #38c6ec;
-		--accent-deep: #0284c7;
+		--accent-deep: #0369a1;
 		--blue: #2563eb;
 		--radius: 16px;
 		color-scheme: light;
@@ -1085,7 +1086,7 @@ const f = t.features.items;
 		border-radius: 999px;
 		background: #f5f7fa;
 		border: 1px solid #e2e8f0;
-		color: #94a3b8;
+		color: #525d70;
 		font-size: 11.5px;
 	}
 
@@ -1111,7 +1112,7 @@ const f = t.features.items;
 		height: 36px;
 		font-size: 11.5px;
 		font-weight: 600;
-		color: #94a3b8;
+		color: #525d70;
 	}
 
 	.qt-tfile {
@@ -1159,35 +1160,35 @@ const f = t.features.items;
 
 	.qt-ft-pdf {
 		background: #fee2e2;
-		color: #dc2626;
+		color: #b91c1c;
 	}
 	.qt-ft-mp4 {
 		background: #fce7f3;
-		color: #db2777;
+		color: #be185d;
 	}
 	.qt-ft-flac {
 		background: #d1fae5;
-		color: #059669;
+		color: #047857;
 	}
 	.qt-ft-doc {
 		background: #dbeafe;
-		color: #2563eb;
+		color: #1d4ed8;
 	}
 	.qt-ft-zip {
 		background: #fef3c7;
-		color: #d97706;
+		color: #92400e;
 	}
 	.qt-ft-xls {
 		background: #dcfce7;
-		color: #16a34a;
+		color: #166534;
 	}
 	.qt-ft-ppt {
 		background: #ffedd5;
-		color: #ea580c;
+		color: #c2410c;
 	}
 	.qt-ft-code {
 		background: #ede9fe;
-		color: #7c3aed;
+		color: #6d28d9;
 	}
 
 	/* ---------- Stats ---------- */
@@ -1375,10 +1376,22 @@ const f = t.features.items;
 	}
 
 	.qt-chunks i {
+		position: relative;
 		height: 24px;
 		border-radius: 6px;
 		background: #ffffff;
 		border: 1px solid var(--border);
+		overflow: hidden;
+	}
+
+	.qt-chunks i::after {
+		content: '';
+		position: absolute;
+		inset: -1px;
+		border-radius: 6px;
+		background: #cff1fc;
+		border: 1px solid #38c6ec;
+		opacity: 0;
 		animation: qt-chunk 2.8s ease-in-out var(--d) infinite;
 	}
 
@@ -1605,6 +1618,9 @@ const f = t.features.items;
 		font-weight: 650;
 		font-size: 14px;
 		color: var(--accent-deep);
+		text-decoration: underline;
+		text-underline-offset: 4px;
+		text-decoration-color: rgba(3, 105, 161, 0.35);
 	}
 
 	.qt-textlink:hover {
@@ -1860,7 +1876,7 @@ const f = t.features.items;
 		color: var(--muted);
 	}
 
-	.qt-footer-cols h4 {
+	.qt-footer-cols h3 {
 		color: var(--ink);
 		font-size: 13px;
 		font-weight: 700;
@@ -1871,16 +1887,14 @@ const f = t.features.items;
 		color: var(--ink);
 	}
 
-	/* ---------- Animations ---------- */
+	/* ---------- Animations (GPU-composited only) ---------- */
 	@keyframes qt-chunk {
 		0%,
 		100% {
-			background: #ffffff;
-			border-color: #e6ebf2;
+			opacity: 0;
 		}
 		50% {
-			background: #cff1fc;
-			border-color: #38c6ec;
+			opacity: 1;
 		}
 	}
 
@@ -1896,14 +1910,14 @@ const f = t.features.items;
 
 	@keyframes qt-flow {
 		from {
-			top: -4px;
+			transform: translateY(-4px);
 			opacity: 0;
 		}
 		20% {
 			opacity: 1;
 		}
 		to {
-			top: 28px;
+			transform: translateY(28px);
 			opacity: 0;
 		}
 	}
