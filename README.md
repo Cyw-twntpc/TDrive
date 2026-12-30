@@ -3,17 +3,23 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="web/title_dark.png">
   <source media="(prefers-color-scheme: light)" srcset="web/title.png">
-  <img src="web/title.png" alt="TDrive" width="320">
+  <img src="web/title.png" alt="TDrive" width="280">
 </picture>
 
 <h3>Your Private, Unlimited Desktop Cloud Drive — Powered by Telegram</h3>
 
-[![Version](https://img.shields.io/github/v/release/Cyw-twntpc/TDrive?label=version&color=2563eb&style=for-the-badge)](https://github.com/Cyw-twntpc/TDrive/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Cyw-twntpc/TDrive/releases)
-[![License](https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge)](LICENSE)
-[![Website](https://img.shields.io/badge/website-tdriveapp.workers.dev-0284c7?style=for-the-badge&logo=cloudflare)](https://www.tdriveapp.workers.dev)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-0%2F69%20Clean-10b981?style=for-the-badge&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/fe5580df75b639bd209793e0d6542feff374046b11194b2c23ab97c1fe6dae01)
-[![Docs](https://img.shields.io/badge/docs-Architecture%20%26%20Specs-6366f1?style=for-the-badge)](docs/README.md)
+<p>
+  <a href="https://github.com/Cyw-twntpc/TDrive/releases/latest"><img src="https://img.shields.io/github/v/release/Cyw-twntpc/TDrive?label=version&color=2563eb&style=flat-square" alt="Version"></a>
+  <a href="https://github.com/Cyw-twntpc/TDrive/releases"><img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=flat-square&logo=windows" alt="Platform"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" alt="License"></a>
+  <a href="https://www.tdriveapp.workers.dev"><img src="https://img.shields.io/badge/website-tdriveapp.workers.dev-0284c7?style=flat-square&logo=cloudflare" alt="Website"></a>
+</p>
+<p>
+  <a href="https://www.virustotal.com/gui/file/fe5580df75b639bd209793e0d6542feff374046b11194b2c23ab97c1fe6dae01"><img src="https://img.shields.io/badge/VirusTotal-0%2F69%20Clean-10b981?style=flat-square&logo=virustotal&logoColor=white" alt="VirusTotal"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/Cyw-twntpc/TDrive"><img src="https://api.scorecard.dev/projects/github.com/Cyw-twntpc/TDrive/badge?style=flat-square" alt="OpenSSF Scorecard"></a>
+  <a href="https://github.com/Cyw-twntpc/TDrive/actions/workflows/codeql.yml"><img src="https://github.com/Cyw-twntpc/TDrive/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-Architecture%20%26%20Specs-6366f1?style=flat-square" alt="Docs"></a>
+</p>
 
 <p>
   <a href="https://www.tdriveapp.workers.dev">Website</a> ·
@@ -26,24 +32,11 @@
   <a href="docs/README.md">Technical Docs</a>
 </p>
 
-<img src="docs/images/hero-banner.png" alt="TDrive Hero Banner" width="100%">
-
 </div>
 
 ---
 
 **TDrive** turns your own private Telegram groups into an **unlimited, end-to-end encrypted desktop cloud drive**. Upload files of any size, organize folders just like a native file explorer, stream HD videos and lossless music on demand, preview documents instantly, and share encrypted folders with friends — all without subscription fees or third-party servers.
-
-## Why TDrive?
-
-| | Highlight | What It Means for You |
-| :---: | :--- | :--- |
-| ☁️ | **No Storage Caps** | Store photos, videos, archives, and backups across your private Telegram storage groups with no monthly quota. |
-| 🔐 | **Private by Design** | Every file is encrypted locally on your computer with AES-256 before it is uploaded. Only you hold the keys. |
-| 🎬 | **Stream & Preview Instantly** | Watch HD videos, play lossless music, and read PDFs, Word, Excel, PowerPoint, or code files without downloading first. |
-| 🖥️ | **Built for Desktop** | Drag-and-drop uploads from Windows Explorer, Light & Dark themes, 30-day Trash with Undo, and keyboard shortcuts. |
-
----
 
 ## Screenshots
 
@@ -51,7 +44,7 @@
   <tr>
     <td width="72%" align="center" valign="top">
       <img src="docs/images/ui-main-light.png" alt="TDrive Desktop Workspace" width="100%"><br>
-      <sub><b>Clean Desktop Workspace</b> — Folder tree, instant search &amp; Light / Dark themes</sub>
+      <sub><b>Desktop Workspace</b> — Folder tree, instant search &amp; Light / Dark themes</sub>
     </td>
     <td width="28%" align="center" valign="top">
       <img src="docs/images/ui-login.png" alt="TDrive Login Window" width="100%"><br>
@@ -62,10 +55,21 @@
 
 ---
 
+## Why TDrive?
+
+| | Highlight | What It Means for You |
+| :---: | :--- | :--- |
+| ☁️ | **No Storage Caps** | Store photos, videos, archives, and backups across your private Telegram storage groups with no monthly quota. |
+| 🔐 | **Private by Design** | Every file is encrypted locally on your computer with AES-256-GCM before it is uploaded. Only you hold the keys. |
+| 🎬 | **Stream & Preview Instantly** | Watch HD videos, play lossless music, and read PDFs, Word, Excel, PowerPoint, or code files without downloading first. |
+| 🖥️ | **Built for Desktop** | Drag-and-drop uploads from Windows Explorer, Light & Dark themes, 30-day Trash with Undo, and keyboard shortcuts. |
+
+---
+
 ## Key Features
 
 ### 📂 Unlimited Storage & Effortless File Management
-* **Store Any File Size:** Large files are automatically split into encrypted parts during upload and reassembled seamlessly when you download them. Even empty (0-byte) files and deep folder structures are preserved faithfully.
+* **Store Any File Size:** Large files are automatically split into encrypted 8 MB parts during upload and reassembled seamlessly when you download them. Even empty (0-byte) files and deep folder structures are preserved faithfully.
 * **Instant Deduplication:** Uploading a file that already exists in your drive links immediately without wasting time or bandwidth re-uploading it.
 * **Resilient Transfer Queue:** Pause, resume, cancel, or drag-and-drop to reorder uploads and downloads. Adjust how many transfers run at once (`1–10` concurrent tasks) and add optional helper bots to accelerate large batches.
 * **Drag-and-Drop & Fast Search:** Drop files or entire folders straight from Windows Explorer into TDrive, navigate with browser-style Back/Forward history (`Alt+←` / `Alt+→`), and search across the current folder or your entire drive (`Ctrl+F`).
@@ -86,7 +90,7 @@
 
 ### ✨ Thoughtful Desktop Experience
 * **30-Day Trash & Undo Toast:** Accidentally deleted something? Click **Undo** in the toast notification within 5.5 seconds, or restore it later from Trash.
-* **Bilingual & Theme-Aware:** Switch cleanly between **English** and **Traditional Chinese (繁體中文)**, and toggle **Light** or **Dark** mode in one click.
+* **Multi-Language & Theme-Aware:** Switch between **11 bundled languages** (including English and Traditional Chinese), and toggle **Light** or **Dark** mode in one click.
 * **Interactive Help & Diagnostics (`F1` / `?`):** Built-in Help Center with searchable guides, keyboard shortcuts, FAQ, one-click cloud sync, preview cache cleanup, and sanitized health diagnostics.
 * **Safe, User-Controlled Updates:** TDrive checks for new releases in the background and lets you review release notes before choosing whether to download and install.
 
@@ -94,15 +98,18 @@
 
 ## Privacy & Security
 
-<div align="center">
-  <img src="docs/images/security-overview.png" alt="End-to-End Encrypted Storage Flow" width="92%">
-</div>
+```text
+  [ Your Windows PC ]                     [ Direct MTProto ]              [ Your Private Telegram Groups ]
+  Encrypts files, folder maps             Zero TDrive servers             Stores opaque encrypted
+  & DB snapshots with AES-256-GCM   ───►  No telemetry or relays   ───►   8 MB chunks & snapshots only
+```
 
-Your files belong exclusively to you:
-
-* **Zero TDrive Servers:** TDrive runs 100% locally on your Windows PC. All transfers go directly between your computer and official Telegram servers.
-* **Encrypted Before Leaving Your Device:** File contents, folder structures, and drive indexes are encrypted on your machine using **AES-256** before upload. Telegram only sees encrypted data chunks.
-* **Device-Bound Local Credentials:** Your Telegram login session and API credentials are protected locally using Windows Credential Manager (`keyring`) paired with your hardware ID.
+| Layer | Protection |
+| :--- | :--- |
+| **Zero TDrive Servers** | TDrive runs 100% locally on your Windows PC. All transfers go directly between your computer and official Telegram servers. |
+| **Local AES-256-GCM Encryption** | File contents, folder structures, and drive indexes are encrypted on your machine before upload. Telegram only sees encrypted data chunks. |
+| **Device-Bound Local Credentials** | Your Telegram login session and API credentials are protected locally using Windows Credential Manager (`keyring`) paired with your hardware ID. |
+| **Verified Supply Chain** | Release installers are built transparently on GitHub Actions with SHA-256 manifests, scanned with [VirusTotal (0/69 clean)](https://www.virustotal.com/gui/file/fe5580df75b639bd209793e0d6542feff374046b11194b2c23ab97c1fe6dae01), and audited continuously via CodeQL and OpenSSF Scorecard. |
 
 ---
 
@@ -166,7 +173,7 @@ Yes. TDrive is open-source software (MIT License) with no subscription fees or s
 <details>
 <summary><b>Can anyone else (including Telegram or TDrive's author) see my files?</b></summary>
 
-No. All files, filenames, folder maps, and database snapshots are encrypted locally with AES-256 before leaving your PC. TDrive has no backend servers of its own.
+No. All files, filenames, folder maps, and database snapshots are encrypted locally with AES-256-GCM before leaving your PC. TDrive has no backend servers of its own.
 
 </details>
 
@@ -202,7 +209,7 @@ TDrive saves partial progress cleanly on disk (`.tdrive.part` for file downloads
 
 ## For Developers & Technical Documentation
 
-Looking to understand TDrive's internals, security model, or build it from source? All technical documentation lives in [`docs/`](docs/README.md):
+Looking to understand TDrive's internals, security model, or build it from source? Browse the public docs site at [**www.tdriveapp.workers.dev**](https://www.tdriveapp.workers.dev) or check [`docs/`](docs/README.md):
 
 | Document | Contents |
 | :--- | :--- |
