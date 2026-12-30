@@ -49,12 +49,12 @@ def compress_avatar_bytes(raw_bytes: bytes, size: int = 64) -> Optional[str]:
     from PIL import Image
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
-            img = img.convert("RGB")
-            width, height = img.size
+            rgb_img = img.convert("RGB")
+            width, height = rgb_img.size
             min_side = min(width, height)
             left = (width - min_side) // 2
             top = (height - min_side) // 2
-            cropped = img.crop((left, top, left + min_side, top + min_side))
+            cropped = rgb_img.crop((left, top, left + min_side, top + min_side))
             resized = cropped.resize((size, size), Image.Resampling.LANCZOS)
             out_buf = io.BytesIO()
             resized.save(out_buf, format="JPEG", quality=75, optimize=True)
