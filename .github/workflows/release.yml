@@ -217,3 +217,32 @@ jobs:
             gh release create $tag --title "TDrive $tag" --notes-file release_notes.md @assets
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
           }
+      - name: Submit installer to VirusTotal (optional)
+        if: ${{ inputs.dry_run != true }}
+        continue-on-error: true
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+            Write-Host "VT_API_KEY secret not set; skipping VirusTotal upload."
+            exit 0
+          }
+          $ver = "${{ steps.meta.outputs.version }}"
+          $installer = "dist/installer/TDrive-Setup-$ver.exe"
+          if (-not (Test-Path $installer)) {
+            Write-Warning "Installer not found: $installer"
+            exit 0
+          }
+          $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item $installer).Length
+          $headers = @{ "x-apikey" = $env:VT_API_KEY }
+          if ($size -gt 33554432) {
+            # VirusTotal requires a dedicated upload URL for files larger than 32 MB.
+            $uploadUrl = (Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files/upload_url" -Headers $headers -Method Get).data
+          } else {
+            $uploadUrl = "https://www.virustotal.com/api/v3/files"
+          }
+          $resp = curl.exe -sS -X POST $uploadUrl -H "x-apikey: $env:VT_API_KEY" -F "file=@$installer"
+          Write-Host "VirusTotal report URL: https://www.virustotal.com/gui/file/$hash"
+          Write-Host "VirusTotal API response: $resp"
