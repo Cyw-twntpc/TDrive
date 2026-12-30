@@ -22,7 +22,7 @@ dependencies = [
     "PyMuPDF==1.27.2.3",
     "python-vlc==3.0.21203",
     "chardet==7.4.3",
-    "opencv-python==4.13.0.92",
+    "opencv-python==5.1.0.95",
     "pydub==0.25.1",
     "pypdf==7.4.2",
     "olefile==0.47",
