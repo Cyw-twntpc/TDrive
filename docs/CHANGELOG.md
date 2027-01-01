@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.14.0] - 2027-01-02
+
+### New Features
+- **Standalone Two-Column Media Ingest Dialog & Size-Based Recommendations**: Replaced the embedded `QSplitter` sidebar in `WebBrowserWorkspace` with a modeless two-column `DownloadPanelWidget` (`QDialog`, `840x580`, draggable header, `Esc` to close) so web pages keep 100% canvas width and the candidate list never stretches or jumps as streams arrive. Added fixed-height (`56px`) candidate cards with a `Recommended` badge, automatic sorting that prioritizes the largest non-DRM main stream (`>= 512 KB`) while demoting tiny ads and DRM streams, and manual selection protection against background re-ranking.
+- **End-to-End File Size Probing & Live Previews**: Extended `_RESPONSE_SNIFF_HOOK_JS` to forward `content_length`, upgraded `SniffWorker.inspect_candidate()` with `HEAD` / `Range: bytes=0-0` probing for direct media plus HLS/DASH bandwidth-duration estimation, updated `format_catalog.build_format_options()` to estimate missing sizes from `tbr`/`abr * duration` and display sizes on default preset options, and added live size preview badges and footer summaries responding to quality, track mode, clip range, and batch checkbox changes across all 11 locales.
+- **Bilingual Public Website (`website/`)**: Added the Astro + Starlight bilingual public website with optimized fonts/contrast/animations, Google Search Console verification, live deployment configuration, and direct installer links.
+
+### Bug Fixes & Stability
+- **Built-in Browser Media Playback & Sniffing Performance**: Enabled `FullScreenSupportEnabled` across `IsolatedBrowserContext`, `create_page()`, and `_IsolatedWebPage`, wiring `fullScreenRequested` through `MainWindow.set_video_fullscreen()`. Rewrote `_RESPONSE_SNIFF_HOOK_JS` to peek only the first 256 bytes via `resp.body.getReader()` + `reader.cancel()` instead of cloning full responses, gated MSE `view.slice()` behind `state.enabled || needInit`, derived the desktop User-Agent dynamically by stripping `QtWebEngine/<ver>`, and paused background HTML5 media on `hideEvent()`.
+- **Web Ingest Lifecycle, Multi-Tab Attribution & Telegram UI Fixes**: Marshaled MSE capture UI state updates safely via `_mse_state_changed` Qt signal, normalized Strategy 2 `encrypting` progress events to `uploading` on both backend and `TransferView`, awaited async `MseCaptureSession.acleanup()` inside `mse_mux_runner.py` to prevent pending `_write_loop` tasks, surfaced `ITEM_ALREADY_EXISTS` duplicate warnings and enqueue errors on `DownloadPanelWidget`, matched background sniffed candidates to their owning tab without overwriting active batch/playlist lists, preserved `#page-telegram` `.selected` state across page switches (and removed dead `#trash-floating-toolbar` lookup), and force-refreshed Telegram folder options after inline folder creation.
+
+### Security, CI & Dependencies
+- **Supply-Chain Security & Automation**: Added CodeQL analysis, OpenSSF Scorecard, Dependabot configuration, `SECURITY.md`, scoped release token permissions, and an optional VirusTotal scan upload step in `release.yml`.
+- **Dependency & Workflow Upgrades**: Upgraded `aiohttp`, `cryptography`, `Pillow`, `pypdf`, `opencv-python` (`5.1.0.95`), `pyinstaller` (`6.22.3`), `qasync` (`0.29.1`), `flake8` (`7.5.0`), `actions/download-artifact` (`v8.0.2`), and `github/codeql-action` (`v4.39.7`).
+
 ## [2.13.0] - 2026-12-30
 
 ### New Features
