@@ -314,6 +314,7 @@ const TransferView = {
     _getIngestMeta(task) {
         const strat = task.ingestStrategy || 'ytdlp_mux';
         const isLocal = task.saveMode === 'local' || task.type === 'download';
+        const normalizedStage = task.stage === 'encrypting' ? 'uploading' : task.stage;
         const badgeMap = {
             ytdlp_mux: window.t('transfer.badge_ytdlp'),
             memory_stream: window.t('transfer.badge_stream'),
@@ -350,7 +351,8 @@ const TransferView = {
         return {
             badgeLabel: badgeMap[strat] || strat,
             stages: stagesMap[strat] || (isLocal ? ['resolving', 'fetching'] : ['resolving', 'fetching', 'uploading']),
-            stageLabel: stageTextMap[task.stage] || task.stage || '',
+            normalizedStage: normalizedStage || '',
+            stageLabel: stageTextMap[normalizedStage] || normalizedStage || '',
         };
     },
 
@@ -368,7 +370,7 @@ const TransferView = {
 
         if (task.isWebIngest) {
             const meta = TransferView._getIngestMeta(task);
-            const activeStage = task.stage || meta.stages[0];
+            const activeStage = meta.normalizedStage || meta.stages[0];
             const activeIdx = Math.max(0, meta.stages.indexOf(activeStage));
             el.querySelectorAll('.ingest-seg').forEach((seg, idx) => {
                 const segStage = seg.dataset.stage;

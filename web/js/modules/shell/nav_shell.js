@@ -248,9 +248,12 @@ window.NavShell = {
             // Reset active selection and floating toolbars across page switches so stale items cannot leak into other views
             AppState.selectedItems = [];
             AppState.lastSelectedAnchorKey = null;
-            document.querySelectorAll('.selected').forEach((el) => el.classList.remove('selected'));
+            document.querySelectorAll('.selected').forEach((el) => {
+                if (!el.closest || !el.closest('#page-telegram')) {
+                    el.classList.remove('selected');
+                }
+            });
             document.getElementById('file-floating-toolbar')?.classList.remove('visible');
-            document.getElementById('trash-floating-toolbar')?.classList.remove('visible');
 
             const contextSidebar = document.getElementById('context-sidebar');
             document.querySelectorAll('.page-view').forEach((el) => {

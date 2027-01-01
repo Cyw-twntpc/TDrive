@@ -364,13 +364,16 @@ const TelegramIngestActions = {
         browser._syncSelectionDom();
     },
 
-    async refreshFolderOptions() {
+    async refreshFolderOptions(forceRefresh = false) {
         const selectEl = document.getElementById('tg-target-folder-select');
         if (!selectEl) return;
         let folders = typeof AppState !== 'undefined' && Array.isArray(AppState.folderTreeData) ? AppState.folderTreeData : [];
-        if (folders.length === 0 && typeof ApiService?.getFolderTreeData === 'function') {
+        if ((forceRefresh || folders.length === 0) && typeof ApiService?.getFolderTreeData === 'function') {
             const loaded = await ApiService.getFolderTreeData();
-            if (Array.isArray(loaded)) folders = loaded;
+            if (Array.isArray(loaded)) {
+                folders = loaded;
+                if (typeof AppState !== 'undefined') AppState.folderTreeData = loaded;
+            }
         }
         selectEl.innerHTML = '';
         for (const folder of folders) {
@@ -395,7 +398,7 @@ const TelegramIngestActions = {
         if (!folderName) return;
         const res = await ApiService.createFolder(parentId, folderName);
         if (res && res.success) {
-            await browser._refreshFolderOptions();
+            await browser._refreshFolderOptions(true);
             if (selectEl && res.folder?.id) selectEl.value = String(res.folder.id);
         }
     },

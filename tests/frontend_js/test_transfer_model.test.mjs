@@ -208,3 +208,20 @@ test('TransferModel routes local web_ingest and tg_local tasks into downloads ma
     assert.equal(out.histSaveMode2, 'local');
     assert.equal(out.histStrat2, 'mse_capture');
 });
+
+test('TransferView._getIngestMeta normalizes legacy encrypting stage to uploading', () => {
+    const ctx = createBrowserContext({
+        t: (key) => ({
+            'transfer.badge_stream': 'Stream',
+            'transfer.stage_uploading': 'Uploading',
+        }[key] || key),
+    });
+    loadScript(ctx, 'web/js/modules/transfer/transfer_view.js');
+    const meta = vm.runInContext(
+        `TransferView._getIngestMeta({ ingestStrategy: 'memory_stream', saveMode: 'cloud', stage: 'encrypting' })`,
+        ctx
+    );
+    assert.equal(meta.normalizedStage, 'uploading');
+    assert.equal(meta.stageLabel, 'Uploading');
+    assert.equal(meta.stages.includes(meta.normalizedStage), true);
+});

@@ -142,3 +142,49 @@ test('TelegramIngestActions enforces noforwards lock in drawer and selection doc
     assert.equal(forwardBtn.disabled, true);
     assert.equal(forwardBtn.getAttribute('data-tooltip'), 'Forwarding is restricted in this chat.');
 });
+
+test('TelegramIngestActions.createInlineFolder force-refreshes cached folders and selects new folder', async () => {
+    const selectEl = {
+        value: '1',
+        options: [],
+        innerHTML: '',
+        appendChild(opt) {
+            this.options.push(opt);
+        },
+    };
+    let getTreeCalls = 0;
+    const ctx = createBrowserContext({
+        AppState: {
+            currentFolderId: 1,
+            folderTreeData: [{ id: 1, name: 'Root' }],
+            folderMap: new Map([[1, { id: 1, name: 'Root' }]]),
+        },
+        UIModals: {
+            showPrompt: async () => 'New Subfolder',
+        },
+        ApiService: {
+            createFolder: async () => ({ success: true, folder: { id: 42, name: 'New Subfolder' } }),
+            getFolderTreeData: async () => {
+                getTreeCalls += 1;
+                return [
+                    { id: 1, name: 'Root' },
+                    { id: 42, name: 'New Subfolder' },
+                ];
+            },
+        },
+        document: {
+            getElementById: (id) => (id === 'tg-target-folder-select' ? selectEl : null),
+            createElement: (tag) => ({ tag, value: '', textContent: '' }),
+        },
+    });
+    loadScript(ctx, 'web/js/modules/telegram/telegram_ingest_actions.js');
+
+    const browser = makeBrowserMock({
+        _refreshFolderOptions: (force = false) => ctx.TelegramIngestActions.refreshFolderOptions(force),
+    });
+
+    await ctx.TelegramIngestActions.createInlineFolder(browser);
+    assert.equal(getTreeCalls, 1);
+    assert.deepEqual(selectEl.options.map((o) => o.value), ['1', '42']);
+    assert.equal(selectEl.value, '42');
+});

@@ -1315,8 +1315,8 @@ const TelegramBrowser = {
         });
     },
 
-    async _refreshFolderOptions() {
-        return TelegramIngestActions.refreshFolderOptions();
+    async _refreshFolderOptions(forceRefresh = false) {
+        return TelegramIngestActions.refreshFolderOptions(forceRefresh);
     },
 
     async _createInlineFolder() {
