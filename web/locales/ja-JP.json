@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "キャプチャ中 · 動画 {video}/ 音声 {audio}（合計 {total}）",
         "mse_capture_waiting": "キャプチャ中 · 動画のバッファ読み込みを待機中...",
         "mse_capture_drm_aborted": "DRMで保護された暗号化ストリームが検出されたため、MSEのキャプチャを中止し、キャッシュをクリアしました。",
-        "mse_capture_empty": "MSEの動画または音声バッファがまだ受信されていません。まず動画を再生してから、再度お試しください。"
+        "mse_capture_empty": "MSEの動画または音声バッファがまだ受信されていません。まず動画を再生してから、再度お試しください。",
+        "badge_recommended": "おすすめ",
+        "size_preview_label": "推定サイズ：{size}",
+        "size_exact_label": "ファイルサイズ：{size}",
+        "size_unknown": "サイズ不明",
+        "size_probing": "サイズ確認中...",
+        "list_empty_hint": "ダウンロード可能なメディアはまだ検出されていません。動画を閲覧または再生すると表示されます。",
+        "list_sorted_by_size_hint": "サイズ順で自動おすすめ",
+        "footer_batch_summary": "{selected} / {total} 件選択中"
     },
     "clipboard_card": {
         "title": "クリップボードに動画・音声のURLが検出されました",

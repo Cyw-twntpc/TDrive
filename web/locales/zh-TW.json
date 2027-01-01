@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "捕獲中 · 視訊 {video} / 音訊 {audio}（共 {total}）",
         "mse_capture_waiting": "捕獲中 · 等待影片播放緩衝資料...",
         "mse_capture_drm_aborted": "偵測到受 DRM 保護的加密流，已中止 MSE 捕獲並清除暫存。",
-        "mse_capture_empty": "尚未收到任何 MSE 視訊或音訊緩衝片段，請先播放影片後再試。"
+        "mse_capture_empty": "尚未收到任何 MSE 視訊或音訊緩衝片段，請先播放影片後再試。",
+        "badge_recommended": "推薦",
+        "size_preview_label": "預估大小：{size}",
+        "size_exact_label": "檔案大小：{size}",
+        "size_unknown": "大小未知",
+        "size_probing": "探測大小中...",
+        "list_empty_hint": "尚未偵測到可下載媒體，瀏覽或播放影片後將自動出現在此處。",
+        "list_sorted_by_size_hint": "依檔案大小自動推薦",
+        "footer_batch_summary": "已選取 {selected} / {total} 筆項目"
     },
     "clipboard_card": {
         "title": "偵測到剪貼簿影音網址",

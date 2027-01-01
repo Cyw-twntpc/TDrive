@@ -1,11 +1,14 @@
 """Pure helper utilities for DownloadPanelWidget formatting and strategy inference."""
 
 import re
-from typing import Dict
+from typing import Any, Dict, List
 from urllib.parse import urlparse
 
 from core_app.application.ingest.url_router import IngestUrlRouter
 from core_app.core.settings_manager import get_localized_text
+from core_app.presentation.native_ui.workspace.format_catalog import format_file_size
+
+_MIN_RECOMMEND_SIZE_BYTES = 512 * 1024
 
 _HLS_OR_DASH_HINTS = (".m3u8", ".mpd")
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -72,16 +75,64 @@ def track_option_labels() -> Dict[str, str]:
     }
 
 
-def build_default_format_spec(strategy: str, mode: str) -> Dict[str, object]:
+def rank_and_recommend_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sort detected media candidates so the largest non-DRM main stream is promoted and marked recommended."""
+    items = [dict(c) for c in (candidates or []) if isinstance(c, dict)]
+
+    def _sort_key(item: Dict[str, Any]):
+        is_drm = bool(item.get("is_drm"))
+        if is_drm:
+            return (0, 0, 0)
+        size = max(0, int(item.get("size_bytes") or item.get("estimated_bytes") or 0))
+        is_page = bool(item.get("is_page"))
+        strat = str(item.get("strategy") or "").lower()
+        label_low = str(item.get("label") or "").lower()
+        is_iframe = strat == "iframe" or label_low.startswith("[iframe]")
+
+        if size >= _MIN_RECOMMEND_SIZE_BYTES:
+            bucket = 4
+        elif is_page:
+            bucket = 3
+        elif strat == "sniffed_hls" and size <= 0:
+            bucket = 2
+        elif strat == "memory_stream" and size <= 0:
+            bucket = 1
+        elif is_iframe:
+            bucket = 0
+        else:
+            bucket = 0
+        return (1, bucket, size)
+
+    ranked = sorted(items, key=_sort_key, reverse=True)
+    recommended_assigned = False
+    for entry in ranked:
+        if not recommended_assigned and not entry.get("is_drm"):
+            entry["recommended"] = True
+            recommended_assigned = True
+        else:
+            entry["recommended"] = False
+    return ranked
+
+
+def build_default_format_spec(
+    strategy: str,
+    mode: str,
+    estimated_bytes: int = 0,
+    is_estimated: bool = False,
+) -> Dict[str, object]:
     """Build fallback format specification dict for the requested strategy and track mode."""
+    est = max(0, int(estimated_bytes or 0))
     if strategy == "memory_stream":
+        base_lbl = get_localized_text("browser.default_stream", "Default Stream")
+        sz = format_file_size(est, estimated=is_estimated) if est > 0 else ""
         return {
-            "label": get_localized_text("browser.default_stream", "Default Stream"),
+            "label": f"{base_lbl} · {sz}" if sz else base_lbl,
             "format_id": "best",
             "vcodec": "avc1",
             "acodec": "mp4a",
             "track_mode": "av",
-            "estimated_bytes": 0,
+            "estimated_bytes": est,
+            "is_size_estimated": bool(is_estimated),
         }
     labels = track_option_labels()
     if mode == "audio":

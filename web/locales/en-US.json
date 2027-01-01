@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "Capturing · Video {video} / Audio {audio} (Total {total})",
         "mse_capture_waiting": "Capturing · Waiting for playback buffer segments...",
         "mse_capture_drm_aborted": "DRM-protected stream detected. MSE capture aborted and temp data cleared.",
-        "mse_capture_empty": "No MSE segments captured yet. Play the video while capturing first."
+        "mse_capture_empty": "No MSE segments captured yet. Play the video while capturing first.",
+        "badge_recommended": "Recommended",
+        "size_preview_label": "Est. Size: {size}",
+        "size_exact_label": "File Size: {size}",
+        "size_unknown": "Size unknown",
+        "size_probing": "Checking size...",
+        "list_empty_hint": "No downloadable media detected yet. Browse or play a video to populate this list.",
+        "list_sorted_by_size_hint": "Auto-recommended by size",
+        "footer_batch_summary": "{selected} / {total} items selected"
     },
     "clipboard_card": {
         "title": "Media URL detected in clipboard",

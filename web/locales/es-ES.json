@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "Capturando · Vídeo {video} / Audio {audio} (total {total})",
         "mse_capture_waiting": "Capturando... Esperando a que se cargue el vídeo...",
         "mse_capture_drm_aborted": "Se ha detectado un flujo cifrado protegido por DRM; se ha interrumpido la captura de MSE y se ha borrado la caché.",
-        "mse_capture_empty": "No se han recibido fragmentos de vídeo o audio de MSE; reproduce primero el vídeo y vuelve a intentarlo."
+        "mse_capture_empty": "No se han recibido fragmentos de vídeo o audio de MSE; reproduce primero el vídeo y vuelve a intentarlo.",
+        "badge_recommended": "Recomendado",
+        "size_preview_label": "Tam. est.: {size}",
+        "size_exact_label": "Tamaño: {size}",
+        "size_unknown": "Tamaño desconocido",
+        "size_probing": "Comprobando...",
+        "list_empty_hint": "Aún no se detectaron medios descargables. Navega o reproduce un video para llenar esta lista.",
+        "list_sorted_by_size_hint": "Recomendado por tamaño",
+        "footer_batch_summary": "{selected} / {total} elementos seleccionados"
     },
     "clipboard_card": {
         "title": "Se ha detectado una URL de audio o vídeo en el portapapeles",

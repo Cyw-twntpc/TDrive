@@ -480,6 +480,7 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
             ws.return_to_web_nav.connect(self._on_workspace_return_nav)
             ws.return_to_web_utility.connect(self._on_workspace_return_utility)
             ws.telegram_link_requested.connect(self._on_workspace_telegram_link)
+            ws.fullscreen_toggled.connect(self.set_video_fullscreen)
             if self._nav_rail_state:
                 ws.update_nav_rail_state(self._nav_rail_state)
             ws.apply_theme(self._current_theme)
@@ -759,6 +760,8 @@ class MainWindow(Win32FramelessMixin, QMainWindow):
         ws_dispose = self.browser_workspace
         if ws_dispose is None:
             return
+        if getattr(self, "_video_fullscreen_active", False) and getattr(ws_dispose, "_is_web_fullscreen", False):
+            self.set_video_fullscreen(False)
         self.browser_workspace = None
         ingest_svc = getattr(self.tdrive_service, "ingest_service", None)
         if ingest_svc is not None and callable(getattr(ingest_svc, "set_request_context_provider", None)):

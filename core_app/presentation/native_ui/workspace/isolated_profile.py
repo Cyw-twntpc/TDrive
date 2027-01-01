@@ -26,8 +26,21 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
+
+
+def _build_desktop_user_agent(profile: QWebEngineProfile, override_ua: str = "") -> str:
+    """Derive a clean desktop UA matching the live Chromium version, stripping QtWebEngine tokens."""
+    if override_ua and str(override_ua).strip():
+        return str(override_ua).strip()
+    raw_ua = str(profile.httpUserAgent() or "").strip()
+    if raw_ua:
+        cleaned = re.sub(r"\s*QtWebEngine/\S+", "", raw_ua)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        if cleaned:
+            return cleaned
+    return _DEFAULT_DESKTOP_UA
 
 _MEDIA_PATH_RE = re.compile(r"\.(?:m3u8|mpd|mp4|m4v|mkv|webm|mp3|m4a)$", re.IGNORECASE)
 _MANIFEST_QUERY_RE = re.compile(r"\.(?:m3u8|mpd)(?:$|[&#?])", re.IGNORECASE)
@@ -105,7 +118,7 @@ _RESPONSE_SNIFF_HOOK_JS = """
         return out;
     };
 
-    const emitSniff = (rawUrl, kind, ct, reqHeaders) => {
+    const emitSniff = (rawUrl, kind, ct, reqHeaders, clRaw) => {
         try {
             if (!rawUrl) return;
             const u = new URL(rawUrl, location.href);
@@ -123,6 +136,7 @@ _RESPONSE_SNIFF_HOOK_JS = """
                 url: href,
                 kind: kind,
                 content_type: ct || '',
+                content_length: parseInt(String(clRaw || '0'), 10) || 0,
                 referer: location.href,
                 origin: location.origin || '',
                 headers: hdrs
@@ -130,29 +144,59 @@ _RESPONSE_SNIFF_HOOK_JS = """
         } catch (_e) {}
     };
 
+    const shouldPeekManifest = (ctRaw, clRaw) => {
+        const ct = String(ctRaw || '').toLowerCase();
+        const cl = parseInt(String(clRaw || '0'), 10) || 0;
+        if (cl > 524288) return false;
+        if (ct.startsWith('image/')) return cl > 0 && cl <= 65536;
+        return ct === '' || ct.startsWith('text/') || ct.includes('octet-stream');
+    };
+
+    const peekResponseHead = (resp, clRaw, cb) => {
+        if (!resp || typeof cb !== 'function') return;
+        const cl = parseInt(String(clRaw || '0'), 10) || 0;
+        if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            reader.read().then((res) => {
+                try {
+                    if (res && res.value && res.value.byteLength > 0) {
+                        const slice = res.value.subarray(0, 256);
+                        const txt = typeof TextDecoder !== 'undefined'
+                            ? new TextDecoder('utf-8', { fatal: false }).decode(slice)
+                            : String.fromCharCode.apply(null, slice);
+                        cb(txt);
+                    }
+                } catch (_e) {}
+                try { reader.cancel().catch(() => {}); } catch (_c) {}
+            }).catch(() => {
+                try { reader.cancel().catch(() => {}); } catch (_c) {}
+            });
+            return;
+        }
+        if (cl > 0 && cl <= 524288 && typeof resp.text === 'function') {
+            resp.text().then(cb).catch(() => {});
+        }
+    };
+
     const classifyByHeaderAndBody = (rawUrl, ctRaw, clRaw, peekTextFn, reqHeaders) => {
         const ct = String(ctRaw || '').toLowerCase();
         if (ct.includes('mpegurl') || ct.includes('x-mpegurl') || ct.includes('vnd.apple.mpegurl')) {
-            emitSniff(rawUrl, 'hls', ct, reqHeaders);
+            emitSniff(rawUrl, 'hls', ct, reqHeaders, clRaw);
             return;
         }
         if (ct.includes('dash+xml')) {
-            emitSniff(rawUrl, 'dash', ct, reqHeaders);
+            emitSniff(rawUrl, 'dash', ct, reqHeaders, clRaw);
             return;
         }
         if (ct.startsWith('video/') || ct.startsWith('audio/')) {
-            emitSniff(rawUrl, 'direct', ct, reqHeaders);
+            emitSniff(rawUrl, 'direct', ct, reqHeaders, clRaw);
             return;
         }
-        const cl = parseInt(String(clRaw || '0'), 10) || 0;
-        const mayContainManifest = (
-            ct === '' || ct.startsWith('text/') || ct.includes('octet-stream') || ct.startsWith('image/')
-        ) && (cl <= 0 || cl <= 524288);
-        if (mayContainManifest && typeof peekTextFn === 'function') {
+        if (shouldPeekManifest(ct, clRaw) && typeof peekTextFn === 'function') {
             peekTextFn((txt) => {
                 const head = String(txt || '').slice(0, 64).trimStart();
-                if (head.startsWith('#EXTM3U')) emitSniff(rawUrl, 'hls', ct, reqHeaders);
-                else if (head.startsWith('<MPD') || head.includes('<MPD ')) emitSniff(rawUrl, 'dash', ct, reqHeaders);
+                if (head.startsWith('#EXTM3U')) emitSniff(rawUrl, 'hls', ct, reqHeaders, clRaw);
+                else if (head.startsWith('<MPD') || head.includes('<MPD ')) emitSniff(rawUrl, 'dash', ct, reqHeaders, clRaw);
             });
         }
     };
@@ -177,15 +221,14 @@ _RESPONSE_SNIFF_HOOK_JS = """
                         const ct = resp.headers.get('content-type') || '';
                         const cl = resp.headers.get('content-length') || '0';
                         let cloned = null;
-                        const ctLow = ct.toLowerCase();
-                        if (ctLow === '' || ctLow.startsWith('text/') || ctLow.includes('octet-stream') || ctLow.startsWith('image/')) {
+                        if (shouldPeekManifest(ct, cl)) {
                             try { cloned = resp.clone(); } catch (_c) {}
                         }
                         classifyByHeaderAndBody(
                             finalUrl,
                             ct,
                             cl,
-                            cloned ? (cb) => cloned.text().then(cb).catch(() => {}) : null,
+                            cloned ? (cb) => peekResponseHead(cloned, cl, cb) : null,
                             reqHeaders
                         );
                     }
@@ -448,20 +491,23 @@ _MSE_CAPTURE_HOOK_JS = """
                     if (data instanceof ArrayBuffer) view = new Uint8Array(data);
                     else if (ArrayBuffer.isView(data)) view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
                     if (view && view.byteLength > 0) {
-                        const tid = this.__tdriveTrackId || 't_0';
-                        const mime = this.__tdriveMime || '';
-                        const copy = view.slice();
-                        if (!this.__tdriveInitBuf && copy.byteLength <= MAX_INIT_BYTES) {
-                            this.__tdriveInitBuf = copy;
-                        }
-                        if (state.enabled) {
-                            if (this.__tdriveFlushedSid !== state.sessionId) {
-                                this.__tdriveFlushedSid = state.sessionId;
-                                if (this.__tdriveInitBuf && this.__tdriveInitBuf !== copy) {
-                                    dispatchChunk(tid, mime, this.__tdriveInitBuf);
-                                }
+                        const needInit = !this.__tdriveInitBuf && view.byteLength <= MAX_INIT_BYTES;
+                        if (state.enabled || needInit) {
+                            const tid = this.__tdriveTrackId || 't_0';
+                            const mime = this.__tdriveMime || '';
+                            const copy = view.slice();
+                            if (needInit) {
+                                this.__tdriveInitBuf = copy;
                             }
-                            dispatchChunk(tid, mime, copy);
+                            if (state.enabled) {
+                                if (this.__tdriveFlushedSid !== state.sessionId) {
+                                    this.__tdriveFlushedSid = state.sessionId;
+                                    if (this.__tdriveInitBuf && this.__tdriveInitBuf !== copy) {
+                                        dispatchChunk(tid, mime, this.__tdriveInitBuf);
+                                    }
+                                }
+                                dispatchChunk(tid, mime, copy);
+                            }
                         }
                     }
                 }
@@ -586,7 +632,7 @@ class IsolatedBrowserContext(QObject):
     def __init__(
         self,
         profile_dir: Optional[Path] = None,
-        user_agent: str = _DEFAULT_DESKTOP_UA,
+        user_agent: str = "",
         proxy_url: Optional[str] = None,
         parent=None,
     ):
@@ -611,7 +657,7 @@ class IsolatedBrowserContext(QObject):
         self.profile = QWebEngineProfile("tdrive_browser_profile", self)
         self.profile.setPersistentStoragePath(str(root_dir))
         self.profile.setCachePath(str(root_dir / "cache"))
-        self._user_agent: str = str(user_agent or _DEFAULT_DESKTOP_UA)
+        self._user_agent: str = _build_desktop_user_agent(self.profile, user_agent)
         if self._user_agent:
             self.profile.setHttpUserAgent(self._user_agent)
 
@@ -619,6 +665,7 @@ class IsolatedBrowserContext(QObject):
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
 
         self.interceptor = BrowserSniffInterceptor(self)
         self.interceptor.candidate_captured.connect(self.candidate_captured.emit)
@@ -733,6 +780,7 @@ class IsolatedBrowserContext(QObject):
         page_settings = page.settings()
         page_settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
         page_settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+        page_settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
         return page
 
     def _on_download_requested(self, download) -> None:

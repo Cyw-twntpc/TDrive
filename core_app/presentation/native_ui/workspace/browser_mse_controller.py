@@ -18,6 +18,7 @@ class BrowserMseMixin:
         _disposed: bool
         _loop: Any
         _mse_drain_timer: Any
+        _mse_state_changed: Any
         _on_tab_drm_detected: Any
         _service: Any
         _tabs: Any
@@ -122,11 +123,12 @@ class BrowserMseMixin:
                 and self._tabs.index(r) == self._current_tab_index
                 and s.active
             ):
-                self.download_panel.set_mse_capture_state(
+                self._mse_state_changed.emit(
                     True,
-                    video_bytes=st["video_bytes"],
-                    audio_bytes=st["audio_bytes"],
-                    total_bytes=st["total_bytes"],
+                    int(st["video_bytes"]),
+                    int(st["audio_bytes"]),
+                    int(st["total_bytes"]),
+                    "",
                 )
 
         sess.enqueue_b64_batch(chunks, loop=self._loop, on_written=_on_written)
@@ -179,16 +181,19 @@ class BrowserMseMixin:
                 if int(st.get("total_bytes") or 0) <= 0:
                     await sess.acleanup()
                     if not self._disposed:
-                        self.download_panel.set_mse_capture_state(
+                        self._mse_state_changed.emit(
                             False,
-                            note=get_localized_text(
+                            0,
+                            0,
+                            0,
+                            get_localized_text(
                                 "browser.mse_capture_empty",
                                 "No MSE segments captured yet. Play the video while capturing first.",
                             ),
                         )
                     return
                 if not self._disposed:
-                    self.download_panel.set_mse_capture_state(False)
+                    self._mse_state_changed.emit(False, 0, 0, 0, "")
                 if self._service and hasattr(self._service, "enqueue_mse_mux_ingest"):
                     await self._service.enqueue_mse_mux_ingest(sess, **save_opts)
                 else:

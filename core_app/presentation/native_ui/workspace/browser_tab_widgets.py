@@ -29,6 +29,7 @@ class _IsolatedWebPage(QWebEnginePage):
         self._workspace = workspace
         self.settings().setAttribute(self.settings().WebAttribute.LocalContentCanAccessFileUrls, False)
         self.settings().setAttribute(self.settings().WebAttribute.LocalContentCanAccessRemoteUrls, False)
+        self.settings().setAttribute(self.settings().WebAttribute.FullScreenSupportEnabled, True)
 
     def createWindow(self, _win_type):
         return self._workspace._create_tab_for_new_window()

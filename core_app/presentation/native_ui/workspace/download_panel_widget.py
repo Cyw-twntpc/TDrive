@@ -3,12 +3,13 @@
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QHBoxLayout,
     QListWidgetItem,
     QScrollArea,
     QVBoxLayout,
@@ -29,12 +30,14 @@ from core_app.presentation.native_ui.workspace.download_panel_formats import (
     format_mse_bytes,
     format_strategy_badge,
     infer_strategy,
+    rank_and_recommend_candidates,
     track_option_labels,
 )
 from core_app.presentation.native_ui.workspace.download_panel_sections import (
+    _CandidateRowWidget,
     _ClickablePathCard,
     build_destination_section,
-    build_items_and_mse_section,
+    build_left_list_pane,
     build_panel_footer,
     build_panel_header,
     build_source_card,
@@ -42,13 +45,16 @@ from core_app.presentation.native_ui.workspace.download_panel_sections import (
     build_track_format_section,
 )
 from core_app.presentation.native_ui.workspace.download_panel_theme import apply_download_panel_theme
-from core_app.presentation.native_ui.workspace.format_catalog import build_format_options
+from core_app.presentation.native_ui.workspace.format_catalog import (
+    build_format_options,
+    format_file_size,
+)
 from core_app.presentation.native_ui.workspace.icons import get_svg_icon
 from core_app.presentation.native_ui.workspace.styled_tooltip import set_styled_tooltip
 
 
-class DownloadPanelWidget(QFrame):
-    """Right-side QSplitter panel supporting custom filenames, Cloud tree picker, and Local disk save."""
+class DownloadPanelWidget(QDialog):
+    """Standalone modeless two-column dialog for media sniffing, size preview, and ingest configuration."""
 
     ingest_submitted = Signal(dict)
     collapse_requested = Signal()
@@ -78,13 +84,18 @@ class DownloadPanelWidget(QFrame):
         _dup_banner: Any
         _dup_check: Any
         _dup_label: Any
+        _empty_list_lbl: Any
         _filename_input: Any
         _filename_label: Any
+        _footer_summary_lbl: Any
         _format_combo: Any
         _format_label: Any
+        _header_count_badge: Any
         _header_title: Any
         _items_label: Any
         _items_list: Any
+        _list_sort_hint_lbl: Any
+        _list_stack: Any
         _local_dest_widget: Any
         _local_path_input: Any
         _media_title_lbl: Any
@@ -94,6 +105,7 @@ class DownloadPanelWidget(QFrame):
         _mse_title_lbl: Any
         _mse_toggle_btn: Any
         _parse_page_btn: Any
+        _size_preview_badge: Any
         _split_chapters_check: Any
         _strategy_badge: Any
         _sub_combo: Any
@@ -113,15 +125,21 @@ class DownloadPanelWidget(QFrame):
         _track_mode_bar: Any
         _track_mode_label: Any
         _track_video_btn: Any
+        _window_frame: Any
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("downloadPanelWidget")
-        self.setMinimumWidth(340)
-        self.setMaximumWidth(440)
+        self.setModal(False)
+        self.setMinimumSize(760, 540)
+        self.resize(840, 580)
+        self._has_positioned = False
         self._theme = "light"
         self._current_url = ""
         self._current_strategy = ""
+        self._current_estimated_bytes = 0
+        self._current_size_estimated = False
+        self._user_selected_candidate_url = ""
         sm = SettingsManager()
         saved_track = str(sm.get("lastIngestTrackMode", "av") or "av").strip().lower()
         self._track_mode = saved_track if saved_track in ("av", "audio", "video") else "av"
@@ -150,12 +168,23 @@ class DownloadPanelWidget(QFrame):
         self.apply_theme(self._theme)
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._window_frame = QFrame(self)
+        self._window_frame.setObjectName("dpWindowFrame")
+        root = QVBoxLayout(self._window_frame)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addWidget(build_panel_header(self))
 
-        self._scroll = QScrollArea(self)
+        content_row = QHBoxLayout()
+        content_row.setContentsMargins(0, 0, 0, 0)
+        content_row.setSpacing(0)
+        content_row.addWidget(build_left_list_pane(self), 0)
+
+        self._scroll = QScrollArea(self._window_frame)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -170,13 +199,33 @@ class DownloadPanelWidget(QFrame):
         build_status_banners(self)
         build_source_card(self)
         build_track_format_section(self)
-        build_items_and_mse_section(self)
         build_destination_section(self)
         self._body_layout.addStretch(1)
 
         self._scroll.setWidget(self._body)
-        root.addWidget(self._scroll, 1)
+        content_row.addWidget(self._scroll, 1)
+        root.addLayout(content_row, 1)
         root.addWidget(build_panel_footer(self))
+        outer.addWidget(self._window_frame)
+
+    def show_centered_on(self, host_widget: Optional[QWidget]) -> None:
+        """Center the standalone dialog over host_widget on first open, then show and raise."""
+        if not self._has_positioned and host_widget is not None:
+            geom = host_widget.frameGeometry()
+            x = geom.center().x() - self.width() // 2
+            y = geom.center().y() - self.height() // 2
+            self.move(max(0, x), max(0, y))
+            self._has_positioned = True
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.collapse_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _init_default_local_dir(self) -> None:
         sm = SettingsManager()
@@ -340,20 +389,90 @@ class DownloadPanelWidget(QFrame):
     def _populate_format_combo(self) -> None:
         self._format_combo.clear()
         formats = self._parsed_meta.get("formats") or []
+        duration = float(self._parsed_meta.get("duration") or 0.0)
         if self._current_strategy == "memory_stream":
             self._ensure_default_format_option("memory_stream")
+            self._update_size_preview()
             return
         if formats:
-            for opt in build_format_options(formats, track_mode=self._track_mode, labels=self._track_option_labels()):
+            for opt in build_format_options(
+                formats,
+                track_mode=self._track_mode,
+                labels=self._track_option_labels(),
+                duration=duration,
+            ):
                 self._format_combo.addItem(opt["label"], opt)
         else:
             self._ensure_default_format_option(self._current_strategy or "ytdlp_mux")
+        self._update_size_preview()
 
     def _ensure_default_format_option(self, strategy: str = "") -> None:
         if self._format_combo.count() > 0:
             return
-        spec = build_default_format_spec(strategy, self._track_mode)
+        spec = build_default_format_spec(
+            strategy,
+            self._track_mode,
+            estimated_bytes=self._current_estimated_bytes,
+            is_estimated=self._current_size_estimated,
+        )
         self._format_combo.addItem(str(spec["label"]), spec)
+
+    def _update_size_preview(self) -> None:
+        """Refresh the summary-card size badge and footer summary for the active selection."""
+        if not hasattr(self, "_size_preview_badge") or not hasattr(self, "_footer_summary_lbl"):
+            return
+        if self._batch_urls or len(self._parsed_meta.get("entries") or []) > 1:
+            total = self._items_list.count()
+            checked = len(self._collect_checked_entries())
+            self._size_preview_badge.hide()
+            summary = (
+                get_localized_text("browser.footer_batch_summary", "{selected} / {total} items selected")
+                .replace("{selected}", str(checked))
+                .replace("{total}", str(total))
+            )
+            self._footer_summary_lbl.setText(summary)
+            return
+
+        spec = self._selected_format_spec()
+        est = max(0, int(spec.get("estimated_bytes") or 0))
+        is_est = bool(spec.get("is_size_estimated", True))
+        if est <= 0:
+            est = max(
+                0,
+                int(
+                    self._parsed_meta.get("estimated_size")
+                    or self._parsed_meta.get("content_length")
+                    or self._current_estimated_bytes
+                    or 0
+                ),
+            )
+            is_est = bool(self._current_size_estimated or self._parsed_meta.get("formats"))
+
+        dur = float(self._parsed_meta.get("duration") or 0.0)
+        if est > 0 and dur > 0 and self._current_strategy != "memory_stream":
+            tf = parse_time_frame(self._time_start_input.text(), self._time_end_input.text(), dur)
+            if tf is not None and tf[1] > tf[0]:
+                ratio = max(0.01, min(1.0, (tf[1] - tf[0]) / dur))
+                est = max(1, int(est * ratio))
+                is_est = True
+
+        if est > 0:
+            sz_str = format_file_size(est, estimated=is_est)
+            tmpl = (
+                get_localized_text("browser.size_preview_label", "Est. Size: {size}")
+                if is_est
+                else get_localized_text("browser.size_exact_label", "File Size: {size}")
+            )
+            label = tmpl.replace("{size}", sz_str)
+            self._size_preview_badge.setText(label)
+            self._size_preview_badge.show()
+            self._footer_summary_lbl.setText(label)
+        else:
+            self._size_preview_badge.hide()
+            if self._current_url:
+                self._footer_summary_lbl.setText(get_localized_text("browser.size_unknown", "Size unknown"))
+            else:
+                self._footer_summary_lbl.clear()
 
     def _selected_format_spec(self) -> Dict[str, Any]:
         data = self._format_combo.currentData()
@@ -377,12 +496,14 @@ class DownloadPanelWidget(QFrame):
         }
 
     def _update_items_list_visibility(self) -> None:
+        """Switch left-pane stack between empty hint and fixed-height list without resizing the dialog."""
         count = self._items_list.count()
         has_items = count > 0
-        self._items_label.setVisible(has_items)
-        self._items_list.setVisible(has_items)
-        if has_items:
-            self._items_list.setFixedHeight(min(136, max(42, count * 30 + 10)))
+        if hasattr(self, "_list_stack"):
+            self._list_stack.setCurrentIndex(1 if has_items else 0)
+        if hasattr(self, "_header_count_badge"):
+            self._header_count_badge.setText(str(count))
+            self._header_count_badge.setVisible(has_items)
 
     def reset_source(self) -> None:
         """Reset panel back to empty-source defaults when switching to a blank tab."""
@@ -392,6 +513,9 @@ class DownloadPanelWidget(QFrame):
         self._batch_urls = []
         self._batch_entries = []
         self._current_url = ""
+        self._current_estimated_bytes = 0
+        self._current_size_estimated = False
+        self._user_selected_candidate_url = ""
         self._track_mode = "av"
         self._dup_file_name = ""
         self._filename_user_edited = False
@@ -468,6 +592,15 @@ class DownloadPanelWidget(QFrame):
         self._time_end_input.setPlaceholderText(get_localized_text("browser.time_end_placeholder", "End e.g. 01:30"))
         self._split_chapters_check.setText(get_localized_text("browser.split_chapters", "Split output by chapters"))
         self._items_label.setText(get_localized_text("browser.panel_streams_label", "Detected Streams & Batch Items"))
+        self._list_sort_hint_lbl.setText(
+            get_localized_text("browser.list_sorted_by_size_hint", "Auto-recommended by size")
+        )
+        self._empty_list_lbl.setText(
+            get_localized_text(
+                "browser.list_empty_hint",
+                "No downloadable media detected yet. Browse or play a video to populate this list.",
+            )
+        )
         self._mse_title_lbl.setText(get_localized_text("browser.mse_capture_title", "MSE Lossless Buffer Capture"))
         self._mse_cancel_btn.setText(get_localized_text("browser.mse_capture_cancel", "Cancel"))
         self._refresh_mse_card_ui()
@@ -495,6 +628,9 @@ class DownloadPanelWidget(QFrame):
         self._update_track_mode_ui()
         self._populate_format_combo()
         self._update_save_mode_ui()
+        if self._candidates and not self._batch_urls and not (self._parsed_meta.get("entries") or []):
+            self.show_sniffed_candidates(self._candidates)
+        self._update_size_preview()
         if self._active_folder_dialog is not None:
             self._active_folder_dialog.retranslate_ui()
 
@@ -532,6 +668,17 @@ class DownloadPanelWidget(QFrame):
         self._tool_banner_lbl.setText(clean)
         self._tool_retry_btn.setVisible(bool(is_error))
         self._tool_banner.show()
+
+    def show_duplicate_warning(self, file_name: str) -> None:
+        """Display the duplicate-item banner prompting the user before re-ingesting."""
+        self._dup_file_name = str(file_name or "")
+        self._dup_label.setText(
+            get_localized_text("browser.duplicate_warning", "Already saved in cloud drive as '{name}'.").replace(
+                "{name}", self._dup_file_name
+            )
+        )
+        self._dup_check.setChecked(False)
+        self._dup_banner.show()
 
     def clear_tool_status(self) -> None:
         self._tool_retry_btn.hide()
@@ -643,14 +790,7 @@ class DownloadPanelWidget(QFrame):
 
         dup = meta.get("duplicate")
         if isinstance(dup, dict) and dup.get("file_name"):
-            self._dup_file_name = str(dup["file_name"])
-            self._dup_label.setText(
-                get_localized_text("browser.duplicate_warning", "Already saved in cloud drive as '{name}'.").replace(
-                    "{name}", self._dup_file_name
-                )
-            )
-            self._dup_check.setChecked(False)
-            self._dup_banner.show()
+            self.show_duplicate_warning(str(dup["file_name"]))
         else:
             self._dup_file_name = ""
             self._dup_banner.hide()
@@ -667,6 +807,7 @@ class DownloadPanelWidget(QFrame):
             self._items_list.addItem(it)
         self._update_items_list_visibility()
         self._update_track_mode_ui()
+        self._update_size_preview()
 
         if meta.get("default_folder_id") is not None:
             known = {int(f["id"]) for f in self._folders}
@@ -674,30 +815,68 @@ class DownloadPanelWidget(QFrame):
                 self._selected_folder_id = int(meta["default_folder_id"])
                 self._update_cloud_path_display()
 
+    def _format_candidate_size_label(self, cand: Dict[str, Any]) -> str:
+        size = max(0, int(cand.get("size_bytes") or cand.get("estimated_bytes") or 0))
+        if size > 0:
+            return format_file_size(size, estimated=bool(cand.get("is_size_estimated")))
+        if cand.get("size_probed"):
+            return get_localized_text("browser.size_unknown", "Size unknown")
+        return get_localized_text("browser.size_probing", "Checking size...")
+
     def show_sniffed_candidates(self, candidates: List[Dict[str, Any]]) -> None:
-        self._candidates = list(candidates or [])
+        ranked = rank_and_recommend_candidates(candidates)
+        self._candidates = ranked
+        if self._batch_urls or (self._parsed_meta.get("entries") or []):
+            return
         self._batch_urls = []
-        self._items_list.clear()
-        for cand in self._candidates:
-            url = str(cand.get("url") or "")
-            label = str(cand.get("label") or url)
-            if cand.get("is_drm"):
-                label = f"[DRM] {label}"
-            strat = self._infer_strategy(url, str(cand.get("strategy") or ""))
-            it = QListWidgetItem(label)
-            it.setData(Qt.ItemDataRole.UserRole, url)
-            it.setData(Qt.ItemDataRole.UserRole + 1, strat)
-            self._items_list.addItem(it)
+        rec_text = get_localized_text("browser.badge_recommended", "Recommended")
+        self._items_list.blockSignals(True)
+        try:
+            self._items_list.clear()
+            selected_row = -1
+            for idx, cand in enumerate(ranked):
+                url = str(cand.get("url") or "")
+                label = str(cand.get("label") or url)
+                if cand.get("is_drm"):
+                    label = f"[DRM] {label}"
+                strat = self._infer_strategy(url, str(cand.get("strategy") or ""))
+                it = QListWidgetItem(label)
+                it.setForeground(Qt.GlobalColor.transparent)
+                it.setSizeHint(QSize(0, 56))
+                it.setData(Qt.ItemDataRole.UserRole, url)
+                it.setData(Qt.ItemDataRole.UserRole + 1, strat)
+                it.setData(Qt.ItemDataRole.UserRole + 3, dict(cand))
+                self._items_list.addItem(it)
+                row_widget = _CandidateRowWidget(
+                    title=label,
+                    strategy_text=self._format_strategy_badge(strat),
+                    size_text=self._format_candidate_size_label(cand),
+                    recommended=bool(cand.get("recommended")),
+                    recommended_text=rec_text,
+                    is_drm=bool(cand.get("is_drm")),
+                    parent=self._items_list,
+                )
+                self._items_list.setItemWidget(it, row_widget)
+                if url and url == self._user_selected_candidate_url:
+                    selected_row = idx
+            if selected_row >= 0:
+                self._items_list.setCurrentRow(selected_row)
+            elif self._items_list.count() > 0:
+                self._items_list.setCurrentRow(0)
+        finally:
+            self._items_list.blockSignals(False)
         self._update_items_list_visibility()
 
-        if not self._candidates:
+        if not ranked:
             return
-        if not self._is_parsing and (not self._current_url or not self._parsed_meta):
-            first = self._candidates[0]
+        if not self._is_parsing and not self._parsed_meta and not self._user_selected_candidate_url:
+            first = ranked[0]
             first_url = str(first.get("url") or "")
             if first_url != self._current_url:
                 self._filename_user_edited = False
             self._current_url = first_url
+            self._current_estimated_bytes = max(0, int(first.get("size_bytes") or first.get("estimated_bytes") or 0))
+            self._current_size_estimated = bool(first.get("is_size_estimated"))
             self._media_title_lbl.setText(
                 str(first.get("label") or get_localized_text("browser.sniffed_media_default", "Sniffed Media"))
             )
@@ -706,6 +885,14 @@ class DownloadPanelWidget(QFrame):
             self._update_strategy_badge(self._infer_strategy(first_url, str(first.get("strategy") or "")))
             self._set_display_url(self._current_url)
             self._populate_format_combo()
+        elif self._user_selected_candidate_url:
+            matched = next((c for c in ranked if c.get("url") == self._user_selected_candidate_url), None)
+            if matched is not None:
+                self._current_estimated_bytes = max(
+                    0, int(matched.get("size_bytes") or matched.get("estimated_bytes") or 0)
+                )
+                self._current_size_estimated = bool(matched.get("is_size_estimated"))
+                self._update_size_preview()
 
     def _populate_subtitle_lang_combo(self, meta: Dict[str, Any]) -> None:
         self._sub_lang_combo.clear()
@@ -799,6 +986,16 @@ class DownloadPanelWidget(QFrame):
         url = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if url and not self._batch_urls:
             self._is_parsing = False
+            self._user_selected_candidate_url = url
+            cand_meta = item.data(Qt.ItemDataRole.UserRole + 3)
+            if isinstance(cand_meta, dict):
+                self._current_estimated_bytes = max(
+                    0, int(cand_meta.get("size_bytes") or cand_meta.get("estimated_bytes") or 0)
+                )
+                self._current_size_estimated = bool(cand_meta.get("is_size_estimated"))
+            else:
+                self._current_estimated_bytes = 0
+                self._current_size_estimated = False
             strat = self._infer_strategy(url, str(item.data(Qt.ItemDataRole.UserRole + 1) or ""))
             self._current_url = url
             self._filename_user_edited = False

@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "A capturar · Vídeo {video} / Áudio {audio} (total de {total})",
         "mse_capture_waiting": "A capturar · À espera que o vídeo seja carregado...",
         "mse_capture_drm_aborted": "Detetou-se um fluxo encriptado protegido por DRM; a captura do MSE foi interrompida e a cache foi limpa.",
-        "mse_capture_empty": "Ainda não foram recebidos quaisquer fragmentos de vídeo ou áudio do MSE; por favor, reproduza o vídeo primeiro e tente novamente."
+        "mse_capture_empty": "Ainda não foram recebidos quaisquer fragmentos de vídeo ou áudio do MSE; por favor, reproduza o vídeo primeiro e tente novamente.",
+        "badge_recommended": "Recomendado",
+        "size_preview_label": "Tam. est.: {size}",
+        "size_exact_label": "Tamanho: {size}",
+        "size_unknown": "Tamanho desconhecido",
+        "size_probing": "A verificar...",
+        "list_empty_hint": "Ainda não foram detetados ficheiros multimédia transferíveis. Navegue ou reproduza um vídeo para preencher esta lista.",
+        "list_sorted_by_size_hint": "Recomendado por tamanho",
+        "footer_batch_summary": "{selected} / {total} itens selecionados"
     },
     "clipboard_card": {
         "title": "Detetou um URL de áudio/vídeo na área de transferência",

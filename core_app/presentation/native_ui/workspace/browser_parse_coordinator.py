@@ -12,6 +12,7 @@ from core_app.application.ingest.sniff_worker import SniffWorker
 from core_app.application.ingest.url_router import IngestUrlRouter
 from core_app.core.settings_manager import get_localized_text
 from core_app.presentation.native_ui.workspace.download_panel_widget import DownloadPanelWidget
+from core_app.presentation.native_ui.workspace.format_catalog import build_format_options
 from core_app.presentation.native_ui.workspace.isolated_profile import DOM_MEDIA_SCAN_JS
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ class BrowserParseMixin:
     if TYPE_CHECKING:
         _browser_ctx: Any
         _candidate_drm_detected: Any
+        _candidate_meta_updated: Any
         _current_tab_index: int
         _disposed: bool
         _loop: Any
@@ -171,7 +173,7 @@ class BrowserParseMixin:
                     ),
                 )
 
-    def _inspect_manifest_candidate_async(
+    def _inspect_candidate_async(
         self,
         target_rec: Dict[str, Any],
         media_url: str,
@@ -184,21 +186,71 @@ class BrowserParseMixin:
         inspect_fn = getattr(sniff_worker, "inspect_candidate", None) if sniff_worker else None
         if not (inspect.iscoroutinefunction(inspect_fn) and self._loop and self._loop.is_running()):
             return
+        probed = target_rec.setdefault("_probed_urls", set())
+        if media_url in probed:
+            return
+        probed.add(media_url)
 
-        async def _check_manifest_drm():
+        async def _check_candidate():
             try:
                 res = await inspect_fn(media_url, headers=headers, cookies=cookies, first_party_url=referer)
-                if isinstance(res, dict) and res.get("is_drm") and not self._disposed:
+                if not isinstance(res, dict) or self._disposed:
+                    return
+                if res.get("is_drm"):
                     self._candidate_drm_detected.emit(target_rec, str(res.get("drm_reason") or "DRM"))
+                est_bytes = int(res.get("estimated_bytes") or res.get("content_length") or 0)
+                meta_update = {
+                    "size_bytes": max(0, est_bytes),
+                    "is_size_estimated": bool(res.get("is_size_estimated")),
+                    "is_drm": bool(res.get("is_drm")),
+                    "size_probed": True,
+                }
+                if hasattr(self, "_candidate_meta_updated"):
+                    self._candidate_meta_updated.emit(target_rec, media_url, meta_update)
             except Exception as exc:
-                logger.debug("Manifest DRM inspection skipped for %s: %s", media_url, exc)
+                logger.debug("Candidate inspection skipped for %s: %s", media_url, exc)
 
-        asyncio.run_coroutine_threadsafe(_check_manifest_drm(), self._loop)
+        asyncio.run_coroutine_threadsafe(_check_candidate(), self._loop)
+
+    def _on_candidate_meta_updated(self, rec: Dict[str, Any], media_url: str, meta: Dict[str, Any]) -> None:
+        if self._disposed or rec not in self._tabs or not isinstance(meta, dict):
+            return
+        updated = False
+        for cand in rec.get("candidates") or []:
+            if cand.get("url") == media_url:
+                for key in ("size_bytes", "is_size_estimated", "is_drm", "size_probed"):
+                    if key in meta:
+                        cand[key] = meta[key]
+                updated = True
+                break
+        if updated and self._tabs.index(rec) == self._current_tab_index and not self.download_panel.isHidden():
+            self.download_panel.show_sniffed_candidates(rec["candidates"])
+
+    def _resolve_candidate_tab(self, first_party: str) -> Optional[Dict[str, Any]]:
+        """Match a sniffed request's first_party URL to its owning tab before falling back to active tab."""
+        clean_fp = str(first_party or "").strip()
+        if clean_fp:
+            for rec in self._tabs:
+                if str(rec.get("url") or "").strip() == clean_fp:
+                    return rec
+            fp_parsed = urlparse(clean_fp)
+            fp_origin = (fp_parsed.scheme.lower(), fp_parsed.netloc.lower())
+            if fp_origin[0] and fp_origin[1]:
+                for rec in self._tabs:
+                    rec_url = str(rec.get("url") or "").strip()
+                    if not rec_url:
+                        continue
+                    rp = urlparse(rec_url)
+                    if (rp.scheme.lower(), rp.netloc.lower()) == fp_origin:
+                        return rec
+        if 0 <= self._current_tab_index < len(self._tabs):
+            return self._tabs[self._current_tab_index]
+        return None
 
     def _on_candidate_captured(self, first_party: str, media_url: str) -> None:
-        if not (0 <= self._current_tab_index < len(self._tabs)):
+        target_rec = self._resolve_candidate_tab(first_party)
+        if target_rec is None:
             return
-        target_rec = self._tabs[self._current_tab_index]
         if any(c.get("url") == media_url for c in target_rec["candidates"]):
             return
         referer = first_party or str(target_rec.get("url") or "")
@@ -210,16 +262,14 @@ class BrowserParseMixin:
             "strategy": strat,
             "referer": referer,
         })
-        self._sync_toolbar_to_current_tab()
-        self.download_panel.show_sniffed_candidates(target_rec["candidates"])
+        if self._tabs.index(target_rec) == self._current_tab_index:
+            self._sync_toolbar_to_current_tab()
+            if not self.download_panel.isHidden():
+                self.download_panel.show_sniffed_candidates(target_rec["candidates"])
 
-        is_manifest = bool(
-            SniffWorker.is_candidate_url(media_url)
-            and any(tok in media_url.lower() for tok in (".m3u8", ".mpd"))
-        )
-        if is_manifest:
+        if SniffWorker.is_candidate_url(media_url):
             cookies, headers = self._build_request_context(media_url, referer=referer)
-            self._inspect_manifest_candidate_async(target_rec, media_url, referer, headers, cookies)
+            self._inspect_candidate_async(target_rec, media_url, referer, headers, cookies)
 
     def _on_js_sniffed_media(self, rec: Dict[str, Any], payload: Dict[str, Any]) -> None:
         """Register extensionless or disguised-extension streams detected by Content-Type/payload hooks."""
@@ -244,10 +294,14 @@ class BrowserParseMixin:
         if origin and origin != "null" and not any(k.lower() == "origin" for k in headers):
             headers["Origin"] = origin
 
+        size_bytes = max(0, int(payload.get("content_length") or 0))
         existing = next((c for c in rec["candidates"] if c.get("url") == media_url), None)
         if existing is not None:
             if referer and not existing.get("referer"):
                 existing["referer"] = referer
+            if size_bytes > 0 and not int(existing.get("size_bytes") or 0):
+                existing["size_bytes"] = size_bytes
+                existing["is_size_estimated"] = False
             if headers:
                 merged = dict(existing.get("headers") or {})
                 merged.update(headers)
@@ -262,15 +316,17 @@ class BrowserParseMixin:
             "strategy": strat,
             "referer": referer,
             "headers": headers,
+            "size_bytes": size_bytes,
+            "is_size_estimated": False,
         })
         if self._tabs.index(rec) == self._current_tab_index:
             self._sync_toolbar_to_current_tab()
             if not self.download_panel.isHidden():
                 self.download_panel.show_sniffed_candidates(rec["candidates"])
 
-        if kind in ("hls", "dash"):
+        if kind in ("hls", "dash") or size_bytes <= 0:
             cookies, req_hdrs = self._build_request_context(media_url, referer=referer, extra_headers=headers)
-            self._inspect_manifest_candidate_async(rec, media_url, referer, req_hdrs, cookies)
+            self._inspect_candidate_async(rec, media_url, referer, req_hdrs, cookies)
 
     def _scan_tab_dom_media(self, rec: Dict[str, Any]) -> None:
         """Inspect DOM <video>/<audio>/<source>/<iframe> tags for embedded media URLs."""
@@ -312,6 +368,9 @@ class BrowserParseMixin:
                 "headers": dict(headers),
             })
             added = True
+            if SniffWorker.is_candidate_url(u):
+                cookies, req_hdrs = self._build_request_context(u, referer=page_url, extra_headers=headers)
+                self._inspect_candidate_async(rec, u, page_url, req_hdrs, cookies)
 
         for fr in data.get("iframes") or []:
             if not isinstance(fr, dict):
@@ -402,10 +461,24 @@ class BrowserParseMixin:
                     rec["parsing_url"] = ""
                 if rec.get("url") == clean_url:
                     rec["parsed_meta"] = payload
-                    if payload.get("title"):
+                    best_est = int(payload.get("estimated_size") or payload.get("content_length") or 0)
+                    if best_est <= 0 and payload.get("formats"):
+                        opts = build_format_options(
+                            payload.get("formats") or [],
+                            track_mode="av",
+                            duration=float(payload.get("duration") or 0.0),
+                        )
+                        if opts:
+                            best_est = int(opts[0].get("estimated_bytes") or 0)
+                    if payload.get("title") or best_est > 0:
                         for cand in rec.get("candidates") or []:
                             if cand.get("is_page") and cand.get("url") == clean_url:
-                                cand["label"] = str(payload["title"])
+                                if payload.get("title"):
+                                    cand["label"] = str(payload["title"])
+                                if best_est > 0:
+                                    cand["size_bytes"] = best_est
+                                    cand["is_size_estimated"] = True
+                                    cand["size_probed"] = True
         if not self.download_panel.isHidden() and (
             not active_url or active_url == clean_url or self.download_panel._current_url == clean_url
         ):

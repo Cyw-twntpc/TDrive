@@ -1336,3 +1336,235 @@ def test_layer1_response_dom_sniffing_and_layer2_mse_capture_workspace(qapp, tmp
         loop.call_soon_threadsafe(loop.stop)
         th.join(timeout=2)
         loop.close()
+
+
+def test_multitab_sniffing_attribution_and_batch_guard():
+    import asyncio
+    from PySide6.QtCore import QCoreApplication
+    from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+    loop = asyncio.new_event_loop()
+    try:
+        ws = WebBrowserWorkspace(None, loop)
+        try:
+            idx_a = ws.open_new_tab("https://alpha.example/watch", switch_to=True)
+            idx_b = ws.open_new_tab("https://beta.example/page", switch_to=True)
+            ws._tabs[idx_a]["url"] = "https://alpha.example/watch"
+            ws._tabs[idx_b]["url"] = "https://beta.example/page"
+            ws._tabs[idx_a]["candidates"] = []
+            ws._tabs[idx_b]["candidates"] = []
+
+            # Background tab A stream must be attributed to tab A, not active tab B
+            ws._on_candidate_captured("https://alpha.example/watch", "https://cdn.alpha.example/a.m3u8")
+            assert len(ws._tabs[idx_a]["candidates"]) == 1
+            assert ws._tabs[idx_a]["candidates"][0]["url"] == "https://cdn.alpha.example/a.m3u8"
+            assert ws._tabs[idx_b]["candidates"] == []
+
+            # Active batch queue must not be wiped when new sniffed candidates arrive
+            ws.set_panel_expanded(True)
+            ws.download_panel.show_batch_urls(["https://example.com/1.mp4", "https://example.com/2.mp4"])
+            ws._on_candidate_captured("https://beta.example/page", "https://cdn.beta.example/b.mp4")
+            assert ws.download_panel._batch_urls == ["https://example.com/1.mp4", "https://example.com/2.mp4"]
+            assert ws.download_panel._items_list.count() == 2
+        finally:
+            ws.dispose()
+            ws.deleteLater()
+            QCoreApplication.processEvents()
+    finally:
+        loop.close()
+
+
+def test_ingest_submit_surfaces_duplicate_and_error_feedback():
+    import asyncio
+    import threading
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from PySide6.QtCore import QCoreApplication
+    from core_app.core.errors import ErrorCode
+    from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+    loop = asyncio.new_event_loop()
+    th = threading.Thread(target=loop.run_forever, daemon=True)
+    th.start()
+    try:
+        mock_svc = MagicMock()
+        mock_svc._settings_manager = None
+        mock_svc.enqueue_web_ingest = AsyncMock(
+            return_value={
+                "success": False,
+                "error_code": ErrorCode.ITEM_ALREADY_EXISTS,
+                "duplicate": {"file_name": "existing_video.mp4"},
+            }
+        )
+        ws = WebBrowserWorkspace(mock_svc, loop)
+        try:
+            ws.set_panel_expanded(True)
+            ws._on_ingest_submitted({"url": "https://example.com/video.mp4", "save_mode": "cloud"})
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and ws.download_panel._dup_file_name != "existing_video.mp4":
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+            assert ws.download_panel._dup_file_name == "existing_video.mp4"
+            assert not ws.download_panel._dup_banner.isHidden()
+
+            mock_svc.enqueue_web_ingest = AsyncMock(
+                return_value={"success": False, "error_code": ErrorCode.TASK_FAILED, "detail": "boom"}
+            )
+            ws._on_ingest_submitted({"url": "https://example.com/fail.mp4", "save_mode": "cloud"})
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and "boom" not in ws.download_panel._tool_banner_lbl.text():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+            assert not ws.download_panel._tool_banner.isHidden()
+            assert ErrorCode.TASK_FAILED in ws.download_panel._tool_banner_lbl.text()
+
+            # Verify MSE signal marshaling updates panel cleanly
+            ws._mse_state_changed.emit(True, 1024, 512, 1536, "")
+            QCoreApplication.processEvents()
+            assert ws.download_panel._mse_active is True
+            assert ws.download_panel._mse_total_bytes == 1536
+        finally:
+            ws.dispose()
+            ws.deleteLater()
+            QCoreApplication.processEvents()
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        th.join(timeout=2)
+        loop.close()
+
+
+def test_workspace_fullscreen_toggle_and_page_attribute(qapp):
+    import asyncio
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWebEngineCore import QWebEngineSettings
+    from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+    loop = asyncio.new_event_loop()
+    try:
+        ws = WebBrowserWorkspace(None, loop)
+        try:
+            idx = ws.open_new_tab("https://example.com/video", switch_to=True)
+            page = ws._tabs[idx]["page"]
+            assert page.settings().testAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled) is True
+            ua = ws._browser_ctx.get_user_agent()
+            assert "Chrome/" in ua
+            assert "QtWebEngine/" not in ua
+            assert ws._browser_ctx.profile.settings().testAttribute(
+                QWebEngineSettings.WebAttribute.FullScreenSupportEnabled
+            ) is True
+
+            ws.set_panel_expanded(True)
+            events = []
+            ws.fullscreen_toggled.connect(events.append)
+
+            ws._set_web_fullscreen(True)
+            assert events == [True]
+            assert ws.nav_rail.isHidden() is True
+            assert ws._tab_row.isHidden() is True
+            assert ws._nav_row.isHidden() is True
+            assert ws.download_panel.isHidden() is True
+
+            ws._set_web_fullscreen(False)
+            assert events == [True, False]
+            assert ws.nav_rail.isHidden() is False
+            assert ws._tab_row.isHidden() is False
+            assert ws._nav_row.isHidden() is False
+            assert ws.download_panel.isHidden() is False
+        finally:
+            ws.dispose()
+            ws.deleteLater()
+            QCoreApplication.processEvents()
+    finally:
+        loop.close()
+
+
+def test_download_dialog_fixed_layout_size_preview_and_ranking(qapp):
+    import asyncio
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QDialog
+    from core_app.presentation.native_ui.workspace.download_panel_formats import rank_and_recommend_candidates
+    from core_app.presentation.native_ui.workspace.format_catalog import build_format_options
+    from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+    # 1. Ranking promotes largest non-DRM main stream, demotes tiny files and DRM
+    ranked = rank_and_recommend_candidates([
+        {"url": "https://a.example/tiny.mp4", "label": "ad.mp4", "strategy": "memory_stream", "size_bytes": 120_000},
+        {"url": "https://a.example/drm.mpd", "label": "drm.mpd", "strategy": "sniffed_hls", "size_bytes": 900_000_000, "is_drm": True},
+        {"url": "https://a.example/page", "label": "Video Page", "strategy": "ytdlp_mux", "is_page": True},
+        {"url": "https://a.example/main.mp4", "label": "main.mp4", "strategy": "memory_stream", "size_bytes": 80_000_000},
+        {"url": "https://a.example/sub.mp4", "label": "sub.mp4", "strategy": "memory_stream", "size_bytes": 15_000_000},
+    ])
+    assert ranked[0]["url"] == "https://a.example/main.mp4"
+    assert ranked[0]["recommended"] is True
+    assert sum(1 for c in ranked if c.get("recommended")) == 1
+    assert ranked[-1]["is_drm"] is True
+
+    # 2. Format options estimate size from tbr * duration when filesize is missing
+    opts = build_format_options(
+        [{"format_id": "22", "ext": "mp4", "height": 720, "vcodec": "avc1", "acodec": "mp4a", "tbr": 2000.0}],
+        track_mode="av",
+        duration=120.0,
+    )
+    assert opts[0]["estimated_bytes"] == int(2000.0 * 1000.0 / 8.0 * 120.0)
+    assert "MB" in opts[0]["label"]
+
+    # 3. DownloadPanelWidget is a standalone modeless QDialog and never stretches when candidates grow
+    loop = asyncio.new_event_loop()
+    try:
+        ws = WebBrowserWorkspace(None, loop)
+        try:
+            assert not hasattr(ws, "_splitter")
+            assert isinstance(ws.download_panel, QDialog)
+            assert ws.download_panel.isModal() is False
+
+            ws.download_panel.reset_source()
+            ws.set_panel_expanded(True)
+            QCoreApplication.processEvents()
+            size_0 = ws.download_panel.size()
+            assert ws.download_panel._list_stack.currentIndex() == 0
+
+            ws.download_panel.reset_source()
+            ws.download_panel.show_sniffed_candidates([
+                {"url": f"https://cdn.example/v{i}.mp4", "label": f"Video {i}", "strategy": "memory_stream", "size_bytes": (i + 1) * 1_000_000}
+                for i in range(10)
+            ])
+            QCoreApplication.processEvents()
+            assert ws.download_panel._list_stack.currentIndex() == 1
+            assert ws.download_panel._items_list.count() == 10
+            assert ws.download_panel.size() == size_0
+            # Top recommended item is auto-selected; manual selection is preserved across re-ranking
+            assert ws.download_panel._current_url == "https://cdn.example/v9.mp4"
+            ws.download_panel._on_list_item_clicked(ws.download_panel._items_list.item(3))
+            chosen = ws.download_panel._current_url
+            ws.download_panel.show_sniffed_candidates([
+                {"url": "https://cdn.example/huge.mp4", "label": "Huge", "strategy": "memory_stream", "size_bytes": 500_000_000},
+                {"url": chosen, "label": "Chosen", "strategy": "memory_stream", "size_bytes": 2_000_000},
+            ])
+            assert ws.download_panel._current_url == chosen
+
+            # Size preview updates on format / time range changes
+            ws.download_panel.show_parsed_result({
+                "success": True,
+                "url": "https://example.com/watch?v=1",
+                "title": "Demo",
+                "strategy": "ytdlp_mux",
+                "duration": 100.0,
+                "formats": [
+                    {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 100_000_000},
+                    {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 10_000_000},
+                ],
+            })
+            QCoreApplication.processEvents()
+            assert not ws.download_panel._size_preview_badge.isHidden()
+            full_text = ws.download_panel._size_preview_badge.text()
+            ws.download_panel._time_start_input.setText("00:00")
+            ws.download_panel._time_end_input.setText("00:50")
+            QCoreApplication.processEvents()
+            clipped_text = ws.download_panel._size_preview_badge.text()
+            assert clipped_text != full_text
+        finally:
+            ws.dispose()
+            ws.deleteLater()
+            QCoreApplication.processEvents()
+    finally:
+        loop.close()

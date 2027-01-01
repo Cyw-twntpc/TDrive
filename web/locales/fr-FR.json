@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "En cours de capture · Vidéo {video} / Audio {audio} (total {total})",
         "mse_capture_waiting": "Capture en cours · Attente de la mise en mémoire tampon de la vidéo...",
         "mse_capture_drm_aborted": "Un flux chiffré protégé par DRM a été détecté ; la capture MSE a été interrompue et le cache a été vidé.",
-        "mse_capture_empty": "Aucun fragment de vidéo ou d’audio MSE n’a encore été reçu. Veuillez d’abord lire la vidéo, puis réessayer."
+        "mse_capture_empty": "Aucun fragment de vidéo ou d’audio MSE n’a encore été reçu. Veuillez d’abord lire la vidéo, puis réessayer.",
+        "badge_recommended": "Recommandé",
+        "size_preview_label": "Taille est. : {size}",
+        "size_exact_label": "Taille : {size}",
+        "size_unknown": "Taille inconnue",
+        "size_probing": "Vérification...",
+        "list_empty_hint": "Aucun média téléchargeable détecté. Parcourez ou lisez une vidéo pour remplir cette liste.",
+        "list_sorted_by_size_hint": "Recommandé selon la taille",
+        "footer_batch_summary": "{selected} / {total} éléments sélectionnés"
     },
     "clipboard_card": {
         "title": "URL audio/vidéo détectée dans le presse-papiers",

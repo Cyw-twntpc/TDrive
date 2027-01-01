@@ -1211,7 +1211,15 @@
         "mse_capture_stats": "Wird aufgezeichnet · Video {video} / Audio {audio} (insgesamt {total})",
         "mse_capture_waiting": "Wird erfasst · Warten auf das Puffern des Videos...",
         "mse_capture_drm_aborted": "Es wurde ein DRM-geschützter, verschlüsselter Stream erkannt. Die MSE-Aufzeichnung wurde abgebrochen und der Cache geleert.",
-        "mse_capture_empty": "Es wurden noch keine MSE-Video- oder Audio-Puffersegmente empfangen. Bitte spielen Sie das Video zunächst ab und versuchen Sie es dann erneut."
+        "mse_capture_empty": "Es wurden noch keine MSE-Video- oder Audio-Puffersegmente empfangen. Bitte spielen Sie das Video zunächst ab und versuchen Sie es dann erneut.",
+        "badge_recommended": "Empfohlen",
+        "size_preview_label": "Gesch. Größe: {size}",
+        "size_exact_label": "Dateigröße: {size}",
+        "size_unknown": "Größe unbekannt",
+        "size_probing": "Größe prüfen...",
+        "list_empty_hint": "Noch keine herunterladbaren Medien erkannt. Video öffnen oder abspielen, um diese Liste zu füllen.",
+        "list_sorted_by_size_hint": "Automatisch nach Größe empfohlen",
+        "footer_batch_summary": "{selected} / {total} Elemente ausgewählt"
     },
     "clipboard_card": {
         "title": "Audio- und Video-URLs in der Zwischenablage erkannt",

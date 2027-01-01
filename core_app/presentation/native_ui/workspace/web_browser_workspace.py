@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
     QPushButton,
-    QSplitter,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
 from core_app.application.ingest.mse_capture import MseCaptureSession
 from core_app.application.ingest.url_router import IngestUrlRouter
 from core_app.core import utils
+from core_app.core.errors import ErrorCode
 from core_app.core.settings_manager import get_localized_text
 from core_app.presentation.native_ui.workspace.browser_mse_controller import BrowserMseMixin
 from core_app.presentation.native_ui.workspace.browser_parse_coordinator import BrowserParseMixin
@@ -51,11 +51,15 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
     return_to_web_nav = Signal(str)
     return_to_web_utility = Signal(str)
     telegram_link_requested = Signal(str)
+    fullscreen_toggled = Signal(bool)
     _parse_result_ready = Signal(str, dict)
     _folders_ready = Signal()
     _tool_status_updated = Signal(str, bool)
     _tools_ensure_finished = Signal(bool, str)
     _candidate_drm_detected = Signal(object, str)
+    _candidate_meta_updated = Signal(object, str, dict)
+    _mse_state_changed = Signal(bool, int, int, int, str)
+    _ingest_submit_result = Signal(dict)
 
     def __init__(self, tdrive_service, loop: asyncio.AbstractEventLoop, parent=None):
         super().__init__(parent)
@@ -78,6 +82,8 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self._bookmarks: List[Dict[str, str]] = []
         self._ensuring_tools = False
         self._disposed = False
+        self._is_web_fullscreen = False
+        self._pre_fs_panel_visible = False
         self._ctx_cache_lock = threading.Lock()
         self._request_headers_cache: Dict[str, Tuple[str, Dict[str, str]]] = {}
 
@@ -85,6 +91,9 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self._tool_status_updated.connect(self.download_panel.set_tool_status)
         self._tools_ensure_finished.connect(self._on_tools_ensure_finished)
         self._candidate_drm_detected.connect(self._on_tab_drm_detected)
+        self._candidate_meta_updated.connect(self._on_candidate_meta_updated)
+        self._mse_state_changed.connect(self._on_mse_state_changed)
+        self._ingest_submit_result.connect(self._on_ingest_submit_result)
         self.download_panel.tools_retry_requested.connect(self._on_panel_retry_requested)
         self.download_panel.parse_page_requested.connect(self._parse_active_tab_manual)
         self.download_panel.parse_url_requested.connect(self._on_panel_parse_url_requested)
@@ -103,6 +112,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 8, 8, 8)
         outer.setSpacing(0)
+        self._outer_layout = outer
 
         self.nav_rail = WorkspaceNavRail(self)
         self.nav_rail.nav_selected.connect(self._on_rail_nav_selected)
@@ -117,6 +127,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
 
         tab_row = QFrame(self._canvas)
         tab_row.setObjectName("browserTabRow")
+        self._tab_row = tab_row
         tr_layout = QHBoxLayout(tab_row)
         tr_layout.setContentsMargins(12, 8, 12, 6)
         tr_layout.setSpacing(6)
@@ -139,6 +150,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
 
         nav_row = QFrame(self._canvas)
         nav_row.setObjectName("browserNavRow")
+        self._nav_row = nav_row
         nr_layout = QHBoxLayout(nav_row)
         nr_layout.setContentsMargins(12, 4, 12, 10)
         nr_layout.setSpacing(8)
@@ -171,19 +183,15 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         nr_layout.addWidget(self._toggle_panel_btn)
         canvas_layout.addWidget(nav_row)
 
-        self._splitter = QSplitter(Qt.Orientation.Horizontal, self._canvas)
-        self._tab_stack = QStackedWidget(self._splitter)
-        self.download_panel = DownloadPanelWidget(self._splitter)
+        self._tab_stack = QStackedWidget(self._canvas)
+        canvas_layout.addWidget(self._tab_stack, 1)
+
+        self.download_panel = DownloadPanelWidget(parent=self)
         self.download_panel.collapse_requested.connect(lambda: self.set_panel_expanded(False))
         self.download_panel.ingest_submitted.connect(self._on_ingest_submitted)
         self.download_panel.folder_create_requested.connect(self._on_folder_create_requested)
-        self._splitter.addWidget(self._tab_stack)
-        self._splitter.addWidget(self.download_panel)
-        self._splitter.setStretchFactor(0, 1)
-        self._splitter.setStretchFactor(1, 0)
         self.download_panel.hide()
 
-        canvas_layout.addWidget(self._splitter, 1)
         outer.addWidget(self._canvas, 1)
 
     @staticmethod
@@ -270,11 +278,10 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
             self.apply_theme(state["theme"])
 
     def set_panel_expanded(self, expanded: bool) -> None:
-        self.download_panel.setVisible(bool(expanded))
         if expanded:
             self._refresh_panel_folders()
-            self._splitter.setSizes([max(500, self.width() - 400), 380])
             self._sync_panel_to_current_tab()
+            self.download_panel.show_centered_on(self.window() or self)
             if self._has_missing_ingest_tools():
                 self._trigger_ensure_ingest_tools()
             self._maybe_parse_active_tab()
@@ -282,6 +289,8 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
                 rec = self._tabs[self._current_tab_index]
                 if not rec.get("parsed_meta") and rec.get("page") is not None:
                     self._scan_tab_dom_media(rec)
+        else:
+            self.download_panel.hide()
 
     def _has_missing_ingest_tools(self) -> bool:
         if not self._service or not hasattr(self._service, "get_ingest_tools_status"):
@@ -469,6 +478,7 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         view.setPage(page)
         page.drm_detected.connect(lambda msg, r=rec: self._on_tab_drm_detected(r, msg))
         page.sniffed_media_detected.connect(lambda payload, r=rec: self._on_js_sniffed_media(r, payload))
+        page.fullScreenRequested.connect(self._on_page_fullscreen_requested)
         view.urlChanged.connect(lambda qurl, r=rec: self._on_tab_url_changed(r, qurl.toString()))
         view.titleChanged.connect(lambda t, r=rec: self._on_tab_title_changed(r, t))
 
@@ -503,6 +513,8 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
     def close_tab(self, index: int) -> None:
         if index < 0 or index >= len(self._tabs):
             return
+        if self._is_web_fullscreen and index == self._current_tab_index:
+            self._set_web_fullscreen(False)
         rec = self._tabs.pop(index)
         chip = self._tab_chips.pop(index)
         self._tab_strip_layout.removeWidget(chip)
@@ -689,6 +701,34 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         )
         return cookies, headers
 
+    def _on_mse_state_changed(
+        self, active: bool, video_bytes: int, audio_bytes: int, total_bytes: int, note: str
+    ) -> None:
+        if self._disposed:
+            return
+        self.download_panel.set_mse_capture_state(
+            active,
+            video_bytes=video_bytes,
+            audio_bytes=audio_bytes,
+            total_bytes=total_bytes,
+            note=note,
+        )
+
+    def _on_ingest_submit_result(self, res: Dict[str, Any]) -> None:
+        if self._disposed or not isinstance(res, dict):
+            return
+        if res.get("success"):
+            self.download_panel.clear_tool_status()
+            return
+        err_code = str(res.get("error_code") or ErrorCode.TASK_FAILED)
+        if err_code == ErrorCode.ITEM_ALREADY_EXISTS and isinstance(res.get("duplicate"), dict):
+            self.download_panel.show_duplicate_warning(str(res["duplicate"].get("file_name") or ""))
+            return
+        prefix = get_localized_text("common.error", "Error")
+        detail = str(res.get("error_detail") or res.get("detail") or "").strip()
+        msg = f"{prefix}: {err_code}" if not detail else f"{prefix}: {err_code} ({detail})"
+        self.download_panel.set_tool_status(msg, is_error=True)
+
     def _on_ingest_submitted(self, payload: Dict[str, Any]) -> None:
         if not (self._service and self._loop and self._loop.is_running()):
             return
@@ -704,7 +744,17 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
                 req["cookies"] = cookies
             if headers and not req.get("headers"):
                 req["headers"] = headers
-        asyncio.run_coroutine_threadsafe(self._service.enqueue_web_ingest(**req), self._loop)
+
+        async def _do_enqueue() -> None:
+            try:
+                res = await self._service.enqueue_web_ingest(**req)
+            except Exception as exc:
+                logger.warning("Web ingest enqueue failed for %s: %s", target_url, exc)
+                res = {"success": False, "error_code": ErrorCode.TASK_FAILED, "detail": str(exc)}
+            if not self._disposed and isinstance(res, dict):
+                self._ingest_submit_result.emit(res)
+
+        asyncio.run_coroutine_threadsafe(_do_enqueue(), self._loop)
 
     def _on_folder_create_requested(self, name: str, parent_id: int) -> None:
         if not self._service or not self._loop or not self._loop.is_running():
@@ -763,6 +813,41 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self._state_store.state_path = self._state_path
         self._state_store.save(self._bookmarks, self._tabs, self._current_tab_index)
 
+    def _on_page_fullscreen_requested(self, request) -> None:
+        """Accept HTML5 fullscreen requests from web pages and toggle workspace chrome."""
+        toggle_on = bool(request.toggleOn())
+        request.accept()
+        self._set_web_fullscreen(toggle_on)
+
+    def _set_web_fullscreen(self, enabled: bool) -> None:
+        """Hide/restore workspace chrome when an embedded HTML5 video enters or exits fullscreen."""
+        target = bool(enabled)
+        if target == self._is_web_fullscreen:
+            return
+        self._is_web_fullscreen = target
+        if target:
+            self._pre_fs_panel_visible = not self.download_panel.isHidden()
+            self._outer_layout.setContentsMargins(0, 0, 0, 0)
+            self.nav_rail.hide()
+            self._tab_row.hide()
+            self._nav_row.hide()
+            self.download_panel.hide()
+        else:
+            self._outer_layout.setContentsMargins(0, 8, 8, 8)
+            self.nav_rail.show()
+            self._tab_row.show()
+            self._nav_row.show()
+            self.download_panel.setVisible(self._pre_fs_panel_visible)
+        self.fullscreen_toggled.emit(target)
+
+    def _pause_all_media(self) -> None:
+        """Pause active HTML5 video/audio elements in materialized tabs when workspace is hidden."""
+        pause_js = "document.querySelectorAll('video, audio').forEach((m) => { try { if (!m.paused) m.pause(); } catch (_e) {} });"
+        for rec in self._tabs:
+            page = rec.get("page")
+            if page is not None:
+                page.runJavaScript(pause_js)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._update_audio_mute_states()
@@ -770,6 +855,12 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
         StyledTooltipManager.instance().hide_tooltip()
+        if not self._disposed:
+            if self._is_web_fullscreen:
+                self._set_web_fullscreen(False)
+            if self.download_panel.isVisible():
+                self.download_panel.hide()
+            self._pause_all_media()
         self._update_audio_mute_states()
 
     def apply_theme(self, theme: str) -> None:
@@ -789,6 +880,8 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         if self._disposed:
             return
         self._mse_drain_timer.stop()
+        if self._is_web_fullscreen:
+            self._set_web_fullscreen(False)
         StyledTooltipManager.instance().hide_tooltip()
         self._save_state()
         self._disposed = True
@@ -796,6 +889,8 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
             self._dispose_tab_record(rec)
         self._tabs.clear()
         self._tab_chips.clear()
+        self.download_panel.hide()
+        self.download_panel.deleteLater()
         self._browser_ctx.dispose()
 
 

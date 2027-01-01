@@ -1,6 +1,6 @@
-"""Modular UI section builders for DownloadPanelWidget."""
+"""Modular UI section builders for the standalone two-column DownloadPanelWidget dialog."""
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -28,29 +29,202 @@ class _ClickablePathCard(QFrame):
         super().mousePressEvent(event)
 
 
+class _DraggableHeader(QFrame):
+    """Frameless dialog header supporting smooth left-button drag movement."""
+
+    def __init__(self, target_window: QWidget, parent=None):
+        super().__init__(parent)
+        self._target_window = target_window
+        self._drag_offset: QPoint | None = None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, QPushButton):
+                self._drag_offset = event.globalPosition().toPoint() - self._target_window.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._target_window.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+
+class _CandidateRowWidget(QWidget):
+    """Fixed-height (56px) two-line card rendered inside the left candidate QListWidget."""
+
+    def __init__(
+        self,
+        title: str,
+        strategy_text: str,
+        size_text: str,
+        recommended: bool = False,
+        recommended_text: str = "Recommended",
+        is_drm: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setFixedHeight(56)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 7, 10, 7)
+        root.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+        self._title_lbl = QLabel(str(title or ""), self)
+        self._title_lbl.setObjectName("dpRowTitle")
+        self._title_lbl.setMinimumWidth(0)
+        self._title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top_row.addWidget(self._title_lbl, 1)
+
+        if recommended and not is_drm:
+            badge = QLabel(recommended_text, self)
+            badge.setObjectName("dpRecommendBadge")
+            top_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        elif is_drm:
+            drm_lbl = QLabel("DRM", self)
+            drm_lbl.setObjectName("dpDrmRowBadge")
+            top_row.addWidget(drm_lbl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(6)
+        self._sub_lbl = QLabel(str(strategy_text or ""), self)
+        self._sub_lbl.setObjectName("dpRowSub")
+        self._size_lbl = QLabel(str(size_text or ""), self)
+        self._size_lbl.setObjectName("dpRowSize")
+        bottom_row.addWidget(self._sub_lbl, 1)
+        bottom_row.addWidget(self._size_lbl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        root.addLayout(top_row)
+        root.addLayout(bottom_row)
+
+
 def build_panel_header(panel) -> QFrame:
-    header = QFrame(panel)
+    header = _DraggableHeader(panel, panel._window_frame)
     header.setObjectName("dpHeader")
     h_layout = QHBoxLayout(header)
     h_layout.setContentsMargins(16, 12, 12, 12)
+    h_layout.setSpacing(8)
     panel._header_title = QLabel("", header)
     panel._header_title.setObjectName("dpTitle")
+    panel._header_count_badge = QLabel("0", header)
+    panel._header_count_badge.setObjectName("dpCountBadge")
+    panel._header_count_badge.hide()
     panel._parse_page_btn = QPushButton("", header)
     panel._parse_page_btn.setObjectName("dpCloseBtn")
-    panel._parse_page_btn.setFixedSize(26, 26)
+    panel._parse_page_btn.setFixedSize(28, 28)
     panel._parse_page_btn.setIconSize(QSize(13, 13))
     panel._parse_page_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     panel._parse_page_btn.clicked.connect(panel.parse_page_requested.emit)
     panel._close_btn = QPushButton("", header)
     panel._close_btn.setObjectName("dpCloseBtn")
-    panel._close_btn.setFixedSize(26, 26)
+    panel._close_btn.setFixedSize(28, 28)
     panel._close_btn.setIconSize(QSize(13, 13))
     panel._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     panel._close_btn.clicked.connect(panel.collapse_requested.emit)
-    h_layout.addWidget(panel._header_title, 1)
+    h_layout.addWidget(panel._header_title, 0)
+    h_layout.addWidget(panel._header_count_badge, 0)
+    h_layout.addStretch(1)
     h_layout.addWidget(panel._parse_page_btn, 0)
     h_layout.addWidget(panel._close_btn, 0)
     return header
+
+
+def build_left_list_pane(panel) -> QFrame:
+    pane = QFrame(panel._window_frame)
+    pane.setObjectName("dpLeftPane")
+    pane.setFixedWidth(296)
+    layout = QVBoxLayout(pane)
+    layout.setContentsMargins(12, 12, 12, 12)
+    layout.setSpacing(8)
+
+    top_meta = QVBoxLayout()
+    top_meta.setContentsMargins(0, 0, 0, 0)
+    top_meta.setSpacing(2)
+    panel._items_label = QLabel("", pane)
+    panel._items_label.setObjectName("dpFieldLabel")
+    panel._list_sort_hint_lbl = QLabel("", pane)
+    panel._list_sort_hint_lbl.setObjectName("dpCardSub")
+    top_meta.addWidget(panel._items_label)
+    top_meta.addWidget(panel._list_sort_hint_lbl)
+    layout.addLayout(top_meta)
+
+    panel._list_stack = QStackedWidget(pane)
+    panel._list_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    empty_wrap = QFrame(panel._list_stack)
+    empty_wrap.setObjectName("dpEmptyListState")
+    empty_layout = QVBoxLayout(empty_wrap)
+    empty_layout.setContentsMargins(16, 20, 16, 20)
+    empty_layout.addStretch(1)
+    panel._empty_list_lbl = QLabel("", empty_wrap)
+    panel._empty_list_lbl.setObjectName("dpCardSub")
+    panel._empty_list_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    panel._empty_list_lbl.setWordWrap(True)
+    empty_layout.addWidget(panel._empty_list_lbl)
+    empty_layout.addStretch(1)
+
+    panel._items_list = QListWidget(panel._list_stack)
+    panel._items_list.setObjectName("dpList")
+    panel._items_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    panel._items_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    panel._items_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+    panel._items_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+    panel._items_list.setSpacing(3)
+    panel._items_list.itemClicked.connect(panel._on_list_item_clicked)
+    panel._items_list.itemChanged.connect(lambda _item: panel._update_size_preview())
+
+    panel._list_stack.addWidget(empty_wrap)
+    panel._list_stack.addWidget(panel._items_list)
+    layout.addWidget(panel._list_stack, 1)
+
+    panel._mse_card = QFrame(pane)
+    panel._mse_card.setObjectName("dpCard")
+    mse_layout = QVBoxLayout(panel._mse_card)
+    mse_layout.setContentsMargins(10, 9, 10, 9)
+    mse_layout.setSpacing(5)
+    panel._mse_title_lbl = QLabel("", panel._mse_card)
+    panel._mse_title_lbl.setObjectName("dpCardTitle")
+    panel._mse_stats_lbl = QLabel("", panel._mse_card)
+    panel._mse_stats_lbl.setObjectName("dpCardSub")
+    panel._mse_stats_lbl.setWordWrap(True)
+    panel._mse_stats_lbl.setMinimumWidth(0)
+    panel._mse_stats_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    mse_btn_row = QHBoxLayout()
+    mse_btn_row.setContentsMargins(0, 2, 0, 0)
+    mse_btn_row.setSpacing(6)
+    panel._mse_toggle_btn = QPushButton("", panel._mse_card)
+    panel._mse_toggle_btn.setObjectName("dpSecBtn")
+    panel._mse_toggle_btn.setFixedHeight(28)
+    panel._mse_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    panel._mse_toggle_btn.clicked.connect(panel._on_mse_toggle_clicked)
+    panel._mse_cancel_btn = QPushButton("", panel._mse_card)
+    panel._mse_cancel_btn.setObjectName("dpSecBtn")
+    panel._mse_cancel_btn.setFixedHeight(28)
+    panel._mse_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    panel._mse_cancel_btn.clicked.connect(panel.mse_capture_cancel_requested.emit)
+    panel._mse_cancel_btn.hide()
+    mse_btn_row.addWidget(panel._mse_toggle_btn, 1)
+    mse_btn_row.addWidget(panel._mse_cancel_btn, 0)
+    mse_layout.addWidget(panel._mse_title_lbl)
+    mse_layout.addWidget(panel._mse_stats_lbl)
+    mse_layout.addLayout(mse_btn_row)
+    layout.addWidget(panel._mse_card, 0)
+
+    panel._update_items_list_visibility()
+    return pane
 
 
 def build_status_banners(panel) -> None:
@@ -116,16 +290,27 @@ def build_source_card(panel) -> None:
     panel._media_title_lbl.setWordWrap(True)
     panel._media_title_lbl.setMinimumWidth(0)
     panel._media_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    badges_row = QHBoxLayout()
+    badges_row.setContentsMargins(0, 0, 0, 0)
+    badges_row.setSpacing(6)
     panel._strategy_badge = QLabel("", summary_card)
     panel._strategy_badge.setObjectName("dpStrategyBadge")
     panel._strategy_badge.hide()
+    panel._size_preview_badge = QLabel("", summary_card)
+    panel._size_preview_badge.setObjectName("dpSizeBadge")
+    panel._size_preview_badge.hide()
+    badges_row.addWidget(panel._strategy_badge, 0)
+    badges_row.addWidget(panel._size_preview_badge, 0)
+    badges_row.addStretch(1)
+
     panel._media_url_lbl = QLabel("", summary_card)
     panel._media_url_lbl.setObjectName("dpCardSub")
     panel._media_url_lbl.setWordWrap(True)
     panel._media_url_lbl.setMinimumWidth(0)
     panel._media_url_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     sc_layout.addWidget(panel._media_title_lbl)
-    sc_layout.addWidget(panel._strategy_badge, 0, Qt.AlignmentFlag.AlignLeft)
+    sc_layout.addLayout(badges_row)
     sc_layout.addWidget(panel._media_url_lbl)
     layout.addWidget(summary_card)
 
@@ -171,6 +356,7 @@ def build_track_format_section(panel) -> None:
     panel._format_label = QLabel("", body)
     panel._format_label.setObjectName("dpFieldLabel")
     panel._format_combo = _PanelComboBox(body)
+    panel._format_combo.currentIndexChanged.connect(lambda _idx: panel._update_size_preview())
     panel._sub_label = QLabel("", body)
     panel._sub_label.setObjectName("dpFieldLabel")
     panel._sub_combo = _PanelComboBox(body)
@@ -188,11 +374,13 @@ def build_track_format_section(panel) -> None:
     panel._time_start_input = QLineEdit(panel._time_row_widget)
     panel._time_start_input.setObjectName("dpInput")
     panel._time_start_input.setFixedHeight(32)
+    panel._time_start_input.textChanged.connect(lambda _t: panel._update_size_preview())
     panel._time_sep_lbl = QLabel("-", panel._time_row_widget)
     panel._time_sep_lbl.setObjectName("dpFieldLabel")
     panel._time_end_input = QLineEdit(panel._time_row_widget)
     panel._time_end_input.setObjectName("dpInput")
     panel._time_end_input.setFixedHeight(32)
+    panel._time_end_input.textChanged.connect(lambda _t: panel._update_size_preview())
     time_row.addWidget(panel._time_start_input, 1)
     time_row.addWidget(panel._time_sep_lbl, 0)
     time_row.addWidget(panel._time_end_input, 1)
@@ -211,56 +399,6 @@ def build_track_format_section(panel) -> None:
         panel._split_chapters_check,
     ):
         layout.addWidget(widget)
-
-
-def build_items_and_mse_section(panel) -> None:
-    body = panel._body
-    layout = panel._body_layout
-
-    panel._items_label = QLabel("", body)
-    panel._items_label.setObjectName("dpFieldLabel")
-    panel._items_list = QListWidget(body)
-    panel._items_list.setObjectName("dpList")
-    panel._items_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    panel._items_list.setTextElideMode(Qt.TextElideMode.ElideRight)
-    panel._items_list.setSpacing(2)
-    panel._items_list.itemClicked.connect(panel._on_list_item_clicked)
-    layout.addWidget(panel._items_label)
-    layout.addWidget(panel._items_list)
-    panel._update_items_list_visibility()
-
-    panel._mse_card = QFrame(body)
-    panel._mse_card.setObjectName("dpCard")
-    mse_layout = QVBoxLayout(panel._mse_card)
-    mse_layout.setContentsMargins(12, 10, 12, 10)
-    mse_layout.setSpacing(6)
-    panel._mse_title_lbl = QLabel("", panel._mse_card)
-    panel._mse_title_lbl.setObjectName("dpCardTitle")
-    panel._mse_stats_lbl = QLabel("", panel._mse_card)
-    panel._mse_stats_lbl.setObjectName("dpCardSub")
-    panel._mse_stats_lbl.setWordWrap(True)
-    panel._mse_stats_lbl.setMinimumWidth(0)
-    panel._mse_stats_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-    mse_btn_row = QHBoxLayout()
-    mse_btn_row.setContentsMargins(0, 2, 0, 0)
-    mse_btn_row.setSpacing(6)
-    panel._mse_toggle_btn = QPushButton("", panel._mse_card)
-    panel._mse_toggle_btn.setObjectName("dpSecBtn")
-    panel._mse_toggle_btn.setFixedHeight(30)
-    panel._mse_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    panel._mse_toggle_btn.clicked.connect(panel._on_mse_toggle_clicked)
-    panel._mse_cancel_btn = QPushButton("", panel._mse_card)
-    panel._mse_cancel_btn.setObjectName("dpSecBtn")
-    panel._mse_cancel_btn.setFixedHeight(30)
-    panel._mse_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    panel._mse_cancel_btn.clicked.connect(panel.mse_capture_cancel_requested.emit)
-    panel._mse_cancel_btn.hide()
-    mse_btn_row.addWidget(panel._mse_toggle_btn, 1)
-    mse_btn_row.addWidget(panel._mse_cancel_btn, 0)
-    mse_layout.addWidget(panel._mse_title_lbl)
-    mse_layout.addWidget(panel._mse_stats_lbl)
-    mse_layout.addLayout(mse_btn_row)
-    layout.addWidget(panel._mse_card)
 
 
 def build_destination_section(panel) -> None:
@@ -334,15 +472,21 @@ def build_destination_section(panel) -> None:
 
 
 def build_panel_footer(panel) -> QFrame:
-    footer = QFrame(panel)
+    footer = QFrame(panel._window_frame)
     footer.setObjectName("dpFooter")
     f_layout = QHBoxLayout(footer)
     f_layout.setContentsMargins(16, 12, 16, 14)
+    f_layout.setSpacing(12)
+    panel._footer_summary_lbl = QLabel("", footer)
+    panel._footer_summary_lbl.setObjectName("dpFooterSummary")
+    panel._footer_summary_lbl.setMinimumWidth(0)
     panel._submit_btn = QPushButton("", footer)
     panel._submit_btn.setObjectName("dpPrimaryBtn")
     panel._submit_btn.setFixedHeight(38)
+    panel._submit_btn.setMinimumWidth(180)
     panel._submit_btn.setIconSize(QSize(14, 14))
     panel._submit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     panel._submit_btn.clicked.connect(panel._on_submit)
-    f_layout.addWidget(panel._submit_btn)
+    f_layout.addWidget(panel._footer_summary_lbl, 1)
+    f_layout.addWidget(panel._submit_btn, 0)
     return footer

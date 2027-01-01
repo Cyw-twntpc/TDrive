@@ -57,17 +57,23 @@ def _friendly_acodec(acodec: str) -> str:
     return ac.split(".")[0].upper()
 
 
-def _format_size_short(size: int) -> str:
+def format_file_size(size: int, estimated: bool = True) -> str:
+    """Format byte count as exact ('142.5 MB') or estimated ('~142.5 MB'), empty when <= 0."""
     val = int(size or 0)
     if val <= 0:
         return ""
+    prefix = "~" if estimated else ""
     if val >= 1024 ** 3:
-        return f"~{val / (1024 ** 3):.2f} GB"
+        return f"{prefix}{val / (1024 ** 3):.2f} GB"
     if val >= 1024 ** 2:
-        return f"~{val / (1024 ** 2):.1f} MB"
+        return f"{prefix}{val / (1024 ** 2):.1f} MB"
     if val >= 1024:
-        return f"~{val / 1024:.0f} KB"
-    return f"~{val} B"
+        return f"{prefix}{val / 1024:.0f} KB"
+    return f"{prefix}{val} B"
+
+
+def _format_size_short(size: int) -> str:
+    return format_file_size(size, estimated=True)
 
 
 def _resolution_badge(height: int) -> str:
@@ -94,13 +100,18 @@ def _build_audio_options(
 ) -> List[Dict[str, Any]]:
     """Build curated audio-only track options sorted by bitrate descending."""
     best_a_size = int(best_m4a["filesize"]) if best_m4a else 0
+    best_label = lbls.get("best_audio") or "Best Audio Only"
+    best_sz = _format_size_short(best_a_size)
+    if best_sz:
+        best_label = f"{best_label} · {best_sz}"
     options: List[Dict[str, Any]] = [{
-        "label": lbls.get("best_audio") or "Best Audio Only",
+        "label": best_label,
         "format_id": "bestaudio[ext=m4a]/bestaudio/best",
         "vcodec": "none",
         "acodec": best_m4a["acodec"] if best_m4a else (best_audio["acodec"] if best_audio else "mp4a"),
         "track_mode": "audio",
         "estimated_bytes": best_a_size,
+        "is_size_estimated": bool(best_m4a and best_m4a.get("is_size_estimated")),
     }]
     seen_audio = set()
     for f in audio_only:
@@ -143,12 +154,14 @@ def build_format_options(
     formats: List[Dict[str, Any]],
     track_mode: str = "av",
     labels: Optional[Dict[str, str]] = None,
+    duration: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Curate, deduplicate, and label parsed yt-dlp formats for av, audio-only, or video-only modes."""
     mode = str(track_mode or "av").strip().lower()
     if mode not in ("av", "audio", "video"):
         mode = "av"
     lbls = labels or {}
+    dur_sec = max(0.0, float(duration or 0.0))
 
     parsed: List[Dict[str, Any]] = []
     for fmt in formats or []:
@@ -162,6 +175,10 @@ def build_format_options(
         abr = float(fmt.get("abr") or 0.0)
         tbr = float(fmt.get("tbr") or 0.0)
         fsize = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+        is_est = not bool(fmt.get("filesize"))
+        if fsize <= 0 and dur_sec > 0 and (tbr or abr) > 0:
+            fsize = int(((tbr or abr) * 1000.0 / 8.0) * dur_sec)
+            is_est = True
 
         raw_vc = fmt.get("vcodec")
         raw_ac = fmt.get("acodec")
@@ -219,6 +236,7 @@ def build_format_options(
             "abr": abr,
             "tbr": tbr,
             "filesize": fsize,
+            "is_size_estimated": is_est,
             "has_video": has_video,
             "has_audio": has_audio,
             "format_note": fmt_note,
@@ -254,13 +272,19 @@ def build_format_options(
         video_only = [f for f in video_all if not f["has_audio"]]
         v_candidates = video_only or video_all
         top_v = v_candidates[0] if v_candidates else None
+        top_v_size = int(top_v["filesize"]) if top_v else 0
+        top_v_label = lbls.get("best_video") or "Best Video Only (Muted)"
+        top_v_sz = _format_size_short(top_v_size)
+        if top_v_sz:
+            top_v_label = f"{top_v_label} · {top_v_sz}"
         options.append({
-            "label": lbls.get("best_video") or "Best Video Only (Muted)",
+            "label": top_v_label,
             "format_id": "bestvideo/best",
             "vcodec": top_v["vcodec"] if top_v else "avc1",
             "acodec": "none",
             "track_mode": "video",
-            "estimated_bytes": int(top_v["filesize"]) if top_v else 0,
+            "estimated_bytes": top_v_size,
+            "is_size_estimated": bool(top_v and top_v.get("is_size_estimated")),
         })
         seen_video = set()
         for f in v_candidates:
@@ -297,13 +321,18 @@ def build_format_options(
         top_av_est = int(top_av["filesize"]) + (
             0 if top_av["has_audio"] else int((best_m4a or best_audio or {}).get("filesize", 0))
         )
+    top_av_label = lbls.get("best_av") or "Best Video + Audio"
+    top_av_sz = _format_size_short(top_av_est)
+    if top_av_sz:
+        top_av_label = f"{top_av_label} · {top_av_sz}"
     options.append({
-        "label": lbls.get("best_av") or "Best Video + Audio",
+        "label": top_av_label,
         "format_id": "bestvideo+bestaudio/best",
         "vcodec": top_av["vcodec"] if top_av else "avc1",
         "acodec": (best_m4a["acodec"] if best_m4a else (best_audio["acodec"] if best_audio else "mp4a")),
         "track_mode": "av",
         "estimated_bytes": top_av_est,
+        "is_size_estimated": True,
     })
     seen_av = set()
     for f in video_all:
