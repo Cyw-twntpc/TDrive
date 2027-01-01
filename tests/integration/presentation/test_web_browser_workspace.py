@@ -1449,9 +1449,12 @@ def test_workspace_fullscreen_toggle_and_page_attribute(qapp):
             ua = ws._browser_ctx.get_user_agent()
             assert "Chrome/" in ua
             assert "QtWebEngine/" not in ua
-            assert ws._browser_ctx.profile.settings().testAttribute(
-                QWebEngineSettings.WebAttribute.FullScreenSupportEnabled
-            ) is True
+            assert (
+                ws._browser_ctx.profile.settings().testAttribute(
+                    QWebEngineSettings.WebAttribute.FullScreenSupportEnabled
+                )
+                is True
+            )
 
             ws.set_panel_expanded(True)
             events = []
@@ -1487,13 +1490,36 @@ def test_download_dialog_fixed_layout_size_preview_and_ranking(qapp):
     from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
 
     # 1. Ranking promotes largest non-DRM main stream, demotes tiny files and DRM
-    ranked = rank_and_recommend_candidates([
-        {"url": "https://a.example/tiny.mp4", "label": "ad.mp4", "strategy": "memory_stream", "size_bytes": 120_000},
-        {"url": "https://a.example/drm.mpd", "label": "drm.mpd", "strategy": "sniffed_hls", "size_bytes": 900_000_000, "is_drm": True},
-        {"url": "https://a.example/page", "label": "Video Page", "strategy": "ytdlp_mux", "is_page": True},
-        {"url": "https://a.example/main.mp4", "label": "main.mp4", "strategy": "memory_stream", "size_bytes": 80_000_000},
-        {"url": "https://a.example/sub.mp4", "label": "sub.mp4", "strategy": "memory_stream", "size_bytes": 15_000_000},
-    ])
+    ranked = rank_and_recommend_candidates(
+        [
+            {
+                "url": "https://a.example/tiny.mp4",
+                "label": "ad.mp4",
+                "strategy": "memory_stream",
+                "size_bytes": 120_000,
+            },
+            {
+                "url": "https://a.example/drm.mpd",
+                "label": "drm.mpd",
+                "strategy": "sniffed_hls",
+                "size_bytes": 900_000_000,
+                "is_drm": True,
+            },
+            {"url": "https://a.example/page", "label": "Video Page", "strategy": "ytdlp_mux", "is_page": True},
+            {
+                "url": "https://a.example/main.mp4",
+                "label": "main.mp4",
+                "strategy": "memory_stream",
+                "size_bytes": 80_000_000,
+            },
+            {
+                "url": "https://a.example/sub.mp4",
+                "label": "sub.mp4",
+                "strategy": "memory_stream",
+                "size_bytes": 15_000_000,
+            },
+        ]
+    )
     assert ranked[0]["url"] == "https://a.example/main.mp4"
     assert ranked[0]["recommended"] is True
     assert sum(1 for c in ranked if c.get("recommended")) == 1
@@ -1524,10 +1550,17 @@ def test_download_dialog_fixed_layout_size_preview_and_ranking(qapp):
             assert ws.download_panel._list_stack.currentIndex() == 0
 
             ws.download_panel.reset_source()
-            ws.download_panel.show_sniffed_candidates([
-                {"url": f"https://cdn.example/v{i}.mp4", "label": f"Video {i}", "strategy": "memory_stream", "size_bytes": (i + 1) * 1_000_000}
-                for i in range(10)
-            ])
+            ws.download_panel.show_sniffed_candidates(
+                [
+                    {
+                        "url": f"https://cdn.example/v{i}.mp4",
+                        "label": f"Video {i}",
+                        "strategy": "memory_stream",
+                        "size_bytes": (i + 1) * 1_000_000,
+                    }
+                    for i in range(10)
+                ]
+            )
             QCoreApplication.processEvents()
             assert ws.download_panel._list_stack.currentIndex() == 1
             assert ws.download_panel._items_list.count() == 10
@@ -1536,24 +1569,40 @@ def test_download_dialog_fixed_layout_size_preview_and_ranking(qapp):
             assert ws.download_panel._current_url == "https://cdn.example/v9.mp4"
             ws.download_panel._on_list_item_clicked(ws.download_panel._items_list.item(3))
             chosen = ws.download_panel._current_url
-            ws.download_panel.show_sniffed_candidates([
-                {"url": "https://cdn.example/huge.mp4", "label": "Huge", "strategy": "memory_stream", "size_bytes": 500_000_000},
-                {"url": chosen, "label": "Chosen", "strategy": "memory_stream", "size_bytes": 2_000_000},
-            ])
+            ws.download_panel.show_sniffed_candidates(
+                [
+                    {
+                        "url": "https://cdn.example/huge.mp4",
+                        "label": "Huge",
+                        "strategy": "memory_stream",
+                        "size_bytes": 500_000_000,
+                    },
+                    {"url": chosen, "label": "Chosen", "strategy": "memory_stream", "size_bytes": 2_000_000},
+                ]
+            )
             assert ws.download_panel._current_url == chosen
 
             # Size preview updates on format / time range changes
-            ws.download_panel.show_parsed_result({
-                "success": True,
-                "url": "https://example.com/watch?v=1",
-                "title": "Demo",
-                "strategy": "ytdlp_mux",
-                "duration": 100.0,
-                "formats": [
-                    {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 100_000_000},
-                    {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 10_000_000},
-                ],
-            })
+            ws.download_panel.show_parsed_result(
+                {
+                    "success": True,
+                    "url": "https://example.com/watch?v=1",
+                    "title": "Demo",
+                    "strategy": "ytdlp_mux",
+                    "duration": 100.0,
+                    "formats": [
+                        {
+                            "format_id": "137",
+                            "ext": "mp4",
+                            "height": 1080,
+                            "vcodec": "avc1",
+                            "acodec": "none",
+                            "filesize": 100_000_000,
+                        },
+                        {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 10_000_000},
+                    ],
+                }
+            )
             QCoreApplication.processEvents()
             assert not ws.download_panel._size_preview_badge.isHidden()
             full_text = ws.download_panel._size_preview_badge.text()
