@@ -26,6 +26,15 @@ def _facade():
     return ingest_service
 
 
+async def _cleanup_mse_session(session: MseCaptureSession) -> None:
+    """Await async MSE session cleanup when supported, falling back to sync cleanup."""
+    acleanup_fn = getattr(session, "acleanup", None)
+    if inspect.iscoroutinefunction(acleanup_fn):
+        await acleanup_fn()
+    else:
+        session.cleanup()
+
+
 class MseMuxRunnerMixin:
     """Mixin orchestrating MSE captured-buffer muxing and local/cloud persistence."""
 
@@ -157,7 +166,7 @@ class MseMuxRunnerMixin:
             await flush_fn()
         stats = session.get_stats()
         if int(stats.get("total_bytes") or 0) <= 0:
-            session.cleanup()
+            await _cleanup_mse_session(session)
             return {"success": False, "error_code": ErrorCode.INGEST_PARSE_FAILED}
 
         resolved_mode = "local" if str(save_mode or "cloud").strip().lower() == "local" else "cloud"
@@ -171,7 +180,7 @@ class MseMuxRunnerMixin:
             allow_duplicate=True,
         )
         if not dest_res.get("success"):
-            session.cleanup()
+            await _cleanup_mse_session(session)
             return dest_res
 
         folder_id: Optional[int] = dest_res["folder_id"]
@@ -319,7 +328,7 @@ class MseMuxRunnerMixin:
                 )
             finally:
                 await self._drain_stage_updates()
-                session.cleanup()
+                await _cleanup_mse_session(session)
                 self._active_ingest_tasks.pop(task_id, None)
 
         bg = (

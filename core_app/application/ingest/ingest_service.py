@@ -208,11 +208,12 @@ class IngestService(
 
         def _cb(_tid: str, current: int, total: int, stage: str = "encrypting") -> None:
             pct = min(100, int(current * 100 / total)) if total else 0
+            normalized_stage = "uploading" if stage == "encrypting" else stage
             self._emit_progress(
                 self._build_ingest_progress(
                     task_id=task_id,
                     strategy="memory_stream",
-                    stage=stage,
+                    stage=normalized_stage,
                     stage_progress=pct,
                     domain=domain,
                     file_name=file_name,
