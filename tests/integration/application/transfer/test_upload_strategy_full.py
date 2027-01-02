@@ -183,6 +183,9 @@ class TestUploadStrategyFullFlow:
                             mock_client, "task-empty", "sub-empty", str(test_file), 1, progress_cb
                         )
 
+        assert progress_cb._calls, "Expected progress callback invocations for 0-byte upload"
+        assert "sub-empty" not in self.ctx._active_sub_tasks["task-empty"]
+
     async def test_upload_files_triggers_sync_busy(self):
         test_file = self.tmp_path / "busy_test.txt"
         test_file.write_bytes(b"busy" * 50)
@@ -252,20 +255,39 @@ class TestUploadStrategyFullFlow:
         task_info = {
             "task_id": "cleanup-task",
             "type": "upload",
-            "created_artifacts": [{"type": "folder", "db_id": 10}, {"type": "folder", "db_id": 20}],
+            "created_artifacts": [
+                {"artifact_type": "folder", "db_id": 10},
+                {"artifact_type": "folder", "db_id": 20},
+            ],
         }
 
+        self.ctx.trash_repo = MagicMock()
+        self.ctx.trash_repo.remove_folder = MagicMock(
+            side_effect=lambda folder_id: [{"parent_id": 1, "msg_ids_to_delete": [folder_id + 100]}]
+        )
         self.ctx.shared_state.client = MagicMock()
         self.ctx.shared_state.client.is_connected = MagicMock(return_value=True)
         self.ctx.shared_state.client.delete_messages = AsyncMock()
         self.ctx.shared_state.loop = asyncio.get_running_loop()
 
-        with patch(
-            "core_app.application.transfer.strategies.upload_strategy.utils.ensure_client_connected",
-            new_callable=AsyncMock,
-            return_value=self.ctx.shared_state.client,
+        with (
+            patch(
+                "core_app.application.transfer.strategies.upload_strategy.utils.ensure_client_connected",
+                new_callable=AsyncMock,
+                return_value=self.ctx.shared_state.client,
+            ),
+            patch.object(self.strategy, "collect_unreferenced_orphan_msg_ids", return_value=[]),
+            patch.object(self.strategy, "delete_orphan_messages", new_callable=AsyncMock) as mock_del_orphans,
         ):
             await self.strategy.cleanup(task_info)
+
+        self.ctx.trash_repo.remove_folder.assert_any_call(10)
+        self.ctx.trash_repo.remove_folder.assert_any_call(20)
+        self.ctx.metadata_manager.handle_deletion.assert_awaited_once()
+        mock_del_orphans.assert_awaited_once_with(self.ctx.shared_state.client, [110, 120])
+        self.ctx.db.sync_manager.set_busy.assert_any_call(True)
+        self.ctx.db.sync_manager.set_busy.assert_any_call(False)
+        self.ctx._trigger_folder_refresh.assert_called_once()
 
     async def test_upload_mixed_dedup_and_new(self):
         test_file1 = self.tmp_path / "new_file.txt"

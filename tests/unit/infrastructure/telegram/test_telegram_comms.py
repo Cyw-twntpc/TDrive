@@ -3,6 +3,7 @@ Unit tests for permanent mute enforcement, message count lookup,
 dialog scanning, and automatic group rotation in telegram_comms.py.
 """
 
+import logging
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
@@ -39,13 +40,16 @@ class TestEnsurePermanentlyMuted:
         assert request.settings.mute_until == 2147483647
 
     @pytest.mark.asyncio
-    async def test_ensure_permanently_muted_exception_logged(self):
+    async def test_ensure_permanently_muted_exception_logged(self, caplog):
         client = AsyncMock()
         client.get_input_entity = AsyncMock(side_effect=RuntimeError("RPC failure"))
 
         shared_state = SharedState()
         shared_state.client = client
-        await telegram_comms._ensure_permanently_muted(shared_state, -100123456789)
+        with caplog.at_level(logging.WARNING):
+            await telegram_comms._ensure_permanently_muted(shared_state, -100123456789)
+        assert "Failed to permanently mute notifications" in caplog.text
+        assert "RPC failure" in caplog.text
 
 
 # ──────────────────────────────────────────────────────────────────────────────

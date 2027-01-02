@@ -47,18 +47,7 @@ def _collect_query_results(bridge, trigger_fn, expected_ids, timeout_s=5.0):
     return results
 
 
-# --- 1. Test Retired Sync Primitives ---
-
-
-def test_bridge_sync_primitives_removed(web_bridge):
-    bridge = web_bridge.bridge
-    assert not hasattr(bridge, "_is_busy")
-    assert not hasattr(bridge, "_async_call")
-    assert not hasattr(bridge, "_wait_for_async")
-    assert not hasattr(bridge, "create_folder")
-
-
-# --- 2. Test Window Control Slots & Signals ---
+# --- 1. Test Window Control Slots & Signals ---
 
 
 def test_window_control_slots(web_bridge):
