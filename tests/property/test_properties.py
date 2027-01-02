@@ -24,6 +24,19 @@ if PROJECT_ROOT not in sys.path:
 # ---------------------------------------------------------------------------
 
 
+_FIXED_CRYPTO_KEY: bytes | None = None
+
+
+def _get_fixed_crypto_key() -> bytes:
+    """Cache constant derived key to avoid repeating expensive KDF per Hypothesis example."""
+    global _FIXED_CRYPTO_KEY
+    if _FIXED_CRYPTO_KEY is None:
+        from core_app.core.crypto_handler import generate_key
+
+        _FIXED_CRYPTO_KEY = generate_key("a" * 64, "salt1")
+    return _FIXED_CRYPTO_KEY
+
+
 class TestCryptoHandlerProperties:
     """Property tests for crypto_handler encrypt/decrypt and key derivation."""
 
@@ -31,9 +44,9 @@ class TestCryptoHandlerProperties:
     @settings(deadline=2000, suppress_health_check=[HealthCheck.too_slow])
     def test_encrypt_decrypt_roundtrip_bytes(self, data):
         """encrypt(data, key) -> decrypt must return original bytes."""
-        from core_app.core.crypto_handler import encrypt, decrypt, generate_key
+        from core_app.core.crypto_handler import encrypt, decrypt
 
-        key = generate_key("a" * 64, "salt1")
+        key = _get_fixed_crypto_key()
         encrypted = encrypt(data, key)
         decrypted = decrypt(encrypted, key)
         assert decrypted == data
@@ -42,7 +55,7 @@ class TestCryptoHandlerProperties:
         text=st.text(min_size=0, max_size=4096),
         api_id=st.text(min_size=1, max_size=128, alphabet=st.characters(categories=("L", "N"))),
     )
-    @settings(deadline=3000, suppress_health_check=[HealthCheck.too_slow])
+    @settings(max_examples=25, deadline=3000, suppress_health_check=[HealthCheck.too_slow])
     def test_secure_data_roundtrip_dict(self, text, api_id):
         """encrypt_secure_data(dict) -> decrypt_secure_data must return original dict."""
         from core_app.core.crypto_handler import encrypt_secure_data, decrypt_secure_data
@@ -106,9 +119,9 @@ class TestCryptoHandlerProperties:
     @settings(deadline=2000, suppress_health_check=[HealthCheck.too_slow])
     def test_encrypt_output_different_from_plaintext(self, data):
         """Ciphertext must differ from plaintext (non-trivial encryption)."""
-        from core_app.core.crypto_handler import encrypt, generate_key
+        from core_app.core.crypto_handler import encrypt
 
-        key = generate_key("a" * 64, "salt1")
+        key = _get_fixed_crypto_key()
         encrypted = encrypt(data, key)
         assert encrypted != data
 

@@ -8,7 +8,8 @@ from core_app.application.sync.sync_manager import SyncManager
 @pytest.mark.asyncio
 class TestSyncManagerE2E:
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, monkeypatch):
+        monkeypatch.setattr(SyncManager, "DEBOUNCE_DELAY", 0.05)
         self.sm = SyncManager()
         self.sync_calls = []
 
@@ -27,7 +28,7 @@ class TestSyncManagerE2E:
         assert self.sm._score == 1
         assert self.sm._timer is not None
 
-        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.5)
+        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.08)
         assert len(self.sync_calls) >= 1
 
     async def test_add_change_immediate_trigger(self):
@@ -35,7 +36,7 @@ class TestSyncManagerE2E:
         self.sm.set_callback(self.mock_sync, loop)
         self.sm.add_change(score_delta=SyncManager.SCORE_THRESHOLD_IMMEDIATE + 1)
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.08)
         assert len(self.sync_calls) >= 1
         assert self.sm._score == 0
 
@@ -45,11 +46,11 @@ class TestSyncManagerE2E:
         self.sm.set_busy(True)
         self.sm.add_change(score_delta=5)
 
-        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.5)
+        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.08)
         assert len(self.sync_calls) == 0
 
         self.sm.set_busy(False)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.08)
         assert len(self.sync_calls) >= 1
 
     async def test_busy_counter_reference_counting(self):
@@ -59,15 +60,15 @@ class TestSyncManagerE2E:
         self.sm.set_busy(True)
         self.sm.add_change(score_delta=10)
 
-        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.5)
+        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.08)
         assert len(self.sync_calls) == 0
 
         self.sm.set_busy(False)
-        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.5)
+        await asyncio.sleep(SyncManager.DEBOUNCE_DELAY + 0.08)
         assert len(self.sync_calls) == 0
 
         self.sm.set_busy(False)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.08)
         assert len(self.sync_calls) >= 1
 
     async def test_force_sync_score_during_busy(self):
@@ -76,7 +77,7 @@ class TestSyncManagerE2E:
         self.sm.set_busy(True)
         self.sm.add_change(score_delta=SyncManager.FORCE_SYNC_SCORE)
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.08)
         assert len(self.sync_calls) >= 1
 
     async def test_failed_sync_retains_dirty_and_schedules_backoff_retry(self):
@@ -101,6 +102,8 @@ class TestSyncManagerE2E:
         assert self.sm.has_pending_changes() is False
 
     async def test_dirty_flag_stays_true_if_new_write_happens_mid_sync(self):
+        # Keep debounce long enough that the mid-sync mutation does not flush during the assertion window.
+        self.sm.DEBOUNCE_DELAY = 2.0
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
         release = asyncio.Event()

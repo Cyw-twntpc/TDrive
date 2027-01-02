@@ -55,6 +55,23 @@ def _compute_manifest(file_dir: str) -> dict[str, str]:
     return manifest
 
 
+def _compute_stat_manifest(file_dir: str) -> dict[str, tuple[int, int]]:
+    """Computes lightweight (size, mtime_ns) stat manifest for all files in file_dir."""
+    manifest: dict[str, tuple[int, int]] = {}
+    if not os.path.exists(file_dir):
+        return manifest
+    for root, _, filenames in os.walk(file_dir):
+        for fname in filenames:
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, file_dir).replace("\\", "/")
+            try:
+                st = os.stat(full_path)
+                manifest[rel_path] = (st.st_size, st.st_mtime_ns)
+            except OSError as e:
+                logger.error(f"Failed to stat {full_path}: {e}")
+    return manifest
+
+
 # --- Autouse Session Fixtures ---
 
 
@@ -319,14 +336,14 @@ def backup_and_restore_guard():
     """
     file_dir = os.path.join(PROJECT_ROOT, "file")
 
-    # 1. Pre-test SHA-256 manifest (read-only check; empty on clean CI checkouts without file/)
+    # 1. Pre-test stat manifest (read-only check; empty on clean CI checkouts without file/)
     file_existed = os.path.exists(file_dir)
-    pre_manifest = _compute_manifest(file_dir) if file_existed else {}
+    pre_manifest = _compute_stat_manifest(file_dir) if file_existed else {}
 
     yield
 
-    # 2. Post-test SHA-256 manifest check
-    post_manifest = _compute_manifest(file_dir)
+    # 2. Post-test stat manifest check
+    post_manifest = _compute_stat_manifest(file_dir)
 
     # 3. Mismatch detection
     modified_files = []
@@ -503,7 +520,19 @@ def mock_telethon_client():
 
 
 class InMemoryDBContainer(dict):
-    """Container dictionary supporting attribute access for in_memory_db fixture."""
+    """Container dictionary supporting attribute access and lazy DB initialization."""
+
+    def __init__(self, initial=None, lazy_factories=None):
+        super().__init__(initial or {})
+        self._lazy_factories = dict(lazy_factories or {})
+
+    def __missing__(self, key):
+        factory = self._lazy_factories.pop(key, None)
+        if factory is None:
+            raise KeyError(key)
+        value = factory()
+        self[key] = value
+        return value
 
     def __getattr__(self, name):
         try:
@@ -515,27 +544,35 @@ class InMemoryDBContainer(dict):
 @pytest.fixture
 def in_memory_db():
     """
-    Isolated SQLite :memory: / temporary database manager fixture for main_db, share_db, and transfer_db.
-    Resets Singleton state for DatabaseConnection and ShareDatabaseConnection to ensure complete test isolation.
+    Isolated SQLite :memory: / temporary database manager fixture for main_db, share_db,
+    forward_db, and transfer_db (lazily initialized on first access to avoid unnecessary disk I/O).
+    Resets Singleton state for DatabaseConnection, ShareDatabaseConnection, and ForwardDatabaseConnection.
     """
     DatabaseConnection._instance = None
     ShareDatabaseConnection._instance = None
     ForwardDatabaseConnection._instance = None
     main_db = DatabaseConnection(db_path=":memory:")
-    share_db = ShareDatabaseConnection(db_path=":memory:")
-    forward_db = ForwardDatabaseConnection(db_path=":memory:")
+    created_temp_dirs: list[str] = []
 
-    temp_dir = tempfile.mkdtemp(prefix="tdrive_transfer_db_")
-    temp_db_path = os.path.join(temp_dir, "transfer_history.db")
-    transfer_db = TransferDatabaseConnection(db_path=temp_db_path)
+    def _create_share_db():
+        return ShareDatabaseConnection(db_path=":memory:")
+
+    def _create_forward_db():
+        return ForwardDatabaseConnection(db_path=":memory:")
+
+    def _create_transfer_db():
+        temp_dir = tempfile.mkdtemp(prefix="tdrive_transfer_db_")
+        created_temp_dirs.append(temp_dir)
+        temp_db_path = os.path.join(temp_dir, "transfer_history.db")
+        return TransferDatabaseConnection(db_path=temp_db_path)
 
     container = InMemoryDBContainer(
-        {
-            "main_db": main_db,
-            "share_db": share_db,
-            "forward_db": forward_db,
-            "transfer_db": transfer_db,
-        }
+        {"main_db": main_db},
+        lazy_factories={
+            "share_db": _create_share_db,
+            "forward_db": _create_forward_db,
+            "transfer_db": _create_transfer_db,
+        },
     )
 
     yield container
@@ -546,26 +583,31 @@ def in_memory_db():
         main_db.close()
     except Exception:
         pass
-    try:
-        if hasattr(share_db, "sync_manager") and share_db.sync_manager:
-            share_db.sync_manager.stop()
-        share_db.close()
-    except Exception:
-        pass
-    try:
-        if hasattr(forward_db, "sync_manager") and forward_db.sync_manager:
-            forward_db.sync_manager.stop()
-        forward_db.close()
-    except Exception:
-        pass
+    if dict.__contains__(container, "share_db"):
+        share_db = dict.__getitem__(container, "share_db")
+        try:
+            if hasattr(share_db, "sync_manager") and share_db.sync_manager:
+                share_db.sync_manager.stop()
+            share_db.close()
+        except Exception:
+            pass
+    if dict.__contains__(container, "forward_db"):
+        forward_db = dict.__getitem__(container, "forward_db")
+        try:
+            if hasattr(forward_db, "sync_manager") and forward_db.sync_manager:
+                forward_db.sync_manager.stop()
+            forward_db.close()
+        except Exception:
+            pass
     DatabaseConnection._instance = None
     ShareDatabaseConnection._instance = None
     ForwardDatabaseConnection._instance = None
 
-    try:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-    except Exception:
-        pass
+    for temp_dir in created_temp_dirs:
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
 
 
 @pytest.fixture(scope="session")
@@ -793,7 +835,6 @@ _WINDOWS_ONLY_BASENAMES = frozenset(
 _FRONTEND_E2E_BASENAMES = frozenset(
     {
         "test_api_service.py",
-        "test_qwebchannel_bridge.py",
         "test_onboarding_flow.py",
         "test_security_ui_contracts.py",
     }

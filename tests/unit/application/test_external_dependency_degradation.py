@@ -43,8 +43,11 @@ class TestExternalDependencyDegradationMatrix:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("component", ["vlc", "LibreOffice", "ffmpeg"])
     async def test_vendor_missing_returns_not_installed_and_handles_download_failure(
-        self, tmp_path: Path, component: str
+        self, tmp_path: Path, component: str, monkeypatch
     ):
+        from core_app.application.system import resumable_download
+
+        monkeypatch.setattr(resumable_download.asyncio, "sleep", AsyncMock())
         manager = VendorComponentManager(
             vendor_dir=tmp_path / "vendor",
             search_dirs=[tmp_path / "vendor"],
