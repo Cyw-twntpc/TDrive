@@ -490,13 +490,13 @@ class AuthService:
                 logger.warning("API credentials invalid when sending verification code.")
                 return {"success": False, "error_code": ErrorCode.INVALID_API_CREDENTIALS}
             except FloodWaitError as exc:
-                logger.warning(f"FloodWait ({exc.seconds}s) while sending verification code to {phone_number}.")
+                logger.warning("FloodWait (%ss) while sending verification code.", exc.seconds)
                 return {"success": False, "error_code": ErrorCode.FLOOD_WAIT_ERROR}
             except PhoneNumberInvalidError:
-                logger.warning(f"Invalid phone number provided: {phone_number}")
+                logger.warning("Invalid phone number provided.")
                 return {"success": False, "error_code": ErrorCode.PHONE_NUMBER_INVALID}
             except Exception as e:
-                logger.error(f"Failed to send code to {phone_number}: {e}", exc_info=True)
+                logger.error("Failed to send verification code: %s", e, exc_info=True)
                 return {"success": False, "error_code": ErrorCode.SEND_CODE_FAILED}
 
     async def submit_verification_code(self, code: str) -> Dict[str, Any]:
