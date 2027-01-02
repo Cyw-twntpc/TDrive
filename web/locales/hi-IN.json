@@ -1219,7 +1219,9 @@
         "size_probing": "आकार जाँचा जा रहा है...",
         "list_empty_hint": "अभी कोई डाउनलोड योग्य मीडिया नहीं मिला। इस सूची को भरने के लिए वीडियो ब्राउज़ करें या चलाएँ।",
         "list_sorted_by_size_hint": "आकार के अनुसार स्वतः अनुशंसित",
-        "footer_batch_summary": "{selected} / {total} आइटम चयनित"
+        "footer_batch_summary": "{selected} / {total} आइटम चयनित",
+        "dialog_clear_session_title": "ब्राउज़र सत्र साफ़ करें",
+        "dialog_clear_session_msg": "यह अंतर्निर्मित ब्राउज़र में लॉग इन की गई सभी वेबसाइटों से आपको साइन आउट कर देगा और HTTP कैश साफ़ कर देगा।\n\nआपका Telegram लॉगिन, क्लाउड फ़ाइलें, बुकमार्क और खुले टैब प्रभावित नहीं होंगे।"
     },
     "clipboard_card": {
         "title": "क्लिपबोर्ड मीडिया URL का पता चला",

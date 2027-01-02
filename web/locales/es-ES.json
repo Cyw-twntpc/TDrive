@@ -1219,7 +1219,9 @@
         "size_probing": "Comprobando...",
         "list_empty_hint": "Aún no se detectaron medios descargables. Navega o reproduce un video para llenar esta lista.",
         "list_sorted_by_size_hint": "Recomendado por tamaño",
-        "footer_batch_summary": "{selected} / {total} elementos seleccionados"
+        "footer_batch_summary": "{selected} / {total} elementos seleccionados",
+        "dialog_clear_session_title": "Borrar sesión del navegador",
+        "dialog_clear_session_msg": "Esto cerrará sesión en todos los sitios web abiertos en el navegador integrado y borrará su caché HTTP.\n\nTu inicio de sesión de Telegram, archivos en la nube, marcadores y pestañas no se verán afectados."
     },
     "clipboard_card": {
         "title": "Se ha detectado una URL de audio o vídeo en el portapapeles",

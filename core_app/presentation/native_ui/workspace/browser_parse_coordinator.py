@@ -36,6 +36,9 @@ class BrowserParseMixin:
         download_panel: Any
         navigate_tab_record: Any
 
+        @staticmethod
+        def _get_tab_page_title(rec: Dict[str, Any]) -> str: ...
+
     def _register_playable_page_candidate(self, rec: Dict[str, Any]) -> None:
         """Promote playable media platform URLs (e.g. YouTube Shorts/Watch) over raw adaptive chunks."""
         url = str(rec.get("url") or "").strip()
@@ -224,7 +227,9 @@ class BrowserParseMixin:
                 updated = True
                 break
         if updated and self._tabs.index(rec) == self._current_tab_index and not self.download_panel.isHidden():
-            self.download_panel.show_sniffed_candidates(rec["candidates"])
+            self.download_panel.show_sniffed_candidates(
+                rec["candidates"], page_title=self._get_tab_page_title(rec)
+            )
 
     def _resolve_candidate_tab(self, first_party: str) -> Optional[Dict[str, Any]]:
         """Match a sniffed request's first_party URL to its owning tab before falling back to active tab."""
@@ -265,7 +270,9 @@ class BrowserParseMixin:
         if self._tabs.index(target_rec) == self._current_tab_index:
             self._sync_toolbar_to_current_tab()
             if not self.download_panel.isHidden():
-                self.download_panel.show_sniffed_candidates(target_rec["candidates"])
+                self.download_panel.show_sniffed_candidates(
+                    target_rec["candidates"], page_title=self._get_tab_page_title(target_rec)
+                )
 
         if SniffWorker.is_candidate_url(media_url):
             cookies, headers = self._build_request_context(media_url, referer=referer)
@@ -322,7 +329,9 @@ class BrowserParseMixin:
         if self._tabs.index(rec) == self._current_tab_index:
             self._sync_toolbar_to_current_tab()
             if not self.download_panel.isHidden():
-                self.download_panel.show_sniffed_candidates(rec["candidates"])
+                self.download_panel.show_sniffed_candidates(
+                    rec["candidates"], page_title=self._get_tab_page_title(rec)
+                )
 
         if kind in ("hls", "dash") or size_bytes <= 0:
             cookies, req_hdrs = self._build_request_context(media_url, referer=referer, extra_headers=headers)
@@ -393,7 +402,9 @@ class BrowserParseMixin:
         if added and self._tabs.index(rec) == self._current_tab_index:
             self._sync_toolbar_to_current_tab()
             if not self.download_panel.isHidden():
-                self.download_panel.show_sniffed_candidates(rec["candidates"])
+                self.download_panel.show_sniffed_candidates(
+                    rec["candidates"], page_title=self._get_tab_page_title(rec)
+                )
 
     def _schedule_parse_url(
         self,

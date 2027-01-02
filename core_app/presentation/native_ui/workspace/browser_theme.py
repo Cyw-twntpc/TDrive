@@ -33,7 +33,6 @@ def apply_workspace_theme(workspace, theme: str) -> None:
     workspace._reload_btn.setIcon(get_svg_icon("reload", sec_fg, 15))
     workspace._sniff_badge_btn.setIcon(get_svg_icon("download", accent, 14))
     workspace._clear_session_btn.setIcon(get_svg_icon("broom", sec_fg, 14))
-    workspace._toggle_panel_btn.setIcon(get_svg_icon("panel", sec_fg, 14))
     for i, chip in enumerate(workspace._tab_chips):
         chip.apply_icons(is_dark, i == workspace._current_tab_index)
 

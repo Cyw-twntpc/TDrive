@@ -1219,7 +1219,9 @@
         "size_probing": "探测大小中...",
         "list_empty_hint": "尚未检测到可下载媒体，浏览或播放视频后将自动出现在此处。",
         "list_sorted_by_size_hint": "按文件大小自动推荐",
-        "footer_batch_summary": "已选择 {selected} / {total} 项"
+        "footer_batch_summary": "已选择 {selected} / {total} 项",
+        "dialog_clear_session_title": "清除浏览器会话",
+        "dialog_clear_session_msg": "这将会退出所有在内置浏览器中登录过的网站，并清除网页 HTTP 缓存。\n\n您的 Telegram 登录状态、云端文件、书签与标签页列表不会受到影响。"
     },
     "clipboard_card": {
         "title": "检测到剪贴板音视频网址",

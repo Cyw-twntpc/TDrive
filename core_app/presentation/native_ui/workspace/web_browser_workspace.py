@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -165,13 +166,10 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self._omnibox.returnPressed.connect(self._on_omnibox_submit)
 
         self._sniff_badge_btn = self._make_action_btn(
-            nav_row, "browserSniffBadge", lambda: self.set_panel_expanded(True)
+            nav_row, "browserSniffBadge", self.toggle_panel
         )
         self._clear_session_btn = self._make_action_btn(
-            nav_row, "browserActionBtn", self.clear_browser_session
-        )
-        self._toggle_panel_btn = self._make_action_btn(
-            nav_row, "browserActionBtn", self.toggle_panel
+            nav_row, "browserActionBtn", self._on_clear_session_clicked
         )
 
         nr_layout.addWidget(self._back_btn)
@@ -180,7 +178,6 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         nr_layout.addWidget(self._omnibox, 1)
         nr_layout.addWidget(self._sniff_badge_btn)
         nr_layout.addWidget(self._clear_session_btn)
-        nr_layout.addWidget(self._toggle_panel_btn)
         canvas_layout.addWidget(nav_row)
 
         self._tab_stack = QStackedWidget(self._canvas)
@@ -231,7 +228,6 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
             get_localized_text("browser.omnibox_placeholder", "Enter URL, media link, t.me/ link, or search...")
         )
         self._clear_session_btn.setText(get_localized_text("browser.btn_clear_session", "Clear Session"))
-        self._toggle_panel_btn.setText(get_localized_text("browser.btn_panel", "Panel"))
 
         new_tab_title = get_localized_text("browser.new_tab", "New Tab")
         is_dark = self._theme == "dark"
@@ -578,15 +574,34 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
         self.download_panel.set_drm_warning(rec.get("drm_warn") or "")
         self._sync_mse_card_to_tab(rec)
         url = str(rec.get("url") or "").strip()
+        page_title = self._get_tab_page_title(rec)
+        self.download_panel.set_page_title(page_title)
         parsed_meta = rec.get("parsed_meta")
         if isinstance(parsed_meta, dict) and parsed_meta.get("url") == url and url:
             self.download_panel.show_parsed_result(parsed_meta)
         elif rec.get("candidates"):
-            self.download_panel.show_sniffed_candidates(rec["candidates"])
+            self.download_panel.show_sniffed_candidates(rec["candidates"], page_title=page_title)
         elif rec.get("parsing_url"):
-            self.download_panel.show_parsing_state(rec["parsing_url"], title=str(rec.get("title") or ""))
+            self.download_panel.show_parsing_state(rec["parsing_url"], title=page_title)
         else:
             self.download_panel.reset_source()
+
+    @staticmethod
+    def _get_tab_page_title(rec: Dict[str, Any]) -> str:
+        """Return the webpage title when it is not empty, a raw URL, or a tab placeholder."""
+        raw = str(rec.get("title") or "").strip()
+        if not raw:
+            return ""
+        url = str(rec.get("url") or "").strip()
+        if raw == url or raw.lower().startswith(("http://", "https://")):
+            return ""
+        placeholders = {
+            get_localized_text("browser.new_tab", "New Tab"),
+            get_localized_text("browser.loading", "Loading..."),
+            "New Tab",
+            "Loading...",
+        }
+        return "" if raw in placeholders else raw
 
     def _on_tab_url_changed(self, rec: Dict[str, Any], new_url: str) -> None:
         if rec.get("url") != new_url:
@@ -616,8 +631,11 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
             if idx < len(self._tab_chips):
                 self._tab_chips[idx].set_title(rec["title"])
             self._register_playable_page_candidate(rec)
-            if idx == self._current_tab_index and self.download_panel.isVisible() and rec.get("candidates"):
-                self.download_panel.show_sniffed_candidates(rec["candidates"])
+            if idx == self._current_tab_index and self.download_panel.isVisible():
+                page_title = self._get_tab_page_title(rec)
+                self.download_panel.set_page_title(page_title)
+                if rec.get("candidates"):
+                    self.download_panel.show_sniffed_candidates(rec["candidates"], page_title=page_title)
 
     def _on_download_intercepted(self, url: str, suggested: str) -> None:
         self.set_panel_expanded(True)
@@ -778,6 +796,24 @@ class WebBrowserWorkspace(BrowserMseMixin, BrowserParseMixin, QWidget):
     def _reload_current(self) -> None:
         if 0 <= self._current_tab_index < len(self._tabs) and self._tabs[self._current_tab_index].get("view"):
             self._tabs[self._current_tab_index]["view"].reload()
+
+    def _on_clear_session_clicked(self) -> None:
+        """Prompt for confirmation before wiping isolated browser cookies and HTTP cache."""
+        title = get_localized_text("browser.dialog_clear_session_title", "Clear Browser Session")
+        msg = get_localized_text(
+            "browser.dialog_clear_session_msg",
+            "This will sign you out of all websites opened in the built-in browser and clear its HTTP cache.\n\n"
+            "Your Telegram login, cloud files, bookmarks, and open tabs will not be affected.",
+        )
+        reply = QMessageBox.question(
+            self.window() or self,
+            title,
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.clear_browser_session()
 
     def clear_browser_session(self) -> None:
         """One-click wipe cookies + HTTP cache inside isolated WebEngine profile."""

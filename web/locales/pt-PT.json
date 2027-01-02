@@ -1219,7 +1219,9 @@
         "size_probing": "A verificar...",
         "list_empty_hint": "Ainda não foram detetados ficheiros multimédia transferíveis. Navegue ou reproduza um vídeo para preencher esta lista.",
         "list_sorted_by_size_hint": "Recomendado por tamanho",
-        "footer_batch_summary": "{selected} / {total} itens selecionados"
+        "footer_batch_summary": "{selected} / {total} itens selecionados",
+        "dialog_clear_session_title": "Limpar sessão do navegador",
+        "dialog_clear_session_msg": "Isto irá terminar a sessão em todos os websites abertos no navegador integrado e limpar a cache HTTP.\n\nO seu início de sessão do Telegram, ficheiros na nuvem, favoritos e separadores não serão afetados."
     },
     "clipboard_card": {
         "title": "Detetou um URL de áudio/vídeo na área de transferência",

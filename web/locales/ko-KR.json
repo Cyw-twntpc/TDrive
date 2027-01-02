@@ -1219,7 +1219,9 @@
         "size_probing": "크기 확인 중...",
         "list_empty_hint": "감지된 다운로드 가능 미디어가 없습니다. 동영상을 탐색하거나 재생하면 여기에 표시됩니다.",
         "list_sorted_by_size_hint": "파일 크기 기준 자동 추천",
-        "footer_batch_summary": "{selected} / {total}개 항목 선택됨"
+        "footer_batch_summary": "{selected} / {total}개 항목 선택됨",
+        "dialog_clear_session_title": "브라우저 세션 지우기",
+        "dialog_clear_session_msg": "내장 브라우저에 로그인된 모든 웹사이트에서 로그아웃하고 HTTP 캐시를 삭제합니다.\n\nTelegram 로그인, 클라우드 파일, 북마크 및 열린 탭에는 영향을 주지 않습니다."
     },
     "clipboard_card": {
         "title": "클립보드에 있는 동영상/오디오 URL 감지됨",

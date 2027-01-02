@@ -30,7 +30,9 @@ from core_app.presentation.native_ui.workspace.download_panel_formats import (
     format_mse_bytes,
     format_strategy_badge,
     infer_strategy,
+    is_meaningful_title,
     rank_and_recommend_candidates,
+    resolve_default_filename,
     track_option_labels,
 )
 from core_app.presentation.native_ui.workspace.download_panel_sections import (
@@ -140,6 +142,7 @@ class DownloadPanelWidget(QDialog):
         self._current_estimated_bytes = 0
         self._current_size_estimated = False
         self._user_selected_candidate_url = ""
+        self._page_title = ""
         sm = SettingsManager()
         saved_track = str(sm.get("lastIngestTrackMode", "av") or "av").strip().lower()
         self._track_mode = saved_track if saved_track in ("av", "audio", "video") else "av"
@@ -516,6 +519,7 @@ class DownloadPanelWidget(QDialog):
         self._current_estimated_bytes = 0
         self._current_size_estimated = False
         self._user_selected_candidate_url = ""
+        self._page_title = ""
         self._track_mode = "av"
         self._dup_file_name = ""
         self._filename_user_edited = False
@@ -751,6 +755,21 @@ class DownloadPanelWidget(QDialog):
             "title": custom_title or fallback_title,
         })
 
+    def set_page_title(self, title: str) -> None:
+        """Store the active webpage title and update the default filename when not user-edited."""
+        clean = str(title or "").strip()
+        self._page_title = clean
+        if (
+            is_meaningful_title(clean)
+            and not self._filename_user_edited
+            and not self._batch_urls
+            and not (self._parsed_meta.get("entries") or [])
+            and self._filename_input.isVisible()
+        ):
+            parsed_title = str(self._parsed_meta.get("title") or "").strip()
+            if not self._parsed_meta or not is_meaningful_title(parsed_title):
+                self._set_default_filename(clean)
+
     def show_parsed_result(self, meta: Dict[str, Any]) -> None:
         self._is_parsing = False
         if meta.get("success") is False and meta.get("error_code") in (
@@ -781,10 +800,16 @@ class DownloadPanelWidget(QDialog):
         self._parsed_meta = dict(meta or {})
         self._batch_urls = []
         self._current_url = clean_url
-        title_str = str(meta.get("title") or self._current_url or get_localized_text("browser.panel_empty_title", "Media"))
+        raw_meta_title = str(meta.get("title") or "").strip()
+        preferred_filename_src = (
+            self._page_title
+            if (is_meaningful_title(self._page_title) and not is_meaningful_title(raw_meta_title))
+            else raw_meta_title
+        )
+        title_str = str(preferred_filename_src or self._current_url or get_localized_text("browser.panel_empty_title", "Media"))
         self._media_title_lbl.setText(title_str)
         self._set_filename_visible(True)
-        self._set_default_filename(str(meta.get("title") or ""))
+        self._set_default_filename(resolve_default_filename(self._page_title, raw_meta_title) if not is_meaningful_title(raw_meta_title) else raw_meta_title)
         self._update_strategy_badge(self._infer_strategy(self._current_url, str(meta.get("strategy") or "")))
         self._set_display_url(self._current_url)
 
@@ -823,7 +848,11 @@ class DownloadPanelWidget(QDialog):
             return get_localized_text("browser.size_unknown", "Size unknown")
         return get_localized_text("browser.size_probing", "Checking size...")
 
-    def show_sniffed_candidates(self, candidates: List[Dict[str, Any]]) -> None:
+    def show_sniffed_candidates(
+        self, candidates: List[Dict[str, Any]], page_title: Optional[str] = None
+    ) -> None:
+        if page_title is not None:
+            self._page_title = str(page_title or "").strip()
         ranked = rank_and_recommend_candidates(candidates)
         self._candidates = ranked
         if self._batch_urls or (self._parsed_meta.get("entries") or []):
@@ -881,7 +910,7 @@ class DownloadPanelWidget(QDialog):
                 str(first.get("label") or get_localized_text("browser.sniffed_media_default", "Sniffed Media"))
             )
             self._set_filename_visible(True)
-            self._set_default_filename(str(first.get("label") or ""))
+            self._set_default_filename(resolve_default_filename(self._page_title, str(first.get("label") or "")))
             self._update_strategy_badge(self._infer_strategy(first_url, str(first.get("strategy") or "")))
             self._set_display_url(self._current_url)
             self._populate_format_combo()
@@ -1002,14 +1031,15 @@ class DownloadPanelWidget(QDialog):
             self._set_display_url(url)
             self._media_title_lbl.setText(item.text())
             self._set_filename_visible(True)
-            self._set_default_filename(item.text(), force=True)
+            default_name = resolve_default_filename(self._page_title, item.text())
+            self._set_default_filename(default_name, force=True)
             already_parsed = url == str(self._parsed_meta.get("url") or "")
             if not already_parsed:
                 self._parsed_meta = {}
             self._update_strategy_badge(strat)
             self._populate_format_combo()
             if strat != "memory_stream" and not already_parsed:
-                self.parse_url_requested.emit(url, item.text())
+                self.parse_url_requested.emit(url, default_name or item.text())
 
     def _collect_checked_entries(self) -> List[Dict[str, Any]]:
         checked_entries: List[Dict[str, Any]] = []

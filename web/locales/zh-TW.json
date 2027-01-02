@@ -1219,7 +1219,9 @@
         "size_probing": "探測大小中...",
         "list_empty_hint": "尚未偵測到可下載媒體，瀏覽或播放影片後將自動出現在此處。",
         "list_sorted_by_size_hint": "依檔案大小自動推薦",
-        "footer_batch_summary": "已選取 {selected} / {total} 筆項目"
+        "footer_batch_summary": "已選取 {selected} / {total} 筆項目",
+        "dialog_clear_session_title": "清除瀏覽器工作階段",
+        "dialog_clear_session_msg": "這將會登出所有在內建瀏覽器中登入過的網站，並清除網頁 HTTP 快取。\n\n您的 Telegram 登入狀態、雲端檔案、書籤與分頁清單不會受到影響。"
     },
     "clipboard_card": {
         "title": "偵測到剪貼簿影音網址",

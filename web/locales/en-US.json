@@ -1219,7 +1219,9 @@
         "size_probing": "Checking size...",
         "list_empty_hint": "No downloadable media detected yet. Browse or play a video to populate this list.",
         "list_sorted_by_size_hint": "Auto-recommended by size",
-        "footer_batch_summary": "{selected} / {total} items selected"
+        "footer_batch_summary": "{selected} / {total} items selected",
+        "dialog_clear_session_title": "Clear Browser Session",
+        "dialog_clear_session_msg": "This will sign you out of all websites opened in the built-in browser and clear its HTTP cache.\n\nYour Telegram login, cloud files, bookmarks, and open tabs will not be affected."
     },
     "clipboard_card": {
         "title": "Media URL detected in clipboard",

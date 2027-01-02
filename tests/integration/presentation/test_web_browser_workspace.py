@@ -1617,3 +1617,103 @@ def test_download_dialog_fixed_layout_size_preview_and_ranking(qapp):
             QCoreApplication.processEvents()
     finally:
         loop.close()
+
+
+def test_default_filename_prefers_webpage_title(qapp):
+    import asyncio
+    from PySide6.QtCore import QCoreApplication
+    from core_app.presentation.native_ui.workspace.download_panel_formats import (
+        is_meaningful_title,
+        resolve_default_filename,
+    )
+    from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+    assert is_meaningful_title("master.m3u8") is False
+    assert is_meaningful_title("[HLS] index.m3u8") is False
+    assert is_meaningful_title("https://cdn.example/video.mp4") is False
+    assert is_meaningful_title("我的紀錄片 EP01") is True
+    assert resolve_default_filename("我的紀錄片 EP01: 測試?", "[HLS] master.m3u8") == "我的紀錄片 EP01_ 測試_"
+    assert resolve_default_filename("", "[HLS] episode_03.m3u8") == "episode_03"
+
+    loop = asyncio.new_event_loop()
+    try:
+        ws = WebBrowserWorkspace(None, loop)
+        try:
+            idx = ws.open_new_tab("https://example.com/article", switch_to=True)
+            rec = ws._tabs[idx]
+            rec["title"] = "精彩紀錄片 EP01"
+            ws.download_panel.reset_source()
+            ws.set_panel_expanded(True)
+
+            # Sniffed HLS stream should keep its descriptive list label while defaulting filename to page title
+            ws.download_panel.show_sniffed_candidates(
+                [
+                    {
+                        "url": "https://cdn.example/hls/master.m3u8",
+                        "label": "[HLS] master.m3u8",
+                        "strategy": "sniffed_hls",
+                        "size_bytes": 50_000_000,
+                    }
+                ],
+                page_title=ws._get_tab_page_title(rec),
+            )
+            assert ws.download_panel._filename_input.text() == "精彩紀錄片 EP01"
+            assert ws.download_panel._items_list.item(0).text() == "[HLS] master.m3u8"
+
+            # Generic yt-dlp title ("master") should fall back to webpage title
+            ws.download_panel.show_parsed_result(
+                {
+                    "success": True,
+                    "url": "https://cdn.example/hls/master.m3u8",
+                    "title": "master",
+                    "strategy": "sniffed_hls",
+                }
+            )
+            assert ws.download_panel._filename_input.text() == "精彩紀錄片 EP01"
+
+            # Manual user edits must not be overwritten by later title updates
+            ws.download_panel._filename_input.setText("手動命名")
+            ws.download_panel._filename_input.textEdited.emit("手動命名")
+            ws.download_panel.set_page_title("另一個網頁標題")
+            assert ws.download_panel._filename_input.text() == "手動命名"
+        finally:
+            ws.dispose()
+            ws.deleteLater()
+            QCoreApplication.processEvents()
+    finally:
+        loop.close()
+
+
+def test_clear_session_button_requires_confirmation_and_panel_button_dedup(qapp, monkeypatch):
+    import asyncio
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QMessageBox
+    from core_app.presentation.native_ui.workspace.web_browser_workspace import WebBrowserWorkspace
+
+    loop = asyncio.new_event_loop()
+    try:
+        ws = WebBrowserWorkspace(None, loop)
+        try:
+            # Duplicate panel toggle button removed; sniff badge toggles dialog
+            assert not hasattr(ws, "_toggle_panel_btn")
+            ws._sniff_badge_btn.click()
+            assert ws.download_panel.isVisible() is True
+            ws._sniff_badge_btn.click()
+            assert ws.download_panel.isVisible() is False
+
+            # Clear Session prompts confirmation; Cancel keeps session, Yes clears it
+            ws._browser_ctx.clear_browser_session = MagicMock()
+            monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Cancel)
+            ws._clear_session_btn.click()
+            ws._browser_ctx.clear_browser_session.assert_not_called()
+
+            monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Yes)
+            ws._clear_session_btn.click()
+            ws._browser_ctx.clear_browser_session.assert_called_once()
+        finally:
+            ws.dispose()
+            ws.deleteLater()
+            QCoreApplication.processEvents()
+    finally:
+        loop.close()

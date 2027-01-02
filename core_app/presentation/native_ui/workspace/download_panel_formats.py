@@ -12,12 +12,50 @@ _MIN_RECOMMEND_SIZE_BYTES = 512 * 1024
 
 _HLS_OR_DASH_HINTS = (".m3u8", ".mpd")
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_LABEL_PREFIX_RE = re.compile(r"^\s*\[(?:DRM|HLS|DASH|iframe)\]\s*", re.IGNORECASE)
+_MANIFEST_EXT_RE = re.compile(r"\.(?:m3u8|mpd)$", re.IGNORECASE)
+_GENERIC_MEDIA_TITLES = frozenset({
+    "master",
+    "index",
+    "playlist",
+    "manifest",
+    "video",
+    "audio",
+    "stream",
+    "media",
+    "untitled",
+    "download",
+    "player",
+    "embedded player",
+})
 
 
 def _sanitize_filename_input(raw: str) -> str:
     """Strip filesystem-invalid characters and clamp custom filenames to 120 chars."""
     cleaned = _INVALID_FILENAME_RE.sub("_", str(raw or "")).strip().strip(".")
     return cleaned[:120]
+
+
+def is_meaningful_title(raw: str) -> bool:
+    """Return True when raw is a usable non-generic media/page title (not a URL or manifest stem)."""
+    clean = str(raw or "").strip()
+    if not clean:
+        return False
+    lower = clean.lower()
+    if lower.startswith(("http://", "https://")):
+        return False
+    stripped = _MANIFEST_EXT_RE.sub("", _LABEL_PREFIX_RE.sub("", clean)).strip()
+    if not stripped:
+        return False
+    return stripped.lower() not in _GENERIC_MEDIA_TITLES
+
+
+def resolve_default_filename(page_title: str, fallback_label: str = "") -> str:
+    """Prefer the sanitized webpage title as default filename, falling back to a cleaned candidate label."""
+    if is_meaningful_title(page_title):
+        return _sanitize_filename_input(page_title)
+    cleaned_fallback = _MANIFEST_EXT_RE.sub("", _LABEL_PREFIX_RE.sub("", str(fallback_label or ""))).strip()
+    return _sanitize_filename_input(cleaned_fallback or page_title)
 
 
 def format_display_url(url: str) -> str:

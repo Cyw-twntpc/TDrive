@@ -1219,7 +1219,9 @@
         "size_probing": "Größe prüfen...",
         "list_empty_hint": "Noch keine herunterladbaren Medien erkannt. Video öffnen oder abspielen, um diese Liste zu füllen.",
         "list_sorted_by_size_hint": "Automatisch nach Größe empfohlen",
-        "footer_batch_summary": "{selected} / {total} Elemente ausgewählt"
+        "footer_batch_summary": "{selected} / {total} Elemente ausgewählt",
+        "dialog_clear_session_title": "Browsersitzung löschen",
+        "dialog_clear_session_msg": "Dadurch werden Sie von allen im integrierten Browser angemeldeten Websites abgemeldet und der HTTP-Cache geleert.\n\nIhr Telegram-Login, Ihre Cloud-Dateien, Lesezeichen und Tabs bleiben unberührt."
     },
     "clipboard_card": {
         "title": "Audio- und Video-URLs in der Zwischenablage erkannt",

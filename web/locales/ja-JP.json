@@ -1219,7 +1219,9 @@
         "size_probing": "サイズ確認中...",
         "list_empty_hint": "ダウンロード可能なメディアはまだ検出されていません。動画を閲覧または再生すると表示されます。",
         "list_sorted_by_size_hint": "サイズ順で自動おすすめ",
-        "footer_batch_summary": "{selected} / {total} 件選択中"
+        "footer_batch_summary": "{selected} / {total} 件選択中",
+        "dialog_clear_session_title": "ブラウザセッションをクリア",
+        "dialog_clear_session_msg": "内蔵ブラウザでログインしたすべてのウェブサイトからログアウトし、HTTP キャッシュを消去します。\n\nTelegram のログイン状態、クラウドファイル、ブックマーク、開いているタブは影響を受けません。"
     },
     "clipboard_card": {
         "title": "クリップボードに動画・音声のURLが検出されました",

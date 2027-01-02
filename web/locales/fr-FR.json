@@ -1219,7 +1219,9 @@
         "size_probing": "Vérification...",
         "list_empty_hint": "Aucun média téléchargeable détecté. Parcourez ou lisez une vidéo pour remplir cette liste.",
         "list_sorted_by_size_hint": "Recommandé selon la taille",
-        "footer_batch_summary": "{selected} / {total} éléments sélectionnés"
+        "footer_batch_summary": "{selected} / {total} éléments sélectionnés",
+        "dialog_clear_session_title": "Effacer la session du navigateur",
+        "dialog_clear_session_msg": "Cela vous déconnectera de tous les sites ouverts dans le navigateur intégré et videra son cache HTTP.\n\nVotre connexion Telegram, vos fichiers cloud, favoris et onglets resteront intacts."
     },
     "clipboard_card": {
         "title": "URL audio/vidéo détectée dans le presse-papiers",
