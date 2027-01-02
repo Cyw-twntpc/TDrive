@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import threading
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, ClassVar, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,8 @@ class TestAccountConfig:
 class TestTransferConfig:
     """Simulated transfer throughput, RPC latency, and worker bot pool settings."""
 
+    __test__: ClassVar[bool] = False
+
     upload_speed_mb_per_sec: float = 0.0
     download_speed_mb_per_sec: float = 0.0
     rpc_latency_ms: int = 10
@@ -178,6 +180,8 @@ class TestSeedConfig:
 class TestNetworkConfig:
     """Controls offline isolation and optional FloodWait fault injection."""
 
+    __test__: ClassVar[bool] = False
+
     disable_update_checks: bool = True
     disable_ingest_tool_auto_update: bool = True
     simulate_flood_wait_every_n_chunks: int = 0
@@ -217,6 +221,8 @@ class TestNetworkConfig:
 @dataclass(frozen=True)
 class TestModeConfig:
     """Root configuration persisted in ``test_config.json``."""
+
+    __test__: ClassVar[bool] = False
 
     version: int = 1
     account: TestAccountConfig = field(default_factory=TestAccountConfig)
@@ -340,6 +346,8 @@ def parse_test_mode_args(
 
 class TestModeRuntime:
     """Owns isolated sandbox directories, configuration, and the lazy MockTelegramStore."""
+
+    __test__: ClassVar[bool] = False
 
     def __init__(self, spec: TestModeLaunchSpec):
         self.sandbox_root: Path = Path(spec.sandbox_root).resolve()
