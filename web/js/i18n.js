@@ -204,6 +204,42 @@ class I18nManager {
         return current;
     }
 
+    /** Render a limited allowlist of trusted HTML tags without assigning innerHTML. */
+    _renderSafeHtml(el, html) {
+        const ALLOWED_TAGS = new Set(['A', 'OL', 'UL', 'LI', 'STRONG', 'B', 'EM', 'I', 'BR', 'CODE', 'SPAN', 'P']);
+        const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+        const convert = (node) => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                return document.createTextNode(node.textContent || '');
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) {
+                return null;
+            }
+            const tag = node.tagName.toUpperCase();
+            if (!ALLOWED_TAGS.has(tag)) {
+                return document.createTextNode(node.textContent || '');
+            }
+            const out = document.createElement(tag.toLowerCase());
+            if (tag === 'A') {
+                const href = (node.getAttribute('href') || '').trim();
+                if (/^https?:\/\//i.test(href)) {
+                    out.setAttribute('href', href);
+                }
+            }
+            for (const child of node.childNodes) {
+                const rendered = convert(child);
+                if (rendered) out.appendChild(rendered);
+            }
+            return out;
+        };
+        const nodes = [];
+        for (const child of doc.body.childNodes) {
+            const rendered = convert(child);
+            if (rendered) nodes.push(rendered);
+        }
+        el.replaceChildren(...nodes);
+    }
+
     translateDOM() {
         // Translate plain text content safely
         document.querySelectorAll('[data-i18n]').forEach(el => {
@@ -214,12 +250,12 @@ class I18nManager {
             }
         });
 
-        // Explicitly opt-in trusted HTML translations
+        // Explicitly opt-in trusted HTML translations rendered via tag/attribute allowlist
         document.querySelectorAll('[data-i18n-html]').forEach(el => {
             const key = el.getAttribute('data-i18n-html');
             const translation = this.t(key);
             if (translation !== key) {
-                el.innerHTML = translation;
+                this._renderSafeHtml(el, translation);
             }
         });
 

@@ -32,7 +32,11 @@ const SystemReleaseNotesRenderer = {
                 working = working.slice(endIdx + 3);
                 inHtmlComment = false;
             }
-            working = working.replace(/<!--[\s\S]*?-->/g, '');
+            let prev;
+            do {
+                prev = working;
+                working = working.replace(/<!--[\s\S]*?-->/g, '');
+            } while (working !== prev);
             const openIdx = working.indexOf('<!--');
             if (openIdx !== -1) {
                 working = working.slice(0, openIdx);
