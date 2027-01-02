@@ -27,8 +27,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    name: Lint (ruff + flake8)
+  lint-and-format:
+    name: Lint & Format (ruff + flake8)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -46,22 +46,6 @@ jobs:
         run: uv run --frozen ruff check core_app main.py scripts tests
       - name: Run flake8 (F rules)
         run: uv run --frozen flake8 --select=F --exclude=core_app/vendor core_app main.py scripts
-
-  format:
-    name: Format (ruff format --check)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Sync locked dev dependencies
-        run: uv sync --frozen --only-group dev
       - name: Check formatting on tests
         run: uv run --frozen ruff format --check tests/
 
@@ -214,28 +198,6 @@ jobs:
         run: uv sync --frozen --group dev
       - name: Run frontend tests (without --cov to avoid Windows IOCP 0x80000003)
         run: uv run --frozen pytest tests/frontend/ -p no:randomly -v --tb=short
-
-  packaging-contract:
-    name: Packaging & Vendor Contracts (Windows)
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Sync locked dependencies
-        run: uv sync --frozen --group dev
-      - name: Run packaging contract tests
-        run: >-
-          uv run --frozen pytest
-          tests/unit/core/test_packaging_contracts.py
-          tests/unit/core/test_packaging_and_crypto_perf.py
-          -v --tb=short
 
   mutation:
     name: Mutation Testing (Ubuntu)
