@@ -6,6 +6,11 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from core_app.application.ingest.telegram_browser_service import TelegramBrowserService
 
+def _host_matches(host: str, *domains: str) -> bool:
+    """Return True when host equals a domain or is a strict subdomain of it."""
+    return any(host == d or host.endswith(f".{d}") for d in domains)
+
+
 _URL_SCHEME_RE = re.compile(r"^(?:https?|tg)://", re.IGNORECASE)
 _BARE_DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/.*)?$", re.IGNORECASE)
 _TG_DOMAIN_RE = re.compile(r"^(?:t\.me|telegram\.me|www\.t\.me)$", re.IGNORECASE)
@@ -156,19 +161,19 @@ class IngestUrlRouter:
         stripped = path.strip("/")
         parts = [p for p in stripped.split("/") if p]
 
-        if host == "youtu.be" or host.endswith(".youtu.be"):
+        if _host_matches(host, "youtu.be"):
             return len(stripped) >= 4
-        if host.endswith("youtube.com"):
+        if _host_matches(host, "youtube.com"):
             return path.startswith(("/watch", "/shorts/", "/live/", "/playlist", "/embed/", "/clip/", "/attribution_link"))
-        if host.endswith("bilibili.com"):
+        if _host_matches(host, "bilibili.com"):
             if host == "live.bilibili.com":
                 return bool(re.match(r"^/\d+", path))
             return path.startswith(("/video/", "/bangumi/play/", "/festival/", "/cheese/play/", "/list/"))
-        if host == "b23.tv" or host.endswith(".b23.tv"):
+        if _host_matches(host, "b23.tv"):
             return bool(stripped)
-        if host.endswith("bilibili.tv"):
+        if _host_matches(host, "bilibili.tv"):
             return "/video/" in path or "/play/" in path
-        if host.endswith("vimeo.com"):
+        if _host_matches(host, "vimeo.com"):
             return (
                 path.startswith("/video/")
                 or bool(re.match(r"^/\d+", path))
@@ -178,64 +183,64 @@ class IngestUrlRouter:
             )
         if host == "clips.twitch.tv":
             return bool(stripped)
-        if host.endswith("twitch.tv"):
+        if _host_matches(host, "twitch.tv"):
             if "/videos/" in path or "/clip/" in path:
                 return True
             return len(parts) == 1 and parts[0] not in _TWITCH_RESERVED_SEGMENTS
-        if host.endswith("tiktok.com"):
+        if _host_matches(host, "tiktok.com"):
             if host in ("vm.tiktok.com", "vt.tiktok.com"):
                 return bool(stripped)
             return "/video/" in path or "/photo/" in path or path.startswith("/v/")
-        if host.endswith("dailymotion.com"):
+        if _host_matches(host, "dailymotion.com"):
             return path.startswith("/video/")
-        if host == "dai.ly" or host.endswith(".dai.ly"):
+        if _host_matches(host, "dai.ly"):
             return bool(stripped)
-        if host.endswith("soundcloud.com"):
+        if _host_matches(host, "soundcloud.com"):
             if host == "on.soundcloud.com":
                 return bool(stripped)
             return len(parts) >= 2 and parts[0] not in _SOUNDCLOUD_RESERVED_SEGMENTS
-        if host.endswith("nicovideo.jp"):
+        if _host_matches(host, "nicovideo.jp"):
             return path.startswith("/watch/")
-        if host == "nico.ms" or host.endswith(".nico.ms"):
+        if _host_matches(host, "nico.ms"):
             return bool(stripped)
-        if host in ("twitter.com", "www.twitter.com", "x.com", "www.x.com") or host.endswith((".twitter.com", ".x.com")):
+        if _host_matches(host, "twitter.com", "x.com"):
             return "/status/" in path or "/i/broadcasts/" in path or "/i/spaces/" in path
-        if host.endswith("instagram.com"):
+        if _host_matches(host, "instagram.com"):
             return path.startswith(("/reel/", "/reels/", "/p/", "/tv/", "/stories/"))
-        if host == "fb.watch" or host.endswith(".fb.watch"):
+        if _host_matches(host, "fb.watch"):
             return bool(stripped)
-        if host.endswith("facebook.com"):
+        if _host_matches(host, "facebook.com"):
             return path.startswith(("/watch", "/reel/", "/share/v/", "/share/r/")) or "/videos/" in path
-        if host == "v.redd.it" or host.endswith(".v.redd.it"):
+        if _host_matches(host, "v.redd.it"):
             return bool(stripped)
-        if host.endswith("reddit.com"):
+        if _host_matches(host, "reddit.com"):
             return "/comments/" in path
-        if host.endswith(("threads.net", "threads.com")):
+        if _host_matches(host, "threads.net", "threads.com"):
             return "/post/" in path
-        if host.endswith("kick.com"):
+        if _host_matches(host, "kick.com"):
             if "/video/" in path or "/clips/" in path:
                 return True
             return len(parts) == 1 and parts[0] not in _KICK_RESERVED_SEGMENTS
-        if host.endswith("rumble.com"):
+        if _host_matches(host, "rumble.com"):
             return bool(re.match(r"^/v[a-z0-9]+", path)) or path.startswith("/embed/")
-        if host.endswith("bandcamp.com"):
+        if _host_matches(host, "bandcamp.com"):
             return path.startswith(("/track/", "/album/"))
-        if host.endswith("mixcloud.com"):
+        if _host_matches(host, "mixcloud.com"):
             return len(parts) >= 2 and parts[0] not in _MIXCLOUD_RESERVED_SEGMENTS
-        if host.endswith("douyin.com"):
+        if _host_matches(host, "douyin.com"):
             if host == "v.douyin.com":
                 return bool(stripped)
             return path.startswith(("/video/", "/note/"))
-        if host.endswith(("weibo.com", "weibo.cn")):
+        if _host_matches(host, "weibo.com", "weibo.cn"):
             return (
                 "/tv/show/" in path
                 or "/detail/" in path
                 or "/status/" in path
                 or (host == "video.weibo.com" and path.startswith("/show"))
             )
-        if host.endswith("ani.gamer.com.tw"):
+        if _host_matches(host, "ani.gamer.com.tw"):
             return path.startswith("/animevideo.php")
-        if host.endswith("ted.com"):
+        if _host_matches(host, "ted.com"):
             return path.startswith("/talks/")
         return False
 

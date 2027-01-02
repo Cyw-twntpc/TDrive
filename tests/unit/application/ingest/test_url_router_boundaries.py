@@ -90,6 +90,12 @@ class TestUrlRouterPlatformAndClassifyBoundaries:
             ("https://soundcloud.com/discover/sets", False),
             ("https://on.soundcloud.com/xyz", True),
             ("https://example.com/not-a-platform/123", False),
+            ("https://www.youtube.com/watch?v=abc", True),
+            ("https://evil-youtube.com/watch?v=abc", False),
+            ("https://dailymotion.com/video/x123", True),
+            ("https://evil-dailymotion.com/video/x123", False),
+            ("https://m.bilibili.com/video/BV1xx", True),
+            ("https://notbilibili.com/video/BV1xx", False),
         ],
     )
     def test_is_playable_platform_page_exact_boundaries(self, url: str, expected: bool):

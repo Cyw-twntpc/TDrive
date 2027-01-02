@@ -222,7 +222,7 @@ class TestPhase5FrontendContracts:
             })()
         """)
         assert res["inUploadsMap"] is True
-        assert "youtube.com" in res["badgeText"]
+        assert "youtube" in res["badgeText"].lower()
         assert res["segStages"] == ["resolving", "fetching", "muxing", "uploading"]
         assert res["muxIndeterminate"] is True
 

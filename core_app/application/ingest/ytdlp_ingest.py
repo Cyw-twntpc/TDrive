@@ -25,6 +25,7 @@ from core_app.application.ingest.process_utils import (
     terminate_process_tree_sync,
 )
 from core_app.application.ingest.srt_cleaner import clean_srt_file, ensure_srt_fix_plugin_dir
+from core_app.application.ingest.url_router import _host_matches
 from core_app.application.ingest.ytdlp_manager import YtDlpManager
 from core_app.core import utils
 from core_app.core.errors import ErrorCode
@@ -338,23 +339,23 @@ class YtDlpIngestPipeline:
             return False
         if host == "b23.tv" or host.endswith(".b23.tv"):
             return bool(path.strip("/"))
-        if host.endswith(("bilibili.com", "bilibili.tv")):
+        if _host_matches(host, "bilibili.com", "bilibili.tv"):
             if "/list/" in path or "/medialist/" in path:
                 return False
             return path.startswith("/video/") or "/bangumi/play/ep" in path
-        if host.endswith("vimeo.com"):
+        if _host_matches(host, "vimeo.com"):
             return path.startswith("/video/") or bool(re.match(r"^/\d+", path))
-        if host.endswith("dailymotion.com"):
+        if _host_matches(host, "dailymotion.com"):
             return path.startswith("/video/")
-        if host == "dai.ly" or host.endswith(".dai.ly"):
+        if _host_matches(host, "dai.ly"):
             return bool(path.strip("/"))
-        if host.endswith("tiktok.com"):
+        if _host_matches(host, "tiktok.com"):
             return "/video/" in path or "/photo/" in path
-        if host in ("twitter.com", "www.twitter.com", "x.com", "www.x.com") or host.endswith((".twitter.com", ".x.com")):
+        if _host_matches(host, "twitter.com", "x.com"):
             return "/status/" in path
-        if host.endswith("nicovideo.jp"):
+        if _host_matches(host, "nicovideo.jp"):
             return path.startswith("/watch/")
-        if host == "nico.ms" or host.endswith(".nico.ms"):
+        if _host_matches(host, "nico.ms"):
             return bool(path.strip("/"))
         return False
 
